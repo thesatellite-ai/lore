@@ -165,6 +165,7 @@ pending   2 write(s) not confirmed by the remote
           accepted              → done; local main is never read or moved
           main moved meanwhile  → start again on the new origin/main
           main is protected     → ride along (next section)
+          a client repo         → push to branch lore/land for a pull request instead (below)
           no main on the remote → nothing to land yet (a brand-new repo): quiet, rows stay live
 
  when:  lore sync · lore land · your own git push of main (pre-push adds the landing
@@ -184,6 +185,14 @@ lore live: landed on main; this checkout is on feature, so those rows show here 
 ```
 
 Run `git merge origin/main` (or `git pull origin main`) on the branch and the rows show again. Nothing is lost: the rows are on `main`, and teammates on `main` see them at once.
+
+**In a client repo: through a pull request.** A repo the org names a client repo takes changes through pull requests, often only by convention (no branch protection refuses a push). There `lore sync` and `lore land` never push the landing onto `main`: the commit goes to the branch `lore/land`, built on `origin/main`'s tip, and the line says how to open the pull request where it is printed (`gh pr create --base main --head lore/land --fill` for a GitHub remote when `gh` is installed, the GitHub compare page without it, plain words for any other host):
+
+```text
+lore live: 2 row(s) went to branch lore/land, not main: this client repo takes changes through pull requests; open it with `gh pr create --base main --head lore/land --fill` (`git config lore.landdirect true` lets lore push to main directly)
+```
+
+A sync before the merge pushes nothing and says `wait for their pull request in branch lore/land`; a newer landing while the pull request is open replaces the branch (lore owns it). The rows stay live until `main` holds them, then leave live as above. A person running `lore sync` or `lore land` at a terminal (not an agent) is asked first and may answer `y` to push to `main` this once. `git config lore.landdirect true` (in the clone, or `--global` for every repo) lets lore push to the default branch directly, as in an own repo. An own repo lands on `main` as before.
 
 `lore land --dry-run` prints the plan for every row with its reason. `lore explain --id <id>` gives the decision for one row (`land: waits: main is protected; rides on your next push`).
 
@@ -496,7 +505,7 @@ $ mkdir -p src && echo '// they approve estimates faster when we send them on Wh
 $ git commit -m 'add notes'
 ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with the client repo:
   commit src/notes.ts:1                    matches internal note mem_c0f3…b5b8 (10 words in a row; the check blocks a verbatim copy of 8 or more words)
-  hint: Remove the internal text from src/notes.ts; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --file src/notes.ts --match-hash 1314822779 --reason "<why it is public>"
+  hint: Remove the internal text from src/notes.ts; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --file src/notes.ts --match-hash 1314822779 --reason "<why it is public>"; if every passage listed is public text: lore leaks allow --from-refusal --reason "<why it is public>"
 (exit 1)
 ```
 <!-- /example -->
@@ -521,9 +530,11 @@ A metadata finding names the row it comes from (`holds an internal or sensitive 
 
 An internal note sometimes quotes text that is meant to ship: wording the client approved, recorded in a decision; a release note; an error message. The text rule blocks every commit that carries it, so the refusal prints a second way out, the exact allow line for that passage, note and file (`lore leaks allow --note <id> --file <path> --match-hash <n> --reason "<why it is public>"`; `--phrase "<the passage>"` instead of `--match-hash` names it by its text). An allow is narrow and auditable, never a blanket bypass:
 
-- It covers one passage of one note: the hash of the exact run of words the check matched (case, punctuation and line breaks aside). When the note's wording or the shipped passage changes, the run changes and the allow stops applying; any other passage of the same note, and the same words in another note, still block.
+- It covers one passage of one note, named by the hash of the run of words the check matched (case, punctuation and line breaks aside). lore finds that passage in the note and the allow covers its words, not only that exact run: a re-render (`.lore/LORE.md`, list markers, bold, reflowed lines), a word dropped inside the passage or a sentence added outside it keep the allow, and two allowed passages printed side by side pass. A run that grows into words of the note the passage does not hold blocks again, and so do any other passage of the same note and the same words in another note: an allow never covers text it did not approve. When the note itself no longer holds the passage, only that exact run stays covered.
 - With `--file` it covers that repo file only; without it, that passage anywhere in the repo.
 - A reason is required, and its author is the person who ran it. The allow is kept in the note's own store (a `secret_allows` row with rule `internal-note`), never in the client repo, and a teammate gets it with `lore sync`.
+- A refusal lists every passage of every note it found (each with its own allow line), and `lore leaks allow --from-refusal --reason "<why it is public>"` allows all of them at once with one reason: lore keeps the last refused commit, push or write of the repo (ids and hashes only, in `.git/lore/leak-refusal.json`), lists what it allows, asks first when that is more than `batch.preview_rows`, skips a passage already allowed and writes them in one batch (`lore batch undo --id <bat_…>` takes them back).
+- `lore move` of rows out of a client repo (one row, or `--from repo`) records the text the rows kept there already share with the moved rows as allowed, in the moved rows' new store, with the reason `already in the client repo: …`: the kept rows held that text all along, so editing them after the move needs no approvals. The move says how many passages it recorded; `lore secrets allow list` shows them.
 - A commit it lets through says so: `lore: copy.txt:1 matches internal note dec_… (16 words in a row), allowed by sal_… (approved public copy; by Ann)`. `lore doctor` lists every allow with its note, file, reason and author, `lore secrets allow list` shows it beside the secret allows, and `lore secrets allow rm --id <sal_…>` removes it.
 
 What hooks cannot stop, honestly:

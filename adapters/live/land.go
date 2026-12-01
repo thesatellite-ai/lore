@@ -229,6 +229,12 @@ const (
 	LandNoRemote   LandStatus = "no-remote"   // nowhere to land: no remote, or no default branch on it yet
 	LandRetriesOut LandStatus = "retries-out" // main kept moving
 	LandRefused    LandStatus = "refused"     // any other refusal
+	// LandBranch: the rows went to LandRequest.PRBranch, built on main's
+	// tip, for a pull request into main (a client repo; devco:D-1046).
+	LandBranch LandStatus = "pr-branch"
+	// LandBranchHeld: LandRequest.PRBranch already holds every row (its
+	// pull request is not merged yet); nothing was pushed.
+	LandBranchHeld LandStatus = "pr-branch-held"
 )
 
 // LandResult reports a Land.
@@ -255,6 +261,16 @@ type LandRequest struct {
 	// a refusal of either ref, sends the live ref alone first (Push), so a
 	// branch never holds rows the remote's live ref does not.
 	Live bool
+	// PRBranch, when set, is the branch the landing commit goes to instead
+	// of Branch: a client repo takes changes through pull requests, so its
+	// default branch gets no direct push unless the person asked for one
+	// (devco:D-1046, #226 item 5). The commit is built on Branch's fetched
+	// tip and pushed with a lease on PRBranch's remote tip (lore owns the
+	// branch, so a newer landing replaces it, as a bot's pull request
+	// branch is rebased); when PRBranch already holds every row nothing is
+	// pushed (LandBranchHeld), so a sync before the merge opens no second
+	// change.
+	PRBranch string
 }
 
 // headsPrefix is the branch ref namespace.
@@ -306,6 +322,20 @@ func (r *Ref) Land(ctx context.Context, req LandRequest) (LandResult, error) {
 		if ch.Empty() {
 			return LandResult{Status: LandNothing}, nil
 		}
+		var update gitremote.RefUpdate
+		if req.PRBranch != "" {
+			prTip, held, perr := r.prBranchTip(ctx, req)
+			if errors.Is(perr, errLandOffline) {
+				return LandResult{Status: LandOffline}, nil
+			}
+			if perr != nil {
+				return LandResult{}, perr
+			}
+			if held {
+				return LandResult{Status: LandBranchHeld, Commit: prTip, Rows: len(changed)}, nil
+			}
+			update = gitremote.RefUpdate{Dst: headsPrefix + req.PRBranch, Mode: gitremote.ModeLease, Expect: prTip}
+		}
 		n := len(changed)
 		c, err := r.Repo.MakeCommit(ctx, gitref.CommitRequest{
 			Base: tip, Changes: ch, Message: LandMessage(changed), Signature: r.sig(),
@@ -317,6 +347,10 @@ func (r *Ref) Land(ctx context.Context, req LandRequest) (LandResult, error) {
 			return LandResult{Status: LandNothing}, nil
 		}
 		branch := gitremote.RefUpdate{Src: c.OID, Dst: dst, Mode: gitremote.ModeFastForward}
+		if req.PRBranch != "" {
+			update.Src = c.OID
+			branch = update
+		}
 		var res gitremote.PushResult
 		if req.Live && liveOut == nil {
 			var stop bool
@@ -343,8 +377,13 @@ func (r *Ref) Land(ctx context.Context, req LandRequest) (LandResult, error) {
 				return LandResult{Live: liveOut}, err
 			}
 		}
-		rr, _ := res.Ref(dst)
+		rr, _ := res.Ref(branch.Dst)
 		switch {
+		case rr.Status.Applied() && req.PRBranch != "":
+			if prTrk, ok := gitremote.TrackingRef(r.remoteName(), branch.Dst); ok {
+				_ = r.Repo.UpdateRef(ctx, prTrk, c.OID, update.Expect) // best effort: the next fetch sets it too
+			}
+			return LandResult{Status: LandBranch, Commit: c.OID, Rows: n, Live: liveOut}, nil
 		case rr.Status.Applied():
 			if cur, _, err := r.Repo.ResolveRef(ctx, trk); err == nil && cur != c.OID {
 				_ = r.Repo.UpdateRef(ctx, trk, c.OID, cur) // tracking catches up; the next fetch would too
@@ -359,6 +398,37 @@ func (r *Ref) Land(ctx context.Context, req LandRequest) (LandResult, error) {
 		}
 	}
 	return LandResult{Status: LandRetriesOut, Live: liveOut}, nil
+}
+
+// prBranchTip fetches req.PRBranch into its tracking ref and returns its
+// remote tip ("" when the remote has no such branch: never pushed, or
+// deleted after its pull request merged) and whether that tip already
+// holds every item (the pull request waits; nothing to push again).
+func (r *Ref) prBranchTip(ctx context.Context, req LandRequest) (string, bool, error) {
+	dst := headsPrefix + req.PRBranch
+	trk, _ := gitremote.TrackingRef(r.remoteName(), dst)
+	err := r.Remote.Fetch(ctx, gitremote.FetchRequest{Refspecs: []string{"+" + dst + ":" + trk}})
+	switch {
+	case errors.Is(err, gitremote.ErrUnconfirmed):
+		return "", false, errLandOffline
+	case errors.Is(err, gitremote.ErrRemoteRefMissing):
+		// a tracking copy of a deleted branch would make the lease expect it
+		if old, ok, rerr := r.Repo.ResolveRef(ctx, trk); rerr == nil && ok {
+			_ = r.Repo.DeleteRef(ctx, trk, old) // best effort: the lease below expects no branch either way
+		}
+		return "", false, nil
+	case err != nil:
+		return "", false, err
+	}
+	tip, ok, err := r.Repo.ResolveRef(ctx, trk)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	ch, _, err := BuildLanding(ctx, func(p string) ([]byte, bool, error) { return r.Repo.ReadFile(ctx, tip, p) }, req.Items, req.Layout)
+	if err != nil {
+		return "", false, err
+	}
+	return tip, ch.Empty(), nil
 }
 
 // landWithLive pushes the landing commit (branch) and the local live ref,
