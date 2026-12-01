@@ -27,7 +27,7 @@ Before a release, or after changing sync, leak checks, claims or landing, also r
 
 ## Pull requests
 
-- Branch from `main`; keep PRs focused.
+- Branch from `dev` and open the PR against `dev`; keep PRs focused. `main` is the latest release (one squash commit per release) and `dev` is re-cut from it after each release: move a branch made before that with `git rebase --onto origin/dev <old dev tip> <branch>` ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#releases)).
 - `task check` passes (build, lint, cross-builds, tidy, docs, unit and race tests, and every end-to-end suite: userscen, team, setup page, machines, journeys, scenarios, chaos, docs examples), or for a small fix `task check:fast` (then the full gate on `main` right after it lands). The pre-push hook enforces one of them once `task lore:hooks:install` has run.
 - Use Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`, `test:`). No attribution trailers for coding agents or tools, and no co-author trailers, in commit messages.
 - A push to `main` without `[skip release]` in the commit subject tags a version (`vX.Y.Z`, the next patch); binaries are built and published separately. Maintainers handle merges with that in mind. Use `[skip release]` in the commit subject for docs-only changes.
