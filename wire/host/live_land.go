@@ -281,6 +281,12 @@ type landOutcome struct {
 	WaitCommit string
 	// Remote is the remote WaitCommit's push goes to (landLines' hint).
 	Remote string
+	// PRBranch is the branch a client repo's landing went to or waits in
+	// (Status LandBranch / LandBranchHeld), PRRows its rows and PRStep how
+	// to open the pull request (live_landpr.go, devco:D-1046).
+	PRBranch string
+	PRRows   int
+	PRStep   string
 }
 
 // liveNoteProtected records that the branch refused a direct landing.
@@ -356,7 +362,8 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 				local = snap.Local
 			}
 		}
-		res, err := s.ref.Land(ctx, live.LandRequest{Branch: out.Branch, Items: items, Layout: s.layout(), Live: s.landLive})
+		pr := s.landTarget(ctx, out.Branch, len(items))
+		res, err := s.ref.Land(ctx, live.LandRequest{Branch: out.Branch, Items: items, Layout: s.layout(), Live: s.landLive, PRBranch: pr})
 		s.reportCarried(local, res.Live)
 		if err != nil {
 			return out, err
@@ -379,6 +386,10 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 		case live.LandProtected:
 			_ = s.writeNote(liveNoteProtected, res.Detail) // best effort: feeds `lore live doctor` and the ride-along
 			s.ensureRideHooks(ctx)                         // F6: the rows ride on the next code commit
+		case live.LandBranch, live.LandBranchHeld:
+			// devco:D-1046: the rows stay live until the default branch
+			// holds them (the pull request merged), then leave live
+			out.PRBranch, out.PRRows, out.PRStep = pr, res.Rows, s.prStep(ctx, out.Branch, pr)
 		case live.LandOffline, live.LandNoRemote, live.LandRetriesOut, live.LandRefused:
 			// nothing landed: the rows stay live and the next pass retries
 		}
@@ -489,6 +500,8 @@ func landLines(out landOutcome) []string {
 		lines = append(lines, liveLogPrefix+"not landed yet ("+branch+" kept moving); the next command retries")
 	case live.LandRefused:
 		lines = append(lines, liveLogPrefix+branch+" refused the landing: "+out.Detail)
+	case live.LandBranch, live.LandBranchHeld:
+		lines = append(lines, prLines(out)...)
 	case live.LandNothing, live.LandNoRemote:
 	}
 	if out.WaitPush > 0 {
