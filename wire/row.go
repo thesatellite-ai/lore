@@ -40,7 +40,19 @@ func (a *App) MoveWith(ctx context.Context, ref engine.Ref, to store.Source, opt
 		if perr := a.moveFolderProjectFirst(ctx, st, to); perr != nil {
 			return engine.Written{}, perr
 		}
+		fromRepo := movedFromRepo(ctx, st, []engine.Ref{ref})
 		w, err := st.eng.MoveWith(ctx, ref, to, opt)
+		if err == nil {
+			// #226: what kept rows of a client repo share with it is not internal
+			fromRepo[w.Row.ID.String()] = fromRepo[ref.ID.String()]
+			for _, c := range alsoRows(w.Also) {
+				fromRepo[c.ID.String()] = fromRepo[ref.ID.String()]
+			}
+			var line string
+			if line, err = a.stageMovedOverlap(ctx, st, to, append([]row.Row{w.Row}, alsoRows(w.Also)...), fromRepo); line != "" {
+				w.Warnings = append(w.Warnings, engine.Warning{Code: engine.WarnOverlapShared, Message: line})
+			}
+		}
 		a.wroteTo(to, err)
 		return w, err
 	})
@@ -90,7 +102,19 @@ func (a *App) MoveMany(ctx context.Context, refs []engine.Ref, to store.Source, 
 			return engine.Written{}, perr
 		}
 		var merr error
+		fromRepo := movedFromRepo(ctx, st, refs)
 		out, merr = st.eng.MoveMany(ctx, refs, to, opt)
+		if merr == nil && !opt.Plan && len(out.Rows) > 0 {
+			// #226: what kept rows of a client repo share with them is not internal
+			moved := make([]row.Row, 0, len(out.Rows))
+			for _, w := range out.Rows {
+				moved = append(moved, w.Row)
+			}
+			var line string
+			if line, merr = a.stageMovedOverlap(ctx, st, to, moved, fromRepo); line != "" {
+				out.Rows[0].Warnings = append(out.Rows[0].Warnings, engine.Warning{Code: engine.WarnOverlapShared, Message: line})
+			}
+		}
 		if opt.Plan {
 			if merr == nil {
 				merr = errMovePlanned // drops the batch: a preview writes nothing

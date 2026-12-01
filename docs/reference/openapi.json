@@ -31156,6 +31156,10 @@
                     "type": "string",
                     "description": "allow the passage only in this repo file (default: anywhere)"
                   },
+                  "from_refusal": {
+                    "type": "boolean",
+                    "description": "allow every passage the last refused commit, push or write of this repo listed, all with --reason (instead of --note and --match-hash)"
+                  },
                   "match_hash": {
                     "type": "string",
                     "description": "the passage hash a refused commit or push prints, instead of --phrase"
@@ -31174,7 +31178,6 @@
                   }
                 },
                 "required": [
-                  "note",
                   "reason"
                 ],
                 "additionalProperties": false
