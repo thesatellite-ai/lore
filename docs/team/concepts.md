@@ -111,7 +111,7 @@ A row lands when:
 - someone runs **`lore land`** (one id, `--all`, `--kind`, `--mission`; `--dry-run` shows the plan);
 - it is still open after **`live.max_age`** (7 days by default): a copy lands and the row stays live.
 
-Landing needs no person and no CI. Lore builds the commit on a fresh copy of `origin/main` and pushes it directly. Your local `main` and your working folder are never touched. If `main` is **protected** and refuses direct pushes, the rows **ride along** on your next push. Lore's `post-commit` hook (a small script git runs after each commit) adds a separate commit `lore: land N rows` to your branch. It reaches `main` with your pull request.
+Landing needs no person and no CI. Lore builds the commit on a fresh copy of `origin/main` and pushes it directly. Your local `main` and your working folder are never touched. If `main` is **protected** and refuses direct pushes, the rows **ride along** on your next push. Lore's `post-commit` hook (a small script git runs after each commit) adds a separate commit `lore: land N rows` to your branch. It reaches `main` with your pull request. In a **client repo** lore never pushes the landing onto `main`: it goes to the branch `lore/land` and lore names the command that opens its pull request (`git config lore.landdirect true` lets it push to `main` directly); see [How it works › Landing](how-it-works.md#landing).
 
 ## Stores and links
 

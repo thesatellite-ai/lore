@@ -127,6 +127,9 @@ type liveSession struct {
 	// landLive: this sync's landing pass carries the waiting live writes in
 	// its own push (canCarryLive, live.LandRequest.Live; devco L-12-land).
 	landLive bool
+	// landAnswer is a client repo's answer to the landing question
+	// (landTarget), nil until asked: one question per session.
+	landAnswer *bool
 	// still: the run leaves .git as it was (liveRun.still): prepare takes
 	// no lock, fetches and integrates nothing; finish writes nothing.
 	still bool
