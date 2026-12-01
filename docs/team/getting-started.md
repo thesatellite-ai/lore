@@ -129,7 +129,7 @@ lore live: pushed waiting live writes commit df3a55c to origin refs/lore/live
 ```
 <!-- /example -->
 
-Right after the landing the rows are still live ("leaves live once main is fetched"). The next fetch (here a second `lore sync`) sees that `main` holds the same content and removes them from live. If your `main` is protected, `lore sync` cannot land them, and the landing rides along on your next commit instead. See [Small team in one repo](use-cases/small-team.md#when-main-is-protected).
+Right after the landing the rows are still live ("leaves live once main is fetched"). The next fetch (here a second `lore sync`) sees that `main` holds the same content and removes them from live. If your `main` is protected, `lore sync` cannot land them, and the landing rides along on your next commit instead. See [Small team in one repo](use-cases/small-team.md#when-main-is-protected). In a repo your org names a client repo, `lore sync` pushes the landing to the branch `lore/land` for a pull request instead of onto `main` (see [How it works › Landing](how-it-works.md#landing)).
 
 ## Step 6 — A v0.1.17 identity file moves into config.yaml
 
