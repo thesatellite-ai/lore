@@ -71,11 +71,26 @@ func (e *Engine) Run(ctx context.Context, entry op.Entry, d op.Decoder, c op.Cal
 		// a read: no row made on first use (a store folder's project row,
 		// T-11) and no push. The writable check below still runs, as before.
 		cl.access = op.AccessRead
+		// D-928: and as a check-only write, so an operation that previews
+		// by running its real write path fails exactly as the write would,
+		// and one whose preview forgets to stop writes nothing (checkonly.go)
+		ctx = WithCheckOnly(ctx)
 	}
 	named := false
 	for _, tv := range in.Texts() {
 		if tv.Field == InputTarget && tv.Text != "" {
 			cl.target, named = e.StoreName(store.Source(tv.Text)), true
+		}
+	}
+	if _, typed := in.TargetFieldName(); typed && !named {
+		// devco D-966: an input whose typed target flag is not `to`
+		// (op.TargetFielder: handoff add's --store) names the call's
+		// target the same way, so every row the write makes without naming
+		// a store (the writer's actor row, a project row) lands where the
+		// op writes, and the checks below read that place, never the
+		// repo's default. The Runner attached a <store>/<folder> first.
+		if n, ok := in.NamedTarget(); ok && n != "" {
+			cl.target, named = e.StoreName(store.Source(n)), true
 		}
 	}
 	if _, err := e.attached(cl.target); err != nil {
@@ -103,6 +118,18 @@ func (e *Engine) Run(ctx context.Context, entry op.Entry, d op.Decoder, c op.Cal
 		}
 		if perr = personOnly(pol, spec, in, c); perr != nil {
 			return op.Result{}, perr
+		}
+	}
+	// D-869: agents.no_write of the target place, before anything is
+	// written (an actor row in the org folder, a project row on first use);
+	// the write sinks check every other place a write reaches. The agent
+	// comes from c or the AgentSource (writerAgent), so a caller whose
+	// agent no surface filled in is still checked.
+	if cl.access == op.AccessWrite {
+		if att, aerr := e.attached(cl.target); aerr == nil {
+			if perr := e.agentNoWrite(context.WithValue(ctx, callKey{}, cl), att); perr != nil {
+				return op.Result{}, perr
+			}
 		}
 	}
 	if needsConfirm(spec, in) && !cl.caller.Yes {
@@ -149,6 +176,12 @@ func (e *Engine) Run(ctx context.Context, entry op.Entry, d op.Decoder, c op.Cal
 
 // needsConfirm applies the spec's ConfirmRule to the decoded input.
 func needsConfirm(spec op.Spec, in op.Input) bool {
+	// A preview (--dry-run, Spec.Previews) writes nothing, so it has
+	// nothing to confirm: `lore move --from … --dry-run` lists what would
+	// move without a question or --yes (devco D-712).
+	if spec.Previews(in) {
+		return false
+	}
 	if spec.Confirm.Always {
 		return true
 	}

@@ -71,7 +71,9 @@ func TestListFilters(t *testing.T) {
 	if _, err = o.list(ctx, ListIn{Kind: "bogus"}); !errs.Has(err, errs.InvalidInput) {
 		t.Fatalf("bad kind: %v", err)
 	}
-	if _, err = o.list(ctx, ListIn{Since: "yesterday"}); !errs.Has(err, errs.InvalidInput) {
+	// "yesterday" is a date phrase every --since reads (H-63); a word
+	// outside the table is still refused
+	if _, err = o.list(ctx, ListIn{Since: "soonish"}); !errs.Has(err, errs.InvalidInput) {
 		t.Fatalf("bad since: %v", err)
 	}
 }
@@ -106,8 +108,8 @@ func TestShowKindAndRows(t *testing.T) {
 }
 
 func TestOpsRegister(t *testing.T) {
-	if len(Ops(fakeEnv{})) != 3 { // FA-DEL-3: list, show and undo
-		t.Fatal("want list, show and undo")
+	if len(Ops(fakeEnv{})) != 5 { // FA-DEL-3: list, show and undo; devco:D-925: apply; devco:D-940: docs import
+		t.Fatal("want list, show, undo, apply and docs import")
 	}
 }
 

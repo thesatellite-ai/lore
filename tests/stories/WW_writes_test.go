@@ -16,7 +16,8 @@ package stories
 //	(a) every commit it made in a store clone is authored by the org identity
 //	    of the store's org, and the clone's git user.name/email equal it;
 //	(b) a count of commits it prints ("sent N", "N commits") matches the
-//	    commits that moved;
+//	    commits that moved, each line against its own remote (a forward of
+//	    a set-url move: "forwarded N commits to the old|new address <url>");
 //	(c) two stores of the same shape (the org acme's team store and the org
 //	    acmeops's team store) get the same treatment for the same op: same
 //	    exit, same messages modulo names, ids and numbers;
@@ -287,11 +288,45 @@ func wwJSONID(stdout string) string {
 }
 
 // wwOp is one write op, its CLI path and inputs, and the flags its command
-// takes (probed once from --help).
+// takes (probed once from --help). To is the flag naming its target place
+// ("" for none, wwTargetFlag).
 type wwOp struct {
 	wRead
-	Yes, To, Body bool
-	Rank          int
+	Yes, Body bool
+	To        string
+	Rank      int
+}
+
+// wwTargetFlag is the flag a write takes its target place with: the flag
+// of the input field carrying the shared --to help (op.DescWriteTo), else
+// --to when its help lists one. devco D-966: handoff add's target is
+// --store and its --to the old alias of --for, so the matrix handed every
+// place to handoff as the recipient and never wrote a handoff anywhere,
+// and `--store <org>/<folder>` from a repo linked to another folder was
+// never run (it refused writing the actor row).
+func wwTargetFlag(in []op.FieldInfo, help string) string {
+	for _, f := range in {
+		if f.Desc == op.DescWriteTo && f.Flag != "" {
+			return "--" + f.Flag
+		}
+	}
+	if strings.Contains(help, "--to string") {
+		return "--to"
+	}
+	return ""
+}
+
+// wwWho is the person a place's writes are for (handoff add --for): the
+// org identity of org, or the personal one with no org.
+func wwWho(org string) journeys.Person {
+	switch org {
+	case wOrg:
+		return wwAcme
+	case wwOpsOrg:
+		return wwOpsID
+	default:
+		return wwHome
+	}
 }
 
 // wwSkip are writes the matrix does not run, each with its reason.
@@ -391,7 +426,7 @@ func wwOps(t *testing.T, w *wwWorld) []wwOp {
 		o := wwOp{wRead: wRead{Name: sp.Name, Path: op.CLIPath(sp.Name), In: e.InputFields()}, Rank: wwVerbRank(sp.Name)}
 		help := w.m.Lore(w.m.Home, append(append([]string{}, o.Path...), "--help")...).Out()
 		o.Yes = strings.Contains(help, "--yes ")
-		o.To = strings.Contains(help, "--to string")
+		o.To = wwTargetFlag(o.In, help)
 		o.Body = strings.Contains(help, "--body string")
 		out = append(out, o)
 	}
@@ -510,13 +545,18 @@ type wwCtx struct {
 
 // wwOverride is the input of a write whose generated one cannot work.
 var wwOverride = map[string]func(c wwCtx) []string{
-	"config.set":         func(wwCtx) []string { return []string{"--key", "live.autopush", "--value", "false"} },
-	"config.unset":       func(wwCtx) []string { return []string{"--key", "live.autopush"} },
-	"repo.set_url":       func(wwCtx) []string { return []string{"--url", "git@github.com:acme-co/renamed.git"} },
-	"store.push":         func(c wwCtx) []string { return []string{"--store", c.org} },
-	"store.set_url":      func(c wwCtx) []string { return []string{"--name", c.org, "--url", c.w.newURLs[c.org]} },
-	"store.forget":       func(c wwCtx) []string { return []string{"--url", c.w.urls[c.org]} },
-	"org.link":           func(c wwCtx) []string { return []string{"--org", c.org, "--project", wFolder} },
+	"config.set":    func(wwCtx) []string { return []string{"--key", "live.autopush", "--value", "false"} },
+	"config.unset":  func(wwCtx) []string { return []string{"--key", "live.autopush"} },
+	"repo.set_url":  func(wwCtx) []string { return []string{"--url", "git@github.com:acme-co/renamed.git"} },
+	"store.push":    func(c wwCtx) []string { return []string{"--store", c.org} },
+	"store.set_url": func(c wwCtx) []string { return []string{"--name", c.org, "--url", c.w.newURLs[c.org]} },
+	"store.forget":  func(c wwCtx) []string { return []string{"--url", c.w.urls[c.org]} },
+	"org.link":      func(c wwCtx) []string { return []string{"--org", c.org, "--project", wFolder} },
+	// devco:D-714: the target is positional, so the generated input named
+	// none and adopt never reached its store commit; it adopts the place's
+	// repo (the v0.1.17 repo holds rows) into the org's folder, and rule (a)
+	// checks that commit's author like every other op's
+	"store.adopt":        func(c wwCtx) []string { return []string{c.org + "/" + wFolder} },
 	"org.refresh":        func(c wwCtx) []string { return []string{"--org", c.org} },
 	"org.use":            func(c wwCtx) []string { return []string{"--org", c.org} },
 	"org.config.set":     func(c wwCtx) []string { return []string{"--org", c.org, "--key", "matrix", "--value", "on"} },
@@ -537,7 +577,7 @@ var wwOverride = map[string]func(c wwCtx) []string{
 	"rule.add":     func(wwCtx) []string { return []string{"--body", "matrix rule"} },
 	"task.add":     func(wwCtx) []string { return []string{"--title", "matrix task"} },
 	"memory.move":  func(c wwCtx) []string { return []string{"--id", c.ids["memory"], "--to", c.org + "/matrix-folder"} },
-	"handoff.add":  func(wwCtx) []string { return []string{"--title", "matrix handoff"} },
+	"handoff.add":  func(c wwCtx) []string { return []string{"--for", wwWho(c.org).Name} },
 	"setup.apply":  func(c wwCtx) []string { return []string{"--setup", wwSetupOf(c.org), "--step", "tools"} },
 	"setup.edit":   func(c wwCtx) []string { return []string{"--name", wwSetupOf(c.org)} },
 	"setup.enable": func(c wwCtx) []string { return []string{"--name", wwSetupOf(c.org)} },
@@ -589,8 +629,8 @@ func wwInput(o wwOp, c wwCtx, prBody string) []string {
 			args = append(args, "--"+f.Flag, v)
 		}
 	}
-	if o.To && c.p.To != "" && !wwHas(args, "--to") {
-		args = append(args, "--to", c.p.To)
+	if o.To != "" && c.p.To != "" && !wwHas(args, o.To) {
+		args = append(args, o.To, c.p.To)
 	}
 	if o.Yes {
 		args = append(args, "--yes")
@@ -891,6 +931,13 @@ var wwJSONCode = regexp.MustCompile(`"code":\s*"(E_[A-Z_]+)"`)
 // wwNum finds printed commit counts: "sent N", "N commit(s)".
 var wwNum = regexp.MustCompile(`(?i)\bsent (\d+)\b|\b(\d+) commits?\b`)
 
+// wwForward finds each line a sync or store push prints for a push the
+// forward of a set-url move made (devco D-699): to the store's old address,
+// or to the new one with what a teammate pushed to the old address, taken
+// in first. The whole line is matched, so its other numbers ("took in 2
+// commits") are not read again as counts of the store line.
+var wwForward = regexp.MustCompile(`(?m)^.*\bforwarded (\d+) commits? to the (?:old|new) address (\S+).*$`)
+
 // wwIDs and the rest normalize output for the twin comparison.
 var (
 	wwIDs    = regexp.MustCompile(`\b[a-z]{2,5}_(…)?[0-9A-Za-z]{6,}\b|\b[a-z]{2,5}_…[0-9A-Za-z]*`)
@@ -905,6 +952,10 @@ var (
 	wwPad = regexp.MustCompile(`(\S) {2,}`)
 	// each place's world lives under its own temp folder
 	wwRoot = regexp.MustCompile(`/[^\s"'\x60]*?/homes/`)
+	// wwOrgStores is doctor's list of an org entry's stores on its store
+	// line, printed only for an entry with more than one store (D-727,
+	// a03ead62): acme has its client store too, acmeops one store only
+	wwOrgStores = regexp.MustCompile(`(?m) · stores [^\n]*$`)
 )
 
 // wwNormalize strips what differs between twin places by name only.
@@ -925,6 +976,7 @@ func wwNormalize(out string) string {
 	out = wwInvite.ReplaceAllString(out, "INVITE")
 	// acme has a client store, acmeops none: lists of the org's folders
 	out = strings.ReplaceAll(out, "client_shop (lore-client-shop), ", "")
+	out = wwOrgStores.ReplaceAllString(out, "")
 	out = wwIDs.ReplaceAllString(out, "ID")
 	out = wwHex.ReplaceAllString(out, "SHA")
 	out = wwDigits.ReplaceAllString(out, "N")
@@ -978,6 +1030,19 @@ func wwCheck(t testing.TB, w *wwWorld, o wwOp, p wwPlace, args []string, res tea
 	for c, org := range w.owner {
 		if _, isStore := w.ident[c]; isStore && org != "" && org == target {
 			allowed[c] = true
+		}
+	}
+	// (a) and doctor agree (devco:D-714): rule (a) needs a store clone's
+	// git user.name AND user.email to be the org identity; doctor's
+	// store_identity check compares both too, so on a clone rule (a)
+	// accepts doctor names no finding (it once compared only the email,
+	// the story O identity-gaps step covers the other side)
+	if o.Name == "doctor.run" {
+		for c := range w.ident {
+			if len(wwIdentityOfClones(&wwWorld{s: w.s, ident: map[string]journeys.Person{c: w.ident[c]}, owner: w.owner})) == 0 &&
+				strings.Contains(out, "store clone "+c+" commit") {
+				add(wwRuleIdent, "(a) doctor flags the "+w.owner[c]+" store clone whose git user rule (a) accepts as the org identity")
+			}
 		}
 	}
 	// (a) new commits in a store clone are the org identity's
@@ -1042,18 +1107,44 @@ func wwCheck(t testing.TB, w *wwWorld, o wwOp, p wwPlace, args []string, res tea
 		add(wwRuleScope, "(d) made the home folder a git repo")
 	}
 	// (e) no remote moves unless the op pushes or syncs; (b) counts
-	pushed := 0
+	movedBy := map[string]int{} // remote URL -> commits that reached it
 	for _, r := range w.remotes {
 		if now.remoteRefs[r.Slug] == before.remoteRefs[r.Slug] {
 			continue
 		}
-		pushed += wwRemoteMoved(w, r, before.remoteRefs[r.Slug], now.remoteRefs[r.Slug])
+		movedBy[r.SSHURL()] = wwRemoteMoved(w, r, before.remoteRefs[r.Slug], now.remoteRefs[r.Slug])
 		if _, exempt := wwPushOps[o.Name]; !exempt {
 			add(wwRuleRemote, "(e) moved the refs of "+r.Slug+": "+strings.Join(wLineDiff(before.remoteRefs[r.Slug], now.remoteRefs[r.Slug]), "; "))
 		}
 	}
+	// (b) devco:D-699 follow-up: each push the forward of a set-url move
+	// makes prints its own line and count ("forwarded N commits to the
+	// old|new address <url>"), read against that remote alone: N commits
+	// are taken off what reached it, so the old address (moved by the
+	// forward only) has none left, while the new one keeps what the store
+	// line's own push sent. Every other count ("sent N", "N commits") is
+	// compared with what is left, so a forward with no line of its own, or
+	// one that says fewer commits than went out, leaves "sent" short (no
+	// hidden push).
+	pushed, rest := 0, out
 	if res.Code == 0 {
-		for _, mm := range wwNum.FindAllStringSubmatch(out, -1) {
+		for _, mm := range wwForward.FindAllStringSubmatch(out, -1) {
+			n, _ := strconv.Atoi(mm[1])
+			got, ok := movedBy[mm[2]]
+			if !ok || got < n {
+				add(wwRuleCount, fmt.Sprintf("(b) printed %q but %d commits reached %s", strings.TrimSpace(mm[0]), got, mm[2]))
+			}
+			movedBy[mm[2]] = got - n
+		}
+		rest = wwForward.ReplaceAllString(out, "")
+	}
+	for _, n := range movedBy {
+		if n > 0 {
+			pushed += n
+		}
+	}
+	if res.Code == 0 {
+		for _, mm := range wwNum.FindAllStringSubmatch(rest, -1) {
 			n, _ := strconv.Atoi(mm[1] + mm[2])
 			if strings.HasPrefix(strings.ToLower(mm[0]), "sent") && n != pushed {
 				add(wwRuleCount, fmt.Sprintf("(b) printed %q but %d commits reached the remotes", mm[0], pushed))

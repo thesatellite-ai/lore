@@ -10,6 +10,7 @@
 //	lore context --topic <name>      every row tagged <name>, rules and hotfixes first
 //	lore context --topics            the topic index as a list
 //	lore context --for-prompt "<t>"  rows matching the prompt's words, best first
+//	  (with --for-file: the file's picks, then what the words add)
 //	lore context --hook <tool> --hook-stdin
 //	                                 read the tool's hook JSON (file path / prompt),
 //	                                 answer in its format, capped at context.hook_cap;
@@ -46,6 +47,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/fspath"
 
 	"github.com/thesatellite-ai/lore/logic/contextfit"
+	"github.com/thesatellite-ai/lore/logic/factstale"
 	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/logic/toolprofile"
 	"github.com/thesatellite-ai/lore/model/row"
@@ -76,6 +78,9 @@ type contextFlags struct {
 	forFile, topic, forPrompt, hook string
 	forTask                         string
 	maxBytes                        int
+	// store is --store: the "more:" command reads the same store, so it
+	// runs where it is printed (devco D-824)
+	store string
 }
 
 // Fetch implements contextop.Host: `lore context` is the operation
@@ -85,7 +90,7 @@ func (h *Host) Fetch(ctx context.Context, in contextop.FetchIn, hookIn io.Reader
 	defer func() { err = h.hostError(err) }()
 	f := &contextFlags{internal: in.Internal, topics: in.Topics, hookStdin: in.HookStdin, sessionStart: in.SessionStart,
 		withMeta: in.Meta, table: in.Table, search: in.Search, forFile: in.ForFile, topic: in.Topic,
-		forPrompt: in.ForPrompt, hook: in.Hook, forTask: in.ForTask, maxBytes: in.MaxBytes}
+		forPrompt: in.ForPrompt, hook: in.Hook, forTask: in.ForTask, maxBytes: in.MaxBytes, store: in.Store}
 	return h.contextAnswer(ctx, f, hookIn)
 }
 
@@ -120,7 +125,7 @@ func (h *Host) contextAnswer(ctx context.Context, f *contextFlags, stdin io.Read
 		}
 		return contextop.Answer{Text: b.String()}, nil
 	case f.topics:
-		topics, err := h.loadTopicIndex(ctx)
+		topics, err := h.contextTopicIndex(ctx)
 		if err != nil {
 			return contextop.Answer{}, err
 		}
@@ -136,6 +141,8 @@ func (h *Host) contextAnswer(ctx context.Context, f *contextFlags, stdin io.Read
 	var res contextResult
 	var err error
 	switch {
+	case f.forFile != "" && f.forPrompt != "":
+		res, err = h.contextForFileAndPrompt(ctx, f.forFile, f.forPrompt)
 	case f.forFile != "":
 		res, err = h.contextForFile(ctx, f.forFile)
 	case f.forTask != "":
@@ -150,22 +157,53 @@ func (h *Host) contextAnswer(ctx context.Context, f *contextFlags, stdin io.Read
 	if err != nil {
 		return contextop.Answer{}, err
 	}
+	h.markStalePicks(ctx, res.picks) // devco:D-953
 	// 6.13: metadata only on request.
 	if f.withMeta {
 		if res, err = h.withMeta(ctx, res); err != nil {
 			return contextop.Answer{}, err
 		}
 	}
+	if res.more != "" && f.store != "" {
+		res.more += " --store " + f.store
+	}
 	maxB := f.maxBytes
 	if maxB <= 0 {
-		maxB = contextDefaultMax
+		maxB = contextDefaultMax + res.uncapped // D-909: --for-file stays complete
 	}
 	text, printed := res.fit(maxB)
 	// 6.12 "not used in 60 days" (context_usage.go). P3-MISC-6: one fetch
 	// answers both forms, so the usage count takes the rows the text
 	// printed (a --json caller gets every pick, as before).
 	h.recordUsage(ctx, printed)
-	return answerOf(text, res.picks)
+	a, err := answerOf(text, res.picks)
+	if err != nil || len(res.picks) > 0 || res.read == nil {
+		return a, err
+	}
+	// devco D-824: nothing applies; say what was read (the composition
+	// root prints it with the next commands, wire/emptysearch.go)
+	if a.Read, err = h.contextReading(ctx, *res.read); err != nil {
+		return contextop.Answer{}, err
+	}
+	return a, nil
+}
+
+// contextReading is r with the stores and kinds a row fetch reads (the
+// sources and tables of loadKnowledge).
+func (h *Host) contextReading(ctx context.Context, r contextop.Reading) (*contextop.Reading, error) {
+	srcs, err := h.contextSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.Stores = make([]string, 0, len(srcs))
+	for _, s := range srcs {
+		r.Stores = append(r.Stores, string(s))
+	}
+	r.Kinds = make([]string, 0, len(contextKinds))
+	for _, k := range contextKinds {
+		r.Kinds = append(r.Kinds, k.kind)
+	}
+	return &r, nil
 }
 
 // answerOf is text with data encoded for --json. data is a list (the
@@ -189,11 +227,19 @@ type contextPick struct {
 	Why   string `json:"why"`
 	Bytes int    `json:"bytes"`
 	// Meta is the row's metadata, only with --meta (context_meta.go).
-	Meta  map[string]string `json:"meta,omitempty"`
-	metas []pickMeta
-	full  string
-	line  string
-	group string
+	Meta map[string]string `json:"meta,omitempty"`
+	// Stale and Reverify: the row's fact evidence changed after it was
+	// verified, and the command that clears it (markStalePicks, D-953).
+	Stale    string `json:"stale,omitempty"`
+	Reverify string `json:"reverify,omitempty"`
+	// fact is the row's fact_evidence claim (nil when it names none) and
+	// source the store it is in (the --store of Reverify).
+	fact   *factstale.Claim
+	source store.Source
+	metas  []pickMeta
+	full   string
+	line   string
+	group  string
 }
 
 // contextResult is a titled list of picks and the command for the rest.
@@ -201,10 +247,18 @@ type contextResult struct {
 	title string
 	picks []contextPick
 	more  string
+	// uncapped is the bytes of the picks the command's cap is raised by
+	// (--for-file's always-on rows the private context lists as one line,
+	// D-909), so they never push the file's own picks out.
+	uncapped int
 	// always is the bytes of the leading picks that are never cut (the
 	// SessionStart always-on rules, devco D-494); the hook adds it to its
 	// cap so they always go in full.
 	always int
+	// read is how a row mode read its question (path, folders, words,
+	// topic), said when nothing applies (devco D-824); nil for a mode
+	// that has no such answer (--for-task always holds the task)
+	read *contextop.Reading
 }
 
 // fit fits the picks under maxBytes, grouped under section headers, and
@@ -223,7 +277,7 @@ func (r contextResult) fit(maxBytes int) (string, []string) {
 		pieces = append(pieces, contextfit.Piece{ID: p.ID, Full: p.full, Line: p.line})
 	}
 	if len(pieces) == 0 {
-		return head + "(nothing in the store applies here; try `lore search --query \"<keywords>\"`)\n", nil
+		return head + contextop.NothingApplies + "\n", nil
 	}
 	got := contextfit.Pick(pieces, maxBytes-len(head), contextMoreReserve)
 	s := head + got.Text
@@ -278,7 +332,8 @@ var contextKinds = []struct {
 }
 
 // loadKnowledge lists the live, not superseded rows of every context
-// table across the context sources (contextSources).
+// table across the context sources (contextSources), the older of two
+// near-duplicates left out.
 func (h *Host) loadKnowledge(ctx context.Context) ([]knowledgeRow, error) {
 	srcs, err := h.contextSources(ctx)
 	if err != nil {
@@ -296,6 +351,15 @@ func (h *Host) loadKnowledge(ctx context.Context) ([]knowledgeRow, error) {
 			}
 			out = append(out, knowledgeRow{kind: k.kind, r: r})
 		}
+	}
+	// devco D-926: of two live rows that say the same thing (an import and
+	// its rewrite) only the newer is a pick (render_neardup.go)
+	rs := make([]row.Row, len(out))
+	for i, k := range out {
+		rs[i] = k.r.Row
+	}
+	if dups := pinnedNearDups(rs); len(dups) > 0 {
+		out = slices.DeleteFunc(out, func(k knowledgeRow) bool { return dups[k.r.ID.String()] != "" })
 	}
 	return out, nil
 }
@@ -371,7 +435,11 @@ func pickOf(k knowledgeRow, why string) contextPick {
 	}
 	full += body + "\n</" + k.kind + ">\n\n"
 	line := contextfit.LineForm(id, contextfit.ShortForm(id, renderField(k.r.Row, schema.FieldSummary), title, body))
-	return contextPick{ID: id, Kind: k.kind, Why: why, Bytes: len(full), full: full, line: line, group: groupOf(k.kind), metas: metasOf(k.r.Row)}
+	p := contextPick{ID: id, Kind: k.kind, Why: why, Bytes: len(full), full: full, line: line, group: groupOf(k.kind), metas: metasOf(k.r.Row), source: k.r.source}
+	if cl, ok := factstale.ClaimOf(k.r.Row); ok && cl.Checkable() {
+		p.fact = &cl
+	}
+	return p
 }
 
 // sortPicks orders picks by group (rules, hotfixes, notes) keeping the
@@ -437,6 +505,21 @@ func (h *Host) contextForFileTool(ctx context.Context, p, tool string) (contextR
 			add(k, "mentions "+dir+"/")
 		}
 	}
+	// 3b. D-909: the always-on pinned rows the private context shows only
+	// as a one-line index entry (its budget is hard), in full, so the
+	// agent gets every rule that applies to the file on demand; only for
+	// the command (tool ""), never the per-file hook, whose cap they
+	// would crowd out (the SessionStart answer lists them)
+	indexed := 0
+	if tool == "" {
+		indexed = h.indexedPinPicks(ctx, rows, func(k knowledgeRow, why string) int {
+			if seen[k.r.ID.String()] {
+				return 0
+			}
+			add(k, why)
+			return picks[len(picks)-1].Bytes
+		})
+	}
 	// 4. rows tagged with a topic whose glob set covers the path (6.10).
 	h.topicGlobPicks(ctx, rel, rows, add)
 	// 5. semantic rules on the path's words (context_semantic.go).
@@ -453,6 +536,9 @@ func (h *Host) contextForFileTool(ctx context.Context, p, tool string) (contextR
 			continue
 		}
 		n := contextfit.Score(renderField(k.r.Row, renderFieldTitle)+" "+renderField(k.r.Row, renderFieldBody), words)
+		if n < contextfit.PathFloor(words) {
+			n = 0 // names the folder's topic or the file's, not both (D-815)
+		}
 		if at := fs.inChain(fs.folderOf(k)); at >= 0 {
 			n += scopeNoteBoost * (len(fs.chain) - at)
 		}
@@ -477,12 +563,58 @@ func (h *Host) contextForFileTool(ctx context.Context, p, tool string) (contextR
 	if len(cand) > contextNotesMax || len(words) > 0 {
 		more = "lore search --query \"" + strings.Join(words, " ") + "\""
 	}
-	return contextResult{title: rel, picks: picks, more: more}, nil
+	read := &contextop.Reading{Path: rel, Folders: slices.Clone(fs.chain), Words: words}
+	return contextResult{title: rel, picks: picks, more: more, read: read, uncapped: indexed}, nil
+}
+
+// whyIndexed is the why of an always-on pinned row --for-file adds because
+// the private context shows it only as a one-line index entry (D-909).
+const whyIndexed = "always on (the private context lists it as one line: budget)"
+
+// indexedPinPicks adds, through add, every always-on pinned row (a must
+// rule for every file, a critical or high hotfix) that the private render
+// of this repo shows only as a one-line index entry or not at all, in its
+// rank order; add returns the bytes it added (0 when the row was picked
+// already). It returns the bytes added, which the command's cap is raised
+// by, so --for-file stays complete (D-909). Best effort: no repo or no
+// plan adds nothing.
+func (h *Host) indexedPinPicks(ctx context.Context, rows []knowledgeRow, add func(knowledgeRow, string) int) int {
+	if h.app == nil {
+		return 0
+	}
+	top, err := runGit(ctx, false, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return 0
+	}
+	p, err := h.planPrivate(ctx, strings.TrimSpace(string(top)))
+	if err != nil {
+		return 0
+	}
+	byID := make(map[string]knowledgeRow, len(rows))
+	for _, k := range rows {
+		byID[k.r.ID.String()] = k
+	}
+	n := 0
+	for _, pin := range p.pins {
+		if pin.shown == pin.text || (pin.rank != pinRankCritical && pin.rank != pinRankAlways && pin.rank != pinRankHigh) {
+			continue // in full already, or not for every file (globs and semantic rules have their own steps)
+		}
+		if k, ok := byID[pin.id]; ok {
+			n += add(k, whyIndexed)
+		}
+	}
+	return n
 }
 
 // contextForTopic returns every row tagged name.
 func (h *Host) contextForTopic(ctx context.Context, name string) (contextResult, error) {
-	tags, err := h.renderLiveRows(ctx, schema.TableTags)
+	// devco:D-700: the tags of every store context reads, so a topic of
+	// the org folder is found in a linked repo as --topics lists it
+	srcs, err := h.contextSources(ctx)
+	if err != nil {
+		return contextResult{}, err
+	}
+	tags, err := h.liveRowsFrom(ctx, srcs, schema.TableTags)
 	if err != nil {
 		return contextResult{}, err
 	}
@@ -509,7 +641,7 @@ func (h *Host) contextForTopic(ctx context.Context, name string) (contextResult,
 		}
 	}
 	sortPicks(picks)
-	return contextResult{title: "topic " + name, picks: picks}, nil
+	return contextResult{title: "topic " + name, picks: picks, read: &contextop.Reading{Topic: name}}, nil
 }
 
 // contextForPrompt returns rows matching the prompt's words, best first.
@@ -526,7 +658,7 @@ func (h *Host) contextForPrompt(ctx context.Context, text string) (contextResult
 	var cand []scored
 	// 6.8 step 5: semantic rules first, on their applies_to_description.
 	semSeen := map[string]bool{}
-	semanticRulePicks(rows, words, func(k knowledgeRow, why string) {
+	semanticRulePicks(rows, contextfit.SemanticWords(text), func(k knowledgeRow, why string) {
 		semSeen[k.r.ID.String()] = true
 		cand = append(cand, scored{pickOf(k, why), len(words) + 1})
 	})
@@ -539,6 +671,15 @@ func (h *Host) contextForPrompt(ctx context.Context, text string) (contextResult
 			cand = append(cand, scored{pickOf(k, "words"), n})
 		}
 	}
+	// one shared word is dropped once other rows share two (D-815); the
+	// semantic rules (scored above every word count) always stay
+	best := 0
+	for _, c := range cand {
+		if c.p.Why == "words" {
+			best = max(best, c.n)
+		}
+	}
+	cand = slices.DeleteFunc(cand, func(c scored) bool { return c.p.Why == "words" && c.n < contextfit.Floor(words, best) })
 	sort.SliceStable(cand, func(i, j int) bool { return cand[i].n > cand[j].n })
 	picks := make([]contextPick, 0, len(cand))
 	for _, c := range cand {
@@ -549,7 +690,46 @@ func (h *Host) contextForPrompt(ctx context.Context, text string) (contextResult
 	if len(words) > 0 {
 		more = "lore search --query \"" + strings.Join(words, " ") + "\""
 	}
-	return contextResult{title: "the prompt", picks: picks, more: more}, nil
+	return contextResult{title: "the prompt", picks: picks, more: more, read: &contextop.Reading{Words: words}}, nil
+}
+
+// contextForFileAndPrompt is --for-file with --for-prompt (devco D-815):
+// what applies to the file, then what the prompt's words add that the
+// file did not pick, in one answer, so an agent about to make a change
+// (`lore ask` naming a file, or one call before an edit) reads every
+// must-rule and hotfix once.
+func (h *Host) contextForFileAndPrompt(ctx context.Context, p, text string) (contextResult, error) {
+	res, err := h.contextForFile(ctx, p)
+	if err != nil {
+		return contextResult{}, err
+	}
+	pr, err := h.contextForPrompt(ctx, text)
+	if err != nil {
+		return contextResult{}, err
+	}
+	seen := map[string]bool{}
+	for _, cp := range res.picks {
+		seen[cp.ID] = true
+	}
+	for _, cp := range pr.picks {
+		if !seen[cp.ID] {
+			seen[cp.ID] = true
+			res.picks = append(res.picks, cp)
+		}
+	}
+	sortPicks(res.picks)
+	res.title += " and the prompt"
+	if res.read != nil && pr.read != nil {
+		for _, w := range pr.read.Words {
+			if !slices.Contains(res.read.Words, w) {
+				res.read.Words = append(res.read.Words, w)
+			}
+		}
+	}
+	if res.more == "" {
+		res.more = pr.more
+	}
+	return res, nil
 }
 
 // hookInput is the part of a tool's hook JSON lore reads: Claude Code and
@@ -672,6 +852,7 @@ func (h *Host) runContextHook(ctx context.Context, f *contextFlags, stdin io.Rea
 		seen = hookSeen{} // the start lines never mute the per-file hook
 	}
 	res = res.without(seen.ids)
+	h.markStalePicks(ctx, res.picks) // devco:D-953: an agent about to edit the file reads the mark too
 	if len(res.picks) == 0 {
 		return nil // nothing new to say: print nothing
 	}

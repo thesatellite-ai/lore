@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
@@ -38,23 +39,55 @@ import (
 // its own read-only connection (mode=ro, query_only); nothing it runs can
 // change a cache.
 func (a *App) Lens(ctx context.Context, o sqlite.LensOptions) (*sqlite.Lens, error) {
-	l, _, err := a.lensFor(ctx, o, false, "")
+	l, _, err := a.lensFor(ctx, o, lensScope{}, "")
 	return l, err
 }
 
-// lensFor is Lens with the client repo's --internal choice and, when
-// deleted is not "", the deleted-rows file (FA-META-2) attached last; it
-// also returns the internal stores attached only because of internal.
-func (a *App) lensFor(ctx context.Context, o sqlite.LensOptions, internal bool, deleted string) (*sqlite.Lens, []string, error) {
+// lensScope is which of the attached stores a lens reads: Internal is a
+// client repo's --internal (CFG4); RepoOnly is `lore sql --store repo`
+// (devco D-799), the repo's own cache alone.
+type lensScope struct {
+	Internal bool
+	RepoOnly bool
+}
+
+// lensFor is Lens with the scope sc and, when deleted is not "", the
+// deleted-rows file (FA-META-2) attached last; it also returns the
+// internal stores attached only because of sc.Internal.
+func (a *App) lensFor(ctx context.Context, o sqlite.LensOptions, sc lensScope, deleted string) (*sqlite.Lens, []string, error) {
+	a.lensOpens.Add(1)
 	st, err := a.state(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	srcs, extra, err := a.lensSources(ctx, st, internal)
+	srcs, extra, err := a.lensSources(ctx, st, sc)
 	if err != nil {
 		return nil, nil, err
 	}
 	o.Trash = trashIn(o.Trash, srcs, st.eng.Stores())
+	trashSrcs, trashStores := srcs, st.eng.Stores()
+	if sc.RepoOnly {
+		// devco D-799: `--store repo` reads the repo's rows alone, as any
+		// other --store reads that store alone (routedStoreRead). The
+		// stores stay attached so a resource of a kind defined in a store
+		// keeps its res_<kind> view and its sensitive fields masked, but
+		// every view reads the repo's rows only (sqlite LensOptions.Only).
+		o.Only = string(store.SourceRepo)
+		o.Trash = trashIn(o.Trash, srcs[:1], nil)
+		trashSrcs, trashStores = srcs[:1], nil
+	}
+	if load := o.LoadTrash; load != nil {
+		// the rows read later, during setup, keep to the same stores (the repo's
+		// alone for --store repo, devco D-799)
+		attached, stores := slices.Clone(trashSrcs), trashStores
+		o.LoadTrash = func(ctx context.Context) ([]sqlite.TrashRow, error) {
+			rows, lerr := load(ctx)
+			if lerr != nil {
+				return nil, lerr
+			}
+			return trashIn(rows, attached, stores), nil
+		}
+	}
 	if deleted != "" {
 		srcs = append(srcs, sqlite.LensSource{Name: deletedLensName, Path: deleted, Deleted: true})
 	}
@@ -83,8 +116,34 @@ func (a *App) lensPlaces(st *state) map[string]string {
 		if name == store.SourceRepo {
 			continue
 		}
-		ref, _ := a.sourcePlace(name)
-		out[string(name)] = strings.Trim(opssearch.StoreLabel(ref), "[]")
+		out[string(name)] = a.lensLabel(name)
+	}
+	return out
+}
+
+// lensLabel is the `source` column value of store name's rows in the lens
+// (lensPlaces): the readable place, "acme/web" for a folder.
+func (a *App) lensLabel(name store.Source) string {
+	ref, _ := a.sourcePlace(name)
+	return strings.Trim(opssearch.StoreLabel(ref), "[]")
+}
+
+// lensSourceNames maps the lens's `source` column back to the engine's
+// store names, so a query that finds row ids through a `<table>_all` view
+// (search's metadata and resource field conditions) can load each row
+// from its own store. Why: the column is a label (D-685), not a store
+// name; reading every hit from the repo store dropped the rows of every
+// other store (devco D-796). Two entries on one place are read once by
+// the lens, under the first name, and map to that name here.
+func (a *App) lensSourceNames(eng *engine.Engine) map[string]store.Source {
+	out := map[string]store.Source{string(store.SourceRepo): store.SourceRepo}
+	for _, name := range eng.Stores() {
+		if name == store.SourceRepo {
+			continue
+		}
+		if l := a.lensLabel(name); out[l] == "" {
+			out[l] = name
+		}
 	}
 	return out
 }
@@ -112,12 +171,17 @@ func (a *App) placeLabels(names []string) []string {
 //	own repo ─▶ every store (or the combined file)
 //	client   ─▶ repo + shareable stores; + internal stores with internal (CFG4)
 //	client, combined ─▶ repo only; + the combined file with internal
-func (a *App) lensSources(ctx context.Context, st *state, internal bool) ([]sqlite.LensSource, []string, error) {
+func (a *App) lensSources(ctx context.Context, st *state, sc lensScope) ([]sqlite.LensSource, []string, error) {
+	internal := sc.Internal
 	repo := sqlite.LensSource{
 		Name: string(store.SourceRepo),
 		Path: st.repoCacheOf(),
 	}
 	srcs := []sqlite.LensSource{repo}
+	if sc.RepoOnly && repo.Path == "" {
+		return nil, nil, errs.New(errs.NotFound, "sql --store repo: this folder has no repo store to read").
+			WithHint(`run it in a repo set up with lore, or name a store: lore sql run --store <store> --query "<query>"`)
+	}
 	if repo.Path == "" {
 		// a store-only open (a store clone, a read outside any repo) has
 		// no repo cache: its stores are the sources (devco D-454; it
@@ -169,7 +233,7 @@ func (a *App) lensSources(ctx context.Context, st *state, internal bool) ([]sqli
 		if err != nil {
 			return nil, nil, err
 		}
-		srcs = append(srcs, sqlite.LensSource{Name: string(name), Path: path})
+		srcs = append(srcs, sqlite.LensSource{Name: string(name), Path: path, Key: string(st.caches.keyOf(name))})
 	}
 	// a folder attached for this command (lensfolders.go, idfolder.go) is
 	// read through a cache file other opens fill under their own names, as
@@ -202,13 +266,14 @@ func onePerPlace(srcs []sqlite.LensSource) []sqlite.LensSource {
 // markShared sets Shared on every store's source (never the repo's own
 // cache, which no other open fills): a store's cache file is one per place
 // on the machine, and every open that reads the place applies its rows
-// under the name it gives it (a repo's `acme/org`, `--store acme`'s
-// `acme`, a store clone's `<org>/<folder>`), each once in _source. A
-// source's part of the `<table>_all` views keeps only the rows applied
-// under its own name, so a query sees each row once whichever opens
-// filled the file before (devco D-473: `sql --store acme` after reads
-// from a repo and a clone listed every rule three times). Two names on
-// one file in this lens are dropped to one by onePerPlace.
+// under the folder's key (caches.folderKey, devco D-933; an older lore
+// applied them under each name it gave the place: a repo's `acme/org`,
+// `--store acme`'s `acme`, a store clone's `<org>/<folder>`). A source's
+// part of the `<table>_all` views keeps only the rows under its key, so a
+// query sees each row once even in a file an older lore filled (devco
+// D-473: `sql --store acme` after reads from a repo and a clone listed
+// every rule three times). Two names on one file in this lens are dropped
+// to one by onePerPlace.
 func markShared(srcs []sqlite.LensSource) {
 	for i := range srcs {
 		srcs[i].Shared = srcs[i].Name != string(store.SourceRepo)
@@ -250,12 +315,12 @@ const deletedLensName = "deleted"
 // the lens closes; it removes the folder.
 //
 //	engine.Trashed ─▶ keep attached stores ─▶ sqlite.Open(temp) ─▶ Apply per store ─▶ Close
-func (a *App) deletedCache(ctx context.Context, internal bool) (string, func(), error) {
+func (a *App) deletedCache(ctx context.Context, sc lensScope) (string, func(), error) {
 	st, err := a.state(ctx)
 	if err != nil {
 		return "", nil, err
 	}
-	srcs, _, err := a.lensSources(ctx, st, internal)
+	srcs, _, err := a.lensSources(ctx, st, sc)
 	if err != nil {
 		return "", nil, err
 	}
@@ -264,6 +329,9 @@ func (a *App) deletedCache(ctx context.Context, internal bool) (string, func(), 
 		return "", nil, err
 	}
 	keep := map[store.Source]bool{}
+	if sc.RepoOnly {
+		srcs = srcs[:1] // the repo's own trashed rows alone (devco D-799)
+	}
 	for _, s := range srcs {
 		if s.Combined {
 			for _, n := range st.eng.Stores() {
@@ -295,7 +363,7 @@ func (a *App) deletedCache(ctx context.Context, internal bool) (string, func(), 
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
 	path := filepath.Join(dir, "deleted"+cacheExt)
-	c, err := cacheOpen(ctx, path, st.eng.Registry(), refs.Expander{Resolver: newResolver(st)})
+	c, err := cacheOpen(ctx, path, st.eng.Registry(), cacheExpander{rv: newResolver(st)})
 	if err != nil {
 		cleanup()
 		return "", nil, err
@@ -334,13 +402,19 @@ func (a *App) SQL(ctx context.Context, r opssql.Request) (opssql.Result, error) 
 
 // sqlOnce is SQL over the stores attached now.
 func (a *App) sqlOnce(ctx context.Context, r opssql.Request) (opssql.Result, error) {
-	trashRows, err := a.lensTrash(ctx, !r.ShowSensitive) // DELETION 3.2: the cache keeps no trashed row
-	if err != nil {
-		return opssql.Result{}, err
-	}
+	// DELETION 3.2: the cache keeps no trashed row, so the trash table is
+	// filled from the row files, which reads every row of every store:
+	// only for a query that can read it, by name or through a view built
+	// on it (time_spent.task_deleted_at). The lens decides, from its own
+	// view definitions (sqlite.LensOptions.LoadTrash). `select 1` on a
+	// store with a 5,000-row folder paid that read on every call (devco
+	// D-790); deciding by the word "trash" alone left task_deleted_at NULL
+	// (D-805).
+	loadTrash := func(ctx context.Context) ([]sqlite.TrashRow, error) { return a.lensTrash(ctx, !r.ShowSensitive) }
+	sc := lensScope{Internal: r.Internal, RepoOnly: r.RepoOnly}
 	var deleted string
 	if r.IncludeDeleted {
-		dir, cleanup, derr := a.deletedCache(ctx, r.Internal)
+		dir, cleanup, derr := a.deletedCache(ctx, sc)
 		if derr != nil {
 			return opssql.Result{}, derr
 		}
@@ -354,7 +428,9 @@ func (a *App) sqlOnce(ctx context.Context, r opssql.Request) (opssql.Result, err
 		return opssql.Result{}, err
 	}
 	clientKey, _ := pol.Text(policy.KeyTimeClientKey) // unset = the lens default
-	l, extra, err := a.lensFor(ctx, sqlite.LensOptions{MaskSensitive: !r.ShowSensitive, Trash: trashRows, TimeClientKey: clientKey, Now: a.Now()}, r.Internal, deleted)
+	// devco D-837: the lens reads and views only the tables the statement
+	// names (a full lens for one naming a derived view, sqlite_* or a pragma).
+	l, extra, err := a.lensFor(ctx, sqlite.LensOptions{MaskSensitive: !r.ShowSensitive, Query: r.Query, LoadTrash: loadTrash, TimeClientKey: clientKey, Now: a.Now(), Tables: sqlite.QueryTables(r.Query)}, sc, deleted)
 	if err != nil {
 		return opssql.Result{}, err
 	}

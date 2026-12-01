@@ -117,7 +117,7 @@ $ lore project list
 
 ## Step 4 — Convert a repo that used a shared database
 
-A repo set up with an older lore may still hold a two-line pointer file, `.lore/lore.yaml` (or the even older `.lore/lore.toml`), that names a shared database file and one project in it. lore no longer reads that file directly: every command stops and names `lore migrate run`. `--dry-run` lists what moves; the real run copies the project's notes into a folder store beside the shared database (`stores/<project>`), attaches it as `shared` and keeps the pointer as `lore.yaml.migrated`:
+A repo set up with an older lore may still hold a two-line pointer file, `.lore/lore.yaml` (or the even older `.lore/lore.toml`), that names a shared database file and one project in it. lore no longer reads that file directly: every command stops and names `lore migrate run`. `--dry-run` lists what moves; the real run copies the project's notes and the project itself into the project's folder of a folder store beside the shared database (`stores/<project>/<project>`, the folder keeping the project's `prj_` id), attaches the store at that folder as `shared` and keeps the pointer as `lore.yaml.migrated`. The kept pointer names the project and the folder entry is where its notes live, so the repo is linked to that folder: a plain `lore memory add` or `lore rule add` (no `--to`) writes there, and `lore render` and `lore doctor` work without `lore init`; nothing is written into the repo's tracked files. A repo an older lore converted (its notes in the store's `_store/` folder, which belongs to no project, so every plain add and render failed with "this repository has no lore project") is repaired by the next `lore fix`: the notes move into the project's folder, the project comes from the shared database (which the conversion never changed) and the entry gets the folder:
 
 <!-- example: projects#convert-a-shared-database -->
 ```console
@@ -131,18 +131,20 @@ ERROR: [E_UNSUPPORTED] this repo uses the retired shared-database mode (.lore/lo
   hint: `lore fix --dry-run` lists what moves: the project's rows become a folder store attached in .lore/stores.yaml, and the pointer is kept as <file>.migrated
 (exit 23)
 $ lore migrate run --dry-run
-Would upgrade 2 rows
-  mode-b: memories/mem_77cb…76c4 → store shared (~/.lore/stores/infra)
-  mode-b: rules/rul_d191…45c2 → store shared (~/.lore/stores/infra)
-  mode-b: .lore/stores.yaml: add store shared file://~/.lore/stores/infra
+Would upgrade 3 rows
+  mode-b: memories/mem_77cb…76c4 → store shared, folder infra (~/.lore/stores/infra)
+  mode-b: projects/prj_4f89…b64b → store shared, folder infra (~/.lore/stores/infra)
+  mode-b: rules/rul_d191…45c2 → store shared, folder infra (~/.lore/stores/infra)
+  mode-b: .lore/stores.yaml: add store shared file://~/.lore/stores/infra at its folder infra
   mode-b: .lore/lore.yaml → .lore/lore.yaml.migrated (kept)
 Nothing written (dry run).
 $ lore migrate run
 lore: added .lore/lore.db, .lore/lore.db-shm, .lore/lore.db-wal, .lore/lore.db.broken.*, .lore/state/, .lore/backups/, .lore/lock to this clone's .git/info/exclude (never committed) so lore's local files stay out of git status; this repo holds no lore data, so lore changes none of its tracked files (`lore where` lists everything lore keeps here)
-Upgraded 2 rows
-  mode-b: memories/mem_77cb…76c4 → store shared (~/.lore/stores/infra)
-  mode-b: rules/rul_d191…45c2 → store shared (~/.lore/stores/infra)
-  mode-b: .lore/stores.yaml: add store shared file://~/.lore/stores/infra
+Upgraded 3 rows
+  mode-b: memories/mem_77cb…76c4 → store shared, folder infra (~/.lore/stores/infra)
+  mode-b: projects/prj_4f89…b64b → store shared, folder infra (~/.lore/stores/infra)
+  mode-b: rules/rul_d191…45c2 → store shared, folder infra (~/.lore/stores/infra)
+  mode-b: .lore/stores.yaml: add store shared file://~/.lore/stores/infra at its folder infra
   mode-b: .lore/lore.yaml → .lore/lore.yaml.migrated (kept)
 team lock: none (this machine's migration lock only; nothing written to the remote for it); `--team-lock --push` also holds refs/lore/signals on the remote while the run lasts, so a teammate cannot migrate at the same time
 backup: refs/lore-backup/migrate/2026-11-02 (local only, never pushed)
@@ -154,9 +156,10 @@ stores.yaml
 stores:
     - name: shared
       url: file://~/.lore/stores/infra
+      folder: infra
 $ lore rule list; lore memory list
-rul_d191…45c2 [must/always] Terraform changes need a plan in the pull request. [shared]
-mem_77cb…76c4 [retrieved] The staging cluster sleeps at night. [shared]
+rul_d191…45c2 [must/always] Terraform changes need a plan in the pull request. [shared/infra]
+mem_77cb…76c4 [retrieved] The staging cluster sleeps at night. [shared/infra]
 ```
 <!-- /example -->
 
@@ -174,7 +177,7 @@ writes: 2
 places:
   PLACE   V1  V2  NEWER  TOTAL
   repo    0   0   0      0
-  shared  0   2   0      2
+  shared  0   3   0      3
 journal: last migration 2026-11-02 converted the shared-database mode (.lore/lore.yaml; backup refs/lore-backup/migrate/2026-11-02); it cannot be rolled back
 lock: free
 

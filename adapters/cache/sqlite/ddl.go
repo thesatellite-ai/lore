@@ -88,13 +88,15 @@ type plan struct {
 // built once in planFor from validated, quoted identifiers, so no SQL text
 // is ever assembled at a call site or from row data.
 type tableSQL struct {
-	// insert replaces one typed row; ftsInsert adds one FTS row. Both take
-	// a single bound parameter, a JSON array with one cell per column
-	// (the columns in order; for FTS id, _source, then the FTS fields),
-	// read back with json_extract: dynamic arity without untyped argument
-	// slices.
+	// insert replaces one typed row: two parameters per column, its value
+	// or a number's literal (bindList). ftsInsert adds one FTS row: a
+	// single bound parameter, a JSON array with one cell per FTS column
+	// (id, _source, then the FTS fields), read back with json_extract.
 	insert    string
 	ftsInsert string
+	// ftsInsertMany adds the FTS rows of a JSON array of ftsInsert's
+	// arrays in one statement (the fresh rows of an Apply, freshrow.go).
+	ftsInsertMany string
 	// deleteID / ftsDeleteID take (source, row id).
 	deleteID    string
 	ftsDeleteID string
@@ -111,6 +113,9 @@ type tableSQL struct {
 	// search takes (match, limit) and returns (id, rank, snippet or NULL
 	// for a row over snippetMaxChars, FTS rowid).
 	search string
+	// searchBare is search without the snippet column (devco:D-808): a
+	// word's own search only counts which rows hold the word.
+	searchBare string
 	// big-row snippets (I-6, bigRowSnippet): bigText[i] takes an FTS rowid
 	// and returns the row's FTS field i; snipCreate makes the
 	// connection's temp FTS table (same columns and tokenizer), snipClear
@@ -160,6 +165,15 @@ func affinity(k value.Kind) (string, error) {
 
 // planFor builds the DDL of def. view is the stable view name of a kind
 // table ("" for built-ins).
+// kindFillVersion is part of every res_<kind> table's fingerprint: bump it
+// when the rows a kind table is filled with change, so a cache filled by
+// older code refills its kind tables on the next open (cheaper than a
+// layoutVersion bump, which rebuilds the whole file). 1: a refill keeps
+// only the resources of the table's own kind (devco:D-794: before, a
+// refill after a field add, a migrate or an adopt copied every resource of
+// the store into every kind table).
+const kindFillVersion = 1
+
 func planFor(def schema.TableDef, view string) (plan, error) {
 	if def.Name == schema.TableResources && len(def.FTS) == 0 {
 		def = resourceFTSDef(def)
@@ -212,7 +226,7 @@ func planFor(def schema.TableDef, view string) (plan, error) {
 			sets = append(sets, quoted[i]+" = excluded."+quoted[i])
 		}
 	}
-	p.sql.insert = "INSERT INTO " + tq + " (" + strings.Join(quoted, ", ") + ") VALUES (" + extractList(len(quoted)) + `) ON CONFLICT ("` + colSource + `", "` + colID + `") DO UPDATE SET ` + strings.Join(sets, ", ")
+	p.sql.insert = "INSERT INTO " + tq + " (" + strings.Join(quoted, ", ") + ") VALUES (" + bindList(len(quoted)) + `) ON CONFLICT ("` + colSource + `", "` + colID + `") DO UPDATE SET ` + strings.Join(sets, ", ")
 	p.sql.deleteID = "DELETE FROM " + tq + ` WHERE "` + colSource + `" = ? AND "` + colID + `" = ?`
 	p.sql.clearSource = "DELETE FROM " + tq + ` WHERE "` + colSource + `" = ?`
 	bySource := ` WHERE entity_table = ? AND entity_id IN (SELECT "` + colID + `" FROM ` + tq + ` WHERE "` + colSource + `" = ?)`
@@ -256,7 +270,11 @@ func planFor(def schema.TableDef, view string) (plan, error) {
 			sensitive = append(sensitive, f.Name)
 		}
 	}
-	sum := sha256.Sum256([]byte("layout " + strconv.Itoa(layoutVersion) + "\n" + strings.Join(p.create, ";\n") + "\nsensitive " + strings.Join(sensitive, ",")))
+	stamp := "layout " + strconv.Itoa(layoutVersion) + "\n" + strings.Join(p.create, ";\n") + "\nsensitive " + strings.Join(sensitive, ",")
+	if !def.Kind.IsZero() {
+		stamp += "\nkindfill " + strconv.Itoa(kindFillVersion)
+	}
+	sum := sha256.Sum256([]byte(stamp))
 	p.fingerprint = hex.EncodeToString(sum[:])
 	return p, nil
 }
@@ -389,6 +407,11 @@ func (p *plan) addFTS() error {
 	p.sql.ftsDeleteID = "DELETE FROM " + fq + " WHERE rowid = (" + typedRowid + ")"
 	p.sql.ftsClearSource = "DELETE FROM " + fq + ` WHERE rowid IN (SELECT ` + typedRowidCol + ` FROM ` + tq + ` WHERE "` + colSource + `" = ?)`
 	rank := "bm25(" + fq + ", " + strings.Join(weights, ", ") + ")"
+	// devco:D-979 (bug hunt H-238): rows with one bm25 are ordered by id,
+	// not by the order they went into the cache (an edit or a sync
+	// re-inserts a row, a rebuilt cache writes them in file order), so a
+	// search, and the ask that prints its rows, answer the same each run
+	// and the LIMIT cuts the same rows
 	// I-6: FTS5's snippet() and highlight() cost about (matches in the row)
 	// x (tokens in the row), so a 1 MB body holding the word thousands of
 	// times took seconds per search. A row whose full-text fields are longer
@@ -404,7 +427,9 @@ func (p *plan) addFTS() error {
 	}
 	small := "(" + strings.Join(lens, " + ") + ") <= " + strconv.Itoa(snippetMaxChars)
 	p.sql.search = `SELECT "` + colID + `", ` + rank + ", CASE WHEN " + small + " THEN " + snip(fq) + " END, rowid FROM " + fq +
-		" WHERE " + fq + " MATCH ? ORDER BY " + rank + " LIMIT ?"
+		" WHERE " + fq + " MATCH ? ORDER BY " + rank + `, "` + colID + `" LIMIT ?`
+	p.sql.searchBare = `SELECT "` + colID + `", ` + rank + ", NULL, rowid FROM " + fq +
+		" WHERE " + fq + " MATCH ? ORDER BY " + rank + `, "` + colID + `" LIMIT ?`
 	p.sql.bigText = make([]string, len(fcols))
 	for i, fc := range fcols {
 		p.sql.bigText[i] = "SELECT " + fc + " FROM " + fq + " WHERE rowid = ?"
@@ -422,6 +447,12 @@ func (p *plan) addFTS() error {
 	p.sql.snipSearch = "SELECT " + snip(sq) + " FROM temp." + sq + " WHERE " + sq + " MATCH ? ORDER BY rowid LIMIT 1"
 	p.sql.ftsInsert = "INSERT INTO " + fq + " (rowid, " + strings.Join(names, ", ") + ") SELECT t." + typedRowidCol + ", " + extractList(len(names)) +
 		" FROM " + tq + ` AS t WHERE t."` + colSource + `" = json_extract(?1, '$[1]') AND t."` + colID + `" = json_extract(?1, '$[0]')`
+	many := make([]string, len(names))
+	for i := range names {
+		many[i] = "json_extract(j.value, '$[" + strconv.Itoa(i) + "]')"
+	}
+	p.sql.ftsInsertMany = "INSERT INTO " + fq + " (rowid, " + strings.Join(names, ", ") + ") SELECT t." + typedRowidCol + ", " + strings.Join(many, ", ") +
+		" FROM json_each(?1) AS j JOIN " + tq + ` AS t ON t."` + colSource + `" = json_extract(j.value, '$[1]') AND t."` + colID + `" = json_extract(j.value, '$[0]')`
 	p.objects = append(p.objects, dbObject{Type: objFTS, Name: p.fts})
 	return nil
 }

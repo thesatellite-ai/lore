@@ -3,12 +3,15 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thesatellite-ai/lore/logic/resquar"
 
@@ -36,13 +39,50 @@ const (
 	fieldValues       = "values" // kind_fields.values: the allowed values
 )
 
-// project brings the typed tables in line with one applied row.
-func (c *Cache) project(ctx context.Context, tx *sql.Tx, st state, source store.Source, sr store.Row) error {
+// project brings the typed tables in line with one applied row. fresh
+// says no copy of sr's id was in the file before this Apply (keepRaw,
+// freshrow.go): then nothing is cleared first. A resource is never
+// projected fresh (its kind table, FTS text and referrers have side paths
+// of their own).
+func (c *Cache) project(ctx context.Context, tx *sql.Tx, st state, source store.Source, sr store.Row, fresh bool) error {
+	return c.projectDecoded(ctx, tx, st, source, sr, decodeApplied(sr), fresh)
+}
+
+// appliedDecode is one applied row's document decoded once (decodeApplied):
+// Apply hands it to project and to the meta quarantine, so a cache build
+// from nothing decodes each row file once, not once per step (bug hunt
+// H-284, devco:D-1022: the decode memo, cleared by the build's own reads,
+// missed and the meta quarantine decoded each row again).
+type appliedDecode struct {
+	r   row.Row
+	err error
+}
+
+// errTombstone marks a tombstone's decode: a deleted row is never decoded.
+var errTombstone = errs.New(errs.Internal, "sqlite cache: a tombstone is not decoded")
+
+// appliedDecodes counts the documents decodeApplied decoded, so a test can
+// tell that Apply decodes each applied row once.
+var appliedDecodes atomic.Int64
+
+// decodeApplied decodes sr unless it is a tombstone.
+func decodeApplied(sr store.Row) appliedDecode {
+	if sr.Deleted {
+		return appliedDecode{err: errTombstone}
+	}
+	appliedDecodes.Add(1)
+	r, err := sr.Decode()
+	return appliedDecode{r: r, err: err}
+}
+
+// projectDecoded is project with sr's document already decoded (d).
+func (c *Cache) projectDecoded(ctx context.Context, tx *sql.Tx, st state, source store.Source, sr store.Row, d appliedDecode, fresh bool) error {
 	p, known := st.plans[sr.Table]
 	isResource := sr.Table == schema.TableResources
 	if !known && !isResource {
 		return nil // unknown table: kept in _rows only
 	}
+	fresh = fresh && !isResource && !wasTouched(tx, sr.Table.String(), sr.ID.String())
 	if isResource {
 		for _, k := range st.kinds {
 			if err := c.deleteTyped(ctx, tx, st.plans[k.table], string(source), sr.ID); err != nil {
@@ -51,22 +91,22 @@ func (c *Cache) project(ctx context.Context, tx *sql.Tx, st state, source store.
 		}
 	}
 	if sr.Deleted {
-		if known {
+		if known && !fresh {
 			return c.deleteTyped(ctx, tx, p, string(source), sr.ID)
 		}
 		return nil
 	}
-	r, err := sr.Decode()
+	r, err := d.r, d.err
 	if err != nil {
 		// A document this binary cannot read (a newer _v) stays in _rows
 		// only; a newer lore will project it.
-		if known {
+		if known && !fresh {
 			return c.deleteTyped(ctx, tx, p, string(source), sr.ID)
 		}
 		return nil
 	}
 	if known {
-		if err := c.upsertTyped(ctx, tx, p, string(source), r, r.Fields); err != nil {
+		if err := c.upsertTyped(ctx, tx, p, string(source), r, r.Fields, fresh); err != nil {
 			return err
 		}
 	}
@@ -102,7 +142,11 @@ func (c *Cache) project(ctx context.Context, tx *sql.Tx, st state, source store.
 // judges).
 func (c *Cache) upsertKind(ctx context.Context, tx *sql.Tx, st state, kind ids.ID[ids.Kind], source string, r row.Row) error {
 	info, ok := st.kinds[kind]
-	if kind.IsZero() || !ok {
+	// A resource belongs only in the table of the kind it names. The refill
+	// of a kind table (state.go) reads every resource row, so without this
+	// check a refill (a field added, a migrated or adopted folder) put the
+	// whole store into each res_<kind> table (devco:D-794).
+	if kind.IsZero() || !ok || kindOf(r) != kind {
 		return nil
 	}
 	vals := map[string]value.Value{}
@@ -130,7 +174,7 @@ func (c *Cache) upsertKind(ctx context.Context, tx *sql.Tx, st state, kind ids.I
 	// RES 3.15: a quarantined resource is left out of res_<kind> (project
 	// already removed its old copy) and, through indexResource, search.
 	if !quarantined(r, info.quar) {
-		if err := c.upsertTyped(ctx, tx, st.plans[info.table], source, r, vals); err != nil {
+		if err := c.upsertTyped(ctx, tx, st.plans[info.table], source, r, vals, false); err != nil {
 			return err
 		}
 	}
@@ -175,16 +219,16 @@ func entryValue(f schema.FieldDef, entry []byte, q resquar.Field) (value.Value, 
 
 // upsertTyped replaces r's row in p's table (and FTS, and references) with
 // vals as the field values (see tableSQL.insert for how values travel).
-func (c *Cache) upsertTyped(ctx context.Context, tx *sql.Tx, p plan, source string, r row.Row, vals map[string]value.Value) error {
-	cells := make([]json.RawMessage, 0, len(p.columns))
-	for _, col := range p.columns {
-		cells = append(cells, cellFor(col, source, r, vals))
+// fresh skips clearing r's old FTS entry, join pairs and references: the
+// caller knows there are none (project, freshrow.go). Every other write
+// marks the row touched, so a later fresh projection of it in the same
+// transaction replaces it instead.
+func (c *Cache) upsertTyped(ctx context.Context, tx *sql.Tx, p plan, source string, r row.Row, vals map[string]value.Value, fresh bool) error {
+	if !fresh {
+		markTouched(tx, p.def.Name.String(), source, r.ID.String())
 	}
-	arr, err := json.Marshal(cells)
-	if err != nil {
-		return errs.Wrap(errs.Internal, "sqlite cache: encode row", err)
-	}
-	if _, err = txExec(ctx, tx, p.sql.insert, string(arr)); err != nil {
+	args := cellArgs(make([]driver.Value, 0, 2*len(p.columns)), p.columns, source, r, vals)
+	if _, err := txExecN(ctx, tx, p.sql.insert, args); err != nil {
 		return dbErr("upsert "+p.def.Name.String(), err)
 	}
 	ftsErr := error(nil)
@@ -206,25 +250,27 @@ func (c *Cache) upsertTyped(ctx context.Context, tx *sql.Tx, p plan, source stri
 		if metaErr != nil {
 			return metaErr
 		}
-		ftsErr = upsertFTS(ctx, tx, p, source, r.ID, ftsVals)
+		ftsErr = upsertFTS(ctx, tx, p, source, r.ID, ftsVals, fresh)
 	}
 	if ftsErr != nil {
 		return ftsErr
 	}
-	if err := fillJoins(ctx, tx, p, source, r.ID, vals); err != nil {
+	if err := fillJoins(ctx, tx, p, source, r.ID, vals, fresh); err != nil {
 		return err
 	}
-	return c.refreshRefs(ctx, tx, p, r.ID, vals)
+	return c.refreshRefs(ctx, tx, p, r.ID, vals, fresh)
 }
 
 // fillJoins replaces the pairs of one row in every join table of p from
 // its list-of-ref fields (decision O11). An item that is not a valid id
 // (an old or hand-edited row) is skipped: the cache mirrors, the validator
-// reports it.
-func fillJoins(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.AnyID, vals map[string]value.Value) error {
+// reports it. fresh: the row has no pairs to clear (upsertTyped).
+func fillJoins(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.AnyID, vals map[string]value.Value, fresh bool) error {
 	for _, j := range p.joins {
-		if _, err := txExec(ctx, tx, j.deleteFrom, source, id.String()); err != nil {
-			return dbErr("clear pairs of "+j.rel.JoinTable.String(), err)
+		if !fresh {
+			if _, err := txExec(ctx, tx, j.deleteFrom, source, id.String()); err != nil {
+				return dbErr("clear pairs of "+j.rel.JoinTable.String(), err)
+			}
 		}
 		// ItemStrings: a list of refs (in memory), of text (decoded from
 		// the file) or a JSON array all give the same ids.
@@ -250,84 +296,132 @@ func extractList(n int) string {
 	return strings.Join(parts, ", ")
 }
 
-// jsonNull is the JSON null cell.
-var jsonNull = json.RawMessage("null")
+// bindList returns the VALUES list of a typed insert of n columns. Column
+// i takes two anonymous parameters: its value bound as is (TEXT, INTEGER
+// or NULL), then a number's JSON literal, read with json_extract so a
+// number is stored exactly as SQLite reads a JSON number (INTEGER, or REAL
+// by SQLite's own conversion); a column binds one of the two, the other is
+// NULL (json_extract of NULL is NULL). Anonymous, not ?NNN: the driver
+// matches a numbered parameter to its argument by name, a string per
+// parameter and argument pair. Why (bug hunt H-285, devco:D-1023): the
+// row travelled as one JSON array read back with json_extract once per
+// column, a third of the typed upsert of a cache built from nothing; the
+// values stored are the same (TestBoundCellsStoreTheSame).
+func bindList(n int) string {
+	return strings.TrimSuffix(strings.Repeat("coalesce(?, json_extract(?, '$')), ", n), ", ")
+}
 
-// cellFor is the JSON cell of one column.
-func cellFor(col column, source string, r row.Row, vals map[string]value.Value) json.RawMessage {
+// cellArgs appends the two parameters (bindList) of each of cols for r.
+func cellArgs(args []driver.Value, cols []column, source string, r row.Row, vals map[string]value.Value) []driver.Value {
+	for _, col := range cols {
+		v, num := cellFor(col, source, r, vals)
+		args = append(args, v, num)
+	}
+	return args
+}
+
+// cellFor is the pair of parameters of one column (bindList): its value,
+// or a number's literal.
+func cellFor(col column, source string, r row.Row, vals map[string]value.Value) (v, num driver.Value) {
 	switch col.name {
 	case colID:
-		return canon.String(r.ID.String())
+		return textArg(r.ID.String()), nil
 	case colSource:
-		return canon.String(source)
+		return textArg(source), nil
 	case colHLC:
-		return canon.String(r.HLC.String())
+		return textArg(r.HLC.String()), nil
 	case row.KeyCreatedAt:
-		return timeCell(r.CreatedAt)
+		return timeArg(r.CreatedAt), nil
 	case row.KeyUpdatedAt:
-		return timeCell(r.UpdatedAt)
+		return timeArg(r.UpdatedAt), nil
 	case row.KeyCreatedBy:
-		return idCell(r.CreatedBy.Any())
+		return idArg(r.CreatedBy.Any()), nil
 	case row.KeyUpdatedBy:
-		return idCell(r.UpdatedBy.Any())
+		return idArg(r.UpdatedBy.Any()), nil
 	}
-	return valueCell(vals[col.name])
+	return valueArg(vals[col.name])
 }
 
-// timeCell renders an audit time (zero = NULL).
-func timeCell(t time.Time) json.RawMessage {
+// timeArg is an audit time (zero = NULL).
+func timeArg(t time.Time) driver.Value {
 	if t.IsZero() {
-		return jsonNull
+		return nil
 	}
-	return canon.String(value.DateTimeFrom(t).String())
+	return textArg(value.DateTimeFrom(t).String())
 }
 
-// idCell renders an audit actor (zero = NULL).
-func idCell(id ids.AnyID) json.RawMessage {
+// idArg is an audit actor (zero = NULL).
+func idArg(id ids.AnyID) driver.Value {
 	if id.IsZero() {
-		return jsonNull
+		return nil
 	}
-	return canon.String(id.String())
+	return textArg(id.String())
 }
 
-// valueCell renders a field value per the affinity table of the package
-// doc. It switches on the value's own kind, not the column's: a value of
-// another kind than declared (an old row) is still stored, never dropped.
-func valueCell(v value.Value) json.RawMessage {
+// valueArg is a field value per the affinity table of the package doc:
+// its parameters (cellFor). It switches on the value's own kind, not the
+// column's: a value of another kind than declared (an old row) is still
+// stored, never dropped.
+func valueArg(v value.Value) (val, num driver.Value) {
 	if v == nil {
-		return jsonNull
+		return nil, nil
 	}
 	switch v.Kind() {
 	case value.KindNull:
-		return jsonNull
+		return nil, nil
 	case value.KindBool:
 		if b, ok := v.(value.Bool); ok && b.Bool() {
-			return json.RawMessage("1")
+			return int64(1), nil
 		}
-		return json.RawMessage("0")
+		return int64(0), nil
 	case value.KindNumber:
-		return json.RawMessage(v.String())
+		return nil, v.String()
 	case value.KindJSON, value.KindList:
 		raw, err := v.MarshalJSON()
 		if err != nil {
-			return jsonNull
+			return nil, nil
 		}
-		return canon.String(string(raw))
-	case value.KindText, value.KindDate, value.KindDateTime, value.KindDuration,
-		value.KindIP, value.KindCIDR, value.KindDNS, value.KindURL, value.KindEmail, value.KindRef,
-		value.KindSecretRef: // the entry name as TEXT (RESOURCES 4); never a secret value
-		return canon.String(v.String())
+		return textArg(string(raw)), nil
 	}
-	return canon.String(v.String())
+	// text, date, datetime, duration, ip, cidr, dns, url, email, ref and
+	// secret_ref (the entry name as TEXT, RESOURCES 4; never a secret value)
+	return textArg(v.String()), nil
 }
 
-// upsertFTS replaces id's entry in p's FTS table.
-func upsertFTS(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.AnyID, vals map[string]value.Value) error {
+// textArg is s as a TEXT parameter, spelled as the JSON cell it replaces
+// read back: each byte that is not valid UTF-8 becomes U+FFFD, as
+// encoding/json writes it.
+func textArg(s string) driver.Value {
+	if utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && n == 1 {
+			b.WriteRune(utf8.RuneError)
+		} else {
+			b.WriteString(s[i : i+n])
+		}
+		i += n
+	}
+	return b.String()
+}
+
+// jsonNull is the JSON null cell (the FTS rows' arrays).
+var jsonNull = json.RawMessage("null")
+
+// upsertFTS replaces id's entry in p's FTS table; fresh: id has none yet
+// (upsertTyped).
+func upsertFTS(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.AnyID, vals map[string]value.Value, fresh bool) error {
 	if p.fts == "" {
 		return nil
 	}
-	if _, err := txExec(ctx, tx, p.sql.ftsDeleteID, source, id.String()); err != nil {
-		return dbErr("fts delete", err)
+	if !fresh {
+		if _, err := txExec(ctx, tx, p.sql.ftsDeleteID, source, id.String()); err != nil {
+			return dbErr("fts delete", err)
+		}
 	}
 	cells := []json.RawMessage{canon.String(id.String()), canon.String(source)}
 	for _, f := range p.def.FTS {
@@ -341,6 +435,9 @@ func upsertFTS(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.An
 	if err != nil {
 		return errs.Wrap(errs.Internal, "sqlite cache: encode fts row", err)
 	}
+	if fresh {
+		return queueFTS(ctx, tx, p, source, id.String(), arr)
+	}
 	if _, err = txExec(ctx, tx, p.sql.ftsInsert, string(arr)); err != nil {
 		return dbErr("fts insert", err)
 	}
@@ -353,6 +450,7 @@ func upsertFTS(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.An
 // E_AMBIGUOUS_ID state) deleting one copy also drops the other's until it
 // is applied again.
 func (c *Cache) deleteTyped(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.AnyID) error {
+	markTouched(tx, p.def.Name.String(), source, id.String())
 	// FTS first: its entry is found through the typed row (addFTS).
 	if p.fts != "" {
 		if _, err := txExec(ctx, tx, p.sql.ftsDeleteID, source, id.String()); err != nil {
@@ -416,13 +514,13 @@ func textFields(p plan) []string {
 }
 
 // refreshRefs re-expands every text field of one row.
-func (c *Cache) refreshRefs(ctx context.Context, tx *sql.Tx, p plan, id ids.AnyID, vals map[string]value.Value) error {
+func (c *Cache) refreshRefs(ctx context.Context, tx *sql.Tx, p plan, id ids.AnyID, vals map[string]value.Value, fresh bool) error {
 	for _, f := range textFields(p) {
 		text := ""
 		if v, ok := vals[f]; ok && v.Kind() == value.KindText {
 			text = v.String()
 		}
-		if err := c.expandField(ctx, tx, p.def.Name, id.String(), f, text); err != nil {
+		if err := c.expandField(ctx, tx, p.def.Name, id.String(), f, text, fresh); err != nil {
 			return err
 		}
 	}
@@ -431,12 +529,15 @@ func (c *Cache) refreshRefs(ctx context.Context, tx *sql.Tx, p plan, id ids.AnyI
 
 // expandField replaces the row_refs and row_expanded rows of one field.
 // A field without references keeps no row_expanded row (readers fall back
-// to the column).
-func (c *Cache) expandField(ctx context.Context, tx *sql.Tx, table row.Table, id, field, text string) error {
+// to the column). fresh: the row has no lines to clear (upsertTyped).
+func (c *Cache) expandField(ctx context.Context, tx *sql.Tx, table row.Table, id, field, text string, fresh bool) error {
 	for _, q := range []string{
 		`DELETE FROM "` + tblRefs + `" WHERE entity_table = ? AND entity_id = ? AND field = ?`,
 		`DELETE FROM "` + tblExpanded + `" WHERE entity_table = ? AND entity_id = ? AND field = ?`,
 	} {
+		if fresh {
+			break
+		}
 		if _, err := txExec(ctx, tx, q, table.String(), id, field); err != nil {
 			return dbErr("clear references", err)
 		}
@@ -544,6 +645,14 @@ func indexResource(ctx context.Context, tx *sql.Tx, p plan, source string, r row
 	if v, ok := r.Fields[fieldName]; ok {
 		vals[fieldName] = v
 	}
+	// a resource is found by its aliases as by its name (devco D-817):
+	// they are indexed in the name column, at the name's weight
+	if as := value.ItemStrings(r.Fields[schema.FieldResourceAliases]); len(as) > 0 {
+		named := strings.Join(append(value.ItemStrings(r.Fields[fieldName]), as...), " ")
+		if t, err := value.TextOf(strings.TrimSpace(named)); err == nil {
+			vals[fieldName] = t
+		}
+	}
 	if t, err := value.TextOf(info.kindName); err == nil && info.kindName != "" {
 		vals[ftsResKind] = t
 	}
@@ -565,7 +674,7 @@ func indexResource(ctx context.Context, tx *sql.Tx, p plan, source string, r row
 	if vals, err = withMeta(ctx, tx, source, vals, r); err != nil {
 		return err
 	}
-	return upsertFTS(ctx, tx, p, source, r.ID, vals)
+	return upsertFTS(ctx, tx, p, source, r.ID, vals, false)
 }
 
 // resourceValueText is the searchable text of r's indexable field values,

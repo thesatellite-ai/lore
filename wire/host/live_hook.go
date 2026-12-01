@@ -35,6 +35,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/live"
+	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/adapters/scanner/gitleaks"
 	"github.com/thesatellite-ai/lore/logic/clock"
 	"github.com/thesatellite-ai/lore/logic/orgconf"
@@ -71,6 +72,11 @@ type LiveConfig struct {
 	WorkDir string
 	// Version is the binary's version (min_lore_version floor, live meta).
 	Version string
+	// PinVersion is the release the lore-sync-merge workflow pins: Version,
+	// or a loretest build's LORE_TEST_PIN_VERSION, so stories can see a
+	// stale pin (doctor's warning, install-action's update; devco:D-742).
+	// Empty means Version.
+	PinVersion string
 	// Stderr receives the live status lines; nil is os.Stderr.
 	Stderr io.Writer
 	// HoldFinishLines keeps the lines a CLI operation's end-of-run push and
@@ -113,6 +119,11 @@ type LiveConfig struct {
 	// CONFIG_GUIDE "overridden per org entry"). cmd/lore passes the org
 	// resolution's entry; nil reads only the top level.
 	OrgLive func(ctx context.Context) *orgconf.Live
+	// OrgFloor is the min_lore_version of the org entry this repo resolves
+	// to ("" none; copied from lore-org.yaml): every live commit raises
+	// _live/meta.json to at least it, so an older lore cannot write a live
+	// ref made after the org declared its floor (devco:D-735). nil = none.
+	OrgFloor func(ctx context.Context) string
 	// PushHold is asked right before refs/lore/live is pushed: ok true
 	// with commits on the local ref made after `after` keeps the push from
 	// running and prints reason once (F-9: a person the org removed must
@@ -123,10 +134,20 @@ type LiveConfig struct {
 	// (quarantined rows, registries past their key cap; FA-META-11);
 	// cmd/lore passes wire.App.MetaStatusLines. nil prints none.
 	MetaStatus func(ctx context.Context) (quarantined, overCap []string)
+	// StoreFetches starts a read's due fetches of the store clones no org
+	// lookup fetches (stores.yaml, the personal store) before the repo's
+	// fetch and the org lookup, so they overlap (devco:D-1029): it returns
+	// ctx carrying them for the stores' syncs and a wait run when the
+	// operation ends. root is the project folder ("" = none). cmd/lore
+	// passes wire.App.StartStoreFetches; nil starts none (each store then
+	// fetches at its first read).
+	StoreFetches func(ctx context.Context, root string, now time.Time) (context.Context, func())
 	// ClientRepo reports whether the repo of WorkDir resolves as a client
 	// repo of an org (J-11: a link of a repo with no .lore/ installs the
-	// leak guard there, clientguard.go); cmd/lore passes the org
-	// resolution's role. nil installs nothing.
+	// leak guard there, clientguard.go; devco:D-754: the git wiring and
+	// lore sync change none of its tracked files, clientwiring.go);
+	// cmd/lore passes the org resolution's role. nil installs nothing and
+	// treats every repo as an own repo.
 	ClientRepo func(ctx context.Context) bool
 }
 
@@ -307,7 +328,9 @@ func (r *liveRun) session(ctx context.Context, top string) *liveSession {
 	cache := gitref.NewReadCache(r.h.git())
 	repo, err := gitref.Open(ctx, top, cache)
 	if err == nil && !repo.Bare() {
-		s, err = openLiveSession(ctx, r.h, repo, top, r.kind)
+		// a read starts its live lock and fetch before the org's live
+		// settings resolve (live_prefetch.go, devco:D-1026)
+		s, err = openLiveSession(ctx, r.h, repo, top, r.kind, r.read && !r.still)
 		if s != nil {
 			s.agent = r.agent
 			s.read = r.read
@@ -452,7 +475,12 @@ func livePlace(dir string) (top, folder string) {
 
 // liveProjectRoot is the nearest folder holding .lore/ from dir up to the repo
 // top level ("" when none, and inside a lore store's checkout, which is
-// never a code repo: STORE layout 1.5).
+// never a code repo: STORE layout 1.5). Two .lore folders are no project
+// (devco:D-876, the walk orgcfg.ProjectRoot does): the lore home's own
+// (~/.lore, or LORE_HOME: the read server's run/ in it made every plain
+// folder under the person's home look like a project), and one with no git
+// work tree around it (lore asked git questions where git has no repository
+// and failed with E_INTERNAL "not a git repository").
 func liveProjectRoot(dir string) string {
 	if _, _, inStore := rowfs.StoreTop(dir); inStore {
 		return ""
@@ -461,17 +489,50 @@ func liveProjectRoot(dir string) string {
 	if err != nil {
 		return ""
 	}
+	home := loreHomeInfo()
+	found := ""
 	for d := abs; ; d = filepath.Dir(d) {
-		if entries, err := os.ReadDir(filepath.Join(d, ".lore")); err == nil && len(entries) > 0 {
-			return d // an empty .lore/ is no project: only an earlier lore run left it (D-20)
+		if found == "" && isProjectLoreDir(filepath.Join(d, ".lore"), home) {
+			found = d
 		}
 		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
-			return ""
+			return found // the work tree top: the project found below it, or none
 		}
 		if filepath.Dir(d) == d {
-			return ""
+			return "" // no git work tree around dir: no project
 		}
 	}
+}
+
+// isProjectLoreDir reports whether lore is a project's .lore folder: a
+// folder with something in it (an empty .lore/ is no project: only an
+// earlier lore run left it, D-20) that is not the lore home (home, nil
+// when it cannot be read).
+func isProjectLoreDir(lore string, home os.FileInfo) bool {
+	entries, err := os.ReadDir(lore)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	if home == nil {
+		return true
+	}
+	fi, err := os.Stat(lore)
+	return err != nil || !os.SameFile(fi, home)
+}
+
+// loreHomeInfo is the lore home folder of this process (LORE_HOME, else
+// ~/.lore) as os.Stat gives it, compared with os.SameFile so a symlinked
+// or differently spelled home still matches; nil when it does not exist.
+func loreHomeInfo() os.FileInfo {
+	h, err := lorehome.Resolve()
+	if err != nil {
+		return nil
+	}
+	fi, err := os.Stat(h.Dir)
+	if err != nil {
+		return nil
+	}
+	return fi
 }
 
 // liveSkip are operations that never touch the live ref (v0.1.17
@@ -724,7 +785,19 @@ func dryRun(run *Run) bool {
 	if run.Entry == nil {
 		return false
 	}
-	if fixDryRun(run) || nextReads(run) {
+	return nextReads(run) || dryRunFlag(run)
+}
+
+// dryRunFlag reports whether run carries --dry-run itself (CLI flag or REST
+// dry_run; lore fix's through fixDryRun): the Run.DryRun every writing hook
+// honours (Run.WritesNothing). Unlike dryRun it leaves out a plain
+// `lore task next`, which is a read, not a dry run, and still runs the
+// merged check and pin refresh it always ran (devco:D-708).
+func dryRunFlag(run *Run) bool {
+	if run.Entry == nil {
+		return false
+	}
+	if fixDryRun(run) {
 		return true
 	}
 	if run.Cmd != nil {
@@ -786,6 +859,30 @@ func fixMigrate(run *Run) bool {
 // the repo (D-501); an input it cannot read is not.
 func fixTrackedHooks(run *Run) bool {
 	return fixBoolFlag(run, fixTrackedHooksFlag, func(in opsfix.RunIn) bool { return in.TrackedHooks }, false)
+}
+
+// pinHooksRun reports whether run is lore fix, doctor or sync with
+// --pin-hooks (CLI flag or REST body, devco D-795); an input it cannot
+// read is not (the side that pins nothing).
+func pinHooksRun(run *Run) bool {
+	switch run.Entry.Spec().Name {
+	case opsfix.OpRun, opsdoctor.OpRun, opssync.OpRun:
+	default:
+		return false
+	}
+	if run.Cmd != nil {
+		if f, err := run.Cmd.Flags().GetBool(pinHooksFlag); err == nil {
+			return f
+		}
+		return slices.Contains(run.Args, "--"+pinHooksFlag)
+	}
+	if d, ok := run.Decoder.(op.JSONDecoder); ok && len(strings.TrimSpace(string(d.Body))) > 0 {
+		var in struct {
+			PinHooks bool `json:"pin_hooks"`
+		}
+		return json.Unmarshal(d.Body, &in) == nil && in.PinHooks
+	}
+	return false
 }
 
 // fixBoolFlag reads one boolean flag of a lore fix run from the command
@@ -916,7 +1013,7 @@ func (h *liveHost) around(ctx context.Context, run *Run, next Next) (op.Result, 
 		if liveDisabled() && !skipLiveRun(run) {
 			h.wireWithoutLive(ctx, run) // devco D-224: rows are branch files git merges
 		}
-		return next(ctx)
+		return h.guardSetup(ctx, run, next) // the setup noun skips the live session (liveSkip)
 	}
 	r := &liveRun{h: h, sessions: map[string]*liveSession{}, agent: run.Caller.Agent != "", read: readRun(run) || dryRun(run), asked: pushAsked[spec.Name], doctor: spec.Name == opsdoctor.OpRun, still: liveStill(run), ci: ciRun(run)}
 	if fetchAlways[spec.Name] {
@@ -936,9 +1033,20 @@ func (h *liveHost) around(ctx context.Context, run *Run, next Next) (op.Result, 
 	if fixTrackedHooks(run) {
 		ctx = withTrackedHooksYes(ctx) // D-501: the one explicit yes to a tracked hooks folder
 	}
+	if pinHooksRun(run) {
+		ctx = withPinHooks(ctx) // D-795: the one explicit ask to pin the hooks to this build
+	}
 	defer r.finish(ctx)
+	root := liveProjectRoot(h.cfg.WorkDir)
+	if r.read && !r.still && h.cfg.StoreFetches != nil {
+		// the stores' fetches overlap the repo's and the org lookup's
+		// (storefetch_early.go, devco:D-1029); none outlives the run
+		var wait func()
+		ctx, wait = h.cfg.StoreFetches(ctx, root, h.clock().Now())
+		defer wait()
+	}
 	wired := false
-	if root := liveProjectRoot(h.cfg.WorkDir); root != "" {
+	if root != "" {
 		top, _ := livePlace(root)
 		if s := r.session(ctx, top); s != nil {
 			if !leavesWorkRepo(spec.Name) { // repoleave.go: a store-only command leaves the repo's git alone
@@ -953,6 +1061,9 @@ func (h *liveHost) around(ctx context.Context, run *Run, next Next) (op.Result, 
 	res, err := next(ctx)
 	if !wired && err == nil {
 		h.installClientGuard(ctx, spec.Name) // clientguard.go: a linked client repo with no .lore/ (J-11)
+	}
+	if !wired {
+		h.clientGuardPasteOnDoctor(ctx, spec.Name) // trackedhooks.go: its committed hooks folder takes pasted lines (D-732)
 	}
 	if !wired && err == nil && !leavesWorkRepo(spec.Name) {
 		// The operation made the project (repo.init from the setup page or
@@ -1060,7 +1171,11 @@ func (h *liveHost) refuse(ctx context.Context, s *liveSession, spec op.Spec) err
 	if spec.Access != op.AccessWrite || opslive.IsOp(spec.Name) {
 		return nil // reads, and `lore live …` (restore is the repair), always run
 	}
-	if s.blocked != nil {
+	if s.blocked != nil && !live.RemoteGone(s.blocked) {
+		// #136 (devco D-913): when the remote has no live ref any more
+		// (a new repository at the same url, or the ref deleted) only
+		// live writes stop, in the live backend; rows that never touch
+		// the live ref are written as usual.
 		// A-6: a project still on the 0.1.17 format refuses the write
 		// anyway; that refusal comes first, so nobody pushes a live ref
 		// (`lore live restore`) for a write that cannot happen (lore

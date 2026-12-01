@@ -127,8 +127,53 @@ func RequireAdmin(ctx context.Context, r Roster, does, line string) error {
 	if a.May() {
 		return nil
 	}
+	if k, ok := askOf(ctx); ok {
+		// the running command's own wording (WithAsk) wins: a check made
+		// inside another command (branch share runs policy set) prints the
+		// line of the command the person typed (devco D-697)
+		does, line = k.does, k.line
+	}
+	return refuseMember(r, a, does, line)
+}
+
+// refuseMember is the one refusal of a member's admin-only change, for
+// every command check and the write guard alike: what only an admin does,
+// the roster, and the line an admin runs.
+func refuseMember(r Roster, a Admins, does, line string) *errs.Error {
 	return errs.New(errs.Refused, "only an admin of the org can "+does+", and you are not one on the roster of "+r.Where()+"; nothing was written").
 		WithHint("ask " + a.Who() + " to run: " + line)
+}
+
+// Labeler is the Env upgrade that names an attached store as the lists
+// and --to name it: "acme/web" for the store acme attached at its folder
+// web (wire.App StoreLabel).
+type Labeler interface {
+	StoreLabel(name store.Source) string
+}
+
+// PlaceTo is the --to a printed command names for src, so the command
+// changes exactly that place wherever it is run (devco D-697): the full
+// "<store>/<folder>" of a linked folder, never the bare name it is
+// attached under in this repo (an admin running `--to acme` from their
+// HOME set the store-wide policy instead of the folder's), the bare name
+// only for a store attached at its root. A repo source inside a store
+// clone is the folder it stands for (placeOf); the repo of a code repo
+// stays "repo".
+func PlaceTo(ctx context.Context, env PlaceEnv, src store.Source) string {
+	src, _ = placeOf(ctx, env, src)
+	return labelOf(env, src)
+}
+
+// labelOf is the full name of an already placed source (placeOf): the
+// "<store>/<folder>" a linked folder is attached under its bare store name
+// as, else src unchanged. The role checks judge and name this place, never
+// the attachment alias (devco D-694: a member on the team @web was refused
+// an add in a repo linked to acme/web, attached as "acme").
+func labelOf(env PlaceEnv, src store.Source) string {
+	if l, ok := upgrade.As[Labeler](env); ok && src != store.SourceRepo {
+		return l.StoreLabel(src)
+	}
+	return string(src)
 }
 
 // Leveler is the Env upgrade that says an attached store's settings level
@@ -203,10 +248,35 @@ func placeOf(ctx context.Context, env PlaceEnv, src store.Source) (store.Source,
 	}
 	if l, ok := upgrade.As[Leveler](env); ok {
 		if lv, known := l.StoreLevel(src); known {
+			if lv == policy.LevelStoreRoot && ownStore(env, src) {
+				return src, policy.LevelPersonal
+			}
 			return src, lv
 		}
 	}
 	return src, ""
+}
+
+// StoreOrger is the Env upgrade that names the configured org whose
+// stores list an attached store (wire.App StoreOrg; known false when it
+// cannot tell).
+type StoreOrger interface {
+	StoreOrg(name store.Source) (org string, known bool)
+}
+
+// ownStore reports whether src is a store no configured org lists (one a
+// person made for their own notes at any url, `lore store init`): the
+// role check judges it like the personal store, never as company ground
+// of the folder's org (devco D-694: a member's own store was judged by
+// the company roster and their note in it refused). A store the Env
+// cannot place stays company ground (fail closed).
+func ownStore(env PlaceEnv, src store.Source) bool {
+	so, ok := upgrade.As[StoreOrger](env)
+	if !ok {
+		return false
+	}
+	org, known := so.StoreOrg(src)
+	return known && org == ""
 }
 
 // mayBeGround is false for the places that are never company ground
@@ -239,22 +309,34 @@ type OrgRosterer interface {
 // machine with no org), and refusing would lock its owner out of their
 // own rules.
 func openRoster(ctx context.Context, env PlaceEnv, src store.Source) (Roster, func(), bool) {
+	r, done, ok, _ := openRosterOf(ctx, env, src)
+	return r, done, ok
+}
+
+// openRosterOf is openRoster with the error of src's own org roster: err
+// is set when that org keeps a roster this machine reaches but reading it
+// failed (OrgRosterer answered an error, not "no roster"), so a caller
+// that must fail closed (the write guard) tells "no roles to follow" from
+// "the roles could not be read".
+func openRosterOf(ctx context.Context, env PlaceEnv, src store.Source) (Roster, func(), bool, error) {
 	r, done, ok := openEnvRoster(ctx, env)
 	org := orgOf(src)
 	if org == "" || (ok && orgOf(r.Source()) == org) {
-		return r, done, ok
+		return r, done, ok, nil
 	}
+	var rerr error
 	if or, has := upgrade.As[OrgRosterer](env); has {
 		own, ownDone, found, err := or.RosterOfOrg(ctx, org)
 		if err == nil && found && own != nil && own.Source() != store.SourceRepo {
 			done()
-			return own, ownDone, true
+			return own, ownDone, true, nil
 		}
 		if ownDone != nil {
 			ownDone()
 		}
+		rerr = err
 	}
-	return r, done, ok
+	return r, done, ok, rerr
 }
 
 // openEnvRoster opens the Env's org roster (Store upgrade).

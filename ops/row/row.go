@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/engine"
+	"github.com/thesatellite-ai/lore/logic/factstale"
 	"github.com/thesatellite-ai/lore/logic/meta"
 	"github.com/thesatellite-ai/lore/logic/origin"
 	"github.com/thesatellite-ai/lore/logic/refpoint"
@@ -22,10 +23,12 @@ import (
 	"github.com/thesatellite-ai/lore/ops/internal/expand"
 	"github.com/thesatellite-ai/lore/ops/internal/lookup"
 	"github.com/thesatellite-ai/lore/ops/internal/metashow"
+	"github.com/thesatellite-ai/lore/ops/internal/opclock"
 	"github.com/thesatellite-ai/lore/ops/internal/resmask"
 	"github.com/thesatellite-ai/lore/ops/internal/showfield"
 	"github.com/thesatellite-ai/lore/ops/internal/upgrade"
 	"github.com/thesatellite-ai/lore/ops/profilestore"
+	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -85,8 +88,11 @@ type ShowIn struct {
 
 // MoveIn is the input of row.move.
 type MoveIn struct {
-	ID           string `json:"id" arg:"0" desc:"any row id"`
-	To           string `json:"to" flag:"to" desc:"the target store: repo | me | <store>[/<folder>]"`
+	ID string `json:"id,omitempty" arg:"0" desc:"any row id (or --from for every row of a store or folder)"`
+	To string `json:"to" flag:"to" desc:"the target store: repo | me | <store>[/<folder>]"`
+	// Bulk form (devco D-712): every matching row of one store or folder,
+	// one write at --to and one at the source (move_many.go).
+	BulkFlags
 	DropInternal bool   `json:"drop_internal,omitempty" flag:"drop-internal" desc:"into a client repo: remove the row's internal metadata values instead of refusing"`
 	WithTime     string `json:"with_time,omitempty" flag:"with-time" desc:"totals | none: per-worker time totals for a task moved into a client repo (default: the time.client_share policy, none)"`
 	WithChildren bool   `json:"with_children,omitempty" flag:"with-children" desc:"a task: move its whole subtree too; every sub-task keeps its id and parent"`
@@ -283,7 +289,51 @@ type ShowOut struct {
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 	CreatedBy string    `json:"created_by,omitempty"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
+	// Stale is set when the row states a fact about code whose evidence
+	// (fact_evidence) changed in git after it was verified
+	// (fact_verified_at), Reverify the command that clears it: the same
+	// words lore lint, search and ask print (devco:D-953, bug hunt H-212).
+	Stale    string `json:"stale,omitempty"`
+	Reverify string `json:"reverify,omitempty"`
+	// Unchecked says why the row's stale check could not run (bug hunt
+	// H-298: no code repo here, or evidence the repo does not hold).
+	Unchecked string `json:"unchecked,omitempty"`
 	prov      *Origin
+}
+
+// FactEnv is the Env upgrade that checks a row's fact evidence against the
+// code repository the command runs in (*wire.App); FactChecker is nil
+// outside a git repository, and show then marks nothing.
+type FactEnv interface {
+	FactChecker(ctx context.Context) *factstale.Checker
+}
+
+// markStale sets out.Stale and out.Reverify when r's fact evidence changed
+// after it was verified (devco:D-953).
+func (o ops) markStale(ctx context.Context, src store.Source, r row.Row, out *ShowOut) {
+	cl, ok := factstale.ClaimOf(r)
+	if !ok || !cl.Checkable() {
+		return
+	}
+	fe, ok := upgrade.As[FactEnv](o.env)
+	if !ok {
+		return
+	}
+	chk := fe.FactChecker(ctx)
+	if chk == nil {
+		out.Unchecked = factstale.NoRepo
+		return
+	}
+	v := chk.Check(ctx, cl)
+	out.Unchecked = v.Unchecked()
+	if v.Unreachable {
+		out.Unchecked = factstale.UnfoundLead + ": none of its files are in this repo (run the command in the code repo it is about)"
+	}
+	st := ""
+	if src != store.SourceRepo {
+		st = string(src)
+	}
+	out.Stale, out.Reverify = v.Note(), factstale.Reverify(out.ID, st, v, opclock.Now(o.env))
 }
 
 // MoveOut is the output of row.move.
@@ -297,10 +347,35 @@ type MoveOut struct {
 	Notes []string `json:"notes,omitempty"`
 	// Children are the sub-tasks --with-children moved, parents first.
 	Children []string `json:"children,omitempty"`
+	// From is the --from store or folder of a bulk move ("" for one row);
+	// Rows are the rows it moved (or, with DryRun, would move), each with
+	// the store it left (devco D-712).
+	From   string     `json:"from,omitempty"`
+	Rows   []MovedRow `json:"rows,omitempty"`
+	DryRun bool       `json:"dry_run,omitempty"`
+	// Duplicates are the rows a move brings that repeat a row --to
+	// already holds (devco D-724, the shape of store.adopt's; the one-row
+	// move too since D-854, with its --with-children sub-tasks): listed,
+	// both kept, never merged; the bulk dry run lists them too.
+	Duplicates []opsstores.NearDuplicate `json:"duplicates,omitempty"`
+	// Carried is the folder a bulk move carried into another store of its
+	// org under its own name (devco D-992; with DryRun, would carry).
+	Carried FolderCarry `json:"carried,omitzero"`
+	// next is the bulk move's printed next step (the run of a dry run).
+	next string
+	// place is the one-row move's full --to (a linked folder as
+	// <store>/<folder>), the --store its printed near-duplicate commands
+	// read.
+	place string
+	// setup is the " --setup <name>" the printed commands carry ("" none).
+	setup string
 }
 
 // Text is the human form of a move.
 func (o MoveOut) Text() string {
+	if o.From != "" {
+		return o.bulkText()
+	}
 	var b strings.Builder
 	b.WriteString("✓ " + o.ID + " moved to store " + o.To + " (same id; the old copy is tombstoned)\n")
 	if len(o.Children) > 0 {
@@ -311,6 +386,15 @@ func (o MoveOut) Text() string {
 	}
 	for _, w := range o.Warnings {
 		b.WriteString("  warning: " + w + "\n")
+	}
+	// D-854: the pairs as the bulk move prints them (the moved row's bare
+	// id names one live row once moved)
+	place := o.place
+	if place == "" {
+		place = o.To
+	}
+	for _, l := range (opsstores.NearDupPrint{Place: place, Suffix: o.setup}).Lines(o.Duplicates) {
+		b.WriteString(l + "\n")
 	}
 	return b.String()
 }
@@ -330,9 +414,15 @@ func Ops(env Env) []op.Entry {
 				{Title: "where it came from, as JSON", CLI: "lore show --id mem_01a1b49cf238767ca425d36a07b5cc1e --origin --json", Want: `"origin"`},
 			}}, o.show),
 		op.Define(op.Spec{Name: OpMove, Summary: "Move any row to another store, keeping its id (the old copy is tombstoned)",
-			Permission: op.PermWrite, Access: op.AccessWrite, Confirm: op.ConfirmRule{Always: true},
+			// MayAsk too (devco:D-762): a bulk move's secret scan refuses
+			// naming the reruns with --secret-unstored, --secret-ref and
+			// --not-a-secret, and the surfaces bind those flags on MayAsk
+			// only; with Always alone `lore move` rejected the very
+			// commands its own refusal printed.
+			Permission: op.PermWrite, Access: op.AccessWrite, Confirm: op.ConfirmRule{Always: true, MayAsk: true},
 			Errors: []errs.Code{errs.InvalidID, errs.InvalidInput, errs.NotFound, errs.InTrash, errs.MetaInternal, errs.MetaQuarantined, errs.LeakBlocked,
-				errs.StoreReadOnly, errs.Stale, errs.Unsupported, errs.NotImplemented, errs.Internal}, Examples: []op.Example{{Title: "move a row to your personal store", CLI: "lore row move --id mem_0c3a --to me"}}}, o.move).Asks(o.moveQuestion),
+				errs.StoreReadOnly, errs.Stale, errs.Unsupported, errs.NotImplemented, errs.Internal, errs.Refused, errs.AmbiguousID}, Examples: []op.Example{{Title: "move a row to your personal store", CLI: "lore row move --id mem_0c3a --to me"},
+				{Title: "move every row of a folder to another store, one commit per store (list first)", CLI: "lore move --from notes/old --to notes/new --dry-run"}}}, o.move).Asks(o.moveQuestion),
 	}
 }
 
@@ -417,6 +507,7 @@ func (o ops) show(ctx context.Context, in ShowIn) (ShowOut, error) {
 	}
 	metashow.AddLabels(out.Meta, labels) // METADATA 3.17, G-META-10
 	slices.Sort(out.MetaMasked)
+	o.markStale(ctx, src, r, &out)
 	if in.Force && !in.Reveal {
 		return ShowOut{}, errs.New(errs.InvalidInput, "--force goes with --reveal")
 	}
@@ -682,6 +773,12 @@ func (o ShowOut) Text() string {
 	for _, k := range slices.Sorted(maps.Keys(shown)) {
 		b.WriteString("  meta " + k + ": " + shown[k] + "\n")
 	}
+	if o.Stale != "" { // devco:D-953: the mark and its fix, as lint prints them
+		b.WriteString("  " + o.Stale + "\n  fix: " + o.Reverify + "\n")
+	}
+	if o.Unchecked != "" {
+		b.WriteString("  " + o.Unchecked + "\n")
+	}
 	b.WriteString(auditrec.LineAt(o.CreatedAt, o.CreatedBy, o.UpdatedAt, o.UpdatedBy))
 	b.WriteString(expand.RefsText(o.Refs))
 	b.WriteString(expand.WarningText(o.Warning))
@@ -801,6 +898,12 @@ func actorText(a Actor) string {
 // move is row.move: engine.MoveWith keeps the id for every noun (PROV5,
 // XQ5); --drop-internal and --with-time pass through (MQ11, TQ3).
 func (o ops) move(ctx context.Context, in MoveIn) (MoveOut, error) {
+	if bulk, err := in.bulk(); err != nil || bulk {
+		if err != nil {
+			return MoveOut{}, err
+		}
+		return o.moveMany(ctx, in)
+	}
 	id, err := ids.ParseAny(strings.TrimSpace(in.ID))
 	if err != nil {
 		return MoveOut{}, lookup.BadID(strings.TrimSpace(in.ID)+" is not a row id", err)
@@ -835,25 +938,35 @@ func (o ops) move(ctx context.Context, in MoveIn) (MoveOut, error) {
 	// moving a company must rule / critical or high hotfix out of its
 	// place takes it from every repo of the org: an admin's change, as
 	// its delete is (devco D-659)
+	// the full place (a linked folder arrives as the bare org name, D-697)
+	// and the --setup given, so the admin's line moves this row anywhere
+	place := profilestore.PlaceTo(ctx, o.env, store.Source(to))
+	line := "lore row move --id " + id.String() + " --to " + place + setupFlag(ctx)
+	var dups []opsstores.NearDuplicate
 	if src, r, gerr := o.env.Get(ctx, engine.Ref{ID: id}); gerr == nil && !r.Deleted {
 		if err = profilestore.RequireAdminForRows(ctx, o.env, []profilestore.Placed{{Source: src, Row: r}},
-			"move", "lore row move --id "+id.String()+" --to "+to, ""); err != nil {
+			"move", line, ""); err != nil {
+			return MoveOut{}, err
+		}
+		// D-854: the bulk move's near-duplicate check, read before the
+		// move (after it the row is in --to, one copy)
+		if dups, err = o.oneNearDuplicates(ctx, r, store.Source(to), in.WithChildren); err != nil {
 			return MoveOut{}, err
 		}
 	}
+	ctx = moveAsk(ctx, "move "+id.String()+" to "+place, line+" --yes")
 	w, err := mv.MoveWith(ctx, engine.Ref{ID: id}, store.Source(to), engine.MoveOptions{DropInternal: in.DropInternal, WithTime: wt, WithChildren: in.WithChildren})
 	if err != nil {
 		return MoveOut{}, err
 	}
-	out := MoveOut{ID: id.String(), Table: string(w.Row.Table), To: to}
+	out := MoveOut{ID: id.String(), Table: string(w.Row.Table), To: to, Duplicates: dups, place: place, setup: setupFlag(ctx)}
 	for _, c := range w.Also { // --with-children: the sub-tasks moved with it
 		out.Children = append(out.Children, c.Row.ID.String())
 	}
 	for _, wn := range w.Warnings {
-		switch wn.Code {
-		case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals:
-			out.Notes = append(out.Notes, wn.Message) // TQ3 lines (design 8)
-		default:
+		if noteCode(wn.Code) { // TQ3 lines (design 8), D-891 tag copies
+			out.Notes = append(out.Notes, wn.Message)
+		} else {
 			out.Warnings = append(out.Warnings, wn.Message)
 		}
 	}

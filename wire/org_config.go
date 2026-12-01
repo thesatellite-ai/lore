@@ -58,11 +58,12 @@ func (h *standaloneOrg) OrgConfigGet(ctx context.Context, in opsorgcmd.ConfigGet
 		Own: nonNil(sg.Doc.Own), Repos: nonNil(sg.Doc.Repos), Stores: []string{}}
 	for _, st := range sg.Doc.Stores {
 		s := st.URL
-		if !orgconf.Audience(st.Audience).ForMembers() {
-			s += " (admins)"
+		if a := orgconf.Audience(st.Audience); !a.ForMembers() {
+			s += " (" + a.String() + ")"
 		}
 		out.Stores = append(out.Stores, s)
 	}
+	out.MinLoreVersion = h.orgFloor(ctx, g, sc)
 	// devco D-585: an own pattern covering repos entries is named, with
 	// the rule that decides (repos wins)
 	return out.WithOverlaps(orgresolve.OwnRepoOverlaps(out.Own, out.Repos)), nil
@@ -83,9 +84,12 @@ func (h *standaloneOrg) OrgConfigSet(ctx context.Context, in opsorgcmd.ConfigSet
 		return opsorgcmd.Report{}, err
 	}
 	cmd := opsorgcmd.ConfigSetCommand(in.Org, in.Key)
-	if !isOrgAdmin(h.home, in.Org) {
-		return opsorgcmd.Report{}, errs.New(errs.Refused, "org config set: only an admin of "+in.Org+" changes its lore-org.yaml; this machine has no admin setup of "+in.Org).
+	if !orgRosterAdmin(ctx, h.home, in.Org) {
+		return opsorgcmd.Report{}, errs.New(errs.Refused, "org config set: only an admin of "+in.Org+" changes its lore-org.yaml: "+notOrgAdminWhy(h.home, in.Org)).
 			WithHint("ask the org admin to run `" + cmd + " --add <pattern> --push --yes`")
+	}
+	if in.Key == opsorgcmd.ConfigKeyMinLore {
+		return h.setOrgMinLore(ctx, cfg, o, in, yes)
 	}
 	g := &orgcfg.GitLinks{Home: h.home, Config: cfg, Now: h.wall(), Route: h.router()}
 	sg, err := g.LocalSuggestion(ctx, sc.URL, sc.Branch)

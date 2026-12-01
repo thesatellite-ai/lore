@@ -16,11 +16,18 @@ package host
 //	the deletion anyway
 //	doctor: the same rows, as a warning with the same next steps
 //
+// A row file lore itself removed because its row now lives in a store
+// (`lore store adopt --remove-source`, wire/movedout.go) is no hand
+// delete: the commit takes it, with one line naming the store
+// (devco:D-710).
+//
 // A git error says nothing: this guards a git command, it never breaks one.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -29,6 +36,8 @@ import (
 
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/model/errs"
+	opsstores "github.com/thesatellite-ai/lore/ops/stores"
+	"github.com/thesatellite-ai/lore/wire"
 )
 
 // handDeletedRow is one row file gone from the work tree that HEAD has.
@@ -152,4 +161,91 @@ func handDeletedWarning(rows []handDeletedRow) string {
 		return ""
 	}
 	return countRows(len(rows)) + " deleted by removing the file, not with lore (no trash copy, no audit entry; a commit of it is refused):" + handDeletedList(rows) + "\n  " + handDeletedSteps(rows)
+}
+
+// withoutMovedOut splits rows into the ones removed by hand and the ones
+// lore removed because they now live in a store (wire.MovedOut, D-710);
+// places are the store/folders of the moved ones, by the commands that
+// removed them (wire.MovedOutBy, D-736).
+func withoutMovedOut(ctx context.Context, root string, rows []handDeletedRow) (hand, moved []handDeletedRow, places, by []string) {
+	if len(rows) == 0 {
+		return nil, nil, nil, nil
+	}
+	marked, cmds := wire.MovedOut(ctx, root), wire.MovedOutBy(ctx, root)
+	at, how := map[string]string{}, map[string]string{}
+	for _, r := range rows {
+		if place, ok := marked[r.path]; ok {
+			moved = append(moved, r)
+			at[r.path], how[r.path] = place, cmds[r.path]
+			continue
+		}
+		hand = append(hand, r)
+	}
+	return hand, moved, wire.MovedOutPlaces(at), wire.MovedOutPlaces(how)
+}
+
+// movedByWords names the commands of by in backticks ("`lore move`, `lore
+// doctor --fix`").
+func movedByWords(by []string) string {
+	q := make([]string, 0, len(by))
+	for _, b := range by {
+		q = append(q, "`"+b+"`")
+	}
+	return strings.Join(q, ", ")
+}
+
+// movedOutLine is the hook's line for row files lore removed because
+// their rows live in places now ("" when there are none); by names the
+// commands that removed them.
+func movedOutLine(moved []handDeletedRow, places, by []string) string {
+	if len(moved) == 0 {
+		return ""
+	}
+	return "lore: this commit removes " + countRows(len(moved)) + " from .lore/data that " + movedByWords(by) + " moved to " + strings.Join(places, ", ") + " (the rows live there now)"
+}
+
+// movedOutDoctorLine is doctor's note for the same rows, with the command
+// that commits the removal from anywhere: opsstores.AdoptCommitCommand,
+// the one adopt prints and --commit runs, so tidied (files outside
+// .lore/data adopt --move removed and nobody staged yet, movedOutTidied)
+// are staged with the rows; `add -A .lore/data` alone left a removed
+// .lore/LORE.md out of the commit, still tracked (devco D-719).
+func movedOutDoctorLine(root string, moved []handDeletedRow, places, by, tidied []string) string {
+	where := strings.Join(places, ", ")
+	with := ""
+	if len(tidied) > 0 {
+		with = " (" + strings.Join(tidied, ", ") + " went with them)"
+	}
+	return countRows(len(moved)) + " removed from .lore/data by " + movedByWords(by) + " live in " + where + " now" + with + "; commit the removal: " + opsstores.AdoptCommitCommand(root, where, tidied...)
+}
+
+// movedOutTidied are the files outside .lore/data that `lore store adopt
+// --move` removes beside the rows (opsstores.AdoptTidyOutside) and that
+// are gone from root's work tree while git still tracks them unstaged:
+// the paths doctor's commit command must name. A deletion already staged
+// is left out, since `git add` of a path in neither the work tree nor the
+// index fails (D-715). A git error lists nothing.
+func movedOutTidied(ctx context.Context, repo *gitref.Repo, root string) []string {
+	var out []string
+	for _, rel := range opsstores.AdoptTidyOutside() {
+		changed, staged, _, err := changedUnderStaged(ctx, repo, root, rel)
+		if err != nil {
+			continue
+		}
+		for _, p := range changed {
+			if _, serr := os.Lstat(filepath.Join(root, filepath.FromSlash(p))); p == rel && !staged[p] && errors.Is(serr, fs.ErrNotExist) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// rowPaths are the paths of rows.
+func rowPaths(rows []handDeletedRow) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.path
+	}
+	return out
 }

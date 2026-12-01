@@ -14,9 +14,13 @@ import (
 // reached: Name's url is read from the repo's config only then, so a run
 // without --trace costs nothing extra (issue 15).
 func (g *Git) run(ctx context.Context, args []string) ([]byte, error) {
+	key := g.reachKey()
 	start := time.Now()
 	out, err := g.runOnce(ctx, args)
-	if err == nil || !neverConnected(err) || !RetryAfter(time.Since(start)) {
+	// devco:H-6: a remote that already never connected in this command
+	// gets no retry; offline, every call would fail twice
+	if err == nil || !neverConnected(err) || !RetryAfter(time.Since(start)) || !retryDue(key) {
+		noteReach(key, err)
 		return out, err
 	}
 	// L-12 / L-10: one dropped connection (a flaky link, a timed-out ssh
@@ -29,7 +33,37 @@ func (g *Git) run(ctx context.Context, args []string) ([]byte, error) {
 		return out, err
 	case <-time.After(RetryPause):
 	}
-	return g.runOnce(ctx, args)
+	out, err = g.runOnce(ctx, args)
+	noteReach(key, err)
+	return out, err
+}
+
+// reachKey is g's remoteKey: its repository, remote and route.
+func (g *Git) reachKey() string {
+	dir := ""
+	if g.Repo != nil {
+		dir = g.Repo.Dir()
+	}
+	return remoteKey(dir, g.Name, g.RouteArgs, g.RouteEnv)
+}
+
+// noteReach records how a network call to key ended: a connection that
+// never opened marks key unreachable, a call that reached the remote
+// (success, or git exiting on the remote's answer) clears it; a call git
+// did not run (cancelled, no binary) says nothing about the remote.
+func noteReach(key string, err error) {
+	if err == nil {
+		markReached(key)
+		return
+	}
+	if _, isExit := gitref.ExitCode(err); !isExit {
+		return
+	}
+	if neverConnected(err) {
+		markUnreachable(key)
+		return
+	}
+	markReached(key)
 }
 
 // retryWithin is how long a failed first try may have taken for the one
@@ -292,6 +326,9 @@ func parsePorcelain(out, stderr string, modes map[string]UpdateMode) map[string]
 // "failed to lock" when the other push still held the ref lock, "reference
 // already exists" when two pushes create the same absent ref at once and the
 // loser's expect-absent check passed before the winner's create landed,
+// "reference does not exist" when the ref this push expected at a value was
+// deleted by another push meanwhile (git 2.53's ref transaction wording; a
+// released hold dropping the signals ref did it, devco:D-967),
 // "atomic transaction failed" when an atomic push's server-side ref
 // transaction could not take its locks because another push held them; git
 // then reports every ref of the losing push with it and applies none,
@@ -302,7 +339,7 @@ func parsePorcelain(out, stderr string, modes map[string]UpdateMode) map[string]
 // same lost race as a stale lease, only detected one step later, so it must
 // be retried like one — never reported as a refusal. Hook declines and
 // protection refusals carry their own reasons and never match these.
-var serverRaceReasons = []string{"incorrect old value provided", "cannot lock ref", "failed to lock", "reference already exists", "atomic transaction failed", "failed to update ref", "unable to update local ref"}
+var serverRaceReasons = []string{"incorrect old value provided", "cannot lock ref", "failed to lock", "reference already exists", "reference does not exist", "atomic transaction failed", "failed to update ref", "unable to update local ref"}
 
 // classifyRejection maps a "!" line's summary to a Status; mode is the
 // update's mode, which decides how a lost race is reported.

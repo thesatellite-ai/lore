@@ -120,7 +120,7 @@ type ImportIn struct {
 	// MapStatus renames the file's status values (TASK 19.1, G-TASK-3).
 	MapStatus []string `json:"map_status,omitempty" flag:"map-status" desc:"rename status values: <file value>=<status>[,…], e.g. 'In Review=in_progress' (statuses: todo in_progress done cancelled blocked)"`
 	DryRun    bool     `json:"dry_run,omitempty" flag:"dry-run" desc:"list what would be created; write nothing"`
-	To        string   `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	To        string   `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 }
 
 // ImportRow is one task an import created (or would create).
@@ -399,8 +399,30 @@ func (o ops) importTasks(ctx context.Context, in ImportIn) (ImportOut, error) {
 				Message: recs[i].extID + ": dropped " + d.field + " " + d.text()})
 		}
 	}
-	if in.DryRun || len(recs) == out.existing() {
+	// D-717: every new record is screened for secrets before the first
+	// write (and before a dry run says what it would create), so the
+	// refusal names each keyed record and a batch answer reaches them all
+	plan, planned, err := o.planImportSecrets(ctx, in, from, target, recs, func(i int) bool { return out.Rows[i].Existing })
+	if err != nil {
+		return ImportOut{}, err
+	}
+	if len(recs) == out.existing() {
 		return out, nil
+	}
+	if in.DryRun {
+		// devco:D-932: the dry run runs the real import into ONE
+		// check-only stage it discards: every task, checklist, note and
+		// status edit is checked as the write checks it (a sub-task reads
+		// its parent from the stage, engine.stagedView), nothing is
+		// written, and the preview keeps no id of a task not written
+		preview := out
+		preview.Rows = slices.Clone(out.Rows)
+		dctx := engine.Staging(engine.WithCheckOnly(ctx))
+		defer engine.Discard(dctx)
+		if _, err = o.importWrite(dctx, in, from, target, recs, dropped, plan, planned, out, true); err != nil {
+			return ImportOut{}, errs.Prefix("task import --dry-run: would fail (nothing written)", err)
+		}
+		return preview, nil
 	}
 	if err = bulk.Preview(ctx, o.env, target, "task import", items); err != nil {
 		return ImportOut{}, err
@@ -410,6 +432,18 @@ func (o ops) importTasks(ctx context.Context, in ImportIn) (ImportOut, error) {
 		return ImportOut{}, err
 	}
 	out.Batch = bid.String()
+	// devco:D-938, D-1002: the whole file, task trees and statuses too, is
+	// one stage committed at the end, so a record the write refuses stops
+	// the import before any row lands (no check-only pass first).
+	return o.importWrite(bctx, in, from, target, recs, dropped, plan, planned, out, false)
+}
+
+// importWrite writes the import's new records (import, after its checks
+// and the person's yes). dry is the dry run: bctx is then one check-only
+// stage, and every write joins it (no flush, a tree record too), so a
+// later record reads the earlier ones from it.
+func (o ops) importWrite(bctx context.Context, in ImportIn, from string, target store.Source, recs []importRecord, dropped map[int][]droppedRef, plan engine.SecretPlan, planned []ids.AnyID, out ImportOut, dry bool) (ImportOut, error) {
+	var err error
 	project, err := work.Project(bctx, o.env, Noun, "")
 	if err != nil {
 		return ImportOut{}, err
@@ -427,12 +461,18 @@ func (o ops) importTasks(ctx context.Context, in ImportIn) (ImportOut, error) {
 	if bctx, err = o.withKeyIndex(bctx); err != nil {
 		return ImportOut{}, err
 	}
-	sctx := engine.Staging(store.WithCommitTitle(bctx, "task import: "+strconv.Itoa(len(recs)-out.existing())+" tasks from "+from))
+	// D-1002: the stage is read back (engine.WithStagedReads), so a tree
+	// record reads its parent and its siblings' ranks from it and the whole
+	// file is ONE store commit, trees included (before, the batch so far was
+	// committed before each tree record: one commit per record).
+	sctx := engine.Staging(engine.WithStagedReads(store.WithCommitTitle(bctx, "task import: "+strconv.Itoa(len(recs)-out.existing())+" tasks from "+from)))
 	defer func() { engine.Discard(sctx) }() // no-op once committed
 	flush := func() error {
 		_, ferr := engine.Commit(sctx)
-		sctx = engine.Staging(store.WithCommitTitle(bctx, "task import"))
 		return ferr
+	}
+	if dry { // one check-only stage for every write (bctx's)
+		sctx, flush = engine.WithStagedReads(bctx), func() error { return nil }
 	}
 	// The default list is created (if needed) outside the import slot: it
 	// is not an imported row and must not carry _o.import.
@@ -451,15 +491,12 @@ func (o ops) importTasks(ctx context.Context, in ImportIn) (ImportOut, error) {
 			continue
 		}
 		wctx := sctx
-		if tree[i] {
-			if err = flush(); err != nil {
-				return ImportOut{}, err
-			}
-			wctx = bctx
-		}
 		// XQ9 / PROVENANCE 5.1: the row's _o.import names the importer
 		// kind and the external id (no ext_ source record for a file).
 		rctx := engine.WithImport(wctx, origin.Import{Source: from, ExtID: r.extID})
+		if planned != nil {
+			rctx = o.env.(SecretPlanner).SecretsForRow(rctx, plan, planned[i])
+		}
 		add := AddIn{Title: r.cols[colTitle], Body: r.cols[colBody], Priority: r.cols[colPriority], Commitment: r.cols[colCommitment],
 			Due: r.cols[colDue], DeferUntil: r.cols[colDeferUntil], Tasklist: orDefault(r.cols[colTasklist], defList),
 			Mission: r.cols[colMission], Plan: r.cols[colPlan], Role: r.cols[colRole], Key: r.cols[colKey], To: in.To,
@@ -482,8 +519,8 @@ func (o ops) importTasks(ctx context.Context, in ImportIn) (ImportOut, error) {
 			aerr = o.importChecklist(rctx, got.Data.ID, r.checklist)
 		}
 		if aerr != nil {
-			return ImportOut{}, errors.Join(aerr, errs.New(errs.InvalidInput, "task import: stopped at "+r.extID+" after "+
-				strconv.Itoa(i)+" of "+strconv.Itoa(len(recs))+" tasks; the ones written are in batch "+out.Batch))
+			return ImportOut{}, errors.Join(aerr, errs.New(errs.InvalidInput, "task import: nothing written: stopped at "+r.extID+" after "+
+				strconv.Itoa(i)+" of "+strconv.Itoa(len(recs))+" tasks"))
 		}
 		out.Rows[i].ID = got.Data.ID
 		if k := keyOfRecord(r); k != "" {
@@ -492,32 +529,27 @@ func (o ops) importTasks(ctx context.Context, in ImportIn) (ImportOut, error) {
 		for _, d := range dropped[i] {
 			// PC-TASK-1: the row says what it lost, outside the import
 			// slot (the note is not an imported row).
-			if tree[i] {
-				err = o.addNote(bctx, got.Data.ID, d.note())
-			} else {
-				err = o.stagedNote(sctx, store.Source(got.Store), got.Data.ID, d.note())
-			}
-			if err != nil {
+			if err = o.stagedNote(sctx, store.Source(got.Store), got.Data.ID, d.note()); err != nil {
 				return ImportOut{}, err
 			}
 		}
 	}
-	if err = flush(); err != nil {
-		return ImportOut{}, err
-	}
 	// G-TASK-3: a status other than todo is set after every task exists,
 	// children before parents (pre-order reversed), so a done parent finds
-	// its sub-tasks already closed (checkStatusTree refused the rest).
+	// its sub-tasks already closed (checkStatusTree refused the rest). The
+	// edits join the stage (D-1002): one commit for the whole import.
 	for i := len(recs) - 1; i >= 0; i-- {
 		st := recs[i].cols[colStatus]
 		if out.Rows[i].Existing || statusSet[i] || st == "" || st == schema.TaskStatusTodo {
 			continue
 		}
-		rctx := engine.WithImport(bctx, origin.Import{Source: from, ExtID: recs[i].extID})
+		rctx := engine.WithImport(sctx, origin.Import{Source: from, ExtID: recs[i].extID})
 		if _, err = o.edit(rctx, EditIn{ID: out.Rows[i].ID, Status: st}); err != nil {
-			return ImportOut{}, errors.Join(err, errs.New(errs.InvalidInput, "task import: setting status "+st+" on "+recs[i].extID+
-				" failed; the tasks written are in batch "+out.Batch))
+			return ImportOut{}, errors.Join(err, errs.New(errs.InvalidInput, "task import: nothing written: setting status "+st+" on "+recs[i].extID+" failed"))
 		}
+	}
+	if err = flush(); err != nil {
+		return ImportOut{}, err
 	}
 	return out, nil
 }

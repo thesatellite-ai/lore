@@ -16,19 +16,26 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thesatellite-ai/lore/logic/dates"
+	"github.com/thesatellite-ai/lore/logic/factstale"
 	"github.com/thesatellite-ai/lore/logic/metaquery"
+	"github.com/thesatellite-ai/lore/logic/searchrank"
+	"github.com/thesatellite-ai/lore/logic/staleclaim"
 	"github.com/thesatellite-ai/lore/logic/textwidth"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/op"
+	"github.com/thesatellite-ai/lore/ops/internal/dateflag"
 	"github.com/thesatellite-ai/lore/ops/internal/metalist"
 	"github.com/thesatellite-ai/lore/ops/internal/metashow"
+	"github.com/thesatellite-ai/lore/ops/internal/morehits"
 	"github.com/thesatellite-ai/lore/ops/internal/textcut"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
@@ -61,6 +68,11 @@ const (
 const (
 	DefaultLimit    = 20
 	DefaultPerTable = 10
+	// DefaultFullTop is how many of the best hits --full prints whole
+	// (devco D-800, owner P-17): every hit's body made `search --full`
+	// read more text than grep on the same question, so the hits past
+	// the top keep their snippet unless --full-top asks for more.
+	DefaultFullTop = 3
 	// BodyMax is the label length of a body-labelled hit (truncBody).
 	BodyMax = 80
 	// lineMax caps one printed hit text (v0.1.17: 100, cut to 97 + "...").
@@ -103,14 +115,14 @@ const EntityResource = "resource"
 // order, which also orders ties). A fresh slice each call.
 func Targets() []Target {
 	return []Target{
-		{Entity: "architecturenote", Table: schema.TableArchitectureNotes, Label: Label{Field: "title"}, HasProject: true, HasRepo: true},
-		{Entity: "behaviour", Table: schema.TableBehaviours, Label: Label{Field: "name"}, HasProject: true},
+		{Entity: "architecturenote", Table: schema.TableArchitectureNotes, Label: Label{Field: "title"}, HasProject: true, HasRepo: true, HasArchived: true},
+		{Entity: "behaviour", Table: schema.TableBehaviours, Label: Label{Field: "name"}, HasProject: true, HasArchived: true},
 		{Entity: "comment", Table: schema.TableComments, Label: Label{Field: "body", Trunc: true}},
-		{Entity: "cookbookrecipe", Table: schema.TableCookbookRecipes, Label: Label{Field: "title"}, HasProject: true},
+		{Entity: "cookbookrecipe", Table: schema.TableCookbookRecipes, Label: Label{Field: "title"}, HasProject: true, HasArchived: true},
 		{Entity: "decision", Table: schema.TableDecisions, Label: Label{Field: "title"}, HasProject: true, HasRepo: true, HasArchived: true},
 		{Entity: "handoff", Table: schema.TableHandoffs, Label: Label{Field: "body", Trunc: true}, HasProject: true},
 		{Entity: "hotfix", Table: schema.TableHotfixes, Label: Label{Field: "title"}, HasProject: true, HasRepo: true, HasArchived: true},
-		{Entity: "incident", Table: schema.TableIncidents, Label: Label{Field: "title"}, HasProject: true},
+		{Entity: "incident", Table: schema.TableIncidents, Label: Label{Field: "title"}, HasProject: true, HasArchived: true},
 		{Entity: "memory", Table: schema.TableMemories, HasProject: true, HasRepo: true, HasArchived: true},
 		// the org's people (name, handle, email) and teams (handle, name), D-489
 		{Entity: EntityMember, Table: schema.TableActors, Label: Label{Field: "display_name"}, Roster: true},
@@ -123,14 +135,14 @@ func Targets() []Target {
 		{Entity: EntityResource, Table: schema.TableResources, Label: Label{Field: "name"}, HasArchived: true},
 		{Entity: "rule", Table: schema.TableRules, Label: Label{Field: "body", Trunc: true}, HasProject: true, HasRepo: true, HasArchived: true},
 		{Entity: "snapshot", Table: schema.TableSnapshots, Label: Label{Field: "title"}, HasProject: true, HasArchived: true},
-		{Entity: "suggestion", Table: schema.TableSuggestions, Label: Label{Field: "title"}, HasProject: true},
+		{Entity: "suggestion", Table: schema.TableSuggestions, Label: Label{Field: "title"}, HasProject: true, HasArchived: true},
 		{Entity: "task", Table: schema.TableTasks, Label: Label{Field: "title"}, HasProject: true, HasRepo: true},
 		{Entity: "tasklist", Table: schema.TableTasklists, Label: Label{Field: "title"}, HasProject: true},
-		{Entity: "tastepref", Table: schema.TableTastePrefs, Label: Label{Field: "body", Trunc: true}, HasProject: true},
+		{Entity: "tastepref", Table: schema.TableTastePrefs, Label: Label{Field: "body", Trunc: true}, HasProject: true, HasArchived: true},
 		{Entity: EntityTeam, Table: schema.TableTeams, Label: Label{Field: "display_name"}, Roster: true},
-		{Entity: "techdoc", Table: schema.TableTechDocs, Label: Label{Field: "name"}, HasProject: true},
-		{Entity: "workflow", Table: schema.TableWorkflows, Label: Label{Field: "name"}, HasProject: true},
-		{Entity: "workspace", Table: schema.TableWorkspaces, Label: Label{Field: "name"}, HasProject: true},
+		{Entity: "techdoc", Table: schema.TableTechDocs, Label: Label{Field: "name"}, HasProject: true, HasArchived: true},
+		{Entity: "workflow", Table: schema.TableWorkflows, Label: Label{Field: "name"}, HasProject: true, HasArchived: true},
+		{Entity: "workspace", Table: schema.TableWorkspaces, Label: Label{Field: "name"}, HasProject: true, HasArchived: true},
 	}
 }
 
@@ -190,6 +202,11 @@ type Request struct {
 	// BornBranch is --born-branch (D-392): only rows created on that code
 	// branch (their `_o.git.branch`); "" = every row.
 	BornBranch string
+	// Full is --full (D-758): every hit carries the row's whole text.
+	Full bool
+	// Window is --since / --until (P-9): only rows whose date
+	// (schema.RowDate: valid_at, else created_at) falls in it; zero = all.
+	Window dates.Window
 }
 
 // Hit is one cross-table match, the v0.1.17 globalSearchHit JSON shape.
@@ -219,14 +236,171 @@ type Hit struct {
 	// InTrash marks a row in the trash, listed only with --include-deleted
 	// after the live hits (DELETION 2.9, FA-META-4).
 	InTrash bool `json:"in_trash,omitempty"`
+	// History is set on a row that is no longer the current answer
+	// (schema.HistoryNote, devco D-820): superseded by another row or past
+	// its valid_until. Such hits are listed after every current hit and
+	// marked, so an agent never reads an old fact as the answer.
+	History string `json:"history,omitempty" desc:"set when the row is no longer the current answer, read it as history: superseded by <id> or valid until <day>; such hits come after the current ones"`
+	// CommentOn is set on a comment hit (devco D-942): the row it is on.
+	// A comment is history, so it is listed directly under that row,
+	// never above it (GroupComments).
+	CommentOn CommentOn `json:"comment_on,omitzero" desc:"set on a comment hit: the row it comments on; a comment is history and is listed directly under that row, never above it"`
+	// ViaComment is set on a row listed only because a comment on it
+	// matched (devco D-942): the comment's id; the comment follows it.
+	ViaComment string `json:"via_comment,omitempty" desc:"set on a row listed only because a comment on it matched: that comment's id, listed under it"`
 	// Meta / MetaMasked are the hit row's metadata by name, sensitive
 	// values masked (MQ13 / METADATA 3.17: search hits carry it; absent
 	// when the row has none, so v0.1.17's hit bytes stay for such rows).
 	Meta       map[string]string `json:"meta,omitempty"`
 	MetaMasked []string          `json:"meta_masked,omitempty"`
+	// Stale is set on a row stating a fact about code whose evidence
+	// (fact_evidence) changed in git after it was verified
+	// (fact_verified_at, devco:D-941): it may no longer hold, so it ranks
+	// below a fresh hit with the same match.
+	Stale string `json:"stale,omitempty" desc:"set when the row states a fact whose evidence files (fact_evidence) changed in git after it was verified (fact_verified_at): stale: evidence changed since <day> (<files>); check it before relying on it, it ranks below a fresh row with the same match"`
+	// Unchecked says why the hit's stale check could not run (bug hunt
+	// H-298), so a row lore could not check never reads as fresh.
+	Unchecked string `json:"unchecked,omitempty" desc:"set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: <paths>)"`
+	// Fact is the hit row's evidence claim (nil when it names none), read
+	// by the wire layer to set Stale; never in --json.
+	Fact *factstale.Claim `json:"-"`
+	// ContradictedBy is set on a row whose planned / not-yet claim a newer
+	// hit on the same subject states as done (devco:D-1027, bug hunt
+	// H-289): that row's id; Stale then says so too.
+	ContradictedBy string `json:"contradicted_by,omitempty" desc:"set when the row says something is planned or not done yet and a newer row on the same subject says it is done (shipped, released, live): that newer row's id; stale then reads stale: a newer row says it is done: <id> (<day>); read both with lore show --id before relying on either"`
+	// Claim is the hit row's text and time as staleclaim reads them (nil
+	// for a card, a comment or a row in the trash), read by the wire layer
+	// to set ContradictedBy; never in --json.
+	Claim *staleclaim.Doc `json:"-"`
+	// Held marks which of a natural query's topic words the hit holds
+	// (by searchrank.Words.Terms index) and NameHeld which of them its
+	// name or handle holds (a card: Card); nil for a query of one word,
+	// in FTS5 syntax or with conditions. Read by Rerank; never in --json.
+	Held     []bool `json:"-"`
+	NameHeld []bool `json:"-"`
+	// rank is the score the hit is ordered by (Rerank, devco:D-1007),
+	// set when ranked is; RankScore reads it.
+	rank   float64
+	ranked bool
+	// follows is set on a card that comes after every knowledge row
+	// (CardsFollow, devco:D-1034); Before reads it.
+	follows bool
+	// Text is the row's whole text (its body, else its longest searched
+	// field other than the title), set only with --full (devco D-758,
+	// owner P-8): the snippet stops after a few words, and reading a note
+	// took a second command per hit.
+	Text string `json:"text,omitempty" desc:"the row's whole text (body), only with --full"`
 	// Fallback is the terminal text when neither Snippet nor Body is set;
 	// never in --json, so the v0.1.17 envelope is unchanged.
 	Fallback string `json:"-"`
+}
+
+// staleRank is the share of its score a stale hit ranks with
+// (devco:D-941): below a fresh hit with the same match, above a much
+// weaker one.
+const staleRank = 0.9
+
+// RankScore is the score a hit is ordered by: its score, cut for a stale
+// fact (Hit.Stale), and, once Rerank weighed it, its common words
+// counted by rarity when it is a stale fact or a card. The printed score
+// stays the match's own.
+func RankScore(h Hit) float64 {
+	s := h.Score
+	if h.ranked {
+		s = h.rank
+	}
+	if h.Stale != "" {
+		return s * staleRank
+	}
+	return s
+}
+
+// Card reports whether entity is a card kind (devco:D-1007): a person,
+// a team or a resource, a row that says who or what something is rather
+// than how it works. Its name and handle count in full; a word only its
+// description or fields hold counts by its rarity (Rerank), and it ranks
+// after a knowledge row of the same score (Before).
+func Card(entity string) bool {
+	return entity == EntityMember || entity == EntityTeam || entity == EntityResource
+}
+
+// Rerank weighs the hits of a natural query of n words for the merged
+// order (devco:D-1007): a stale fact's words and a card's description
+// words count by their rarity (share, searchrank.Share by Terms index),
+// so neither outranks a fresh knowledge row on the question's common
+// words; a card's name and handle words, and every word of a fresh
+// knowledge row, count in full. Hits without Held keep their score.
+func Rerank(hits []Hit, n int, share []float64) {
+	for i := range hits {
+		h := &hits[i]
+		card := Card(h.Entity)
+		if len(h.Held) != n || (!card && h.Stale == "") {
+			continue
+		}
+		full := make([]bool, n)
+		matched := 0
+		for k, held := range h.Held {
+			if held {
+				matched++
+			}
+			full[k] = card && k < len(h.NameHeld) && h.NameHeld[k]
+		}
+		h.rank = searchrank.Weighted(h.Score, matched, n, searchrank.Weight(h.Held, full, share))
+		h.ranked = true
+	}
+}
+
+// CardsFollow marks the cards of a long natural question (n topic words,
+// at least searchrank.LongQuestion) to follow every knowledge row
+// (devco:D-1034, bug hunt H-299): a question about how something works
+// is answered by notes, decisions and rules, and the org's people and
+// teams each holding a word or two of it (a product name that is also a
+// team handle, the company name in every email) filled the first
+// results. A card keeps its place by score when the question asks about
+// people (people: searchrank.AsksAboutPeople: who owns it, which team)
+// or when its name or handle holds at least half the question's words
+// (the question names it). Cards are never dropped, only listed later.
+func CardsFollow(hits []Hit, n int, people bool) {
+	if people || n < searchrank.LongQuestion {
+		return
+	}
+	for i := range hits {
+		h := &hits[i]
+		if !Card(h.Entity) || len(h.Held) != n {
+			continue
+		}
+		named := 0
+		for k := range h.Held {
+			if h.Held[k] && k < len(h.NameHeld) && h.NameHeld[k] {
+				named++
+			}
+		}
+		h.follows = 2*named < n
+	}
+}
+
+// Before is the merged order of two current hits (devco D-436, D-941,
+// D-1007, D-1034): a card that follows the knowledge rows (CardsFollow)
+// after every hit that does not, then the higher RankScore first, and at
+// an equal one a knowledge row before a card. -1 when a goes first, 1
+// when b does, 0 to keep their order (kind order).
+func Before(a, b Hit) int {
+	if a.follows != b.follows {
+		if a.follows {
+			return 1
+		}
+		return -1
+	}
+	if c := cmp.Compare(RankScore(b), RankScore(a)); c != 0 {
+		return c
+	}
+	if ca, cb := Card(a.Entity), Card(b.Entity); ca != cb {
+		if cb {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // Result is what Env.GlobalSearch found: the merged, cut hits (trash tail
@@ -234,6 +408,9 @@ type Hit struct {
 type Result struct {
 	Hits          []Hit
 	MatchedTables int
+	// More is true when more rows match than Hits lists: a kind held more
+	// than PerTable hits, or the merge held more than Limit (devco D-767).
+	More bool
 }
 
 // TableStatus is one table of search.status: the rows of the table in the
@@ -251,30 +428,42 @@ type TableStatus struct {
 // Env is what the search operations need; *wire.App implements it.
 //
 // Invariant: GlobalSearch only reads (the caches and the engine's rows);
-// RebuildSearch rebuilds every attached store's cache from its row files
+// RebuildSearch rebuilds the attached stores' caches from their row files
 // and changes no row.
 type Env interface {
 	GlobalSearch(ctx context.Context, r Request) (Result, error)
 	SearchStatus(ctx context.Context, targets []Target) ([]TableStatus, error)
-	// RebuildSearch returns the names of the stores whose cache it rebuilt.
-	RebuildSearch(ctx context.Context) ([]string, error)
+	// RebuildSearch rebuilds the cache of every attached store, or only of
+	// the store (and its folders) only names when it is not "" (an
+	// unattached name is E_NOT_FOUND), and returns the names of the stores
+	// whose cache it rebuilt.
+	RebuildSearch(ctx context.Context, only string) ([]string, error)
 }
 
 // RunIn is the input of search.run.
 type RunIn struct {
 	Query           string   `json:"query" arg:"0" rest:"true" desc:"full-text query (several words without quotes are one query): plain words or a question (\"how do we deploy orbit\": words like how, do, we are skipped, word forms match, rows holding most words first), or FTS5 syntax that every hit must match: \"exact phrase\", prefix*, AND / OR / NOT, -word leaves out rows holding word (a '-' inside a word like well-known is no negation); key:value matches metadata, field:value resource fields. Chinese, Japanese and Korean words are found inside a sentence (no spaces needed); emoji are found too (👍 also finds 👍🏽)"`
 	Tables          []string `json:"tables,omitempty" flag:"tables" desc:"restrict to these entity types (e.g. memory,rule,decision; repeatable)"`
-	Limit           int      `json:"limit,omitempty" flag:"limit" min:"1" desc:"max total hits after merge (default 20)"`
-	PerTable        int      `json:"per_table,omitempty" flag:"per-table" min:"1" desc:"per-entity top-K before merge (default 10)"`
+	Limit           int      `json:"limit,omitempty" flag:"limit" min:"1" desc:"max total hits after merge (default 20); a cut list ends with a note and --json says \"more\": true"`
+	PerTable        int      `json:"per_table,omitempty" flag:"per-table" min:"1" desc:"per-entity top-K before merge (default 10, or --limit when --limit is given)"`
 	IncludeArchived bool     `json:"include_archived,omitempty" flag:"include-archived" desc:"include archived rows"`
 	IncludeDeleted  bool     `json:"include_deleted,omitempty" flag:"include-deleted" desc:"also list matching rows in the trash, after the live hits"`
 	AllRepos        bool     `json:"all_repos,omitempty" flag:"all-repos" desc:"search every repo (ignore --repo)"`
 	MasterOnly      bool     `json:"master_only,omitempty" flag:"master-only" desc:"only master-scoped rows"`
 	NoInherit       bool     `json:"no_inherit,omitempty" flag:"no-inherit" desc:"strict scope (reserved)"`
 	Repo            string   `json:"repo,omitempty" flag:"repo" desc:"scope to a specific repo (mount_name or rep_id)"`
-	Store           string   `json:"store,omitempty" flag:"store" alias:"to" desc:"only hits from this store (a name from .lore/stores.yaml, me, or repo; default every attached store)"`
+	Store           string   `json:"store,omitempty" flag:"store" alias:"to" desc:"only hits from this store (a name from .lore/stores.yaml, me, or repo; default every attached store; outside a code repo, where no setup covers the folder, your personal store)"`
+	Full            bool     `json:"full,omitempty" flag:"full" desc:"print the whole text (body) of the best hits under their line instead of the snippet (the top 3, see --full-top); --json adds it as text on those hits"`
+	// FullTop is --full-top (devco D-800): how many of the best hits
+	// --full prints whole; 0 = DefaultFullTop. Giving it turns --full on.
+	FullTop int `json:"full_top,omitempty" flag:"full-top" min:"1" desc:"with --full, how many of the best hits print their whole text (default 3; implies --full); the other hits keep their snippet"`
 	// Born is the --born-branch flag every list shares (D-392).
 	metalist.Born
+	// Since / Until keep rows whose date falls in the window (P-9): the
+	// day a memory is about (memory add --at), else when the row was
+	// added; days inclusive.
+	Since string `json:"since,omitempty" flag:"since" desc:"only rows about this day or later: a memory's valid_at (memory add --at), else when the row was added (YYYY-MM-DD or a date phrase)"`
+	Until string `json:"until,omitempty" flag:"until" desc:"only rows about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
 }
 
 // RunData is the data of the search.global envelope.
@@ -286,6 +475,10 @@ type RunData struct {
 	// now come from the stores the core attaches, as hits with a _source
 	// (P3-MISC-1), so it is always empty; the key stays for scripts.
 	External []Hit `json:"external"`
+	// More says the hits are cut: more rows match than are listed (devco
+	// D-767). "Found 10 hits" over fifty matching notes read as the whole
+	// answer; --limit lists more.
+	More bool `json:"more,omitempty" desc:"more rows match than are listed; raise --limit to list more"`
 }
 
 // RunOut is the output of search.run: the v0.1.17 --json envelope.
@@ -296,6 +489,12 @@ type RunOut struct {
 	Data          RunData `json:"data"`
 	// matched is the number of tables with a hit, for the header line.
 	matched int
+	// limit is the --limit the search ran with, for the cut note.
+	limit int
+	// fullTop / fullCapped are --full's cut (devco D-800): how many hits
+	// print their whole text, and how many more had one and show only
+	// their snippet, for the note that says how to print them.
+	fullTop, fullCapped int
 }
 
 // StatusIn is the input of search.status.
@@ -324,6 +523,11 @@ type RebuildIn struct {
 	// store, so every table is rebuilt (P3-MISC-1); an unknown name is
 	// still refused.
 	Kind string `json:"kind,omitempty" flag:"kind" desc:"v0.1.17: rebuild only this entity; the core rebuilds every table of each store's cache (an unknown name is refused)"`
+	// Store names the one store to rebuild, as search --store does; it
+	// also lets the rebuild run outside a repo, on the store it names
+	// (owner P-5, devco D-763: from the home folder the rebuild had no
+	// store flag, so a personal store's cache could not be rebuilt there).
+	Store string `json:"store,omitempty" flag:"store" alias:"to" desc:"rebuild only this store's cache (a name from .lore/stores.yaml, me, <store>/<folder>, or repo; default every attached store); works from any folder"`
 }
 
 // RebuildOut is the output of search.rebuild.
@@ -356,7 +560,10 @@ func Ops(env Env) []op.Entry {
 		op.Define(op.Spec{
 			Name: OpRebuild, Summary: "Rebuild the search index: every attached store's cache, from its row files",
 			Permission: op.PermRead, Access: op.AccessRead, RESTNoun: restNoun, Errors: readErrs,
-			Examples: []op.Example{{Title: "reindex", CLI: "lore search rebuild", Want: "rebuilt"}},
+			Examples: []op.Example{
+				{Title: "reindex", CLI: "lore search rebuild", Want: "rebuilt"},
+				{Title: "reindex one store, from any folder", CLI: "lore search rebuild --store me/notes", Want: "rebuilt"},
+			},
 		}, func(ctx context.Context, in RebuildIn) (RebuildOut, error) { return rebuild(ctx, env, in) }),
 	}
 }
@@ -378,17 +585,32 @@ func run(ctx context.Context, env Env, in RunIn) (RunOut, error) {
 	if err != nil {
 		return RunOut{}, err
 	}
+	win, err := dateflag.Window(dateflag.LocalClock(env), in.Since, in.Until)
+	if err != nil {
+		return RunOut{}, err
+	}
+	if in.PerTable <= 0 {
+		// D-767: --limit 50 alone means up to 50 hits; the per-kind cut
+		// of 10 kept a search over fifty notes at 10 whatever --limit said
+		in.PerTable = DefaultPerTable
+		if in.Limit > 0 {
+			in.PerTable = in.Limit
+		}
+	}
 	if in.Limit <= 0 {
 		in.Limit = DefaultLimit
 	}
-	if in.PerTable <= 0 {
-		in.PerTable = DefaultPerTable
+	if in.FullTop > 0 {
+		in.Full = true // --full-top 5 alone means --full for the top 5
+	}
+	if in.FullTop <= 0 {
+		in.FullTop = DefaultFullTop
 	}
 	res, err := env.GlobalSearch(ctx, Request{
 		Query: in.Query, Targets: targets, Limit: in.Limit, PerTable: in.PerTable,
 		IncludeArchived: in.IncludeArchived, IncludeDeleted: in.IncludeDeleted,
 		AllRepos: in.AllRepos, MasterOnly: in.MasterOnly, Repo: in.Repo, Store: in.Store,
-		BornBranch: in.BornBranch,
+		BornBranch: in.BornBranch, Full: in.Full, Window: win,
 	})
 	if err != nil {
 		return RunOut{}, err
@@ -396,6 +618,21 @@ func run(ctx context.Context, env Env, in RunIn) (RunOut, error) {
 	hits := res.Hits
 	if hits == nil {
 		hits = []Hit{}
+	}
+	capped := 0
+	for i := range hits {
+		if hits[i].Text == "" {
+			continue
+		}
+		switch {
+		case !in.Full:
+			hits[i].Text = "" // D-758: the whole text only on --full
+		case i >= in.FullTop:
+			// D-800: the whole text only for the best hits; the rest keep
+			// their snippet (hits are best first, the trash after them)
+			hits[i].Text = ""
+			capped++
+		}
 	}
 	if me, ok := env.(metashow.Env); ok {
 		for i := range hits {
@@ -408,8 +645,8 @@ func run(ctx context.Context, env Env, in RunIn) (RunOut, error) {
 	}
 	return RunOut{
 		SchemaVersion: SchemaVersion, Kind: KindGlobal, Count: len(hits),
-		Data:    RunData{Query: in.Query, Count: len(hits), Hits: hits, External: []Hit{}},
-		matched: res.MatchedTables,
+		Data:    RunData{Query: in.Query, Count: len(hits), Hits: hits, External: []Hit{}, More: res.More},
+		matched: res.MatchedTables, limit: in.Limit, fullTop: in.FullTop, fullCapped: capped,
 	}, nil
 }
 
@@ -437,11 +674,14 @@ func (o RunOut) Text() string {
 		seen[h.EntityTable] = true
 	}
 	types := max(o.matched, len(seen))
-	fmt.Fprintf(&b, "Found %d %s for %q across %d %s:\n\n", n, plural(n, "hit", "hits"), o.Data.Query,
+	lead := "Found"
+	if o.Data.More {
+		lead = "Showing the best" // D-767: not every match; the note at the end says how to list more
+	}
+	fmt.Fprintf(&b, "%s %d %s for %q across %d %s:\n\n", lead, n, plural(n, "hit", "hits"), o.Data.Query,
 		types, plural(types, "entity type", "entity types"))
-	if o.Data.Hits[0].Partial {
-		// D-435: hits are best first, so a partial first hit means no row
-		// holds every word
+	if !holdsEveryWord(o.Data.Hits) {
+		// D-435: no live hit holds every word
 		b.WriteString("No row holds every word; these hold some of them, most first.\n\n")
 	}
 	typeW, idW := 0, 0
@@ -452,15 +692,112 @@ func (o RunOut) Text() string {
 	for _, h := range o.Data.Hits {
 		pretty := hitID(h)
 		body := hitText(h)
+		if h.Text != "" {
+			// D-800: the whole text follows, so the line holds the title
+			// alone: the snippet repeated a cut of the same words
+			body = fullHitTitle(h)
+		}
 		if h.Source.Store != "" {
 			body += "  " + StoreLabel(h.Source)
 		}
 		if h.InTrash {
 			body += "  (in the trash)"
 		}
-		fmt.Fprintf(&b, "%s  %s  %s  (score=%.3f)\n", padRight(h.Entity, typeW), padRight(pretty, idW), body, h.Score)
+		if h.History != "" {
+			body += "  [" + h.History + "]"
+		}
+		if h.Stale != "" {
+			body += "  [" + h.Stale + "]"
+		} else if h.Unchecked != "" {
+			body += "  [" + h.Unchecked + "]"
+		}
+		if h.CommentOn.ID != "" {
+			// D-942: a comment says which row it is on and that it is history
+			body = commentLabel(h.CommentOn) + titleSep + strings.TrimPrefix(body, "  ") + "  " + commentNote
+		}
+		if h.ViaComment != "" {
+			body += "  (listed for its comment " + h.ViaComment + ")"
+		}
+		if body = strings.TrimPrefix(body, "  "); body != "" {
+			body += "  "
+		}
+		fmt.Fprintf(&b, "%s  %s  %s(score=%.3f)\n", padRight(h.Entity, typeW), padRight(pretty, idW), body, h.Score)
+		if h.Text != "" {
+			b.WriteString(fullText(h.Text))
+		}
+	}
+	if o.fullCapped > 0 {
+		b.WriteString(fullCapNote(o.fullTop, o.fullCapped))
+	}
+	if o.Data.More {
+		b.WriteString(morehits.Note(n, o.limit))
 	}
 	return b.String()
+}
+
+// holdsEveryWord reports whether a hit holds every word of the query.
+// The first hit decided it before D-942; a row listed above its comment
+// may hold fewer words than the comment under it.
+// Only live hits count: the trash tail is matched by every word, never
+// partial, and a list of trashed rows alone printed no such line.
+func holdsEveryWord(hits []Hit) bool {
+	live := false
+	for _, h := range hits {
+		if h.InTrash {
+			continue
+		}
+		if live = true; !h.Partial {
+			return true
+		}
+	}
+	return !live
+}
+
+// fullCapNote is the line a --full search ends with when hits past the
+// top printed only their snippet (devco D-800): how many, and the flag
+// that prints them whole.
+func fullCapNote(top, capped int) string {
+	return fmt.Sprintf("note: the whole text is printed for the best %d %s; the other %d show their snippet; add --full-top %d to print them whole\n",
+		top, plural(top, "hit", "hits"), capped, top+capped)
+}
+
+// fullHitTitle is the line text of a hit printed whole: its title (a
+// resource's name and kind) without the snippet, else nothing, since the
+// whole text follows under the line.
+func fullHitTitle(h Hit) string {
+	title := textcut.Cut(h.Title, titleMax, titleMax-len(textcut.Ellipsis))
+	if title != "" && h.ResourceKind != "" {
+		title += " (" + h.ResourceKind + ")"
+	}
+	return title
+}
+
+// fullIndent indents a --full hit's text under its line.
+const fullIndent = "    "
+
+// fullText is a --full hit's whole text, each line indented, then a blank
+// line so the next hit reads apart.
+func fullText(text string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		b.WriteString(strings.TrimRight(fullIndent+line, " ") + "\n")
+	}
+	return b.String() + "\n"
+}
+
+// FullText is the whole text a --full hit carries for row fields: its
+// body, else the longest of the searched fields that is not the title.
+func FullText(fields func(name string) string, searched []string, title string) string {
+	if body := fields("body"); body != "" {
+		return body
+	}
+	best := ""
+	for _, f := range searched {
+		if v := fields(f); f != title && len(v) > len(best) {
+			best = v
+		}
+	}
+	return best
 }
 
 // hitText is a hit's text on its line: the title (a resource's name and
@@ -614,7 +951,8 @@ func (o StatusOut) Text() string {
 	return b.String()
 }
 
-// rebuild validates --kind and asks env to rebuild every store's cache.
+// rebuild validates --kind and asks env to rebuild every store's cache,
+// or only --store's.
 func rebuild(ctx context.Context, env Env, in RebuildIn) (RebuildOut, error) {
 	if in.Kind != "" {
 		if _, err := TargetsFor([]string{in.Kind}); err != nil {
@@ -622,7 +960,7 @@ func rebuild(ctx context.Context, env Env, in RebuildIn) (RebuildOut, error) {
 				WithHint("run `lore search status` to see the list")
 		}
 	}
-	stores, err := env.RebuildSearch(ctx)
+	stores, err := env.RebuildSearch(ctx, strings.TrimSpace(in.Store))
 	if err != nil {
 		return RebuildOut{}, err
 	}
@@ -644,4 +982,44 @@ func (o RebuildOut) Text() string {
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// MarkContradicted marks each hit whose planned / not-yet claim a newer
+// hit on the same subject states as done (devco:D-1027, bug hunt H-289):
+// ContradictedBy names the newer hit and Stale says so, so the hit ranks
+// below a fresh one with the same match (RankScore) and is never dropped.
+// Only the hits are compared: a newer row on the subject holds its words,
+// so it is a hit of the same query. Hits without a Claim (cards,
+// comments, rows in the trash, history) neither are marked nor mark.
+func MarkContradicted(hits []Hit) {
+	docs := make([]staleclaim.Doc, 0, len(hits))
+	for _, h := range hits {
+		if h.Claim != nil && !h.InTrash {
+			docs = append(docs, *h.Claim)
+		}
+	}
+	if len(docs) < 2 {
+		return
+	}
+	found := staleclaim.NewIndex(docs, nil).FindAll()
+	if len(found) == 0 {
+		return
+	}
+	by := make(map[string]staleclaim.Finding, len(found))
+	for _, f := range found {
+		by[f.ID] = f
+	}
+	for i := range hits {
+		h := &hits[i]
+		f, ok := by[h.ID]
+		if !ok || h.Claim == nil || h.InTrash {
+			continue
+		}
+		h.ContradictedBy = f.By
+		if h.Stale == "" {
+			h.Stale = f.Note()
+		} else {
+			h.Stale += "; " + f.Note()
+		}
+	}
 }

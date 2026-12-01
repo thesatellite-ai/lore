@@ -14,7 +14,7 @@ The files in `.lore/data` are the truth; the database follows them ([How notes t
 | `git checkout HEAD -- .lore/data` | the `.lore/data` folder was deleted, or files went missing |
 | `lore trash purge --archived-before <date-or-age> --confirm` | archived notes should be deleted for good, everywhere |
 
-Archiving (`lore memory archive --id <id>`, `lore rule archive --id <id>`, ...) is the normal way to retire a note: it stays in its file with an archive date and stops showing up. To retire many at once, give a filter instead of an id: `lore memory archive --where 'body~=month 1' --dry-run` counts and lists the matches, and the same command without `--dry-run` archives them all as one batch (`lore batch undo --id <bat_id>` brings them back). Memories, rules, decisions, hotfixes, patterns, prompts, playbooks and snapshots all take `--where` the same way, with the filter keys of `delete --where`. Purge is the step after that, for notes that must not come back.
+Archiving (`lore memory archive --id <id>`, `lore rule archive --id <id>`, ...) is the normal way to retire a note: it stays in its file with an archive date and stops showing up. To retire many at once, give a filter instead of an id: `lore memory archive --where 'body~=month 1' --dry-run` counts and lists the matches (it runs each row's archive as a check-only write, so a row the archive would refuse is refused here with the same error and nothing is written), and the same command without `--dry-run` archives them all as one batch (`lore batch undo --id <bat_id>` brings them back). Memories, rules, decisions, hotfixes, patterns, prompts, playbooks and snapshots all take `--where` the same way, with the filter keys of `delete --where`. Purge is the step after that, for notes that must not come back.
 
 ## Before you start
 
@@ -147,11 +147,11 @@ mem_2537…6bbb [retrieved] The demo is on Friday at 10.
 ```
 <!-- /example -->
 
-`lore trash list` takes filters: `--type memories`, `--by @handle`, `--since 7d`, `--reason <text>`, `--search <text>`, `--batch <bat_id>`, `--to <store>`, `--born-branch <branch>` (rows created on that code branch), and `--limit` / `--page` for long lists. `--from-history` lists rows that were purged or deleted for good, read from git history; `lore trash show --id <id> --from-history` shows such a row's last content, but it never comes back.
+`lore trash list` takes filters: `--type memories`, `--by @handle`, `--since 7d` (or a date or date phrase: `--since 2026-01-31`, `--since "2 days ago"`, `--since "last week"`), `--reason <text>`, `--search <text>`, `--batch <bat_id>`, `--to <store>`, `--born-branch <branch>` (rows created on that code branch), and `--limit` / `--page` for long lists. `--from-history` lists rows that were purged or deleted for good, read from git history; `lore trash show --id <id> --from-history` shows such a row's last content, but it never comes back.
 
 ## Step 5 — Undo a bulk delete
 
-Every command that changes many rows at once (`delete --where`, `archive --where`, task bulk edits, metadata bulk set, imports, `lore secrets move`) records a **batch** with an id `bat_…`. Alice deletes every memory whose body holds "deploys", checks the trash with `lore trash stats`, finds the batch with `lore batch list`, looks at it with `lore batch show`, and undoes it with `lore batch undo`. Undo restores a delete batch, puts back the rows an edit batch changed, and moves the rows a create batch added to the trash:
+Every command that changes many rows at once (`delete --where`, `archive --where`, task bulk edits, metadata bulk set, imports, `lore batch apply`, `lore secrets move`) records a **batch** with an id `bat_…`. Alice deletes every memory whose body holds "deploys", checks the trash with `lore trash stats`, finds the batch with `lore batch list`, looks at it with `lore batch show`, and undoes it with `lore batch undo`. Undo restores a delete batch, puts back the rows an edit batch changed, and moves the rows a create batch added to the trash:
 
 <!-- example: sync#bulk-delete-and-undo -->
 ```console
@@ -194,7 +194,7 @@ mem_6a86…ed8c [retrieved] Production deploys on Tuesday.
 ```
 <!-- /example -->
 
-Preview a bulk delete with `--dry-run`; it writes nothing, so it never asks. A batch's `rows` count is the rows it wrote, each once: the single-row delete restored in Step 4 stays `1 rows (repo 1)`, and its list line adds `; restore 1, trash 1`. `lore batch list` filters with `--kind task|meta|delete|resource|import|secrets`, `--by` and `--since`; `lore batch show --all` lists every row instead of a sample. `lore trash restore --id <bat_id>` also brings back a whole delete batch.
+Preview a bulk delete with `--dry-run`; it writes nothing, so it never asks. A batch's `rows` count is the rows it wrote, each once: the single-row delete restored in Step 4 stays `1 rows (repo 1)`, and its list line adds `; restore 1, trash 1`. `lore batch list` filters with `--kind task|meta|delete|resource|import|secrets|archive|apply`, `--by` and `--since`; `lore batch show --all` lists every row instead of a sample. `lore trash restore --id <bat_id>` also brings back a whole delete batch.
 
 `lore trash add --born-branch <branch>` is the bulk delete for everything a code branch left behind: every note created on that branch (its origin's git branch), also after the branch landed on `main`. `--kind task` (repeatable) narrows it, `--dry-run` prints the count per kind and the rows, and without `--dry-run` it asks first (`--yes` answers) and moves them as one batch; `lore trash restore --id <id>` brings one back, `--id <bat_id>` all of them. See [Branch layers](../team/concepts.md#branch-layers-notes-that-follow-the-code-branch).
 

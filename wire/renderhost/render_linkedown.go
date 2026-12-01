@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/logic/policy"
@@ -29,13 +30,22 @@ import (
 type privateReport struct {
 	Dir      string `json:"dir"`
 	Stores   int    `json:"stores"`
-	Pinned   int    `json:"pinned"`    // must rules and critical/high hotfixes (never cut)
+	Pinned   int    `json:"pinned"`    // must rules and critical/high hotfixes (full, index line or not listed)
 	Rows     int    `json:"rows"`      // every row shown in the store files
 	LeftOut  int    `json:"left_out"`  // "Other notes" rows the budget left out
-	Budget   int    `json:"budget"`    // context.budget.internal
+	Budget   int    `json:"budget"`    // the budget the files were fitted to (context.budget.internal, clamped)
 	Bytes    int    `json:"bytes"`     // the store files' size
-	Core     int    `json:"core"`      // bytes of the pinned part
-	OverCore bool   `json:"over_core"` // the pinned part alone is over the budget
+	Core     int    `json:"core"`      // bytes of the pinned part in full
+	OverCore bool   `json:"over_core"` // the pinned part in full is over the budget
+	// D-909: how the hard budget wrote the pinned rows, and the budget as set
+	PinnedFull      int `json:"pinned_full"`
+	PinnedIndex     int `json:"pinned_index"`
+	PinnedNotListed int `json:"pinned_not_listed"`
+	BudgetSet       int `json:"budget_set"`
+	// fix is the warning's fix for this caller, "" when they can make
+	// none (a member of a company folder, devco D-725): the report then
+	// names no command, as the warning is not printed to them.
+	fix string
 }
 
 // text is the --report section ("" for nil).
@@ -46,11 +56,21 @@ func (r *privateReport) text() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\nprivate context (outside the checkout: %s)\n", r.Dir)
 	fmt.Fprintf(&b, "  internal stores        %4d\n", r.Stores)
-	fmt.Fprintf(&b, "  pinned rules/hotfixes  %4d  full (never cut)\n", r.Pinned)
+	fmt.Fprintf(&b, "  pinned rules/hotfixes  %4d  %d full, %d one-line index, %d not listed\n", r.Pinned, r.PinnedFull, r.PinnedIndex, r.PinnedNotListed)
 	fmt.Fprintf(&b, "  rows shown             %4d  %d bytes\n", r.Rows, r.Bytes)
 	fmt.Fprintf(&b, "  notes left out         %4d  %s %d bytes\n", r.LeftOut, policy.KeyContextBudgetInternal, r.Budget)
-	if r.OverCore {
-		fmt.Fprintf(&b, "  the pinned part alone is %d bytes, over %s %d; fix: a lower severity (`lore rule edit --id <id> --severity should`) or `lore policy set --key %s --value %d --yes`\n", r.Core, policy.KeyContextBudgetInternal, r.Budget, policy.KeyContextBudgetInternal, budgetToFit(r.Core))
+	if r.BudgetSet != r.Budget {
+		fmt.Fprintf(&b, "  budget                       %d as set, clamped to %d (everything lore adds to a tool's instruction files stays under %d bytes)\n", r.BudgetSet, r.Budget, policy.ContextCeiling)
+	}
+	// devco D-725: the fix is the warning's own (commands that run where
+	// printed, with the --to of the place the budget is set), and only for
+	// whoever may make it; it printed `lore policy set … --yes` with no
+	// --to, to members too
+	switch {
+	case r.OverCore && r.fix != "":
+		fmt.Fprintf(&b, "  the pinned part alone is %d bytes in full, over %s %d; fix: %s\n", r.Core, policy.KeyContextBudgetInternal, r.Budget, r.fix)
+	case r.OverCore:
+		fmt.Fprintf(&b, "  the pinned part alone is %d bytes in full, over %s %d; its rows and budget are changed by an admin of the org\n", r.Core, policy.KeyContextBudgetInternal, r.Budget)
 	}
 	return b.String()
 }
@@ -68,10 +88,17 @@ func (h *Host) privateReportOf(ctx context.Context, root string) *privateReport 
 	}
 	size := 0
 	for _, f := range p.files {
-		size += len(f.body)
+		if filepath.Base(f.path) != privateIndexFile { // index.md is never imported
+			size += len(f.body)
+		}
 	}
-	return &privateReport{Dir: h.redact(p.dir), Stores: len(p.stores), Pinned: p.pinned, Rows: p.rows, LeftOut: p.leftOut,
-		Budget: p.budget, Bytes: size, Core: p.coreBytes, OverCore: p.budget > 0 && p.coreBytes > p.budget}
+	r := &privateReport{Dir: h.redact(p.dir), Stores: len(p.stores), Pinned: p.pinned, Rows: p.rows, LeftOut: p.leftOut,
+		Budget: p.budget, Bytes: size, Core: p.coreBytes, OverCore: p.budget > 0 && p.coreBytes > p.budget,
+		PinnedFull: p.pinForms.full, PinnedIndex: p.pinForms.line, PinnedNotListed: p.pinForms.out, BudgetSet: p.setting}
+	if p.overCoreWarns() {
+		r.fix = overCoreFix(p.coreBytes, p.pins, p.fix)
+	}
+	return r
 }
 
 // noRepoFile is the one decision render's report, dry run and write take
@@ -182,10 +209,36 @@ func (h *Host) renderNoRepoFile(ctx context.Context, f *renderFlags, n noRepoFil
 	}
 	if !f.quiet {
 		fmt.Fprintf(f.out(), "%s %s\n%s %s\n", h.decor.muted("·"), n.line(), h.decor.muted("·"), n.how())
+		if !n.client {
+			h.skippedPrivateLines(ctx, f.out(), n.top)
+		}
 	}
 	// a client repo gets the files outside the checkout only: no tool's
 	// import file goes into it
 	return h.renderPrivateIn(ctx, f.out(), n.top, f.dryRun, f.quiet, !n.client)
+}
+
+// skippedPrivateLines names each setup tool that would get a private
+// import file here but that the linked own repo does not use (D-711: it
+// is not written unasked). Such a repo keeps no context.targets row (its
+// notes live in the store), so what adds the tool is the tool's own file
+// in the repo, which render then finds.
+func (h *Host) skippedPrivateLines(ctx context.Context, w *strings.Builder, root string) {
+	pick, err := h.resolveTargets(ctx, root, nil, h.coreContextTargets)
+	if err != nil {
+		return
+	}
+	for _, p := range pick.sel.Skipped {
+		if !p.HasPrivateFile() {
+			continue
+		}
+		own := p.PointerFile
+		if len(p.Detect) > 0 {
+			own = strings.Join(p.Detect, " or ")
+		}
+		fmt.Fprintf(w, "%s skipped %s (%s): your setup lists it but this repo does not use it, so it was not written; it is added once the tool's own file is here (%s)\n",
+			h.decor.muted("·"), p.Name, p.PrivateFile, own)
+	}
 }
 
 // noRepoFileJSON is render --report --json in a repo with no repo file.

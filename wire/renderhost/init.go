@@ -37,6 +37,12 @@ const (
 // --target), so the printed reason names the setup, not a flag nobody
 // typed (devco J-2).
 func (h *Host) WireToolFiles(ctx context.Context, w *strings.Builder, root string, values []string, fromSetup string) error {
+	if fromSetup != "" {
+		// D-711: the setup's tools are not --target values; they take part
+		// by the one rule (toolprofile.RepoTargets), so a tool the repo
+		// does not use is named, not written.
+		values = nil
+	}
 	pick, err := h.resolveTargets(ctx, root, values, func(ctx context.Context) ([]string, bool, error) {
 		return h.contextTargetsOf(ctx, h.app)
 	})
@@ -54,6 +60,7 @@ func (h *Host) WireToolFiles(ctx context.Context, w *strings.Builder, root strin
 	for _, v := range pick.sel.ViaImport { // I-14: one pointer, loaded once
 		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), v.Note())
 	}
+	h.skippedLines(w, pick)
 	out := filepath.Join(root, filepath.FromSlash(toolprofile.CanonicalOutput))
 	if err := h.stitchRepoPointers(ctx, w, root, pick.targets, out); err != nil { // D-500
 		return err
@@ -82,7 +89,39 @@ func (h *Host) WireToolFiles(ctx context.Context, w *strings.Builder, root strin
 		return err
 	}
 	fmt.Fprintf(w, "%s saved as %s; change with: lore policy set --key %s --value <profiles> --yes\n", h.decor.muted("·"), policy.KeyContextTargets, policy.KeyContextTargets)
+	if missing := h.MissingAgentHooks(ctx, root, names); len(missing) > 0 {
+		fmt.Fprintf(w, "%s "+agentHooksNextF, h.decor.muted("·"), strings.Join(missing, ", "), agentHooksCmd)
+	}
 	return nil
+}
+
+// SetupToolsHere is the part of the applying setup's tools that the repo
+// at root gets by the one target rule (toolprofile.RepoTargets with no
+// context.targets row, D-711): every setup tool in a repo that uses no
+// tool yet, else only the setup tools the repo already uses. Init names
+// these as the files the setup chose; empty when none.
+func (h *Host) SetupToolsHere(ctx context.Context, root string) (setup string, profiles, files []string) {
+	names, setup := h.setupTools(ctx)
+	if len(names) == 0 {
+		return "", nil, nil
+	}
+	reg, err := h.loadToolRegistry(ctx)
+	if err != nil {
+		return "", nil, nil
+	}
+	sel, err := reg.RepoTargets(toolprofile.RepoTargetsIn{Setup: names, Probe: rootProbe{root: root}})
+	if err != nil {
+		return "", nil, nil
+	}
+	for _, p := range sel.Profiles {
+		if slices.Contains(names, p.Name) {
+			profiles, files = append(profiles, p.Name), append(files, p.PointerFile)
+		}
+	}
+	if len(profiles) == 0 {
+		return "", nil, nil
+	}
+	return setup, profiles, files
 }
 
 // addContextTargets is render --add-target: the repo's effective targets
@@ -137,22 +176,42 @@ func initTargetReason(fromFlag bool, r toolprofile.Reason) string {
 }
 
 // writeContextTargets sets the repo's context.targets policy row to names
-// (updating the live row when there is one).
+// (updating the live row when there is one). In a repo linked to a store
+// folder the row goes to that folder (D-736: a linked repo's .lore/data
+// holds no rows); a copy the repo still holds from before is set to the
+// same value, so it never outvotes the folder's and `lore doctor --fix`
+// removes it as one the folder already holds.
 func (h *Host) writeContextTargets(ctx context.Context, names []string) error {
 	fields, err := settings.ContextTargetsFields(names)
 	if err != nil {
 		return err
 	}
-	rows, err := h.app.List(ctx, store.SourceRepo, schema.TablePolicies)
+	to, linked := h.app.LinkedFolderStore(ctx)
+	if !linked {
+		return h.setContextTargets(ctx, store.SourceRepo, fields, true)
+	}
+	if err := h.setContextTargets(ctx, to, fields, true); err != nil {
+		return err
+	}
+	return h.setContextTargets(ctx, store.SourceRepo, fields, false)
+}
+
+// setContextTargets updates the live context.targets row of in to fields'
+// value; with none there it creates one when create, else does nothing.
+func (h *Host) setContextTargets(ctx context.Context, in store.Source, fields map[string]value.Value, create bool) error {
+	rows, err := h.app.List(ctx, in, schema.TablePolicies)
 	if err != nil {
 		return err
 	}
 	for _, r := range rows {
 		if k, ok := r.Fields[policyFieldKey].(value.Text); ok && !r.Deleted && k.String() == string(policy.KeyContextTargets) {
-			_, err = h.app.Update(ctx, engine.Ref{Store: store.SourceRepo, Table: schema.TablePolicies, ID: r.ID}, map[string]value.Value{policyFieldValue: fields[policyFieldValue]})
+			_, err = h.app.Update(ctx, engine.Ref{Store: in, Table: schema.TablePolicies, ID: r.ID}, map[string]value.Value{policyFieldValue: fields[policyFieldValue]})
 			return err
 		}
 	}
-	_, err = h.app.Create(ctx, store.SourceRepo, schema.TablePolicies, fields)
+	if !create {
+		return nil
+	}
+	_, err = h.app.Create(ctx, in, schema.TablePolicies, fields)
 	return err
 }

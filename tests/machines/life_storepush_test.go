@@ -322,6 +322,7 @@ type spCompactOut struct {
 	FromEpoch int    `json:"from_epoch"`
 	ToEpoch   int    `json:"to_epoch"`
 	Backup    string `json:"backup"`
+	Archive   string `json:"archive"`
 }
 
 func spCompactCLI(t *testing.T, m *Machine, cwd string, args ...string) spCompactOut {
@@ -339,6 +340,10 @@ func spRowIDs(t *testing.T, m *Machine, cwd string) string {
 	t.Helper()
 	return lsRun(t, m, cwd, "memory", "list")
 }
+
+// spMemberFolder is the org store's folder of the member's team, where
+// the member's own row goes (devco D-694: never the org folder).
+const spMemberFolder = "ops"
 
 // spCompactionLife: an admin (owner-like machine) and a member (shape)
 // of one team; see the file comment.
@@ -367,6 +372,20 @@ func spCompactionLife(t *testing.T, shape string) {
 	tm.rewrite(t, member)
 	lsCreate(t, member, "joined", kindMember, "member@example.test", []string{lsFolder}, false, tm, lsAlpha)
 	mRepo := member.Repos[RepoWorkApp]
+	// devco D-694: a member adds notes only in the folder of a team they
+	// are on, never in the org folder; the admin makes one for the member
+	lsRun(t, admin, aRepo, "sync")
+	lsRun(t, admin, aRepo, "store", "folder", "add", "--store", lsOrg, "--folder", spMemberFolder)
+	lsRun(t, admin, aRepo, "team", "add", "--handle", "@"+spMemberFolder, "--members", "member@example.test", "--yes")
+	lsRun(t, admin, aRepo, "sync")
+	lsRun(t, member, mRepo, "sync")
+	inTeam := lsOrg + "/" + spMemberFolder
+	// Compaction is behind its flag (store growth item 6): the admin runs
+	// lore with LORE_COMPACT_V2=1 and turns compact_archive=on (one commit in
+	// the old history, sent by the first sync below).
+	spEnv(admin, spEnvCompactV2, "1")
+	lsRun(t, admin, aRepo, "store", "set", lsOrg, "compact_archive=on")
+	lsRun(t, admin, aRepo, "org", "config", "set", "--org", lsOrg, "--key", "min_lore_version", "--value", "0.1.57", "--push", "--yes") // the org floor a compaction needs (devco D-1003)
 
 	// Old history: three rows written in September by the admin.
 	var ids []string
@@ -382,7 +401,7 @@ func spCompactionLife(t *testing.T, shape string) {
 	lsRun(t, admin, aRepo, "sync")
 	lsRun(t, member, mRepo, "sync")
 	spEnv(member, "LORE_LIVE_AUTOPUSH", "0")
-	unpushed := spMemAdd(t, member, mRepo, lsOrg, "member's unpushed fact")
+	unpushed := spMemAdd(t, member, mRepo, inTeam, "member's unpushed fact")
 	// autopush stays off until the member's sync after the compaction: with
 	// it on, every write-access command retries the waiting push (D-o),
 	// even one refused afterwards (the member's compact and set below)
@@ -431,7 +450,7 @@ func spCompactionLife(t *testing.T, shape string) {
 
 	// The compaction.
 	out := spCompactCLI(t, admin, aRepo, "--before", "30d", "--yes")
-	if out.DryRun || out.Squashed != dry.Squashed || out.Kept != dry.Kept || out.ToEpoch != 1 || !strings.HasPrefix(out.Backup, "refs/lore/backup/compact-0-") {
+	if out.DryRun || out.Squashed != dry.Squashed || out.Kept != dry.Kept || out.ToEpoch != 1 || !strings.HasPrefix(out.Backup, "refs/lore/backup/compact-0-") || out.Archive != "refs/lore-archive/epoch-0" {
 		t.Errorf("compact: %+v (dry run said %+v)", out, dry)
 	}
 	compacted := spLog(t, bare)
@@ -475,7 +494,7 @@ func spCompactionLife(t *testing.T, shape string) {
 		m    *Machine
 		repo string
 	}{{"admin", admin, aRepo}, {"member", member, mRepo}} {
-		l := spRowIDs(t, mm.m, mm.repo)
+		l := spRowIDs(t, mm.m, mm.repo) + lsRun(t, mm.m, mm.repo, "memory", "list", "--store", inTeam)
 		for _, id := range append(ids, unpushed) {
 			if !strings.Contains(l, id) {
 				t.Errorf("%s after the replay misses %s", mm.who, id)

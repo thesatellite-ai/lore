@@ -94,6 +94,16 @@ func TestLeaksModes(t *testing.T) {
 		{name: "rows + as-client", flags: flags("rows", "true", "as-client", "true"), code: errs.InvalidInput},
 		{name: "rows + staged", flags: flags("rows", "true", "staged", "true"), code: errs.InvalidInput},
 		{name: "rows + commit-msg", flags: flags("rows", "true", "commit-msg", "m"), code: errs.InvalidInput},
+		{name: "history", flags: flags("history", "true"), mode: ModeHistory},
+		{name: "history + since", flags: flags("history", "true", "since", "abc1234"), mode: ModeHistory},
+		{name: "ci + since", flags: flags("ci", "true", "since", "abc1234"), mode: ModeCI},
+		{name: "since alone", flags: flags("since", "abc1234"), code: errs.InvalidInput},
+		{name: "history + ci", flags: flags("history", "true", "ci", "true"), code: errs.InvalidInput},
+		{name: "history + as-client", flags: flags("history", "true", "as-client", "true"), mode: ModeHistory}, // D-994: the history read as the client would
+		{name: "history + as-client + explain", flags: flags("history", "true", "as-client", "true", "explain", "true"), mode: ModeHistory},
+		{name: "history + rows", flags: flags("history", "true", "rows", "true"), code: errs.InvalidInput},
+		{name: "history + staged", flags: flags("history", "true", "staged", "true"), code: errs.InvalidInput},
+		{name: "history + commit-msg", flags: flags("history", "true", "commit-msg", "m"), code: errs.InvalidInput},
 	}
 	for _, c := range cases {
 		fc := &fakeChecker{}
@@ -179,4 +189,32 @@ func TestPRBodyTooLarge(t *testing.T) {
 	if _, err := invoke(t, fc, OpPRBody, op.ArgsDecoder{Args: []string{p}}); errs.CodeOf(err) != errs.InvalidInput || len(fc.texts) != 0 {
 		t.Errorf("over the bound: %v, checker ran %d", err, len(fc.texts))
 	}
+}
+
+// TestCIHelpSaysTheStoreIsNotRead (devco D-803, owner answer 1): CI cannot
+// read the private store, so a not-a-secret allow a linked repo saves in
+// its store folder is invisible to `lore check leaks --ci`; the owner
+// accepted that and asked --help to say so, with who enforces the allow
+// (the hooks) and what CI does read. Break-verified: the old --ci text said
+// only "no store access".
+func TestCIHelpSaysTheStoreIsNotRead(t *testing.T) {
+	t.Parallel()
+	for _, e := range Ops(&fakeChecker{}) {
+		if e.Spec().Name != OpLeaks {
+			continue
+		}
+		for _, f := range e.InputFields() {
+			if f.Name != "ci" {
+				continue
+			}
+			for _, want := range []string{"CI cannot read your private store", "allow kept in a store folder", "commit and pre-push hooks", ".lore/data/secret_allows", ".gitleaksignore"} {
+				if !strings.Contains(f.Desc, want) {
+					t.Errorf("--ci help misses %q: %s", want, f.Desc)
+				}
+			}
+			return
+		}
+		t.Fatal("check.leaks has no ci input")
+	}
+	t.Fatal("no check.leaks op")
 }

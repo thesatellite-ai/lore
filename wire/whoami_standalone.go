@@ -32,6 +32,7 @@ import (
 	"github.com/thesatellite-ai/lore/op"
 	opsinfra "github.com/thesatellite-ai/lore/ops/infra"
 	opswhoami "github.com/thesatellite-ai/lore/ops/whoami"
+	"github.com/thesatellite-ai/lore/schema"
 )
 
 // whoami output words (v0.1.17's).
@@ -104,6 +105,13 @@ func (w *standaloneWhoami) Whoami(ctx context.Context, in opswhoami.ShowIn) (ops
 	lines := whoamiLines(s, id, actor, idErr, in.Explain, red, agent, m, personal)
 	lines = guardsOffRepoLine(ctx, s, lines)            // whoami_guards.go: never 'guards on' without the hook (J-11)
 	lines = withReadsRows(lines, w.whoamiReads(ctx, s)) // whoami_reads.go: the <org>/<folder> this folder reads (D-596)
+	lines = withNoAccessRows(w.opts.Home, s, lines)     // whoami_noaccess.go: org stores this login cannot reach, skipped (D-726)
+	lines = w.withUnknownAudienceRows(ctx, s, lines)    // orgsource_unknownaud.go: org stores of an audience this lore cannot read (D-734)
+	if fail == nil && identity.IsBotKind(id.Kind) && id.Org != "" && (id.Step == identity.StepEnv || id.Step == identity.StepFlag) {
+		if l := w.botOwner(ctx, id); l != "" {
+			lines = append(lines, red.str(l)) // H-116: who answers for a bot actor, or why it cannot write
+		}
+	}
 	if fail == nil {
 		if l := w.identityContact(ctx); l != "" {
 			d.IdentityContact = red.str(strings.TrimPrefix(l, identityContactPrefix))
@@ -117,6 +125,50 @@ func (w *standaloneWhoami) Whoami(ctx context.Context, in opswhoami.ShowIn) (ops
 		d.Error = red.str(errs.EnvelopeOf(serr).Error.Message)
 	}
 	return opswhoami.Out{Data: d, Lines: lines, Fail: fail}, nil
+}
+
+// botOwner is whoami's owner line for a bot actor in an org (H-116):
+// "owner      <name> (@h): every row <key> writes names them", or why its
+// writes are refused, with the register command. The roster is read from
+// the org folder's clone on this machine (no repo open, so it answers in
+// a repo lore is not set up in too), else through the open's own binding
+// (bindBotOwner). "" when neither can tell (whoami never fails on it).
+func (w *standaloneWhoami) botOwner(ctx context.Context, id identity.Resolved) string {
+	none := "owner      none: " + id.StableKey + " is not on the roster of " + id.Org + " with an active owner, so its writes are refused; " + errs.EnvelopeOf(botRefusal(id, "")).Error.Hint
+	if _, folder, ok := orgRosterClone(w.opts.Home, id.Org); ok {
+		bot, found := rosterActorOnDisk(folder, whoamiActorID(id.ActorKey()))
+		if !found || !bot.Active || rosterGone(bot.Status) || bot.OwnerID == "" {
+			return none
+		}
+		owner, ok := rosterActorOnDisk(folder, bot.OwnerID)
+		if !ok || owner.Kind != schema.ActorKindHuman || !owner.Active || rosterGone(owner.Status) {
+			return none
+		}
+		return botOwnerLine(id, owner.Name, owner.Handle)
+	}
+	if w.app == nil {
+		return ""
+	}
+	app := w.app.boundApp()
+	if app == nil {
+		return ""
+	}
+	who, err := app.Who(ctx)
+	if err != nil {
+		return ""
+	}
+	if o := who.Owner; o != nil && o.StableKey != "" {
+		return botOwnerLine(id, o.DisplayName, o.Handle)
+	}
+	return none
+}
+
+// botOwnerLine is whoami's line naming the person who answers for bot id.
+func botOwnerLine(id identity.Resolved, name, handle string) string {
+	if handle != "" {
+		name += " (@" + handle + ")"
+	}
+	return "owner      " + name + ": every row " + id.StableKey + " writes names them"
 }
 
 // identityContact is the TEAM_PROFILES 6.3 line "identity contact:
@@ -335,7 +387,7 @@ func whoamiData(s *orgcfg.Situation, id identity.Resolved, actor string, red who
 	d := opswhoami.Data{Org: r.OrgName(), MatchedBy: red.str(r.MatchedBy), Rule: int(r.Step), RepoRole: string(r.Role),
 		ProjectID: s.ProjectID, Remotes: nonNilStrs(s.Remotes), Personal: personal,
 		LinkStatus: r.LinkStatus.String(), Warnings: []string{}, Stores: []opswhoami.Store{}, Trace: []opswhoami.Rule{}, Machine: m,
-		Identity: opswhoami.Identity{StableKey: id.StableKey, Name: id.DisplayName, Kind: id.Kind, ActorID: actor, Source: id.Source(), Session: os.Getenv(identity.EnvSession)}}
+		Identity: opswhoami.Identity{StableKey: id.StableKey, Name: id.DisplayName, Kind: id.Kind, ActorID: actor, Source: id.Source(), Session: identity.SessionOf(id)}}
 	for _, warn := range whoamiWarnings(s, id) {
 		d.Warnings = append(d.Warnings, red.str(warn))
 	}
@@ -435,10 +487,18 @@ func whoamiRepoRow(s *orgcfg.Situation) string {
 	}
 	switch r.Role {
 	case orgresolve.RoleClient:
+		why := ""
+		if !s.NotGitRepo {
+			// devco D-706: a path remote (_local/<path>) is named too
+			why = UnlistedOwnStep(UnlistedClientRepo(r.Org, r.Links, s.ClassRemotes()))
+		}
 		if place != "" {
+			if why != "" {
+				return place + "  (treated as a client repo: guards on: " + why + ")"
+			}
 			return place + "  (treated as a client repo: guards on)"
 		}
-		if why := UnlistedOwnStep(UnlistedClientRepo(r.Org, r.Links, s.Remotes)); why != "" {
+		if why != "" {
 			return "treated as a client repo  (guards on: " + why + ")"
 		}
 		return "client repo  (guards on)"
@@ -487,7 +547,7 @@ func whoamiLines(s *orgcfg.Situation, id identity.Resolved, actor string, idErr 
 		if id.Handle != "" {
 			v += "  @" + id.Handle
 		}
-		if ses := os.Getenv(identity.EnvSession); ses != "" {
+		if ses := identity.SessionOf(id); ses != "" {
 			v += "  session " + ses
 		}
 		row("identity", v+"  (from: "+id.Source()+")")
@@ -536,6 +596,10 @@ func whoamiLines(s *orgcfg.Situation, id identity.Resolved, actor string, idErr 
 					place += targetSep + red.folder(st.OrgFolder)
 				}
 				sv += "  (org folder " + place + ": roster, teams, company rules)"
+			} else if st.Restricted() {
+				// who else uses it (devco D-727): a team member sees the
+				// team's store named as the team's, not as everyone's
+				sv += "  (audience " + st.Audience.String() + ")"
 			}
 			row(label, sv)
 		}

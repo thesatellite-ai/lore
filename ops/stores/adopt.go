@@ -49,6 +49,21 @@ type AdoptIn struct {
 	// reviews and commits. Without it the repo is never changed.
 	RemoveSource bool `json:"remove_source,omitempty" flag:"remove-source" desc:"after the store commit, delete the adopted row files from the repo's .lore/data (an ordinary diff you commit)"`
 	DryRun       bool `json:"dry_run,omitempty" flag:"dry-run" desc:"count what would be written; change nothing"`
+	// Move is the whole "move this repo's notes into the store" job in one
+	// command (devco D-713): the adoption, --remove-source (the row files
+	// and the adopted rows' copies on the repo's live ref), and the link of
+	// this repo to the folder (lore org link), leaving one repo diff lore's
+	// own hook takes; it prints the git command left, or runs it with
+	// --commit. Without it each step was its own command (adopt, org link,
+	// a row move per live row, LORE_ALLOW_ROW_DROP).
+	Move bool `json:"move,omitempty" flag:"move" desc:"move the repo's notes into the folder in one go: adopt, remove the source (row files and live copies), link this repo to the folder; prints the git command left (or runs it with --commit)"`
+	// Own links the repo as one of the org's own repos (--move only), as
+	// `lore org link --own` does.
+	Own bool `json:"own,omitempty" flag:"own" desc:"with --move: the repo is one of the org's own repos (lore org link --own)"`
+	// Commit makes the repo commit of the removal itself, through the
+	// repo's hooks, instead of printing the git command (--move or
+	// --remove-source). It refuses when other changes are staged.
+	Commit bool `json:"commit,omitempty" flag:"commit" desc:"with --move or --remove-source: commit the removal in the repo (through its hooks) instead of printing the git command"`
 }
 
 // AdoptOut is the output of store.adopt.
@@ -83,13 +98,52 @@ type AdoptOut struct {
 	// they are: one row has one successor, the person picks).
 	Relinked  int      `json:"relinked,omitempty"`
 	Conflicts []string `json:"conflicts,omitempty"`
+	// Duplicates are the adopted rows that repeat a row the folder
+	// already held (devco D-724): listed, both kept, never merged.
+	Duplicates []NearDuplicate `json:"duplicates,omitempty"`
 	// Actors names each actor of the repo mapped onto the org roster's
 	// actor of the same identity (stable key): "act_A (human:x) → act_B".
 	// The mapped row is not written; the adopted rows name act_B.
 	Actors []string `json:"actors,omitempty"`
+	// Refs names each ref field an adopted row held as a name, not an id
+	// (devco D-766: a v0.1.17 task with tasklist_id "Backlog"), and what
+	// it holds now: that row's id, or nothing.
+	Refs []string `json:"refs,omitempty"`
 	// Removed counts the row files --remove-source deleted from the repo.
-	Removed int  `json:"removed,omitempty"`
-	DryRun  bool `json:"dry_run,omitempty"`
+	Removed int `json:"removed,omitempty"`
+	// LiveRemoved counts the adopted rows --remove-source took off the
+	// repo's live ref (refs/lore/live) (devco D-716: left there, each id was
+	// "two live rows with one id" once the repo read the folder); LiveKept
+	// names the ones that changed meanwhile and stay (rerun to take them).
+	LiveRemoved int      `json:"live_removed,omitempty"`
+	LiveKept    []string `json:"live_kept,omitempty"`
+	// Tidied are the repo's lore files --move removed beside the row files
+	// (devco D-719), slash paths from the repo's top: the stale
+	// .lore/LORE.md (a linked repo renders none, and a client repo's leak
+	// guard refused every commit touching it), and in a repo still on the
+	// lore 0.1.17 format its project row and _meta.json, so nothing of the
+	// old format is left there (read, never migrated). AdoptTidyWhy says
+	// why each went.
+	Tidied []string `json:"tidied,omitempty"`
+	// Link is what --move's `lore org link` of the repo to the folder says
+	// (its plan on a dry run).
+	Link []string `json:"link,omitempty"`
+	// Next are the commands left to run, exactly as they run (the repo
+	// commit of the removal when --commit was not given).
+	Next []string `json:"next,omitempty"`
+	// HeldTwice counts the adopted rows the repo keeps live beside their
+	// folder copy (devco:D-939, bug hunt H-200): an adopt without
+	// --remove-source into a folder the repo reads (a folder of a store
+	// it attaches whole), so a command by id on one answers
+	// E_AMBIGUOUS_ID and lore doctor is DEGRADED (copied_id) until one
+	// copy goes. Settle is the one command that settles them all: the
+	// same adopt with --remove-source (the newest copy stays, in the
+	// folder). Both empty when nothing is held twice.
+	HeldTwice int    `json:"held_twice,omitempty"`
+	Settle    string `json:"settle,omitempty"`
+	// Commit is the repo commit --commit made ("" when none).
+	Commit string `json:"commit,omitempty"`
+	DryRun bool   `json:"dry_run,omitempty"`
 	// Push is the store's push mode ("" for a folder store); Pushed is
 	// true when the commit reached the remote now; Note says otherwise why.
 	Push   string `json:"push,omitempty"`
@@ -113,7 +167,10 @@ type Adopter interface {
 }
 
 // adoptErrors are the codes of store.adopt.
-var adoptErrors = append(append([]errs.Code{}, visibilityErrors...), errs.Refused, errs.PolicyDenied, errs.NotProjectRoot, errs.Stale)
+// --move's link adds the codes of `lore org link` (an offline or
+// ambiguous org, an org that disagrees with the repo's).
+var adoptErrors = append(append([]errs.Code{}, visibilityErrors...), errs.Refused, errs.PolicyDenied, errs.NotProjectRoot, errs.Stale,
+	errs.Offline, errs.OrgAmbiguous, errs.OrgDisagrees, errs.Unsupported, errs.SecretDetected)
 
 // SplitTarget splits "<store>/<folder>" at its last slash (a store url
 // holds slashes, a folder name never does). A bare "<folder>" has no
@@ -123,7 +180,7 @@ func SplitTarget(verb, target string) (string, string, error) {
 	i := strings.LastIndex(target, "/")
 	if target == "" || i == len(target)-1 || i == 0 {
 		return "", "", errs.New(errs.InvalidInput, verb+": "+quote(target)+" names no folder; give <store>/<folder> or a folder of the org").
-			WithHint("e.g. lore store adopt team/client_north (`lore store folder list` shows the folders)")
+			WithHint("e.g. `lore store adopt --target team/client_north --dry-run` (`lore store folder list` shows the folders)")
 	}
 	if i < 0 {
 		return "", target, nil
@@ -140,10 +197,22 @@ func adoptOp(m Manager) op.Entry {
 		Confirm: op.ConfirmRule{MayAsk: true},
 		Examples: []op.Example{
 			{Title: "see what would move", CLI: "lore store adopt --target team/client_north --from ~/code/north-app --dry-run", Want: "would adopt"},
-			{Title: "move the repo you are in", CLI: "lore store adopt --target team/client_north --yes", Want: "adopted"},
+			{Title: "copy the repo you are in", CLI: "lore store adopt --target team/client_north --yes", Want: "adopted"},
+			{Title: "move the repo you are in, end to end, and commit it", CLI: "lore store adopt --target team/client_north --move --commit --yes", Want: "adopted"},
 		},
 	}, func(ctx context.Context, in AdoptIn) (AdoptOut, error) {
 		in.Target, in.From = strings.TrimSpace(in.Target), strings.TrimSpace(in.From)
+		if in.Move {
+			in.RemoveSource = true // a move removes the source; --move says it all
+		}
+		if in.Own && !in.Move {
+			return AdoptOut{}, errs.New(errs.InvalidInput, verb+": --own says how --move links the repo; it does nothing without --move").
+				WithHint("lore store adopt --target " + in.Target + " --move --own")
+		}
+		if in.Commit && !in.RemoveSource {
+			return AdoptOut{}, errs.New(errs.InvalidInput, verb+": --commit commits the removal of the adopted row files; without --move or --remove-source the repo is not changed").
+				WithHint("lore store adopt --target " + in.Target + " --move --commit")
+		}
 		st, folder, err := SplitTarget(verb, in.Target)
 		if err != nil {
 			return AdoptOut{}, err
@@ -165,31 +234,116 @@ func adoptOp(m Manager) op.Entry {
 		plan := in
 		plan.DryRun = true
 		p, err := ad.Adopt(ctx, plan, st, folder)
+		p.Settle = AdoptSettleCommand(in, p.HeldTwice)
 		if err != nil || in.DryRun {
 			return p, err
 		}
-		if p.Written == 0 && (!in.RemoveSource || p.Removed == 0) {
-			p.DryRun, p.Removed = false, 0 // nothing to write or remove: the run is this answer
+		if p.Written == 0 && (!in.RemoveSource || p.Removed == 0 && p.LiveRemoved == 0) && !in.Move {
+			p.DryRun, p.Removed, p.LiveRemoved = false, 0, 0 // nothing to write or remove: the run is this answer
+			p.Next = nil
 			return p, nil
 		}
 		if !engine.Confirmed(ctx) {
-			q := adoptQuestion(p, in.RemoveSource)
+			q := adoptQuestion(p, in)
 			return AdoptOut{}, errs.New(errs.NeedsConfirm, verb+" "+in.Target+": "+q).
 				WithQuestion(q).WithHint("ask the person, then rerun with --yes")
 		}
-		return ad.Adopt(ctx, in, st, folder)
+		out, err := ad.Adopt(ctx, in, st, folder)
+		out.Settle = AdoptSettleCommand(in, out.HeldTwice)
+		return out, err
 	})
 }
 
+// AdoptSettleCommand is the one command that settles the rows an adopt
+// left held twice (devco:D-939): the same adopt with --remove-source,
+// which writes the newer repo copies into the folder and takes the
+// repo's copies out (a diff the person commits). "" when none is.
+func AdoptSettleCommand(in AdoptIn, heldTwice int) string {
+	if heldTwice == 0 || in.RemoveSource {
+		return ""
+	}
+	c := "lore store adopt --target " + cdArg(in.Target)
+	if in.From != "" {
+		c += " --from " + cdArg(in.From)
+	}
+	return c + " --remove-source --yes"
+}
+
+// AdoptCommitCommand is the repo commit of an adoption's removal, as
+// adopt prints it and --commit runs it: the row files only (`add -A
+// .lore/data`), a message naming where the rows went. One spelling for the
+// printed line, the JSON next step and the run, so what is printed is what
+// works.
+// The tidied files outside .lore/data (D-719: .lore/LORE.md) are staged
+// with it, named each, since `git add` of a path that is gone and was
+// never tracked fails.
+func AdoptCommitCommand(top, place string, tidied ...string) string {
+	top = cdArg(top) // one shell word also when the repo path holds a space (devco D-724)
+	return "git -C " + top + " add -A " + strings.Join(AdoptCommitPaths(tidied), " ") + " && git -C " + top + " commit -m \"" + AdoptCommitMessage(place) + "\""
+}
+
+// AdoptCommitPaths are the pathspecs of that commit's `git add -A`:
+// .lore/data, then each tidied file outside it.
+func AdoptCommitPaths(tidied []string) []string {
+	out := []string{AdoptDataDir}
+	for _, p := range tidied {
+		if !strings.HasPrefix(p, AdoptDataDir+"/") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// AdoptDataDir is the repo's row folder from its top, slash separated.
+const AdoptDataDir = ".lore/data"
+
+// AdoptLoreMD is the repo's rendered context file, which --move removes
+// when lore generated it (D-719).
+const AdoptLoreMD = ".lore/LORE.md"
+
+// AdoptTidyOutside are the files outside .lore/data that --move may
+// remove (adoptTidy): what a commit of the removal must stage beside
+// .lore/data, and what doctor's commit line looks for (D-719).
+func AdoptTidyOutside() []string { return []string{AdoptLoreMD} }
+
+// AdoptTidyWhy is why --move removed the tidied file p (D-719).
+func AdoptTidyWhy(p string) string {
+	switch {
+	case p == AdoptLoreMD:
+		return "lore renders no LORE.md in a repo linked to a store folder, and the stale one kept old notes in the repo"
+	case strings.HasSuffix(p, "/_meta.json"):
+		return "the repo's lore 0.1.17 format marker: no notes are left in the repo, so nothing needs migrating"
+	default:
+		return "the repo's own lore 0.1.17 place row: the folder is its own project"
+	}
+}
+
+// AdoptCommitMessage is the subject of that repo commit.
+func AdoptCommitMessage(place string) string { return "lore: move the notes to " + place }
+
 // adoptQuestion is the confirmation: what is written where, and how.
-func adoptQuestion(p AdoptOut, remove bool) string {
-	del := "delete " + plural(p.Removed, "adopted row file") + " from " + p.From + "/.lore/data (you review and commit that)"
+func adoptQuestion(p AdoptOut, in AdoptIn) string {
+	del := "delete " + plural(p.Removed, "adopted row file") + " from " + p.From + "/.lore/data"
+	if p.LiveRemoved > 0 {
+		del += " and take " + plural(p.LiveRemoved, "adopted row") + " off its live ref"
+	}
+	if in.Commit {
+		del += ", committed in the repo"
+	} else {
+		del += " (you review and commit that)"
+	}
+	if in.Move {
+		del += ", and link the repo to " + p.Store + "/" + p.Folder
+	}
 	if p.Written == 0 {
 		return p.Store + "/" + p.Folder + " already holds every row of " + p.From + " (no store commit); " + del + "?"
 	}
 	q := "copy " + plural(p.Written, "row") + " of " + p.From + " into " + p.Store + "/" + p.Folder + " (" + p.ProjectID + ")? one store commit, " + pushPhrase(p.Push)
-	if remove {
+	if in.RemoveSource {
 		q += "; then " + del
+	}
+	if p.HeldTwice > 0 {
+		q += "; " + plural(p.HeldTwice, "row") + " stay live in the repo too, held twice (commands by id on them ask which copy to keep; --remove-source takes the repo's copies out)"
 	}
 	return q
 }
@@ -226,6 +380,9 @@ func (o AdoptOut) Text() string {
 	for _, l := range o.Actors {
 		b.WriteString("  actor " + l + " (the same person; references rewritten)\n")
 	}
+	for _, l := range o.Refs {
+		b.WriteString("  warning: " + l + "\n")
+	}
 	if o.Relinked > 0 {
 		b.WriteString("  " + plural(o.Relinked, "--supersedes link") + " written by lore 0.1.16 or older moved onto the row each replaces\n")
 	}
@@ -235,13 +392,74 @@ func (o AdoptOut) Text() string {
 	for _, l := range o.Left {
 		b.WriteString("  left in the repo: " + l + "\n")
 	}
-	if o.Removed > 0 && o.DryRun {
+	b.WriteString(o.heldTwiceText())
+	switch {
+	case o.LiveRemoved > 0 && o.DryRun:
+		b.WriteString("  would take " + plural(o.LiveRemoved, "adopted row") + " off the repo's live ref (refs/lore/live)\n")
+	case o.LiveRemoved > 0:
+		b.WriteString("  took " + plural(o.LiveRemoved, "adopted row") + " off the repo's live ref (refs/lore/live): they live in " + o.Store + "/" + o.Folder + " now\n")
+	}
+	for _, k := range o.LiveKept {
+		b.WriteString("  left on the live ref (changed while it moved; rerun the same command to take it): " + k + "\n")
+	}
+	switch {
+	case o.Removed > 0 && o.DryRun:
 		b.WriteString("  would remove " + plural(o.Removed, "row file") + " from " + o.From + "/.lore/data (--remove-source)\n")
-	} else if o.Removed > 0 {
-		b.WriteString("  removed " + plural(o.Removed, "row file") + " from " + o.From + "/.lore/data: review and commit it (git -C " + o.From + " add -A .lore/data && git -C " + o.From + " commit)\n")
+	case o.Removed > 0 && o.Commit != "":
+		b.WriteString("  removed " + plural(o.Removed, "row file") + " from " + o.From + "/.lore/data and committed it (" + o.Commit + "); push it with the repo as usual\n")
+	case o.Removed > 0:
+		b.WriteString("  removed " + plural(o.Removed, "row file") + " from " + o.From + "/.lore/data: review and commit it (" + AdoptCommitCommand(o.From, o.Store+"/"+o.Folder, o.Tidied...) + "); lore's hook knows the rows live there now\n")
+	}
+	verbTidy := "removed "
+	if o.DryRun {
+		verbTidy = "would remove "
+	}
+	for _, p := range o.Tidied {
+		b.WriteString("  " + verbTidy + p + " (" + AdoptTidyWhy(p) + ")\n")
+	}
+	if o.Removed == 0 && len(o.Tidied) > 0 && !o.DryRun {
+		if o.Commit != "" {
+			b.WriteString("  committed it (" + o.Commit + "); push it with the repo as usual\n")
+		} else {
+			b.WriteString("  review and commit it (" + AdoptCommitCommand(o.From, o.Store+"/"+o.Folder, o.Tidied...) + ")\n")
+		}
+	}
+	// a moved row's bare id names the folder's copy at once, also before
+	// the repo commit is pushed (devco D-713); a dry run reads the moving
+	// row in its repo, where it still is: a cd into that repo's top first,
+	// since --from names a repo other than the folder the command ran in
+	// (devco D-724)
+	dup := NearDupPrint{Place: o.Store + "/" + o.Folder, Dry: o.DryRun}
+	if o.DryRun {
+		dup.From, dup.RunIn = "repo", o.From
+	}
+	for _, l := range dup.Lines(o.Duplicates) {
+		b.WriteString(l + "\n")
+	}
+	for _, l := range o.Link {
+		b.WriteString("  link: " + strings.TrimPrefix(strings.TrimSpace(l), "link: ") + "\n")
+	}
+	if o.DryRun {
+		for _, c := range o.Next {
+			b.WriteString("  then the repo commit: " + c + "\n")
+		}
 	}
 	if o.Note != "" {
 		b.WriteString("  " + o.Note + "\n")
 	}
 	return b.String()
+}
+
+// heldTwiceText says the rows the adopt leaves live in the repo and in
+// the folder it reads, and the one command that settles them (D-939).
+func (o AdoptOut) heldTwiceText() string {
+	if o.HeldTwice == 0 || o.Settle == "" {
+		return ""
+	}
+	place := o.Store + "/" + o.Folder
+	n := plural(o.HeldTwice, "row")
+	if o.DryRun {
+		return "  " + n + " would stay live in " + o.From + " too, held twice with " + place + " (this repo reads that folder): commands by id on them would ask which copy to keep (E_AMBIGUOUS_ID) and lore doctor would be DEGRADED (copied_id); adopt and take the repo's copies out in one go: " + o.Settle + "\n"
+	}
+	return "  " + n + " now held twice, in " + o.From + " and in " + place + " (this repo reads that folder): commands by id on them ask which copy to keep (E_AMBIGUOUS_ID) and lore doctor is DEGRADED (copied_id) until one copy goes; settle them all at once (the newest copy stays, in " + place + "; the repo's copies go): " + o.Settle + "\n"
 }

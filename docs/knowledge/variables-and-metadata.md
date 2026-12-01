@@ -6,7 +6,7 @@
 
 Use a **variable** when the same fact appears in several notes and will change: the API host, a port, the number of minutes a cache lives. The note keeps the text `${var:api_host}`; `lore show --id <id> --expand` fills in today's value. Renaming a variable keeps the old name as an alias, so notes written with the old name still resolve. Variables never hold secrets: for a password use the `secret_ref` type, which holds only a vault locator.
 
-Use **metadata** when you want to sort or count rows by something lore has no field for: which client a task is for, how many hours it cost, a billing plan. Any row (task, memory, decision, resource) can carry metadata. The first time you set a key, lore adds it to the repo's key registry with the type it saw; you can also declare a key up front with a fixed list of allowed values, so a typo is refused instead of saved.
+Use **metadata** when you want to sort or count rows by something lore has no field for: which client a task is for, how many hours it cost, a billing plan. Any row (task, memory, decision, resource, and a person or team on an org's roster) can carry metadata. The first time you set a key, lore adds it to the repo's key registry with the type it saw; you can also declare a key up front with a fixed list of allowed values, so a typo is refused instead of saved.
 
 | | Variables | Metadata |
 |---|---|---|
@@ -149,7 +149,7 @@ references:
 
 ## Step 6 — Put metadata on a row
 
-`lore meta set --id <id> --pair key=value` sets one field. Add a type with `key:type=value` (here `cost_hours:number=3`); without one a new key is `text`. The first use of a key adds it to the repo's registry and the output says so. `lore meta get --id <id>` lists a row's fields. Commands that add rows take `--meta key=value` too (`lore task add --title 'Fix it' --meta client=acme`).
+`lore meta set --id <id> --pair key=value` sets one field. Add a type with `key:type=value` (here `cost_hours:number=3`); without one a new key is `text`, except the two keys lore reads itself: `fact_evidence` starts as a list and `fact_verified_at` as a date ([facts about code that go stale](rules-memories-decisions.md)). The first use of a key adds it to the repo's registry and the output says so. `lore meta get --id <id>` lists a row's fields. Commands that add rows take `--meta key=value` too (`lore task add --title 'Fix it' --meta client=acme`).
 
 <!-- example: meta#meta-set -->
 ```console
@@ -190,7 +190,7 @@ cost_hours	repo	number	1
 
 ## Step 7 — Declare a key with allowed values
 
-`lore meta add --name <name> --type <type>` declares a key before anyone uses it. `--values` gives a closed list and `--strict` turns a wrong value into a refusal (without `--strict` it is a warning). `--description` says what the key means, `--sensitive` hides its values from agents, render and lists, and `--internal` keeps it out of client repos.
+`lore meta add --name <name> --type <type>` declares a key before anyone uses it. `--values` gives a closed list and `--strict` turns a wrong value into a refusal (without `--strict` it is a warning). `--description` says what the key means, `--sensitive` hides its values from agents, render and lists, and `--internal` keeps it out of client repos. A key name is snake_case and not one of lore's own words: `id`, `meta`, a name starting with `_`, `mky` or `val`, a type word (`text`, `number`, `date`, …), a level word (`repo`, `project`, `org`) or a column of a lore table (`state`, `status`, `title`, …); the refusal (`E_META_RESERVED`) lists them all and names a name that passes (`item_state`). Allowed values are snake_case too (a-z, 0-9 and _, starting with a letter); a value such as `atlas-feeds` is refused with the corrected flag (`use --values atlas_feeds,raw`). Registering a name that another place this repo reads already holds (the store's own registry and one of its folders) works, but warns and names both definitions: a row that sees both needs the definition named (`mky_<id>=value` or a scope form), or `meta set` answers `E_META_AMBIGUOUS`.
 
 <!-- example: meta#meta-add -->
 ```console
@@ -212,7 +212,7 @@ The refusal names the allowed values and the command that adds a new one (`lore 
 
 ## Step 8 — Set a field on many rows at once
 
-`--where key=value` picks every row whose metadata matches (repeat it to AND several). Run it with `--dry-run` first to see the rows; the real run is one batch you can undo with `lore batch undo`. `lore meta export` prints the values as CSV (or JSON lines with `--format json`), ready for a spreadsheet; `lore meta import --file <file>` reads the same shape back as one batch.
+`--where key=value` picks every row whose metadata matches (repeat it to AND several). Run it with `--dry-run` first to see the rows (on one row, `lore meta set --id <id> --pair key=value --dry-run` checks the row, its kind and every key name as the write does and writes nothing); the real run is one batch you can undo with `lore batch undo`. `lore meta export` prints the values as CSV (or JSON lines with `--format json`), ready for a spreadsheet; `lore meta import --file <file>` reads the same shape back as one batch.
 
 <!-- example: meta#meta-where -->
 ```console

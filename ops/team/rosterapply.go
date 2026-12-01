@@ -32,6 +32,7 @@ import (
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/engine"
+	"github.com/thesatellite-ai/lore/logic/actorsource"
 	"github.com/thesatellite-ai/lore/logic/onboard"
 	"github.com/thesatellite-ai/lore/logic/teamprofile"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -39,6 +40,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/model/value"
 	"github.com/thesatellite-ai/lore/op"
+	"github.com/thesatellite-ai/lore/ops/internal/work"
 	"github.com/thesatellite-ai/lore/ops/orgcmd"
 	"github.com/thesatellite-ai/lore/ops/profilestore"
 	"github.com/thesatellite-ai/lore/ops/stores"
@@ -187,6 +189,12 @@ func ApplyJoin(ctx context.Context, d JoinDeps, req JoinRequest) (RosterResult, 
 		return res, nil
 	}
 	w := &writer{r: r, actor: actor, today: today}
+	// The write guard judges a staged write at engine.Commit, with the
+	// stage's ctx: the invite's teams go on sctx itself, so the commit
+	// below lets the joiner add themselves to them (devco D-694: set only
+	// inside joinTeams, the commit's guard never saw it and refused the
+	// joiner's own team write once every App open armed the guard).
+	sctx = profilestore.WithInviteJoin(sctx, w.actor.ID.String(), joinHandles(x.Teams))
 	// TP-12 before any write: a membership the invite would start today
 	// may not begin on (or inside) an ended stint of the same project.
 	if err = w.checkStints(ctx, x.Projects); err != nil {
@@ -692,6 +700,168 @@ func (w *writer) identity(ctx context.Context, emails []string, primaryEmail, gi
 	return w.ensureContact(ctx, all, teamprofile.ContactTypeGitHub, strings.TrimSpace(githubUser), norm, !hasPrimary)
 }
 
+// setGitHub makes login the person's GitHub login (`lore member edit
+// --github`, devco D-959): their github contact with that login becomes
+// the primary identity contact (written when they have none), and every
+// other github contact of theirs stops being primary but stays an
+// identity contact, so commits made under an older login still resolve to
+// them. A login another person holds as identity is E_CONTACT_TAKEN.
+// changed is false when login already was their primary login.
+func (w *writer) setGitHub(ctx context.Context, login string) (changed bool, err error) {
+	all, err := w.contacts(ctx)
+	if err != nil {
+		return false, err
+	}
+	norm, err := GitHubLogin(login)
+	if err != nil {
+		return false, err
+	}
+	before := len(w.wrote)
+	if err := w.ensureContact(ctx, all, teamprofile.ContactTypeGitHub, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(login), handleMark)), norm, true); err != nil {
+		return false, err
+	}
+	me := w.actor.ID.String()
+	for _, c := range all {
+		if c.Actor == me && c.Type == teamprofile.ContactTypeGitHub && c.Primary && c.Norm != norm {
+			if _, err := w.r.Update(ctx, schema.TableActorContacts, c.ID, map[string]value.Value{schema.FieldContactPrimary: value.BoolOf(false)}); err != nil {
+				return false, err
+			}
+			w.note(c.ID)
+		}
+	}
+	return len(w.wrote) > before, nil
+}
+
+// memberEmail is email as the roster compares it (normalized), or
+// E_INVALID_INPUT when it is not an address.
+func memberEmail(email string) (string, error) {
+	norm, err := teamprofile.Normalize(schema.ContactKindEmail, strings.TrimSpace(email))
+	if err != nil || norm == "" {
+		return "", errs.New(errs.InvalidInput, work.Quote(strings.TrimSpace(email))+" is not an email address").WithHint("the person's address, as in name@example.com")
+	}
+	return norm, nil
+}
+
+// emailTaken refuses email for actor a when another actor of the roster
+// already has it (its key, an earlier key or an email identity contact):
+// E_CONTACT_TAKEN naming that person, since one address names one person
+// (devco D-995; a merge is the fix when they are one person).
+func emailTaken(ctx context.Context, r profilestore.Roster, a row.Row, email string) error {
+	norm, err := memberEmail(email)
+	if err != nil {
+		return err
+	}
+	other, ok := actorByEmail(ctx, r, norm)
+	if !ok {
+		// an earlier key of someone (their own email change) is theirs too
+		other, ok, err = actorByAlias(ctx, r, humanKeyPrefix+norm)
+		if err != nil {
+			return err
+		}
+	}
+	if !ok || other.ID == a.ID {
+		return nil
+	}
+	who := other.ID.String()
+	if n := fieldText(other, actorFieldName); n != "" {
+		who = n + " (" + who + ")"
+	}
+	return errs.New(errs.ContactTaken, "email "+norm+" belongs to "+who+"; one email names one person, nothing was written").
+		WithHint("lore member show --who " + norm + op.SetupFlag(ctx) + " shows them; if they are one person, lore actor merge --from " + other.ID.String() + " --into " + a.ID.String() + op.SetupFlag(ctx) + " --yes")
+}
+
+// actorByAlias is the roster actor whose key_aliases (earlier keys after
+// an email change) list key; ok false when none does.
+func actorByAlias(ctx context.Context, r profilestore.Roster, key string) (row.Row, bool, error) {
+	rows, err := r.List(ctx, schema.TableActors)
+	if err != nil {
+		return row.Row{}, false, err
+	}
+	for _, x := range rows {
+		if !x.Deleted && slices.Contains(actorsource.SplitAliases(fieldText(x, schema.FieldActorKeyAliases)), key) {
+			return x, true, nil
+		}
+	}
+	return row.Row{}, false, nil
+}
+
+// setEmail makes email the person's address and identity key (`lore
+// member edit --email`, devco D-995). The same actor row (its id, stints,
+// teams and memberships kept) takes stable_key human:<email>, and its
+// earlier key joins key_aliases (oldest first), so a machine that knows
+// only the new address finds this row (an email change keeps one person,
+// SOURCE_OF_TRUTH) and one that joined with the old address still is this
+// actor. The address becomes their primary email identity contact; every
+// earlier address stays an identity contact, not primary, so their past
+// commits still resolve to them. Callers refuse a taken address first
+// (emailTaken); a contact another actor holds as identity is still
+// E_CONTACT_TAKEN here (ensureContact).
+func (w *writer) setEmail(ctx context.Context, email string) error {
+	norm, err := memberEmail(email)
+	if err != nil {
+		return err
+	}
+	key := fieldText(w.actor, fieldStableKey)
+	old, isPerson := strings.CutPrefix(key, humanKeyPrefix)
+	if key != "" && !isPerson {
+		return errs.New(errs.InvalidInput, w.actor.ID.String()+" is keyed by "+key+", not by an email; only a person's email changes")
+	}
+	all, err := w.contacts(ctx)
+	if err != nil {
+		return err
+	}
+	if key != humanKeyPrefix+norm {
+		patch := map[string]value.Value{}
+		if patch[fieldStableKey], err = textValue("email", humanKeyPrefix+norm); err != nil {
+			return err
+		}
+		aliases := actorsource.SplitAliases(fieldText(w.actor, schema.FieldActorKeyAliases))
+		if key != "" && !slices.Contains(aliases, key) {
+			aliases = append(aliases, key)
+			if patch[schema.FieldActorKeyAliases], err = textValue("key_aliases", strings.Join(aliases, actorsource.AliasSep)); err != nil {
+				return err
+			}
+		}
+		a, uerr := w.r.Update(ctx, schema.TableActors, w.actor.ID, patch)
+		if uerr != nil {
+			return uerr
+		}
+		w.actor = a
+		w.note(a.ID)
+	}
+	// the earlier address stays theirs: an identity contact, not primary
+	// (written when the key had none, so a commit under it still resolves)
+	if oldNorm, nerr := teamprofile.Normalize(schema.ContactKindEmail, old); nerr == nil && oldNorm != "" && oldNorm != norm {
+		if err := w.ensureContact(ctx, all, teamprofile.ContactTypeEmail, old, oldNorm, false); err != nil {
+			return err
+		}
+	}
+	if err := w.ensureContact(ctx, all, teamprofile.ContactTypeEmail, strings.TrimSpace(email), norm, true); err != nil {
+		return err
+	}
+	me := w.actor.ID.String()
+	for _, c := range all {
+		if c.Actor == me && c.Type == teamprofile.ContactTypeEmail && c.Primary && c.Norm != norm {
+			if _, err := w.r.Update(ctx, schema.TableActorContacts, c.ID, map[string]value.Value{schema.FieldContactPrimary: value.BoolOf(false)}); err != nil {
+				return err
+			}
+			w.note(c.ID)
+		}
+	}
+	return nil
+}
+
+// GitHubLogin is login as the roster compares it (a leading @ dropped,
+// lowercase), or E_INVALID_INPUT when it is not a GitHub user name.
+func GitHubLogin(login string) (string, error) {
+	raw := strings.TrimPrefix(strings.TrimSpace(login), handleMark)
+	norm, err := teamprofile.Normalize(schema.ContactKindHandle, raw)
+	if err != nil || norm == "" {
+		return "", errs.New(errs.InvalidInput, "github "+work.Quote(raw)+" is not a GitHub user name").WithHint("the GitHub login, as in https://github.com/<login>")
+	}
+	return norm, nil
+}
+
 // ensureContact writes or completes one identity contact.
 func (w *writer) ensureContact(ctx context.Context, all []contact, typ, val, norm string, primary bool) error {
 	me := w.actor.ID.String()
@@ -1023,11 +1193,25 @@ func (w *writer) membership(ctx context.Context, project string, roles []string)
 
 // accept marks the invite used by this actor (4.5 step 5), last, so a
 // failed run leaves it pending for the re-run.
+// joinHandles are an invite's team handles without "@", as the write
+// guard's WithInviteJoin names them.
+func joinHandles(handles []string) []string {
+	named := make([]string, 0, len(handles))
+	for _, h := range handles {
+		named = append(named, strings.TrimPrefix(h, "@"))
+	}
+	return named
+}
+
 // joinTeams adds the joining person to each team handle of the invite
 // (a re-run finds them in it and writes nothing). A team removed or gone
 // since the invite is skipped and returned in skipped: nobody joins it.
 func (w *writer) joinTeams(ctx context.Context, handles []string) (joined, skipped []string, err error) {
 	me := w.actor.ID.String()
+	// the admin's invite named these teams: the write guard lets the joiner
+	// add only themselves to them (team rows are an admin's change, D-694);
+	// a staged join's commit carries the same on its own ctx (applyJoin)
+	ctx = profilestore.WithInviteJoin(ctx, me, joinHandles(handles))
 	for _, h := range handles {
 		cur, ok, ferr := findTeam(ctx, w.r, h)
 		if ferr != nil {

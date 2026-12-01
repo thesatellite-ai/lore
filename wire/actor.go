@@ -2,9 +2,11 @@ package wire
 
 import (
 	"context"
+	"maps"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/engine"
@@ -36,6 +38,10 @@ func resolveIdentity(ctx context.Context, opts Options) (identity.Resolved, erro
 	// R11 (#7): agent detection is part of the identity chain (LORE_ACTOR and
 	// LORE_HUMAN=1 still win inside it).
 	in := identity.Inputs{Home: opts.Home, FlagActor: opts.FlagActor, Config: mc.Config, Dir: opts.RepoDir, Detect: DetectAgent}
+	// #113 (devco:D-900): how much of the detected tool the written prose
+	// names, decided before anything is written (agentdisplay.go)
+	mode, modeNotes := agentDisplayMode(opts, os.Getenv)
+	in.AgentDisplay = mode
 	if opts.PersonOnly {
 		in.Detect = nil // `lore api`: the server is the person, not its starter's tool
 		// devco D-440: an agent key in LORE_ACTOR is the starter's tool too
@@ -53,7 +59,11 @@ func resolveIdentity(ctx context.Context, opts Options) (identity.Resolved, erro
 		}
 		in.Org = org
 	}
-	return identity.Resolve(ctx, in)
+	r, err := identity.Resolve(ctx, in)
+	if err == nil && len(modeNotes) > 0 {
+		r.Notes = append(r.Notes, modeNotes...)
+	}
+	return r, err
 }
 
 // EnsureActor writes the caller's actor row into target unless it is
@@ -114,8 +124,11 @@ func (a *App) ensureActor(ctx context.Context, st *state, target store.Source) e
 	if target == store.SourceMachine {
 		return nil
 	}
-	st.actorMu.Lock()
-	defer st.actorMu.Unlock()
+	ctx, unlock, lerr := lockActors(ctx, st) // D-738: a nested request on this chain is refused, never waited on
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	if st.wroteTo == nil {
 		st.wroteTo = map[store.Source]bool{}
 	}
@@ -168,13 +181,9 @@ func (a *App) ensureActor(ctx context.Context, st *state, target store.Source) e
 		// that exists, so a live write carries them with its row instead
 		// of rewriting the committed actor file (store.WithSupportingRefresh).
 		rctx := store.WithSupportingRefresh(ctx)
-		if berr := a.backfillKey(rctx, st, ref, cur, who); berr != nil {
-			return berr
+		if uerr := a.upkeepOwnRow(rctx, st, ref, cur, who); uerr != nil {
+			return uerr
 		}
-		// SOURCE_OF_TRUTH actors: a copy whose stamp is not its source's
-		// version is rewritten on this first write to its store
-		// (actor_source.go; the caller's own actor only).
-		a.refreshOwnCopy(rctx, st, target, cur)
 		st.actorDone[target] = true
 		return nil
 	} else if !errs.Has(err, errs.NotFound) {
@@ -568,17 +577,56 @@ func writeClientActor(ctx context.Context, st *state, target store.Source, id id
 // from then on. A non-detected identity (person, LORE_ACTOR, CI) is never
 // touched.
 func (s *state) settleAgentKey(ctx context.Context, backends map[store.Source]store.Backend) error {
-	wide, ok, err := identity.WidenAgentKey(s.who)
+	return s.startSettleAgentKey(ctx, backends)()
+}
+
+// startSettleAgentKey starts settleAgentKey's store reads in the
+// background and returns the wait that applies their verdict to s (call
+// it before anything reads s.who or s.actor, and before the backends
+// close; calling it again returns the same answer). Why (devco:D-826):
+// the reads (two actor rows per store, the first one decoding the
+// clone's saved roster replay, ~25 ms of CPU) share nothing with the
+// cache files a read opens next, so an open runs both side by side
+// instead of one after the other.
+func (s *state) startSettleAgentKey(ctx context.Context, backends map[store.Source]store.Backend) func() error {
+	who := s.who
+	wide, ok, err := identity.WidenAgentKey(who)
 	if err != nil || !ok {
+		return func() error { return err }
+	}
+	actor := s.actor
+	var (
+		wideID ids.ID[ids.Actor]
+		widen  bool
+		done   = make(chan struct{})
+	)
+	go func() {
+		defer close(done)
+		wideID, widen, err = agentKeyWidens(ctx, backends, who, wide, actor)
+	}()
+	var once sync.Once
+	return func() error {
+		<-done
+		once.Do(func() {
+			if err == nil && widen {
+				s.who, s.actor = wide, wideID
+			}
+		})
 		return err
 	}
-	ownerID, err := s.who.Owner.ActorID()
+}
+
+// agentKeyWidens is the store half of settleAgentKey: wideID is the
+// 10-hex key's actor id and widen whether the caller's agent must use it
+// (the table on settleAgentKey). It reads the backends only, never s.
+func agentKeyWidens(ctx context.Context, backends map[store.Source]store.Backend, who, wide identity.Resolved, actor ids.ID[ids.Actor]) (ids.ID[ids.Actor], bool, error) {
+	ownerID, err := who.Owner.ActorID()
 	if err != nil {
-		return err
+		return ids.ID[ids.Actor]{}, false, err
 	}
 	wideID, err := identity.ActorID(wide.StableKey)
 	if err != nil {
-		return err
+		return ids.ID[ids.Actor]{}, false, err
 	}
 	widen := false
 	for _, b := range backends {
@@ -586,7 +634,7 @@ func (s *state) settleAgentKey(ctx context.Context, backends map[store.Source]st
 			widen = true
 			break
 		}
-		got, gerr := b.Get(ctx, schema.TableActors, s.actor.Any())
+		got, gerr := b.Get(ctx, schema.TableActors, actor.Any())
 		if gerr != nil || got.Deleted {
 			continue
 		}
@@ -599,42 +647,94 @@ func (s *state) settleAgentKey(ctx context.Context, backends map[store.Source]st
 			break
 		}
 	}
-	if widen {
-		s.who, s.actor = wide, wideID
+	return wideID, widen, nil
+}
+
+// upkeepOwnRow brings the caller's existing actor row in ref's store up
+// to date with ONE update: the stable key back-fill (backfillKeyPatch),
+// the agent rename identity.agent_display asks for (hideToolPatch) and
+// the SOURCE_OF_TRUTH refresh of a stale or unstamped copy
+// (ownCopyPatch). One write, not one per step: inside a staged batch a
+// second update of the same row is refused ("staged batch writes … twice",
+// #177, devco:D-986), so an old-shaped agent row in an org's own repo
+// store failed every write there. The refresh stays best effort (a copy
+// that cannot be rewritten is the doctor's), so its fields alone never
+// fail the write.
+func (a *App) upkeepOwnRow(ctx context.Context, st *state, ref engine.Ref, cur row.Row, who ids.ID[ids.Actor]) error {
+	patch, err := backfillKeyPatch(st, ref, cur, who)
+	if err != nil {
+		return err
+	}
+	hide, err := hideToolPatch(st, cur, who)
+	if err != nil {
+		return err
+	}
+	maps.Copy(patch, hide)
+	refresh := a.ownCopyPatch(ctx, st, ref.Store, cur, patch)
+	if len(patch) == 0 {
+		if len(refresh) > 0 {
+			_, _ = st.eng.Update(ctx, ref, refresh) // best effort (actor_source.go file comment)
+		}
+		return nil
+	}
+	for k, v := range refresh {
+		if _, own := patch[k]; !own {
+			patch[k] = v
+		}
+	}
+	if _, err := st.eng.Update(ctx, ref, patch); err != nil && !errs.Has(err, errs.Stale) {
+		return errs.Prefix("wire: update the actor row in store "+string(ref.Store)+" (stable key, identity.agent_display)", err)
 	}
 	return nil
 }
 
-// backfillKey writes the caller's stable key (and handle) into its own
+// backfillKeyPatch is the caller's stable key (and handle) for its own
 // actor row in ref's store when the row there has none but the store may
 // hold it (fullActorRow): a row written before the identity had a key, or
 // by an older build, gets the key on the person's next write there
 // (FB-ACTOR-KEY), so `lore actor list --json` and the roster resolve the
 // person by key. A store that may not hold the key (a client repo, a repo
 // that is not an org's own) is never written; a rebound open writes its
-// own fields, never these.
-func (a *App) backfillKey(ctx context.Context, st *state, ref engine.Ref, cur row.Row, who ids.ID[ids.Actor]) error {
-	if who != st.actor || st.rebound() || !fullActorRow(st, ref.Store) {
-		return nil
-	}
+// own fields, never these. Empty when nothing is missing.
+func backfillKeyPatch(st *state, ref engine.Ref, cur row.Row, who ids.ID[ids.Actor]) (map[string]value.Value, error) {
 	patch := map[string]value.Value{}
+	if who != st.actor || st.rebound() || !fullActorRow(st, ref.Store) {
+		return patch, nil
+	}
 	for k, v := range map[string]string{actorFieldKey: st.who.StableKey, actorFieldHandle: st.who.Handle} {
 		if v == "" || actorField(cur, k) != "" {
 			continue
 		}
 		t, err := value.TextOf(v)
 		if err != nil {
-			return errs.Wrap(errs.InvalidInput, "wire: the actor's "+k+" is not valid text", err)
+			return nil, errs.Wrap(errs.InvalidInput, "wire: the actor's "+k+" is not valid text", err)
 		}
 		patch[k] = t
 	}
-	if len(patch) == 0 {
-		return nil
+	return patch, nil
+}
+
+// hideToolPatch renames the caller's own detected agent row written before
+// identity.agent_display hid the tool (#113, devco:D-900): a row that still
+// reads "<person> via <tool>" gets the name the mode gives now, on the
+// agent's next write to that store. Only toward hiding: a row already
+// hiding the tool is left as it is when the mode names it again (a machine
+// with the default never undoes a stricter one's rename), and only the
+// caller's own agent row, never a copy of someone else's. Empty when the
+// row needs no rename.
+func hideToolPatch(st *state, cur row.Row, who ids.ID[ids.Actor]) (map[string]value.Value, error) {
+	if who != st.actor || !st.who.HidesTool() {
+		return nil, nil
 	}
-	if _, err := st.eng.Update(ctx, ref, patch); err != nil && !errs.Has(err, errs.Stale) {
-		return errs.Prefix("wire: add the stable key to the actor row in store "+string(ref.Store), err)
+	want := st.who.DisplayName
+	if have := actorField(cur, actorFieldDisplay); have == "" || have == want {
+		return nil, nil
 	}
-	return nil
+	t, err := value.TextOf(want)
+	if err != nil {
+		return nil, errs.Wrap(errs.InvalidInput, "wire: the agent's display name is not valid text", err)
+	}
+	return map[string]value.Value{actorFieldDisplay: t}, nil
 }
 
 // actorField is the text of an actor row field ("" when absent or null).

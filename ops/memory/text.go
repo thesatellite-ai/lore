@@ -5,8 +5,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/logic/dates"
 	"github.com/thesatellite-ai/lore/ops/internal/metalist"
+	"github.com/thesatellite-ai/lore/ops/internal/morehits"
 	"github.com/thesatellite-ai/lore/ops/internal/textcut"
+	"github.com/thesatellite-ai/lore/schema"
 )
 
 // Human (op.Texter) forms of the memory outputs: v0.1.17's lines from
@@ -77,13 +80,16 @@ func (o ListOut) rowsText() string {
 		if !m.ArchivedAt.IsZero() {
 			badge = " [archived]"
 		}
+		if h := schema.HistoryNote(m.SupersededByID, m.ValidUntil, o.now); h != "" {
+			badge += " [" + h + "]" // devco D-820: an old fact reads as history
+		}
 		fmt.Fprintf(w, "%s [%s] %s%s%s\n", m.ID, m.Kind, cutBody(textcut.OneLine(m.Body)), badge, LabelSuffix(m.Label))
 	}
 	return b.String() + ext.String()
 }
 
-// baseText prints the id, kind/trust/source (plus superseded-by, archived-at
-// and valid-until when set), a blank line and the body.
+// baseText prints the id, kind/trust/source (plus superseded-by, archived-at,
+// valid-at and valid-until when set), a blank line and the body.
 func (o ShowOut) baseText() string {
 	r := o.Data
 	var b strings.Builder
@@ -94,6 +100,9 @@ func (o ShowOut) baseText() string {
 	}
 	if !r.ArchivedAt.IsZero() {
 		fmt.Fprintf(&b, "  archived-at: %s\n", r.ArchivedAt.Format(time.RFC3339))
+	}
+	if !r.ValidAt.IsZero() {
+		fmt.Fprintf(&b, "  valid-at: %s\n", dateText(r.ValidAt))
 	}
 	if !r.ValidUntil.IsZero() {
 		fmt.Fprintf(&b, "  valid-until: %s\n", r.ValidUntil.Format(time.RFC3339))
@@ -111,7 +120,23 @@ func (o SearchOut) Text() string {
 	}
 	var b strings.Builder
 	for _, h := range o.Data {
+		if h.history != "" {
+			fmt.Fprintf(&b, "%s %s [%s]\n", h.ID, h.Row.Body, h.history)
+			continue
+		}
 		fmt.Fprintf(&b, "%s %s\n", h.ID, h.Row.Body)
 	}
+	if o.More {
+		b.WriteString(morehits.Note(len(o.Data), o.limit))
+	}
 	return b.String()
+}
+
+// dateText is a stored date as the user gave it: a calendar day as
+// YYYY-MM-DD (memory add --at 2025-03-14), an instant as RFC3339 UTC.
+func dateText(t time.Time) string {
+	if dates.IsDay(t) {
+		return t.UTC().Format(dates.DayLayout)
+	}
+	return t.UTC().Format(time.RFC3339)
 }

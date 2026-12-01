@@ -48,14 +48,17 @@ const (
 
 // Backend is one open data folder of a git store.
 type Backend struct {
-	// rosterMu guards rosterFrom: the org roster a store with no org
+	// rosterMu guards rosterFrom and rosterAt: the org roster a store with no org
 	// folder is checked against (SetRosterSource, authority.go).
 	rosterMu   sync.Mutex
 	rosterFrom rosterFunc
-	cfg        config
-	git        runner
-	mode       mode
-	readOnly   bool
+	// rosterAt is the roster source's HEAD alone (rosterHead): a cached
+	// replay is checked against it without replaying the org's history
+	rosterAt func(ctx context.Context) (string, error)
+	cfg      config
+	git      runner
+	mode     mode
+	readOnly bool
 	// readOnlyErr, when set (MarkReadOnlyBecause), is what a refused write
 	// answers instead of the bare store.ErrReadOnly, so the refusal names the
 	// store, why it takes no writes and what to do instead (devco N-8).
@@ -68,6 +71,16 @@ type Backend struct {
 	work       string        // absolute worktree path (= root.Dir())
 	branch     string        // clone mode: the store branch
 	marker     rowfs.Marker  // clone mode: lore-store.yaml at open (zero on an empty store)
+
+	// authorityAt is the file the roster replay is kept in, chosen at open
+	// (authorityFileFor: never inside a clone lore does not own); ""
+	// looks up the choice of an open of the same clone (authorityPath).
+	authorityAt string
+	// authorityReadAt is a replay file this backend may read but never
+	// writes: a temporary backend (cloneAuthority) reads the replay kept in
+	// the clone's own git folder when no open of the clone named its file
+	// in this process, instead of replaying the whole history in memory
+	authorityReadAt string
 
 	// beforePush, when set (tests only), runs before each push attempt so a
 	// test can push from another clone and make this one lose the race.
@@ -115,7 +128,20 @@ type Backend struct {
 	fullMu   sync.Mutex
 	fullHead string
 	fullRows []store.Row
+	// tableRows is the reads narrowed to a few tables (store.WithTables)
+	// at tableHead's commit, by table set (tablesKey). Every open lists the
+	// small tables (actors, projects) once per helper and, through the
+	// engine's move-leftover check, once per other attached store: with four
+	// stores a warm lore ask read the same actors table of the same commit
+	// about a dozen times (bug hunt H-214). A commit moves HEAD, which
+	// misses; it is dropped with the full read (dropCaches).
+	tableHead string
+	tableRows map[string][]store.Row
 
+	// statusFilesList is the index, info/exclude and the global ignore
+	// file, found once (statusstamp.go).
+	statusFilesOnce sync.Once
+	statusFilesList []string
 	// indexPath is the repo's index file, found once (repoStatus).
 	indexPathOnce sync.Once
 	indexPath     string
@@ -172,7 +198,11 @@ func (b *Backend) Get(ctx context.Context, table row.Table, id ids.AnyID) (store
 			return b.rowAtHead(ctx, path, table, id)
 		}
 		if h, herr := b.headIfHeld(ctx, path); herr == nil && h != "" {
-			if auth, _ := b.authorityOf(ctx, h); auth != nil {
+			auth, aerr := b.rowAuthorityOf(ctx, h)
+			if aerr != nil {
+				return store.Row{}, aerr // fail closed: a held change is never read as accepted (devco:D-997)
+			}
+			if auth != nil {
 				var r store.Row
 				var err error
 				if blob, held := auth.heldBlob(path); held {
@@ -229,7 +259,12 @@ func (b *Backend) rowAtBlob(ctx context.Context, blob string, table row.Table, i
 	}
 	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"cat-file", "blob", blob}})
 	if err != nil {
-		return store.Row{}, store.ErrNotFound
+		if _, ran := exitCode(err); ran {
+			// the accepted version is in the history but not in this
+			// clone: an error, never "no such row" (devco:D-997)
+			return store.Row{}, MissingObject(blob)
+		}
+		return store.Row{}, errs.Wrap(errs.Internal, "git: read the accepted version", err)
 	}
 	return rowfs.DecodeRowFile(rowfs.RowPath(table, id), out)
 }
@@ -418,7 +453,7 @@ func (b *Backend) writeBatch(ctx context.Context, batch Batch, changes []store.C
 	err = b.heldWriteErr(changes, err)
 	if err == nil && b.mode == modeClone {
 		var undo func()
-		if undo, err = b.addMissingMarker(applied); err == nil {
+		if undo, err = b.addMissingMarker(ctx, applied); err == nil {
 			if err = b.addMissingReadme(ctx, applied); err == nil {
 				err = b.addMissingSignpost(ctx, applied)
 			}
@@ -440,7 +475,7 @@ func (b *Backend) writeBatch(ctx context.Context, batch Batch, changes []store.C
 // refuse it as "not a lore store"). It runs under the store lock; the
 // marker joins applied's paths, so a failed commit removes the file again
 // (Undo), and the returned undo forgets it on the handle.
-func (b *Backend) addMissingMarker(applied *rowfs.Applied) (undo func(), err error) {
+func (b *Backend) addMissingMarker(ctx context.Context, applied *rowfs.Applied) (undo func(), err error) {
 	undo = func() {}
 	if b.marker.Version > 0 || applied == nil || len(applied.Paths) == 0 {
 		return undo, nil
@@ -448,6 +483,11 @@ func (b *Backend) addMissingMarker(applied *rowfs.Applied) (undo func(), err err
 	m, err := rowfs.NewMarker(b.cfg.now())
 	if err != nil {
 		return undo, err
+	}
+	if b.cfg.markerOrg != nil {
+		// devco:D-721: the org an admin's sync would name later is named
+		// in this first commit already
+		m.Org, m.OrgStore = b.cfg.markerOrg(ctx, b.git.remote)
 	}
 	if err = rowfs.WriteMarker(b.work, m); err != nil {
 		return undo, err
@@ -555,7 +595,7 @@ func (b *Backend) writePurge(ctx context.Context, changes []store.Change, purged
 	applied, err := b.folder.ApplyPurgeAudited(ctx, changes, purged, recs)
 	undo := func() {}
 	if err == nil && b.mode == modeClone && len(applied.Paths) > 0 {
-		if undo, err = b.addMissingMarker(applied); err == nil {
+		if undo, err = b.addMissingMarker(ctx, applied); err == nil {
 			if err = b.addMissingReadme(ctx, applied); err == nil {
 				err = b.addMissingSignpost(ctx, applied)
 			}

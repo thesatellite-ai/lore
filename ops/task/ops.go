@@ -297,9 +297,22 @@ func (o ops) add(ctx context.Context, in AddIn) (AddOut, error) {
 	if title == "" {
 		return AddOut{}, errs.New(errs.InvalidInput, "task add: the title is empty").WithHint(`lore task add --title "<title>"`)
 	}
-	project, err := work.Project(ctx, o.env, Noun, in.Project)
-	if err != nil {
-		return AddOut{}, err
+	project := in.placeProject
+	if project.IsZero() && in.Project == "" && in.Parent != "" {
+		// devco:D-777: a sub-task's project is its parent's (6.5), read
+		// from the parent row wherever it lives. Resolving "this repo's
+		// project" (or the parent's prj_ id among the repo store's
+		// projects) refused every sub-task of a task in a store folder:
+		// task split, task add --parent and checklist promote answered
+		// E_NOT_FOUND "no project" or E_PARENT_PROJECT.
+		if project, err = o.parentProject(ctx, in.Parent); err != nil {
+			return AddOut{}, err
+		}
+	}
+	if project.IsZero() {
+		if project, err = work.Project(ctx, o.env, Noun, in.Project); err != nil {
+			return AddOut{}, err
+		}
 	}
 	// TASK 6.5: a sub-task inherits from its parent before the defaults.
 	var par *addParent
@@ -1940,7 +1953,7 @@ func (o ops) delete(ctx context.Context, in DeleteIn) (work.WriteOut, error) {
 
 // search matches the query against every attached store's cache, keeps
 // active tasks (unless --all) in scope, and cuts at --limit after the
-// filters.
+// filters, saying so (More) when one more task matched.
 func (o ops) search(ctx context.Context, in SearchIn) (work.SearchEnvelope, error) {
 	limit, err := work.Limit(in.Limit)
 	if err != nil {
@@ -1980,13 +1993,14 @@ func (o ops) search(ctx context.Context, in SearchIn) (work.SearchEnvelope, erro
 	now := opclock.Now(o.env)
 	out := work.SearchEnvelope{SchemaVersion: work.SchemaVersion, Kind: KindSearch, Query: in.Query}
 	for _, h := range hits {
-		if len(out.Data) == limit {
-			break
-		}
 		r := h.Row
 		if (!in.All && !active(r, now)) || !work.InScope(scope.of(ctx, h.Source, work.Field(r, work.FieldRepo)), repo, in.NoInherit, in.MasterOnly, in.AllRepos) ||
 			(project != "" && work.Field(r, work.FieldProject) != project) {
 			continue
+		}
+		if len(out.Data) == limit {
+			out.More = true // D-770: one more task in scope, the list is cut
+			break
 		}
 		hit := work.HitOf(work.LabelerOf(o.env), h, true, work.FieldTitle, work.FieldBody, work.FieldStatus, fieldPriority)
 		hit.Row[fieldDue] = work.TimeText(r, fieldDue)

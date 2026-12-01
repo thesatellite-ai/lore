@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -58,11 +59,12 @@ const (
 // HookSecrets scans docs for credentials before a commit or push from the
 // repository at root; where names the action ("commit", "push").
 // Findings already in history (hooksecrets_history.go: at HEAD for a
-// commit, on the remote for a push) go to the notice sink as one line.
+// commit, on the remote for a push) go to the notice sink: one line for
+// rows, and one per remote ref naming each plain file's path and line.
 func (a *App) HookSecrets(ctx context.Context, root, where string, docs map[string][]byte) error {
 	old, err := a.hookSecrets(ctx, root, where, docs)
-	if old > 0 {
-		a.notice(historyLine(old, where))
+	for _, l := range historyLines(old, where) {
+		a.notice(l)
 	}
 	return err
 }
@@ -102,24 +104,27 @@ func pushBasesOf(ctx context.Context) []string {
 	return b
 }
 
-// hookSecrets is HookSecrets returning, instead of printing, how many
-// findings were let through as already in history: `lore check leaks`
+// hookSecrets is HookSecrets returning, instead of printing, the
+// findings let through as already in history: `lore check leaks`
 // runs on its own App, whose notice sink the command hooks never set, so
 // it prints that line as its result.
-func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[string][]byte) (inHistory int, err error) {
+func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[string][]byte) (inHistory []historyHit, err error) {
 	if len(docs) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	sc, err := a.HookScanner(ctx)
 	if err != nil {
-		return 0, errs.Wrap(errs.LeakBlocked, "cannot check for secrets: the scanner could not be built: "+err.Error(), err)
+		return nil, errs.Wrap(errs.LeakBlocked, "cannot check for secrets: the scanner could not be built: "+err.Error(), err)
 	}
 	allows, err := committedAllows(ctx, root)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
+	linked := a.linkedAllows(ctx)
+	allows.entries = append(allows.entries, linked.entries...)
 	_, isGit, inStore := rowfs.StoreTop(root)
 	inStore = inStore && isGit
+	saves := a.secretsAllowSaves(ctx)
 	paths := make([]string, 0, len(docs))
 	for p := range docs {
 		paths = append(paths, p)
@@ -152,6 +157,12 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 			case isCommitMessageDoc(p):
 				k.message = true
 				lines = append(lines, "      fix: "+messageFix(where))
+			case l != "" && !saves && !isRowDocPath(p, inStore):
+				// devco D-870: lore is not set up here, so `lore secrets
+				// allow` refuses (E_NOT_A_STORE); the repo's .gitleaksignore,
+				// which this check reads from the index, is the way
+				k.file, k.ignoreFile = true, true
+				lines = append(lines, "      not a secret? "+gitleaksIgnoreLine(p, h))
 			case l != "":
 				k.file = true
 				lines = append(lines, "      not a secret? "+l)
@@ -166,13 +177,30 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 	}
 	a.auditHookRefused(ctx, where, refused)
 	return inHistory, errs.New(errs.LeakBlocked, "blocked, this "+where+" carries a secret:\n"+strings.Join(lines, "\n")).
-		WithHint(leakHint(where, inStore, k))
+		WithHint(leakHint(where, inStore, linked.home, k))
 }
 
 // findingKinds is what a refusal's findings were, for its hint: in a
 // commit message, in a file, and whether some file finding got no ready
 // allow line of its own.
-type findingKinds struct{ message, file, unnamed bool }
+// ignoreFile: lore is not set up in the repo, so the file findings name a
+// .gitleaksignore line, not a `lore secrets allow` command.
+type findingKinds struct{ message, file, unnamed, ignoreFile bool }
+
+// gitleaksIgnoreLine is the next step of a file finding in a repo lore is
+// not set up in: the staged-form fingerprint this check honours.
+func gitleaksIgnoreLine(p string, h leakcheck.SecretHit) string {
+	return "add this line to the repo's " + gitleaksIgnoreFile + " and stage it: " + p + ":" + h.Rule + ":" + strconv.Itoa(h.Line)
+}
+
+// secretsAllowSaves reports whether `lore secrets allow` can save an entry
+// for this repo: false in a repo lore is not set up in (no .lore folder,
+// no link), where it refuses with E_NOT_A_STORE, so a refusal there must
+// not print it as the next step (devco D-870).
+func (a *App) secretsAllowSaves(ctx context.Context) bool {
+	_, err := a.state(ctx)
+	return errs.CodeOf(err) != errs.NotAStore
+}
 
 // messageFix is the next step of a finding in a commit message: a message
 // has no row id, field or path an allow entry can name, so the fix is
@@ -215,7 +243,11 @@ func allowLineOf(p string, h leakcheck.SecretHit, inStore bool) string {
 // <folder>/secret_allows/<id>.json in the store, so the person only
 // commits (or pushes) again (never --no-verify). k says what the findings
 // were: a refusal of a commit message alone never names an allow command.
-func leakHint(where string, inStore bool, k findingKinds) string {
+// linkedHome is the store folder a linked repo's allows are saved in ("" in
+// an unlinked repo): there `lore secrets allow` writes and commits the
+// entry in that folder, and the repo gets no file to add (issue #126: the
+// hint asked for a .lore/data/secret_allows file a linked repo never has).
+func leakHint(where string, inStore bool, linkedHome string, k findingKinds) string {
 	if !k.file {
 		return "the value is in a commit message: follow the `fix:` line under it (no --no-verify needed)"
 	}
@@ -227,11 +259,20 @@ func leakHint(where string, inStore bool, k findingKinds) string {
 	if where == LeakWherePush {
 		again, storeAgain = "commit it, then push again", "push again"
 	}
+	if k.ignoreFile {
+		vault = "store the value in your vault and reference it (${secret:…}, or a placeholder such as ${DB_PASSWORD}); if a finding is not a secret, add the .gitleaksignore line printed under it and stage .gitleaksignore (lore is not set up in this repo, so lore secrets allow cannot save an entry here)"
+	}
 	if k.message {
 		vault += "; for a finding in a commit message, follow the `fix:` line under it"
 	}
+	if k.ignoreFile {
+		return vault + ", " + again + " (no --no-verify needed)"
+	}
 	if inStore {
 		return vault + " (a store has no .lore/data: lore writes and commits the entry itself, as <folder>/secret_allows/<id>.json), then " + storeAgain + " (no --no-verify needed)"
+	}
+	if linkedHome != "" {
+		return vault + "; lore saves the entry in " + linkedHome + ", the store folder this repo is linked to, so there is no file to add here; then " + storeAgain + " (no --no-verify needed)"
 	}
 	return vault + ", add the new .lore/data/secret_allows file, " + again + " (no --no-verify needed)"
 }
@@ -302,11 +343,56 @@ func committedAllows(ctx context.Context, root string) (hookAllows, error) {
 	return allows, nil
 }
 
+// linkedAllows is the secret_allows entries of the store folder a linked
+// repo's link names (devco D-736): there `lore secrets allow --file`
+// writes them, since a linked repo's .lore/data holds no rows, and lore
+// commits them to the store itself. nil in an unlinked repo, and when the
+// folder cannot be read here: the check then takes fewer allows, never
+// more (fail closed).
+func (a *App) linkedAllows(ctx context.Context) linkedAllowSet {
+	src, linked, err := a.RepoHomeStore(ctx)
+	if err != nil || !linked {
+		return linkedAllowSet{}
+	}
+	out := linkedAllowSet{home: a.StoreLabel(src)}
+	eng, err := a.Engine(ctx)
+	if err != nil {
+		return out
+	}
+	rows, err := eng.List(ctx, src, schema.TableSecretAllows)
+	if err != nil {
+		return out
+	}
+	for _, r := range rows {
+		if al, ok := allowOfRow(r); ok {
+			out.entries = append(out.entries, al)
+		}
+	}
+	return out
+}
+
+// linkedAllowSet is what linkedAllows found: the entries, and home, the
+// folder a linked repo's allows are saved in as a person names it ("" in an
+// unlinked repo), which the refusal's hint names (leakHint).
+type linkedAllowSet struct {
+	entries []scan.Allow
+	home    string
+}
+
 // allowOfFile reads one secret_allows row file; false for a deleted,
 // malformed or incomplete entry (every part must be there: fail closed).
 func allowOfFile(b []byte) (scan.Allow, bool) {
 	r, err := row.Decode(b)
-	if err != nil || r.Deleted {
+	if err != nil {
+		return scan.Allow{}, false
+	}
+	return allowOfRow(r)
+}
+
+// allowOfRow reads one secret_allows row (a decoded file, or a row of the
+// linked folder); false for a deleted, malformed or incomplete entry.
+func allowOfRow(r row.Row) (scan.Allow, bool) {
+	if r.Deleted {
 		return scan.Allow{}, false
 	}
 	n, ok := r.Fields[allowFieldHash].(value.Number)

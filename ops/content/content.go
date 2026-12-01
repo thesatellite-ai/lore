@@ -23,6 +23,7 @@ import (
 	"github.com/thesatellite-ai/lore/ops/internal/lookup"
 	"github.com/thesatellite-ai/lore/ops/internal/metalist"
 	"github.com/thesatellite-ai/lore/ops/internal/opclock"
+	"github.com/thesatellite-ai/lore/ops/internal/repohome"
 	"github.com/thesatellite-ai/lore/ops/internal/textcut"
 	"github.com/thesatellite-ai/lore/ops/internal/trashline"
 	"github.com/thesatellite-ai/lore/ops/internal/wheredel"
@@ -443,8 +444,9 @@ type Listed struct {
 }
 
 // List returns the live rows of every attached store (or only store),
-// those keep accepts, in store order.
-func (o Ops) List(ctx context.Context, only string, keep func(row.Row) bool) ([]Listed, error) {
+// those keep accepts, in store order. keep gets the store each row is
+// read from, so a project test can tell a folder's rows (ProjectScope).
+func (o Ops) List(ctx context.Context, only string, keep func(store.Source, row.Row) bool) ([]Listed, error) {
 	sources := engine.ReadStoresOf(o.Env)
 	if only != "" {
 		sources = engine.NamedSources(o.Env, store.Source(only)) // the store and its folders (E-14)
@@ -456,7 +458,7 @@ func (o Ops) List(ctx context.Context, only string, keep func(row.Row) bool) ([]
 			return nil, err
 		}
 		for _, r := range rows {
-			if r.Deleted || !keep(r) {
+			if r.Deleted || !keep(src, r) {
 				continue
 			}
 			out = append(out, Listed{Source: src, Row: r})
@@ -485,41 +487,44 @@ type Found struct {
 }
 
 // Search matches the query against every attached store's cache and keeps
-// the live hits keep accepts (archived ones only with IncludeArchived),
-// best first, cut at the limit after the filter.
-func (o Ops) Search(ctx context.Context, a SearchArgs, keep func(row.Row) bool) ([]Found, error) {
+// the live hits keep accepts (archived ones only with IncludeArchived;
+// keep gets the store the hit is read from, as List's does),
+// best first, cut at the limit after the filter. more says one more hit in
+// scope matched past the limit (devco D-770: the cut was silent, so ten
+// listed read as the whole answer); the caller's SearchOut says so.
+func (o Ops) Search(ctx context.Context, a SearchArgs, keep func(store.Source, row.Row) bool) (found []Found, more bool, err error) {
 	if strings.TrimSpace(a.Query) == "" {
-		return nil, errs.New(errs.InvalidInput, o.Noun+" search: empty query")
+		return nil, false, errs.New(errs.InvalidInput, o.Noun+" search: empty query")
 	}
 	limit := a.Limit
 	switch {
 	case limit == 0:
 		limit = DefaultSearchLimit
 	case limit < 0 || limit > MaxSearchLimit:
-		return nil, errs.New(errs.InvalidInput, o.Noun+" search: --limit must be between 1 and 1000")
+		return nil, false, errs.New(errs.InvalidInput, o.Noun+" search: --limit must be between 1 and 1000")
 	}
 	hits, err := opsmemory.SearchFields(ctx, o.Env, o.Noun, o.Table, a.Query, a.Columns, a.Store, MaxSearchLimit)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := []Found{}
 	for _, h := range hits {
-		if len(out) == limit {
-			break
-		}
 		src, r, err := o.Env.Get(ctx, engine.Ref{Store: h.Source, Table: o.Table, ID: h.ID})
 		if errs.Has(err, errs.NotFound) {
 			continue // deleted since the cache was refreshed
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if r.Deleted || (Field(r, FieldArchivedAt) != "" && !a.IncludeArchived) || !keep(r) {
+		if r.Deleted || (Field(r, FieldArchivedAt) != "" && !a.IncludeArchived) || !keep(src, r) {
 			continue
+		}
+		if len(out) == limit {
+			return out, true, nil // one more hit in scope: the list is cut
 		}
 		out = append(out, Found{Source: src, Row: r, Score: h.Score, Snippet: h.Snippet})
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // ProjectFilter resolves a --project value to the project id a read keeps.
@@ -541,13 +546,14 @@ func (o Ops) ProjectFilter(ctx context.Context, flag string) (string, error) {
 	return p.String(), nil
 }
 
-// ProjectOf resolves --project (a name among the repo store's projects, or
+// ProjectOf resolves --project (a name among the repo store's projects and
+// a cleaned linked repo's folder's (repohome.ProjectRows), or
 // any prj_ id); "" is the repo's one project.
 func (o Ops) ProjectOf(ctx context.Context, flag string) (ids.ID[ids.Project], error) {
 	if flag == "" {
 		return o.Env.Project(ctx)
 	}
-	rows, err := o.Env.List(ctx, store.SourceRepo, schema.TableProjects)
+	rows, err := repohome.ProjectRows(ctx, o.Env) // D-736: the linked folder's too
 	if err != nil {
 		return ids.ID[ids.Project]{}, err
 	}

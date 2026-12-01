@@ -22,6 +22,7 @@ package git
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/logic/branchlayer"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -197,7 +199,13 @@ func (b *Backend) layerLandLocked(ctx context.Context, req LandRequest) (LandRes
 	if err != nil {
 		return res, err
 	}
-	commit, merged, err := b.squashLayer(ctx, tip, req)
+	var split []splitRow
+	for _, r := range res.Rows {
+		if from := l.RowBase(r.ID); from != l.Base {
+			split = append(split, splitRow{row: r, from: from})
+		}
+	}
+	commit, merged, err := b.squashLayer(ctx, tip, req, split)
 	err = errors.Join(err, putBack())
 	if err != nil {
 		return res, err
@@ -257,18 +265,9 @@ func landConflict(branch, storeBranch string, clashes []landClash, dry bool) err
 			" keeps the branch's, " + land + " --take main --ids " + ids + " keeps " + storeBranch + "'s; or edit the row on one side so both agree, then land again")
 }
 
-// clashFields names the fields whose text both sides changed, when the
-// Merger can (ClashNamer); nil otherwise.
+// clashFields is ClashFields with this backend's Merger.
 func (b *Backend) clashFields(base, ours, theirs []byte) []string {
-	cn, ok := b.cfg.merger.(ClashNamer)
-	if !ok || ours == nil || theirs == nil {
-		return nil
-	}
-	f, err := cn.Clashes(base, ours, theirs)
-	if err != nil {
-		return nil
-	}
-	return f
+	return ClashFields(b.cfg.merger, base, ours, theirs)
 }
 
 // predictClashes is what a landing of rows would refuse, read without
@@ -294,7 +293,7 @@ func (b *Backend) predictClashes(ctx context.Context, l Layer, rows []store.Row,
 	var names []string
 	for _, r := range rows {
 		p := b.folder.StorePath(r.Table, r.ID)
-		names = append(names, l.Base+":"+p, main+":"+p, l.Tip+":"+p)
+		names = append(names, l.RowBase(r.ID)+":"+p, main+":"+p, l.Tip+":"+p)
 	}
 	blobs, err := b.readBlobs(ctx, names)
 	if err != nil {
@@ -306,7 +305,7 @@ func (b *Backend) predictClashes(ctx context.Context, l Layer, rows []store.Row,
 			continue
 		}
 		p := b.folder.StorePath(r.Table, r.ID)
-		base, ours, theirs := blobs[l.Base+":"+p], blobs[main+":"+p], blobs[l.Tip+":"+p]
+		base, ours, theirs := blobs[l.RowBase(r.ID)+":"+p], blobs[main+":"+p], blobs[l.Tip+":"+p]
 		if ours == nil || theirs == nil || string(ours) == string(base) || string(ours) == string(theirs) {
 			continue // main kept the base's copy, or both agree: no clash
 		}
@@ -391,7 +390,7 @@ func (b *Backend) landedTrash(ctx context.Context, key branchlayer.Key) (string,
 // for the authority replay (devco R-5, C35: a squash credited every row to
 // whoever landed it, and a CI runner off the roster had every landed row
 // held back).
-func (b *Backend) squashLayer(ctx context.Context, tip string, req LandRequest) (string, []ids.AnyID, error) {
+func (b *Backend) squashLayer(ctx context.Context, tip string, req LandRequest, split []splitRow) (string, []ids.AnyID, error) {
 	remote, err := b.resolve(ctx, b.work, trackingRefNS+b.branch)
 	if err != nil {
 		return "", nil, err
@@ -420,12 +419,14 @@ func (b *Backend) squashLayer(ctx context.Context, tip string, req LandRequest) 
 			return "", nil, errors.Join(errs.Wrap(errs.Internal, "git: merge the layer", err), b.abortLanding(ctx))
 		}
 	}
+	merged, conflicts, err := b.mergeSplitRows(ctx, tip, split, req.Take)
+	if err != nil {
+		return "", nil, errors.Join(err, b.abortLanding(ctx))
+	}
 	paths, err := b.unmerged(ctx)
 	if err != nil {
 		return "", nil, errors.Join(err, b.abortLanding(ctx))
 	}
-	var merged []ids.AnyID
-	var conflicts []landClash
 	for _, p := range paths {
 		if id, taken, terr := b.takeSide(ctx, p, req.Take); terr != nil {
 			return "", nil, errors.Join(terr, b.abortLanding(ctx))
@@ -450,13 +451,66 @@ func (b *Backend) squashLayer(ctx context.Context, tip string, req LandRequest) 
 	if len(conflicts) > 0 {
 		return "", nil, errors.Join(landConflict(req.Key.Branch, b.branch, conflicts, false), b.abortLanding(ctx))
 	}
-	msg := b.cfg.withTrailers(req.Subject, req.Trailers...)
+	msg := b.cfg.withTrailers(ctx, req.Subject, req.Trailers...)
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"commit", "--quiet", "--no-verify", "--allow-empty", "-m", msg}, env: env}); err != nil {
 		return "", nil, errors.Join(errs.Wrap(errs.Internal, "git: commit the landing", err), b.abortLanding(ctx))
 	}
 	b.removeSquashMsg(ctx)
 	h, err := b.head(ctx)
 	return h, merged, err
+}
+
+// splitRow is a landing row whose layer copy was taken from an older
+// store commit than the layer base (Layer.RowBase).
+type splitRow struct {
+	row  store.Row
+	from string
+}
+
+// mergeSplitRows settles the split rows of a landing merge in progress
+// against their own base: git merged them against the layer base, where
+// main's side of a text both changed looks unchanged (#155 stacked). Each
+// is merged again (base = its split commit, ours = HEAD, theirs = the
+// layer tip) and staged; a text both changed that --take does not settle
+// is a clash.
+func (b *Backend) mergeSplitRows(ctx context.Context, tip string, split []splitRow, take map[ids.AnyID]bool) ([]ids.AnyID, []landClash, error) {
+	var merged []ids.AnyID
+	var clashes []landClash
+	for _, s := range split {
+		p := b.folder.StorePath(s.row.Table, s.row.ID)
+		blobs, err := b.readBlobs(ctx, []string{s.from + ":" + p, "HEAD:" + p, tip + ":" + p})
+		if err != nil {
+			return nil, nil, err
+		}
+		var side *bool
+		if t, named := take[s.row.ID]; named {
+			side = &t
+		}
+		ours := blobs["HEAD:"+p]
+		doc, how, fields, err := b.mergeLayerRow(blobs[s.from+":"+p], ours, blobs[tip+":"+p], side)
+		if err != nil {
+			return nil, nil, errs.Prefix("merge "+s.row.ID.String()+" with "+b.branch+"'s copy", err)
+		}
+		switch how {
+		case RowMergeClash:
+			clashes = append(clashes, landClash{id: s.row.ID.String(), fields: fields})
+			continue
+		case RowMergeSame:
+			doc = ours
+		case RowMergeFields, RowMergeTaken:
+			merged = append(merged, s.row.ID)
+		}
+		if doc == nil {
+			continue // a delete git already merged
+		}
+		if err := b.root.WriteFile(p, doc); err != nil {
+			return nil, nil, err
+		}
+		if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"add", "--", p}}); err != nil {
+			return nil, nil, errs.Wrap(errs.Internal, "git: stage a merged row", err)
+		}
+	}
+	return merged, clashes, nil
 }
 
 // abortLanding undoes a landing merge that will not be committed: git
@@ -509,6 +563,9 @@ func (b *Backend) pushLanding(ctx context.Context) error {
 		case pushOffline:
 			return errs.New(errs.Offline, "the landing commit "+short(h)+" is made but the store's remote could not be reached ("+msg+"); the layer stays open").
 				WithHint("run lore sync to push it, then lore branch land again to move the layer to the trash")
+		case pushKept:
+			return errs.New(errs.Refused, "the landing commit "+short(h)+" is kept on this machine, not pushed: "+msg).
+				WithHint("the layer stays open; lore sync status shows the held change")
 		case pushRefused:
 			return errs.New(errs.Refused, "the store's remote refused the landing commit: "+msg).
 				WithHint("the commit stays local; lore sync status shows it")
@@ -535,14 +592,40 @@ func (b *Backend) pushLanding(ctx context.Context) error {
 // PromoteResult is what LayerPromote did.
 type PromoteResult struct {
 	Rows   []store.Row
-	Commit string // store branch commit
+	Commit string // store branch commit ("" when nothing needed writing)
+	// Merged are rows the store branch also changed since the layer copied
+	// them: merged field by field, its own changes kept (#155).
+	Merged []ids.AnyID
+	// Taken are rows both sides changed the same text of, settled by
+	// --take (every other field still merged).
+	Taken []ids.AnyID
+	// Same are rows the store branch already held as the merge gives
+	// (nothing written for them).
+	Same []ids.AnyID
+}
+
+// promoteClashHint is the --take way out of a promote refusal: the same
+// promote again with the side to keep (named flags, the real ids).
+func promoteClashHint(storeBranch string, want []ids.AnyID) string {
+	all := make([]string, 0, len(want))
+	for _, id := range want {
+		all = append(all, id.String())
+	}
+	cmd := "lore branch promote --ids " + strings.Join(all, ",")
+	return "keep one side's text of those fields (every other field still merges): " + cmd + " --take branch keeps the branch's, " +
+		cmd + " --take main keeps " + storeBranch + "'s; or edit the row on one side so both agree, then promote again"
 }
 
 // LayerPromote writes the named rows of the layer onto the store branch now
 // (one commit, through the folder's normal write, so the store branch's
 // own rules apply) and puts those files back to the layer base on the
-// layer, so they no longer differ there. Nothing is pushed: lore sync does.
-func (b *Backend) LayerPromote(ctx context.Context, key branchlayer.Key, want []ids.AnyID) (PromoteResult, error) {
+// layer, so they no longer differ there. Each row is merged field by field
+// against the layer base, as a landing does (mergeLayerRow): what only
+// the store branch changed since the layer copied the row stays (#155: an
+// archive, metadata, a newer body, a done status were overwritten). A text
+// both changed refuses the whole promote with E_LAND_CONFLICT unless take
+// chooses a side (true: the branch's). Nothing is pushed: lore sync does.
+func (b *Backend) LayerPromote(ctx context.Context, key branchlayer.Key, want []ids.AnyID, take *bool) (PromoteResult, error) {
 	var res PromoteResult
 	l, err := b.LayerOpen(ctx, key)
 	if err != nil {
@@ -556,28 +639,73 @@ func (b *Backend) LayerPromote(ctx context.Context, key branchlayer.Key, want []
 		return res, err
 	}
 	var changes []store.Change
+	var clashes []landClash
 	for _, id := range want {
 		i := slices.IndexFunc(rows, func(r store.Row) bool { return r.ID == id })
 		if i < 0 {
 			return res, errs.New(errs.NotFound, id.String()+" is not one of the notes of "+key.Branch).WithHint("lore branch show --branch " + key.Branch + " lists them")
 		}
 		r := rows[i]
+		res.Rows = append(res.Rows, r)
+		var ours []byte
 		c := store.Change{Row: r}
 		cur, gerr := b.Get(ctx, r.Table, r.ID)
 		switch {
 		case gerr == nil:
-			c.Expect = cur.HLC
+			c.Expect, ours = cur.HLC, cur.Doc
 		case !errors.Is(gerr, store.ErrNotFound):
 			return res, gerr
 		}
+		baseRow, err := b.LayerRowAt(ctx, l.RowBase(r.ID), r.Table, r.ID)
+		if err != nil {
+			return res, err
+		}
+		var base []byte
+		if baseRow != nil {
+			base = baseRow.Doc
+		}
+		doc, how, fields, err := b.mergeLayerRow(base, ours, r.Doc, take)
+		if err != nil {
+			return res, errs.Prefix("merge "+r.ID.String()+" with "+b.branch+"'s copy", err)
+		}
+		switch how {
+		case RowMergeClash:
+			clashes = append(clashes, landClash{id: r.ID.String(), fields: fields})
+			continue
+		case RowMergeSame:
+			res.Same = append(res.Same, r.ID)
+			continue
+		case RowMergeFields:
+			res.Merged = append(res.Merged, r.ID)
+		case RowMergeTaken:
+			res.Taken = append(res.Taken, r.ID)
+		}
+		if how != RowMergeBranch {
+			if c.Row, err = rowfs.DecodeRowFile(rowfs.RowPath(r.Table, r.ID), doc); err != nil {
+				return res, errs.Prefix("merge "+r.ID.String()+" with "+b.branch+"'s copy", err)
+			}
+		}
 		changes = append(changes, c)
-		res.Rows = append(res.Rows, r)
 	}
-	if err := b.WriteBatch(ctx, Batch{Op: "branch.promote"}, changes); err != nil {
-		return res, err
+	if len(clashes) > 0 {
+		var named []string
+		for _, c := range clashes {
+			n := c.id
+			if len(c.fields) > 0 {
+				n += " (" + strings.Join(c.fields, ", ") + ")"
+			}
+			named = append(named, n)
+		}
+		return res, errs.New(errs.LandConflict, key.Branch+" and "+b.branch+" both changed the same text of "+strings.Join(named, ", ")+" since the branch copied it; nothing was promoted").
+			WithHint(promoteClashHint(b.branch, want))
 	}
-	if res.Commit, err = b.head(ctx); err != nil {
-		return res, err
+	if len(changes) > 0 {
+		if err := b.WriteBatch(ctx, Batch{Op: "branch.promote"}, changes); err != nil {
+			return res, err
+		}
+		if res.Commit, err = b.head(ctx); err != nil {
+			return res, err
+		}
 	}
 	lock, err := b.root.Lock(ctx)
 	if err != nil {
@@ -604,7 +732,15 @@ func (b *Backend) resetLayerRows(ctx context.Context, l Layer, rows []store.Row)
 		}
 		puts[p] = at.Doc
 	}
-	msg := "lore: branch.promote " + strconv.Itoa(len(rows)) + " rows to " + b.branch + " (" + l.Key.Folder + ")\n\n" + l.Facts.Trailers() + TrailerStoreBase + ": " + l.Base + "\n"
+	f := l.Facts
+	if len(f.SplitRows) > 0 {
+		// the reset rows hold the base's copy again: no older base of their own
+		f.SplitRows = maps.Clone(f.SplitRows)
+		for _, r := range rows {
+			delete(f.SplitRows, r.ID.String())
+		}
+	}
+	msg := "lore: branch.promote " + strconv.Itoa(len(rows)) + " rows to " + b.branch + " (" + l.Key.Folder + ")\n\n" + f.Trailers() + TrailerStoreBase + ": " + l.Base + "\n"
 	commit, err := b.commitOnto(ctx, l.Tip, puts, dels, msg)
 	if err != nil {
 		return err

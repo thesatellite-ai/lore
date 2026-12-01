@@ -32,6 +32,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
+	"github.com/thesatellite-ai/lore/adapters/machineguard"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/logic/toolprofile"
 	"github.com/thesatellite-ai/lore/model/fspath"
@@ -67,6 +68,9 @@ var whereGitLore = []struct{ pattern, what string }{
 	{"state", "the store lock's journal of audit records not yet acknowledged"},
 	{"audit-pending.jsonl", "the journal of audit records not yet acknowledged (a folder store's)"},
 	{"fetch-stamp", "when lore last fetched the remote"},
+	{gitbackend.MaintStampFile, "when lore last packed this clone (lore store maintain; at most once a day by itself)"},
+	{gitbackend.MaintTryFile, "when lore last started packing this clone"},
+	{gitbackend.MaintLockName, "keeps two packing passes on this clone apart (holds no data)"},
 	{"fetch-failed", "when a fetch last could not reach the remote; until live.fetch_ttl has passed, lore does not try again on its own (lore sync always does)"},
 	{"remote-tip", "the store branch's tip on the remote when lore last saw it, so a store repo deleted and made again is noticed, never refilled"},
 	{"remote-reset", "set when lore found the store's repo deleted and made again; nothing is pushed until lore store push --restore or lore store forget"},
@@ -245,6 +249,10 @@ func whereKind(dir bool) string {
 	return opswhere.KindFile
 }
 
+// whatOpenStamp starts the description of a cache file's open stamp
+// (<file>.db.stamp, adapters/cache/sqlite/stamp.go).
+const whatOpenStamp = "the open stamp beside a cache file (what a read needs to open it without parsing its schema; a command that writes the cache writes it, and so does the first read after lore is upgraded or reinstalled): "
+
 // whereHomeWhat is e's description of rel, with the stores and repos a
 // cache file serves.
 func whereHomeWhat(e homeEntry, rel string, uses map[string]*cacheUse) string {
@@ -252,14 +260,19 @@ func whereHomeWhat(e homeEntry, rel string, uses map[string]*cacheUse) string {
 	if !isCache {
 		return e.What
 	}
-	for _, suf := range []string{"-wal", "-shm"} {
+	for _, suf := range []string{"-wal", "-shm", sqlite.StampSuffix} {
 		cacheRel = strings.TrimSuffix(cacheRel, suf)
+	}
+	what := e.What
+	if strings.HasSuffix(rel, sqlite.StampSuffix) {
+		// devco:D-839: listed like every file lore writes (it was skipped
+		// as part of its cache file, so lore where left it out)
+		what = whatOpenStamp + what
 	}
 	c := uses[cacheRel]
 	if c == nil {
-		return e.What
+		return what
 	}
-	what := e.What
 	if len(c.stores) > 0 {
 		what += "; store " + strings.Join(c.stores, ", ")
 	}
@@ -416,7 +429,7 @@ func whereGitConfig(ctx context.Context, dir, cfg, area string) []opswhere.Entry
 		case key == ClientRepoGitKey:
 			what = "marks this clone as a client repo, so its commit hook refuses when no lore can check a commit for internal notes"
 		case key == InitedHereGitKey || key == MigratedHereGitKey:
-			what = "this clone ran lore init or the migration, so its commit brings the repo's first render and wiring files (teammates' clones keep theirs out of git status until then)"
+			what = "this clone ran lore init or the migration, so its commit brings the repo's first render (teammates' clones keep theirs out of git status until then)"
 		case strings.HasPrefix(key, "lore."):
 			what = "a lore setting for this clone"
 		case key == gitbackend.ConfigUserName || key == gitbackend.ConfigUserEmail:
@@ -501,15 +514,19 @@ func whereRepo(ctx context.Context, top string) []opswhere.Entry {
 		}
 	}
 	for _, h := range toolprofile.SessionHooks() {
-		if f := filepath.Join(top, filepath.FromSlash(h.ConfigFile)); fileHas(f, whereHookWord) {
-			add(f, opswhere.KindBlock, "the agent hook entries lore added for "+h.Tool+" (`lore setup --agent-hooks`)", "removing them stops the hooks; other settings are yours")
+		// D-732: the personal file by default, the committed one when the
+		// team opted in (or an older lore wrote it)
+		for _, file := range []string{h.ConfigFile, h.SharedFile} {
+			if f := filepath.Join(top, filepath.FromSlash(file)); file != "" && fileHas(f, whereHookWord) {
+				add(f, opswhere.KindBlock, "the agent hook entries lore added for "+h.Tool+" (`lore setup --agent-hooks`)", "removing them stops the hooks; other settings are yours")
+			}
 		}
 	}
 	if f := filepath.Join(top, ".gitignore"); fileHas(f, whereIgnoreHeader) {
-		add(f, opswhere.KindBlock, "lore's lines keeping its cache, lock and state out of git, and the rows in", "removed lines come back with the next lore write here")
+		add(f, opswhere.KindBlock, "lore's lines keeping its cache, lock and state out of git, and the rows in", "removed lines come back with `lore doctor --fix` (a plain lore write keeps them in this clone's .git/info/exclude instead)")
 	}
 	if f := filepath.Join(top, ".gitattributes"); fileHas(f, whereGitBlock) {
-		add(f, opswhere.KindBlock, "lore's block: row files merge with lore's merge driver and show collapsed in diffs", "lore adds it again with the next write here")
+		add(f, opswhere.KindBlock, "lore's block: row files merge with lore's merge driver and show collapsed in diffs", "`lore doctor --fix` adds it again (a plain lore write keeps lore's rules in this clone's .git/info/attributes instead)")
 	}
 	gitDir := whereGitDir(ctx, top)
 	if gitDir == "" {
@@ -549,6 +566,9 @@ func whereHooks(ctx context.Context, top string) []opswhere.Entry {
 			}
 			dir = p
 		}
+	}
+	if own, ok := machineguard.OwnHere(ctx, dir, top); ok {
+		dir = own // devco H-119: the machine guard's dispatchers chain to it
 	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {

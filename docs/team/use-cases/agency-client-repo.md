@@ -65,7 +65,7 @@ This marks github.com/client/website as a CLIENT repo of agency: internal notes 
 and the leak guards turn on for everyone in agency.
   link: project prj_162d…9666 at github.com/client/website → github.com/agency/notes@main:client/ (default=false)
 ✓ github.com/client/website (prj_162d…9666) linked to github.com/agency/notes client/ (created; committed in the local clone; `lore sync` sends it)
-  no tracked file of this repo was written; the leak guard hook (commit-msg) is in this clone's git hooks
+  no tracked file of this repo was written; the leak guard hooks (commit-msg, pre-push) are in this clone's git hooks
 $ git status --short
 $ lore actor register
 lore: committed locally to store agency/org; lore sync sends it
@@ -131,7 +131,7 @@ Alice adds an internal task for Bob from the default branch: a task added on a f
 ```console
 # alice, in website
 $ lore sync >/dev/null; lore task add --title 'send invoice reminder before demo' --to agency --assign @bob && lore sync
-lore: pushed store agency/client: commit 9b40ce7 to branch main (2 commits, 1 row file)
+lore: pushed store agency/client: commit 9b40ce7 to branch main (1 commit, 1 row file)
 lore: committed locally to store agency/client; lore sync sends it
 lore: wrote ~/.lore/stores/agency/notes/client/task_lists/tlt_d431…313a.json (store agency/client)
 lore: wrote ~/.lore/stores/agency/notes/client/tasks/tsk_b4f4…a5b0.json (store agency/client)
@@ -167,8 +167,8 @@ For coding agents, `lore render` writes the internal context (the private notes 
 ```console
 # alice, in website
 $ lore render
-✓ .lore/LORE.md (3052 bytes, budget 16000 codex; 1 full + 0 line rules, 0 + 0 hotfixes, 1 topic)
-✓ .lore/LORE.full.md (344 bytes, every pinned entry in full; not imported)
+✓ .lore/LORE.md (3217 bytes, budget 16000 codex; 1 full + 0 line rules, 0 + 0 hotfixes, 1 topic)
+✓ .lore/LORE.full.md (432 bytes, every pinned entry in full; not imported)
 lore render: .lore/LORE.md and .lore/LORE.full.md not committed in this repo yet; added to this clone's .git/info/exclude so a git pull of a teammate's commit that adds them works (to commit them from this clone: git add -f .lore/LORE.md .lore/LORE.full.md)
 = ~/work/website/AGENTS.md (pointer present)
 ✓ private context → ~/.lore/render/app-rep_28f8…03df (2 stores, 2 rows, outside the checkout); no target tool has a private file: agents get it through `lore context` and the hooks
@@ -181,7 +181,7 @@ $ git status --short
 ```
 <!-- /example -->
 
-If someone pastes internal text into a file of the client's repo, the commit is blocked. The check runs from the clone's commit-msg hook: a client repo with no `.lore/` (linked by its remote only) gets lore's block when `lore org link` runs in that clone, and nothing else of lore's (no `.lore/`, merge driver or other hooks). In a teammate's clone that has not run the link, `lore whoami` says `guards OFF in this clone` and names the command; running the same `lore org link` there installs it (the store side is already so):
+If someone pastes internal text into a file of the client's repo, the commit is blocked. The check runs from the clone's commit-msg hook, and again from its pre-push hook for a commit made with `--no-verify`: a client repo with no `.lore/` (linked by its remote only) gets lore's two blocks in `.git/hooks` when `lore org link` runs in that clone, and nothing else of lore's (no `.lore/`, merge driver or other hooks); a hooks folder committed with the repo is never written, and `lore doctor` prints the lines to add there instead. In a teammate's clone that has not run the link, `lore whoami` says `guards OFF in this clone` and names the command; running the same `lore org link` there installs it (the store side is already so):
 
 <!-- example: agency#leak-blocked only=1,2 -->
 ```console
@@ -189,8 +189,8 @@ If someone pastes internal text into a file of the client's repo, the commit is 
 $ mkdir -p src && echo '// they approve estimates faster when we send them on WhatsApp' > src/notes.ts && git add src/notes.ts
 $ git commit -m 'add notes'
 ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with the client repo:
-  commit src/notes.ts                      matches internal note mem_c0f3…b5b8 (10 words in a row; the check blocks a verbatim copy of 8 or more words)
-  hint: Remove the internal text from src/notes.ts
+  commit src/notes.ts:1                    matches internal note mem_c0f3…b5b8 (10 words in a row; the check blocks a verbatim copy of 8 or more words)
+  hint: Remove the internal text from src/notes.ts; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --file src/notes.ts --match-hash 1314822779 --reason "<why it is public>"
 (exit 1)
 ```
 <!-- /example -->
@@ -201,7 +201,7 @@ A row written to the client repo (`--to repo`, or a kind whose default is the re
 
 `git commit --no-verify` and `git push --no-verify` skip every local check. So the client's CI should run `lore check leaks --ci` as the backstop. It needs no store, so it catches internal rows by their ids and structure, not pasted sentences. Each finding names its file; an actor copy holding more than {id, display name, kind} (a `stable_key` left by lore 0.1.17) names `lore migrate run`, which trims every actor copy in `.lore/data` (it is safe to run again on a migrated repo): commit and push the rewritten files. In a client repo linked by its remote, which holds no `.lore/` at all, it passes from the repo root or any subfolder and says so: there are no row files to check. In a repo of your own it accepts the full actor rows lore writes there: an org's copies (stamped with the org's roster store) and, in a repo outside any org, the repo's own roster rows (`lore actor register`, `lore agent start`); `lore check leaks --as-client`, the check before a hand-over, still holds every actor copy to {id, display name, kind}.
 
-Before you hand one of your own repos over to a client, `lore check leaks --as-client` reads it as the client would: every tracked file (for secrets and internal notes), the `.lore/data` rows, resource values and their git history. It scans the files on every CPU; a repo with more than 8 MB of tracked text (generated code, say) first prints one line with the file count and size (`reading 10448 tracked files (70 MB) as the client would…`), since each file the client receives is checked and that takes seconds. Like every read and check, it writes nothing into the repo or its `.git`.
+Before you hand one of your own repos over to a client, `lore check leaks --as-client` reads it as the client would: every tracked file (for secrets and internal notes: the rows of every folder of the org's stores cloned on your machine, not only the folders this repo is linked to), the `.lore/data` rows, resource values and their git history. It scans the files on every CPU; a repo with more than 8 MB of tracked text (generated code, say) first prints one line with the file count and size (`reading 10448 tracked files (70 MB) as the client would…`), since each file the client receives is checked and that takes seconds. Like every read and check, it writes nothing into the repo or its `.git`. The client also receives every old commit, so add `--history`: `lore check leaks --history --as-client` reads every file version and commit message reachable from HEAD once, with the same internal-note rules and the secret rules, and names each finding with the commit that added it, its path and line and whether it is still in the current files or only in history. A note that is only in history stays readable to anyone with a clone: rewrite the history without it (`git filter-repo`) or hand over a fresh history; lore never rewrites history. A passage the note quotes that is approved public text takes the `lore leaks allow --note <id> --file <path> --match-hash <n>` line printed under it, as at commit.
 
 Agents check a pull request body or comment before posting it. The same text is refused there. An unrelated text passes:
 
@@ -212,7 +212,7 @@ $ printf 'Fixes checkout.\n\nThey approve estimates faster when we send them on 
 $ lore check pr-body --file pr.md
 ERROR: [E_LEAK_BLOCKED] blocked, this PR body would share internal content with the client repo:
   PR body                                  matches internal note mem_c0f3…b5b8 (11 words in a row; the check blocks a verbatim copy of 8 or more words)
-  hint: Remove the internal text before posting
+  hint: Remove the internal text before posting; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --match-hash 2364819413 --reason "<why it is public>"
 (exit 19)
 $ printf 'Fixes checkout totals for INR.\n' | lore check pr-body --file -
 ✓ nothing internal found (a copy-paste check: a paraphrase passes it)

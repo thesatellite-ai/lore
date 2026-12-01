@@ -164,10 +164,49 @@ var metaTables = map[row.Table]bool{
 	schema.TablePrompts: true, schema.TableReminders: true, schema.TableRules: true, schema.TableSnapshots: true,
 	schema.TableSuggestions: true, schema.TableTasklists: true, schema.TableTasks: true, schema.TableTastePrefs: true,
 	schema.TableTechDocs: true, schema.TableWorkflows: true, schema.TableWorkspaces: true, schema.TableResources: true,
+	// People and teams on an org's roster hold custom fields too (an
+	// emoji, a desk, a pager rotation): the roster ops bind --meta through
+	// BindInputMeta, and lore meta set/unset reach them by id (owner
+	// org-setup item 3).
+	schema.TableActors: true, schema.TableTeams: true,
 }
+
+// MetaTablesRule names every table that takes metadata (devco:D-922):
+// E_META_TABLE and the help of meta set print it, so nobody learns the
+// list one refusal at a time.
+var MetaTablesRule = func() string {
+	names := make([]string, 0, len(metaTables))
+	for t := range metaTables {
+		names = append(names, string(t))
+	}
+	slices.Sort(names)
+	return "metadata goes on rows of " + strings.Join(names, ", ")
+}()
 
 // AcceptsMeta reports whether rows of table take metadata from the CLI.
 func AcceptsMeta(table row.Table) bool { return metaTables[table] }
+
+// AcceptsMetaRules reports whether a key's create rules (required_on,
+// default_on: METADATA 3.19) may name table. People hold metadata but are
+// left out: an actor row is mostly written by lore itself (a person's or an
+// agent's first write, actor register, member add, an invite accepted), and
+// none of those writes carries --meta, so a key required on actors would
+// refuse every newcomer's first write with a hint they cannot follow
+// (devco D-885). Teams stay: team add is their only create and takes --meta.
+func AcceptsMetaRules(table row.Table) bool { return metaTables[table] && table != schema.TableActors }
+
+// MetaRuleTables lists the tables AcceptsMetaRules allows, sorted, for the
+// message that refuses any other.
+func MetaRuleTables() []string {
+	out := make([]string, 0, len(metaTables))
+	for t := range metaTables {
+		if AcceptsMetaRules(t) {
+			out = append(out, string(t))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 // meta_keys / meta_values fields read here (schema.Builtin).
 const (
@@ -231,6 +270,9 @@ func (e *Engine) metaRegistry(ctx context.Context) ([]keyDef, error) {
 		if err != nil {
 			return nil, err
 		}
+		// D-931: a staged (dry) run's later writes check against the key
+		// rows it staged before (stageview.go)
+		keys = withStaged(ctx, src, schema.TableMetaKeys, keys)
 		if len(keys) == 0 {
 			continue
 		}
@@ -238,6 +280,7 @@ func (e *Engine) metaRegistry(ctx context.Context) ([]keyDef, error) {
 		if err != nil {
 			return nil, err
 		}
+		vals = withStaged(ctx, src, schema.TableMetaValues, vals)
 		for _, k := range keys {
 			mk, err := ids.Parse[ids.MetaKey](k.ID.String())
 			if err != nil {
@@ -341,8 +384,8 @@ func (e *Engine) createMetaScreened(ctx context.Context, cl call, target store.S
 func (e *Engine) applyMetaOn(ctx context.Context, cl call, target store.Source, def schema.TableDef, rowID ids.AnyID,
 	cur map[ids.ID[ids.MetaKey]]value.JSON, mw MetaWrite, creating bool, sc *screened) (map[ids.ID[ids.MetaKey]]value.JSON, []Warning, error) {
 	if !metaTables[def.Name] {
-		return nil, nil, errs.New(errs.MetaTable, "metadata cannot be set on "+string(def.Name)+" from the command line; knowledge, work and resource rows accept it").
-			WithHint("lore help meta")
+		return nil, nil, errs.New(errs.MetaTable, "metadata cannot be set on "+string(def.Name)+" from the command line; "+MetaTablesRule).
+			WithHint("put the value on a row of one of those tables (a memory, task, rule, resource, …) instead")
 	}
 	reg, err := e.metaRegistry(ctx)
 	if err != nil {
@@ -475,6 +518,11 @@ func (p *metaPlan) set(ctx context.Context, t meta.Term, isJSON bool) error {
 	if len(fields) > 0 || d == nil {
 		vt = t.Type
 	}
+	if bt, ok := meta.BuiltinType(name); ok && vt.IsZero() && d == nil && len(fields) == 0 {
+		// devco:D-941: a key lore reads (fact_verified_at, fact_evidence)
+		// registers with its own type, not as text from its first value
+		vt = bt
+	}
 	if vt.IsZero() && isJSON {
 		if vt, err = meta.InferType([]byte(t.Value)); err != nil {
 			return err
@@ -580,6 +628,12 @@ func (p *metaPlan) checkRules(d keyDef, raw []byte) error {
 // (through the normal set path, so every check runs); then every key whose
 // required_on names the table must have a value, or E_META_REQUIRED.
 func (p *metaPlan) createRules(ctx context.Context, table string) error {
+	// A rule naming a table that takes none (actors: a key edited on
+	// lore v0.1.29 or v0.1.30, before meta edit refused it) stays inert, so
+	// it can never block a person's first write.
+	if !AcceptsMetaRules(row.Table(table)) {
+		return nil
+	}
 	have := func(d keyDef) bool { _, ok := p.entries[d.id]; return ok }
 	for _, d := range p.reg {
 		if d.retired || d.dflt == "" || !slices.Contains(d.defaultOn, table) || have(d) {
@@ -1155,6 +1209,21 @@ type MetaFlags struct {
 	NoLayer bool `json:"no_layer,omitempty" flag:"no-layer" desc:"on a code branch with its own notes (a branch layer), write this row to the shared notes instead"`
 }
 
+// RowMetaFlags are the --meta, --meta-json and --meta-stdin flags of a
+// write that lives outside the repo's notes (a person or a team on the org
+// roster): MetaFlags without --no-layer, which names a code branch's notes
+// and means nothing there. Run and BindInputMeta read them by field name.
+type RowMetaFlags struct {
+	Meta      []string `json:"meta,omitempty" flag:"meta" desc:"set metadata: key=value, key:type=value (repeatable)"`
+	MetaJSON  []string `json:"meta_json,omitempty" flag:"meta-json" desc:"set a JSON value: key=<json>, key=@file.json or key=- for stdin (repeatable)"`
+	MetaStdin string   `json:"meta_stdin,omitempty" flag:"meta-stdin" desc:"read the value of this key from stdin (keeps it out of shell history)"`
+}
+
+// Empty reports no flag given.
+func (f RowMetaFlags) Empty() bool {
+	return len(f.Meta) == 0 && len(f.MetaJSON) == 0 && f.MetaStdin == ""
+}
+
 // Input field names of MetaFlags (Run reads them from any input).
 const (
 	inputMeta      = "meta"
@@ -1332,6 +1401,28 @@ func (e *Engine) bindInputMeta(ctx context.Context, in op.Input) (context.Contex
 		aliases, _ := pol.ScopeAliases()
 		f.Meta = meta.ExpandAliases(f.Meta, aliases)
 	}
+	return bindMetaFlags(ctx, in, f)
+}
+
+// BindInputMeta is bindInputMeta for an operation that runs with no
+// engine around it (wire's direct roster ops: team add, actor edit,
+// member add/edit). Why: those ops write through the roster App's own
+// engine, so Run never sees their input; without this their --meta flags
+// would be parsed and dropped. The returned check refuses flags no write
+// took (E_META_TABLE), exactly as Run does. The repo's scope aliases do
+// not apply: a roster row is not in the repo.
+func BindInputMeta(ctx context.Context, in op.Input) (context.Context, func() error, error) {
+	f := metaFromInput(in)
+	if f.Empty() {
+		return ctx, func() error { return nil }, nil
+	}
+	return bindMetaFlags(ctx, in, f)
+}
+
+// bindMetaFlags binds f to the op's first metadata write of its own table
+// and returns the check run after the op.
+func bindMetaFlags(ctx context.Context, in op.Input, f MetaFlags) (context.Context, func() error, error) {
+	none := func() error { return nil }
 	mw, err := f.Write("", ids.AnyID{}, nil)
 	if err != nil {
 		return nil, none, err

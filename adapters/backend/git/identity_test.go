@@ -94,10 +94,10 @@ func TestUnusableIdentityFallsBackToAuthor(t *testing.T) {
 	}
 }
 
-// Q-R2-1 with one author (owner report 2026-11-12): an org store's
-// commits and merges are signed by the org identity when the clone's git
-// identity uses another (personal) email; when the clone's git identity
-// uses the org identity's email, git signs, as a hand edit there would. A
+// Q-R2-1, D-714: an org store's commits and merges are signed by the org
+// identity whatever the clone's git user says: a personal email, or the
+// org email beside another user.name (the owner's shape: org link signed as
+// the org identity while adopt took the git user.name; one rule now). A
 // store without an owner keeps FLAG4 (the git identity wins), and an
 // unusable owner signature is ignored.
 func TestOwnerSignerAndGitIdentity(t *testing.T) {
@@ -127,8 +127,8 @@ func TestOwnerSignerAndGitIdentity(t *testing.T) {
 		}
 	}
 	write(t, same, store.Change{Row: g.row(newID(t), "same", hlc.HLC{})})
-	if got := gitT(t, same.Dir(), "log", "-1", "--format=%an|%ae"); got != "git-handle|LORE@northwind.invalid" {
-		t.Fatalf("org store whose git identity uses the org email signed %q, want the git identity", got)
+	if got := gitT(t, same.Dir(), "log", "-1", "--format=%an|%ae|%cn|%ce"); got != want {
+		t.Fatalf("devco:D-714 org store whose git user is git-handle with the org email signed %q, want the org identity %q", got, want)
 	}
 	person := "Git Person|person@gmail.invalid"
 	for name, c := range map[string]*Backend{"plain": plain, "unusable signer": unusable} {
@@ -191,5 +191,31 @@ func TestHandEditAuthoredByPerson(t *testing.T) {
 	}
 	if got, want := gitT(t, gitOnly.Dir(), "log", "-1", "--format=%an|%ae"), "Git Person|author@example.invalid"; got != want {
 		t.Errorf("author.email: commit by %q, want %q", got, want)
+	}
+}
+
+// devco:D-983 (H-248): a clone whose git config still holds an agent
+// identity from an older lore ("<person> via <tool>" <…@lore.invalid>)
+// signs nothing: lore's commit is the person's (the lore identity), and an
+// agent signature handed in as the lore identity or the explicit signer is
+// never used either.
+func TestAgentGitIdentityNeverSigns(t *testing.T) {
+	noGitIdentity(t)
+	person := Signature{Name: "Mira Lore", Email: "mira@example.invalid"}
+	b, g := clone(t, newRemote(t, true), WithIdentity(func(context.Context) Signature { return person })), newGen(t)
+	gitT(t, b.Dir(), "config", "user.name", "Mira Lore via codex")
+	gitT(t, b.Dir(), "config", "user.email", "agent.auto/codex/abc123@lore.invalid")
+	write(t, b, store.Change{Row: g.row(newID(t), "a", hlc.HLC{})})
+	if got, want := gitT(t, b.Dir(), "log", "-1", "--format=%an|%ae|%cn|%ce"), "Mira Lore|mira@example.invalid|Mira Lore|mira@example.invalid"; got != want {
+		t.Fatalf("signed %q under an agent git identity, want the person %q", got, want)
+	}
+	agent := Signature{Name: "Mira Lore via codex", Email: "agent.auto/codex/abc123@lore.invalid"}
+	c, g2 := clone(t, newRemote(t, true), WithIdentity(func(context.Context) Signature { return agent })), newGen(t)
+	write(t, c, store.Change{Row: g2.row(newID(t), "a", hlc.HLC{})})
+	if got, want := gitT(t, c.Dir(), "log", "-1", "--format=%an|%ae"), DefaultAuthor.Name+"|"+DefaultAuthor.Email; got != want {
+		t.Fatalf("an agent lore identity signed %q, want %q", got, want)
+	}
+	if _, err := c.identityEnv(t.Context(), agent); err == nil {
+		t.Fatal("an explicit agent signature was accepted")
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -66,13 +67,17 @@ func (g *GitLinks) suggestionAt(ctx context.Context, dir, norm, branch string) (
 	}
 	candidates := []string{fallbackOrgFolder, orgconf.OrgFolderRoot}
 	storeID := ""
+	names := OrgStoreNote{Store: norm}
 	if raw, merr := gitRun(ctx, "-C", dir, "cat-file", "blob", tip+":"+storeMarkerFile); merr == nil {
 		var mk struct {
 			ID        string `yaml:"id"`
 			OrgFolder string `yaml:"org_folder"`
+			Org       string `yaml:"org"`
+			OrgStore  string `yaml:"org_store"`
 		}
 		if yaml.Unmarshal([]byte(raw), &mk) == nil {
 			storeID = mk.ID
+			names = OrgStoreNote{Store: norm, Org: mk.Org, MainStore: mk.OrgStore}
 			if mk.OrgFolder != "" {
 				candidates = append([]string{mk.OrgFolder}, candidates...)
 			}
@@ -86,8 +91,37 @@ func (g *GitLinks) suggestionAt(ctx context.Context, dir, norm, branch string) (
 			}
 		}
 	}
-	return Suggestion{}, fmt.Errorf("%w: %s@%s", ErrNoOrgFile, norm, branch)
+	// devco:D-721: a lore store with no lore-org.yaml is not an org's main
+	// store; its marker may name the org and main store it belongs to
+	// (org store add writes them), which the join follows.
+	return Suggestion{}, &OrgStoreNoteError{Note: names, Branch: branch}
 }
+
+// OrgStoreNote is what a lore store that holds no lore-org.yaml says about
+// the org it belongs to: lore-store.yaml's org: and org_store: keys,
+// written by `lore org store add` into each of the org's other stores.
+// Org and MainStore are "" in a store that names no org.
+type OrgStoreNote struct {
+	Store     string // the store read (normalised url)
+	Org       string // the org's name, as its admin named it
+	MainStore string // the org's main store url (the one with lore-org.yaml)
+}
+
+// OrgStoreNoteError is ErrNoOrgFile for a store that is a lore store: it
+// carries the store's note on its org so a join can follow it to the main
+// store, or say which url to join with (devco:D-721).
+type OrgStoreNoteError struct {
+	Note   OrgStoreNote
+	Branch string
+}
+
+// Error implements error.
+func (e *OrgStoreNoteError) Error() string {
+	return fmt.Sprintf("%s: %s@%s", ErrNoOrgFile, e.Note.Store, e.Branch)
+}
+
+// Unwrap keeps errors.Is(err, ErrNoOrgFile) true for every caller.
+func (e *OrgStoreNoteError) Unwrap() error { return ErrNoOrgFile }
 
 // readSuggestionFile reads the lore-org.yaml at p in tip (folder its org
 // folder); found is false when tip has no file there.
@@ -104,14 +138,17 @@ func readSuggestionFile(ctx context.Context, dir, tip, p, folder, norm, branch, 
 	if at == "" {
 		at = tip
 	}
-	raw, ap, ok := readFirstBlob(ctx, dir, at, orgFilePaths(folder))
+	raw, ap, ok, rerr := readFirstBlob(ctx, dir, at, orgFilePaths(folder))
+	if rerr != nil {
+		return Suggestion{}, false, rerr
+	}
 	if !ok {
 		return Suggestion{}, false, nil
 	}
 	p = ap
 	doc, perr := parseOrgFileDoc(raw)
 	if perr != nil {
-		return Suggestion{}, false, fmt.Errorf("orgcfg: %s in %s: %w", p, norm, perr)
+		return Suggestion{}, false, orgFileError(p, norm, perr)
 	}
 	if serr := doc.checkShortNames(); serr != nil {
 		return Suggestion{}, false, fmt.Errorf("orgcfg: %s in %s: %w", p, norm, serr)
@@ -125,7 +162,7 @@ func readSuggestionFile(ctx context.Context, dir, tip, p, folder, norm, branch, 
 
 // Shared is the suggestion's shared fields as an org entry holds them.
 func (s Suggestion) Shared() orgconf.Shared {
-	sh := orgconf.Shared{Own: s.Doc.Own, Repos: s.Doc.Repos, Defaults: orgconf.OrgDefaults{ClientRepos: s.Doc.Defaults.ClientRepos}}
+	sh := orgconf.Shared{Own: s.Doc.Own, Repos: s.Doc.Repos, Defaults: orgconf.OrgDefaults{ClientRepos: s.Doc.Defaults.ClientRepos}, MinLoreVersion: s.Doc.MinLoreVersion}
 	for _, st := range s.Doc.Stores {
 		sh.Stores = append(sh.Stores, orgconf.Store{URL: st.URL, Name: st.Name, Branch: st.Branch, OrgFolder: st.OrgFolder, Audience: orgconf.Audience(st.Audience)})
 	}
@@ -133,17 +170,33 @@ func (s Suggestion) Shared() orgconf.Shared {
 }
 
 // SharedFor is Shared as the org entry of the person with identity key
-// (human:<email>) holds it (D-442): the whole file for an admin of the
-// org (an open roster stint with org_role admin in the org folder, at the
-// commit the file was read at, as for an org-file change, R-7), else
-// without the admins-only stores, which come back as skipped. A file with
-// no admins-only store skips the roster read.
+// (human:<email>) holds it (D-442, D-727): the whole file for an admin of
+// the org (an open roster stint with org_role admin in the org folder, at
+// the commit the file was read at, as for an org-file change, R-7), else
+// without the admins-only stores (which come back as skipped) and the
+// team stores of teams the person is not in (left out without a word). A
+// file with no such store skips the roster read.
 func (s Suggestion) SharedFor(ctx context.Context, key string) (orgconf.Shared, []orgconf.Store) {
 	sh := s.Shared()
-	if !sh.HasAdminsOnly() {
+	if !sh.HasRestricted() {
 		return sh, nil
 	}
-	return sh.ForPerson(s.IsAdmin(ctx, key))
+	return sh.ForPerson(s.ViewerOf(ctx, key))
+}
+
+// ViewerOf is the person with identity key as the org's stores see them
+// at the commit the suggestion was read at: admin or not, and their
+// roster teams. No key, or a suggestion not read from a clone, is a
+// member of no team (fail safe: they only miss the restricted stores).
+func (s Suggestion) ViewerOf(ctx context.Context, key string) orgconf.Viewer {
+	if s.IsAdmin(ctx, key) {
+		return orgconf.Viewer{Admin: true}
+	}
+	email, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(key)), "human:")
+	if !ok || email == "" || s.dir == "" || s.at == "" {
+		return orgconf.Viewer{}
+	}
+	return orgconf.Viewer{Teams: teamsAt(ctx, s.dir, s.at, s.Folder, email)}
 }
 
 // IsAdmin reports whether the person with identity key is an admin of the
@@ -219,22 +272,25 @@ func (g *GitLinks) MoveOrgFileStore(ctx context.Context, m OrgFileMove) (OrgFile
 			if !found {
 				return nil, fmt.Errorf("%w: %s@%s", ErrNoOrgFile, norm, branch)
 			}
-			old = acceptedOrgRaw(ctx, dir, tip, cur.Folder, old)
-			doc, perr := parseOrgFileDoc(string(old))
-			if perr != nil {
-				return nil, fmt.Errorf("orgcfg: %s in %s: %w", path, norm, perr)
+			old, err = acceptedOrgRaw(ctx, dir, tip, cur.Folder, old)
+			if err != nil {
+				return nil, err
 			}
-			if !MoveStoreURLs(&doc, m.Old, m.New) {
-				return nil, nil // already so
+			if _, perr := parseOrgFileDoc(string(old)); perr != nil {
+				return nil, orgFileError(path, norm, perr)
 			}
-			body, eerr := yaml.Marshal(doc)
+			body, changed, eerr := moveOrgFileURLs(old, m.Old, m.New)
 			if eerr != nil {
-				return nil, fmt.Errorf("orgcfg: encode %s: %w", orgDefaultsFile, eerr)
+				return nil, orgFileError(path, norm, eerr)
+			}
+			if !changed {
+				return nil, nil // already so
 			}
 			res.Changed = true
 			return map[string][]byte{path: body}, nil
 		}})
 	res.Pushed, res.Offline = cr.Pushed, cr.Offline
+	res.NoPush = res.NoPush || cr.Held // committed on top of waiting work; lore sync sends it
 	if err != nil {
 		return res, err
 	}
@@ -311,25 +367,45 @@ func isOrgMoveSubject(subject string) bool {
 	return ok && org != "" && rest != "" && strings.HasPrefix(subject, "lore: org ")
 }
 
-// MoveStoreURLs points every stores[].url of doc naming one of old at
-// newURL; it reports whether anything changed.
-func MoveStoreURLs(doc *OrgFileDoc, old []string, newURL string) bool {
-	changed := false
-	for i := range doc.Stores {
-		u := doc.Stores[i].URL
-		if u == newURL {
+// moveOrgFileURLs is raw (a lore-org.yaml) with every stores[].url naming
+// one of old pointed at newURL; changed is false when none did. It edits
+// the file in place like the other writers (orgFileMapping): every other
+// key, a key this lore does not know included, keeps its place and its
+// comments, and the format is stamped (D-873: a move by an older lore of
+// the same format never drops a key a newer one added).
+func moveOrgFileURLs(raw []byte, old []string, newURL string) (out []byte, changed bool, err error) {
+	doc, top, err := orgFileMapping(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		if top.Content[i].Value != orgFileStoresKey || top.Content[i+1].Kind != yaml.SequenceNode {
 			continue
 		}
-		for _, o := range old {
-			if storeaddr.Same(u, o) {
-				doc.Stores[i].URL = newURL
-				changed = true
-				break
+		for _, entry := range top.Content[i+1].Content {
+			if entry.Kind != yaml.MappingNode {
+				continue
+			}
+			for j := 0; j+1 < len(entry.Content); j += 2 {
+				u := entry.Content[j+1]
+				if entry.Content[j].Value != orgFileKeyURL || u.Kind != yaml.ScalarNode || u.Value == newURL {
+					continue
+				}
+				if slices.ContainsFunc(old, func(o string) bool { return storeaddr.Same(u.Value, o) }) {
+					u.Value, changed = newURL, true
+				}
 			}
 		}
 	}
-	return changed
+	if !changed {
+		return nil, false, nil
+	}
+	out, err = yaml.Marshal(doc)
+	return out, true, err
 }
+
+// orgFileKeyURL is a stores[] entry's url key in lore-org.yaml.
+const orgFileKeyURL = "url"
 
 // orgFileTip is the commit the org file is read from: branchTip, except
 // when this clone's branch and the fetched one have diverged and the local

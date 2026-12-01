@@ -14,26 +14,232 @@ import (
 // outside lore (a git pull, a hand edit, another process) reach search and
 // render. Returns the number of rows applied.
 func (e *Engine) Refresh(ctx context.Context, source store.Source) (int, error) {
-	if _, err := e.attached(source); err != nil {
-		return 0, err
+	return e.applyRefresh(ctx, e.readRefresh(ctx, source))
+}
+
+// RefreshAll is Refresh for each of sources in order, the rows of the next
+// source read (and masked) while the cache applies the current one's: a
+// cache built from nothing spends about as long reading a store's row
+// files as writing them, and the two now overlap (bug hunt H-282,
+// devco:D-1020). At most two sources are read ahead of the one being
+// applied, so memory holds three sources' rows at most. It stops at the
+// first failure and returns the source that failed with the error; the
+// sources before it stay applied, as with Refresh one by one.
+func (e *Engine) RefreshAll(ctx context.Context, sources []store.Source) (store.Source, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// one finished read waits while the next is read: an unbuffered hand-off
+	// kept the writer waiting on big folders (1.26M rows: 790 s, not 505 s)
+	ahead := make(chan refreshRead, 1)
+	go func() {
+		defer close(ahead)
+		for _, s := range sources {
+			rr := e.readRefresh(ctx, s)
+			select {
+			case ahead <- rr:
+			case <-ctx.Done():
+				rr.finish() // never applied
+				return
+			}
+		}
+	}()
+	done := 0
+	for rr := range ahead {
+		if _, err := e.applyRefresh(ctx, rr); err != nil {
+			cancel()
+			for left := range ahead { // let the reader stop before returning
+				left.finish()
+			}
+			return rr.source, err
+		}
+		done++
 	}
+	if done < len(sources) { // the reader stopped: ctx ended
+		return sources[done], ctx.Err()
+	}
+	return "", nil
+}
+
+// refreshRead is the read half of one Refresh: source's rows changed
+// since the cache's cursor, masked, with the backend's new cursor.
+type refreshRead struct {
+	source    store.Source
+	backend   store.Backend
+	rows      []store.Row
+	cur, next store.Cursor
+	err       error
+	// endBuild ends the cache-build phase the read began (CacheBuildPace);
+	// nil when it began none
+	endBuild func()
+}
+
+// finish ends rr's cache-build phase, if it began one: once its rows are
+// applied, or when they never will be.
+func (rr *refreshRead) finish() {
+	if rr.endBuild != nil {
+		rr.endBuild()
+		rr.endBuild = nil
+	}
+}
+
+// CacheBuildPace is told when a refresh starts building a store's cache
+// from nothing (the cache holds no cursor for it: a new machine, a removed
+// cache, lore search rebuild) and returns the function that ends that
+// phase, called once the store's rows are applied. Phases may overlap
+// (RefreshAll reads the next store while it applies one). Why (bug hunt
+// H-284, devco:D-1022): such a build allocates fast for minutes on a big
+// store while keeping little, and the command's collector pace (lore
+// doctor: a 256 MB limit, and GOGC 50 once a long history was replayed)
+// collected about every 100 MB: 42% of the CPU. The CLI paces the
+// collector for the phase (app); the engine only says when it runs.
+type CacheBuildPace func() (end func())
+
+type cacheBuildPaceKey struct{}
+
+// WithCacheBuildPace returns ctx whose refreshes tell p when they build a
+// store's cache from nothing.
+func WithCacheBuildPace(ctx context.Context, p CacheBuildPace) context.Context {
+	return context.WithValue(ctx, cacheBuildPaceKey{}, p)
+}
+
+// beginCacheBuild tells ctx's CacheBuildPace, if any, that a cache build
+// from nothing starts, and returns its end (nil without a pace).
+func beginCacheBuild(ctx context.Context) func() {
+	p, _ := ctx.Value(cacheBuildPaceKey{}).(CacheBuildPace)
+	if p == nil {
+		return nil
+	}
+	return p()
+}
+
+// readRefresh reads what Refresh applies for source.
+func (e *Engine) readRefresh(ctx context.Context, source store.Source) refreshRead {
+	rr := refreshRead{source: source}
+	a, err := e.attached(source)
+	if err != nil {
+		rr.err = err
+		return rr
+	}
+	rr.backend = a.Backend
 	cur, err := e.cache.Cursor(ctx, source)
 	if err != nil {
-		return 0, err
+		rr.err = err
+		return rr
 	}
-	rows, next, err := e.readRows(ctx, source, cur) // purged ids reach the cache as tombstones
+	if cur, err = e.dropLostCursor(ctx, source, a.Backend, cur); err != nil {
+		rr.err = err
+		return rr
+	}
+	rctx := ctx
+	if cur == "" {
+		// a cache built from nothing uses each row once: the read is not
+		// kept for later readers (store.WithPassingRead), and the
+		// collector is paced for the build (CacheBuildPace, H-284)
+		rctx = store.WithPassingRead(ctx)
+		rr.endBuild = beginCacheBuild(ctx)
+	}
+	rows, next, err := e.readRows(rctx, source, cur) // purged ids reach the cache as tombstones
 	if err != nil {
-		return 0, err
+		rr.err = err
+		return rr
 	}
+	rr.cur, rr.next = cur, next
 	if len(rows) == 0 && next == cur && cur != "" {
-		return 0, nil // nothing changed: the cache is current, not rewritten (B1-16)
+		return rr // nothing changed: the cache is current, not rewritten (B1-16)
 	}
 	// devco:R-14: search and sql read the cache, so they see the same
 	// masked text show does (readmask.go).
-	if err := e.cache.Apply(ctx, source, e.maskStoreRows(ctx, source, rows), next); err != nil {
+	rr.rows = e.maskStoreRows(ctx, source, rows)
+	return rr
+}
+
+// applyRefresh applies what readRefresh read; returns the rows applied.
+// It ends the read's cache-build phase, if any, when it returns.
+func (e *Engine) applyRefresh(ctx context.Context, rr refreshRead) (int, error) {
+	defer rr.finish()
+	if rr.err != nil {
+		return 0, rr.err
+	}
+	if len(rr.rows) == 0 && rr.next == rr.cur && rr.cur != "" {
+		return 0, nil // nothing changed: the cache is current, not rewritten (B1-16)
+	}
+	// The rows are the backend's current state: one older than the
+	// cache's copy replaces it when the backend still holds it
+	// (stillCurrent, devco D-920).
+	b := rr.backend
+	ctx = store.WithCurrentCheck(ctx, func(ctx context.Context, r store.Row) bool { return stillCurrent(ctx, b, r) })
+	if err := e.cache.Apply(ctx, rr.source, rr.rows, rr.next); err != nil {
 		return 0, err
 	}
-	return len(rows), nil
+	return len(rr.rows), nil
+}
+
+// CurrentRows is every row source's backend holds now, as a refresh from
+// the start would hand them to the cache (purged and trashed rows as
+// tombstones, readRows), through ctx's read snapshot when it has one. Why
+// (devco D-920): `lore doctor` compares them with the versions the cache
+// holds to find a stale search index.
+func (e *Engine) CurrentRows(ctx context.Context, source store.Source) ([]store.Row, error) {
+	if _, err := e.attached(source); err != nil {
+		return nil, err
+	}
+	rows, _, err := e.readRows(ctx, source, "")
+	return rows, err
+}
+
+// CurrentTableRows is CurrentRows narrowed to one table: the same rows
+// (readTable applies the same purge and trash filters), read one table at
+// a time, so a check comparing a big store table by table holds one
+// table's rows, never the whole store's (devco:D-1016: lore doctor's
+// search_index check held every row of every folder at once).
+func (e *Engine) CurrentTableRows(ctx context.Context, source store.Source, table row.Table) ([]store.Row, error) {
+	if _, err := e.attached(source); err != nil {
+		return nil, err
+	}
+	return e.readTable(ctx, source, table)
+}
+
+// stillCurrent reports whether b holds r's version of its row now: the
+// store.CurrentCheck a refresh hands the cache. A row b no longer has
+// (gone, unreadable) is not current; a tombstone is current while b
+// holds that tombstone or the row it hid (purged and trashed rows reach
+// the cache as tombstones with the row's hlc, purge.go and trash.go).
+func stillCurrent(ctx context.Context, b store.Backend, r store.Row) bool {
+	got, err := b.Get(ctx, r.Table, r.ID)
+	if err != nil {
+		return false
+	}
+	return got.HLC.Compare(r.HLC) == 0
+}
+
+// dropLostCursor empties source's cache when its backend says cur no
+// longer describes a past state of its rows (store.CursorChecker: a store
+// clone reset by hand behind the cache), and returns the zero cursor so
+// the refresh refills it from every row file; any other cursor is
+// returned as is. Without it the cache kept the rows the reset dropped
+// (owner P-5, devco D-763).
+func (e *Engine) dropLostCursor(ctx context.Context, source store.Source, b store.Backend, cur store.Cursor) (store.Cursor, error) {
+	if cur == "" {
+		return cur, nil
+	}
+	for b != nil {
+		if c, ok := b.(store.CursorChecker); ok {
+			lost, err := c.CursorLost(ctx, cur)
+			if err != nil || !lost {
+				return cur, err
+			}
+			if err := e.cache.Rebuild(ctx, source); err != nil {
+				return cur, err
+			}
+			return "", nil
+		}
+		u, ok := b.(unwrapper)
+		if !ok {
+			break
+		}
+		b = u.Unwrap()
+	}
+	return cur, nil
 }
 
 // Sync exchanges source's changes with its remote (Backend.Sync), then

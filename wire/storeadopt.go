@@ -18,6 +18,10 @@ package wire
 //	   vs the folder's rows: absent or older ─▶ written; the same bytes
 //	   ─▶ unchanged; newer or deleted there ─▶ kept (never overwritten,
 //	   never brought back)
+//	   a row the repo deleted, trashed or purged (adoptGone) is never
+//	   adopted: not counted, not copied, never a near-duplicate, its
+//	   files and live tombstone left in the repo (D-737); only a folder
+//	   row it was adopted to before takes the deletion
 //	write: one rowfs batch in the store's local copy, ONE commit (the org
 //	   identity signs an org store's), pushed per the store's push mode
 //	--remove-source: then the adopted branch row files are deleted from
@@ -32,6 +36,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -45,6 +50,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/model/value"
 	opsmemory "github.com/thesatellite-ai/lore/ops/memory"
+	opsmigrate "github.com/thesatellite-ai/lore/ops/migrate"
 	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
@@ -88,6 +94,9 @@ type adoptSourceRows struct {
 
 // Adopt implements opsstores.Adopter.
 func (a *App) Adopt(ctx context.Context, in opsstores.AdoptIn, name, folderName string) (opsstores.AdoptOut, error) {
+	// the refs a converted row held as a name (D-766) are said in out.Refs
+	ctx, takeRefs := opsmigrate.WithWarnings(ctx)
+	given := name                                              // the store as the person named it, for the printed reruns
 	at, err := a.folderStore(ctx, adoptVerb, name, folderName) // the org's store that holds the folder (foldertarget.go)
 	if err != nil {
 		return opsstores.AdoptOut{}, err
@@ -134,10 +143,26 @@ func (a *App) Adopt(ctx context.Context, in opsstores.AdoptIn, name, folderName 
 		out.Push = string(a.storeSettings(gb, place).Push)
 		done()
 	}
+	// D-713: what --move and --commit need is checked before anything is
+	// written (the link's plan, other staged changes)
+	if in.Move {
+		if out.Link, err = a.adoptLink(ctx, src.URL, label, top, folderName, in.Own, false); err != nil {
+			return opsstores.AdoptOut{}, err
+		}
+	}
+	if in.Commit {
+		if err := adoptStagedElsewhere(ctx, top); err != nil {
+			return opsstores.AdoptOut{}, err
+		}
+	}
+	// D-719: the format before anything moves; a 0.1.17-format repo is read
+	// as it is (never migrated) and --move leaves nothing of it behind
+	oldFormat := ProjectFormatOld(top)
 	srcRows, left, err := a.adoptSource(ctx, top)
 	if err != nil {
 		return opsstores.AdoptOut{}, err
 	}
+	liveKeys := adoptLiveKeys(srcRows.rows)
 	out.Left = left
 	have, _, err := f.Read(ctx, "")
 	if err != nil {
@@ -148,22 +173,56 @@ func (a *App) Adopt(ctx context.Context, in opsstores.AdoptIn, name, folderName 
 	if err != nil {
 		return opsstores.AdoptOut{}, err
 	}
-	changes, adopted, err := adoptChanges(rows, have, pid, &out)
+	changes, adopted, err := adoptChanges(ctx, rows, have, pid, &out)
 	if err != nil {
 		return opsstores.AdoptOut{}, err
 	}
+	out.Refs = takeRefs()
+	// D-717: every row the batch writes gets the secret scan of a normal
+	// write before anything is written (refused: nothing in the store).
+	scan, err := a.adoptSecretPlan(ctx, in, at, src, given, folderName, changes)
+	if err != nil {
+		return opsstores.AdoptOut{}, err
+	}
+	defer scan.close()
+	out.Duplicates = nearDuplicates(changes, have) // D-724: listed, never merged (neardup.go)
 	adopted = append(adopted, mapped...)
 	for _, k := range slices.Clone(adopted) {
 		adopted = append(adopted, srcRows.links[k.ID.String()]...)
 	}
-	if in.RemoveSource && out.Live > 0 {
-		out.Left = append(out.Left, "refs/lore/live: "+plural(out.Live, "adopted row")+" stay on the live ref (--remove-source deletes row files only, never a git ref)")
+	// D-939: the copies meet only where the repo reads the folder, and
+	// --remove-source leaves none
+	if in.RemoveSource || !a.adoptRepoReadsFolder(ctx, top, src, folderName) {
+		out.HeldTwice = 0
+	}
+	if in.RemoveSource && !in.Move {
+		// D-939: the actor rows a row left in the repo was saved by stay
+		// (--move's D-731 step settles them once the repo is linked)
+		if adopted, err = adoptKeepWriters(top, adopted); err != nil {
+			return opsstores.AdoptOut{}, err
+		}
 	}
 	if in.DryRun {
 		if in.RemoveSource {
 			out.Removed = countPresent(top, adopted) // what the run would delete
+			if out.LiveRemoved, err = adoptLiveCount(ctx, top, liveKeys); err != nil {
+				return opsstores.AdoptOut{}, err
+			}
+			if in.Move {
+				if out.Tidied, err = adoptTidy(top, oldFormat, adoptedPaths(adopted), false); err != nil {
+					return opsstores.AdoptOut{}, err
+				}
+				out.Left = adoptLeftAfterTidy(out.Left, out.Tidied)
+			}
+			if out.Removed > 0 || len(out.Tidied) > 0 {
+				out.Next = []string{opsstores.AdoptCommitCommand(top, label+"/"+folderName, out.Tidied...)} // the repo commit the run leaves (or makes, --commit)
+			}
 		}
 		return out, nil
+	}
+	var redacted []engine.RedactedWrite
+	if changes, redacted, err = scan.apply(ctx, changes); err != nil {
+		return opsstores.AdoptOut{}, err
 	}
 	if len(changes) > 0 {
 		subject := adoptSubject + folderName + " from " + filepath.Base(top) + " (" + plural(len(changes), "row") + ")"
@@ -174,11 +233,66 @@ func (a *App) Adopt(ctx context.Context, in opsstores.AdoptIn, name, folderName 
 			return opsstores.AdoptOut{}, errs.Prefix(adoptVerb+": write "+label+"/"+folderName, cerr)
 		}
 		out.Pushed, out.Note = pushed, note
+		if terr := scan.redactTasks(ctx, redacted); terr != nil {
+			out.Left = append(out.Left, terr.Error())
+		}
+	}
+	place := label + "/" + folderName
+	if in.Move {
+		if out.Link, err = a.adoptLink(ctx, src.URL, label, top, folderName, in.Own, true); err != nil {
+			return out, errs.Prefix("the rows are in "+place, err).
+				WithHint("rerun the same command: it writes nothing new and finishes the link")
+		}
 	}
 	if in.RemoveSource {
-		if out.Removed, err = removeAdopted(top, adopted); err != nil {
-			return out, errs.Prefix(adoptVerb+": the rows are in "+label+"/"+folderName+" but the repo's copies could not all be removed", err).
+		// D-716: the adopted rows leave the repo's live ref too; left there,
+		// each id was two live rows once the repo read the folder
+		var lerr error
+		out.LiveRemoved, out.LiveKept, lerr = a.adoptLiveRemove(ctx, top, liveKeys)
+		removed, rerr := removeAdopted(top, adopted)
+		out.Removed = len(removed)
+		if in.Move && rerr == nil {
+			// D-719: the stale LORE.md and an old-format repo's place rows
+			// and _meta.json go with the rows; the place rows are rows, so
+			// the hook is told they moved like the others
+			out.Tidied, rerr = adoptTidy(top, oldFormat, adoptedPaths(adopted), true)
+			out.Left = adoptLeftAfterTidy(out.Left, out.Tidied)
+			for _, p := range out.Tidied {
+				if strings.HasPrefix(p, opsstores.AdoptDataDir+"/") {
+					removed = append(removed, p) // _meta.json included: the hook commits its removal (D-719)
+				}
+			}
+		}
+		if in.Move && rerr == nil {
+			// D-731: the actor and project rows nothing left in the repo
+			// references go too (the folder is its own project)
+			var rest []store.Key
+			if rest, _, rerr = movedDropLeftovers(top); rerr == nil && len(rest) > 0 {
+				var gone []string
+				gone, rerr = removeAdopted(top, rest)
+				removed = append(removed, gone...)
+				out.Removed += len(gone)
+			}
+		}
+		// D-710: the hook commits these deletions (the rows live in the
+		// store now) instead of refusing them as removed by hand
+		if merr := RecordMovedOut(ctx, top, place, MovedByAdopt, removed); merr != nil && rerr == nil {
+			rerr = merr
+		}
+		if rerr == nil {
+			rerr = lerr
+		}
+		if rerr != nil {
+			return out, errs.Prefix(adoptVerb+": the rows are in "+place+" but the repo's copies could not all be removed", rerr).
 				WithHint("rerun the same command: it writes nothing new and removes what is left")
+		}
+		changed := out.Removed > 0 || len(out.Tidied) > 0
+		if changed && in.Commit {
+			if out.Commit, err = adoptCommit(ctx, top, place, out.Tidied); err != nil {
+				return out, err
+			}
+		} else if changed {
+			out.Next = []string{opsstores.AdoptCommitCommand(top, place, out.Tidied...)}
 		}
 	}
 	return out, nil
@@ -295,7 +409,7 @@ func (a *App) readAdoptSource(ctx context.Context, top string) ([]adoptRow, map[
 			if xerr != nil {
 				return nil, nil, nil, xerr
 			}
-			changes, cerr := modeBChanges(got)
+			changes, cerr := modeBChanges(ctx, got)
 			if cerr != nil {
 				return nil, nil, nil, errs.Prefix(adoptVerb+": "+v017LoreDB, cerr)
 			}
@@ -348,6 +462,19 @@ func (a *App) readAdoptSource(ctx context.Context, top string) ([]adoptRow, map[
 	return out, linkFiles, left, nil
 }
 
+// adoptGoneWhy is the "left in the repo" reason of the rows adoptGone
+// keeps out of a folder.
+const adoptGoneWhy = "deleted, in the trash or purged: never adopted"
+
+// adoptGone reports a source row the repo no longer has as a note: a
+// tombstone (deleted, or purged by lore trash purge) or a row in the
+// trash. Adopt moves the repo's notes, so it never copies one into a
+// folder that does not hold it (D-737: the owner's deleted and purged live
+// tasks were counted and copied, 38 of them, until lore live compact).
+func adoptGone(r row.Row) bool {
+	return r.Deleted || trashed(r)
+}
+
 // trashed reports a row in the trash (deleted_at set).
 func trashed(r row.Row) bool {
 	at, ok := r.Fields[auditfill.FieldDeletedAt]
@@ -387,7 +514,7 @@ var adoptSkipped = map[row.Table]string{
 // adoptChanges turns the source rows into the folder's changes (see the
 // file comment), filling out's counts; adopted lists the branch rows now
 // in the folder (written, unchanged or kept), for --remove-source.
-func adoptChanges(rows []adoptRow, have []store.Row, pid ids.ID[ids.Project], out *opsstores.AdoptOut) ([]store.Change, []store.Key, error) {
+func adoptChanges(ctx context.Context, rows []adoptRow, have []store.Row, pid ids.ID[ids.Project], out *opsstores.AdoptOut) ([]store.Change, []store.Key, error) {
 	reg, err := builtinRegistry()
 	if err != nil {
 		return nil, nil, err
@@ -406,6 +533,11 @@ func adoptChanges(rows []adoptRow, have []store.Row, pid ids.ID[ids.Project], ou
 	if err != nil {
 		return nil, nil, err
 	}
+	all := make([]row.Row, 0, len(rows))
+	for _, x := range rows {
+		all = append(all, x.r)
+	}
+	names := engine.NewNameRefIndex(all) // a ref holding a name (D-766) resolves among the adopted rows
 	leftCount := map[string]int{}
 	perTable := map[string]int{}
 	var changes []store.Change
@@ -431,7 +563,8 @@ func adoptChanges(rows []adoptRow, have []store.Row, pid ids.ID[ids.Project], ou
 			}
 		}
 		r, _ = engine.NullEmptyRefs(reg, r) // v0.1.17's "" for "no ref" is written as null (engine/emptyref.go)
-		r, _ = auditfill.Defaults(r)        // audit_fields (step 9), as migrate writes them
+		r = resolveNameRefs(ctx, reg, names, r)
+		r, _ = auditfill.Defaults(r) // audit_fields (step 9), as migrate writes them
 		if f, has := def.Field(adoptProjectField); has && f.RefTable == schema.TableProjects && r.Fields != nil {
 			if cur, set := r.Fields[adoptProjectField]; set && sourceProjects[cur.String()] {
 				r.Fields = maps.Clone(r.Fields)
@@ -443,6 +576,10 @@ func adoptChanges(rows []adoptRow, have []store.Row, pid ids.ID[ids.Project], ou
 			return nil, nil, errs.Prefix(adoptVerb+": "+r.Table.String()+"/"+r.ID.String(), err)
 		}
 		cur, held := there[sr.Key()]
+		if adoptGone(r) && (!held || cur.Deleted) {
+			leftCount[r.Table.String()+": "+adoptGoneWhy]++
+			continue
+		}
 		switch {
 		case !held:
 			changes = append(changes, store.Change{Row: sr})
@@ -455,6 +592,9 @@ func adoptChanges(rows []adoptRow, have []store.Row, pid ids.ID[ids.Project], ou
 		}
 		if x.file {
 			adopted = append(adopted, sr.Key())
+		}
+		if (x.file || x.from == fromLive) && engine.CopiesHide(def) && !adoptGone(r) && (!held || !cur.Deleted) {
+			out.HeldTwice++ // the repo keeps it live beside the folder's copy (D-939; Adopt clears it when they never meet)
 		}
 		if !held || (string(cur.Doc) != string(sr.Doc) && !cur.Deleted && cur.HLC.Compare(sr.HLC) < 0) {
 			out.Written++
@@ -538,22 +678,57 @@ func countPresent(top string, adopted []store.Key) int {
 }
 
 // removeAdopted deletes the adopted branch row files from the repo at top
-// (--remove-source) and returns how many it deleted. A file already gone
-// counts nothing (a rerun finishes the job).
-func removeAdopted(top string, adopted []store.Key) (int, error) {
-	data := filepath.Join(top, filepath.FromSlash(rowfs.LayoutRepo.DataPath(rowfs.FolderRoot)))
-	n := 0
+// (--remove-source) and returns the ones it deleted (slash paths from
+// top, for RecordMovedOut). A file already gone is not listed (a rerun
+// finishes the job).
+func removeAdopted(top string, adopted []store.Key) ([]string, error) {
+	data := rowfs.LayoutRepo.DataPath(rowfs.FolderRoot)
+	var removed []string
 	for _, k := range adopted {
-		p := filepath.Join(data, filepath.FromSlash(rowfs.RowPath(k.Table, k.ID)))
+		rel := path.Join(data, rowfs.RowPath(k.Table, k.ID))
+		p := filepath.Join(top, filepath.FromSlash(rel))
 		switch err := os.Remove(p); {
 		case err == nil:
-			n++
+			removed = append(removed, rel)
 		case errors.Is(err, fs.ErrNotExist):
 		default:
-			return n, errs.Wrap(errs.Internal, "remove "+p, err)
+			return removed, errs.Wrap(errs.Internal, "remove "+p, err)
 		}
 	}
-	return n, nil
+	return removed, nil
+}
+
+// adoptedPaths are the repo row paths of adopted (slash, from the top),
+// the files --remove-source deletes.
+func adoptedPaths(adopted []store.Key) []string {
+	data := rowfs.LayoutRepo.DataPath(rowfs.FolderRoot)
+	out := make([]string, 0, len(adopted))
+	for _, k := range adopted {
+		out = append(out, path.Join(data, rowfs.RowPath(k.Table, k.ID)))
+	}
+	return out
+}
+
+// adoptLeftAfterTidy drops the "left in the repo" line of each place table
+// whose rows --move tidied away (D-719): they are not left any more.
+func adoptLeftAfterTidy(left, tidied []string) []string {
+	gone := map[string]bool{}
+	for _, p := range tidied {
+		if t, _, ok := strings.Cut(strings.TrimPrefix(p, opsstores.AdoptDataDir+"/"), "/"); ok {
+			gone[t] = true
+		}
+	}
+	if len(gone) == 0 {
+		return left
+	}
+	out := left[:0:0]
+	for _, l := range left {
+		t, _, _ := strings.Cut(l, ":")
+		if !gone[t] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // adoptRelink moves the --supersedes links lore 0.1.16 and older wrote on

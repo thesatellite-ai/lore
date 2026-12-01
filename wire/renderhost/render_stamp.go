@@ -316,9 +316,13 @@ func pointerCopies(ctx context.Context, root string, pick targetPick) []opsrende
 	}
 	names := make([]string, 0, len(pick.targets))
 	var found []opsrender.CopyFinding
+	// devco:D-856 (D-500): a private project's tracked tool files never get
+	// the pointer (render skips them and says how the tool reads the notes),
+	// so "fix: lore render" for one changed nothing and doctor stayed degraded
+	private := !wire.RepoMayHoldLoreFiles(ctx, root)
 	for _, t := range pick.targets {
 		names = append(names, t.profile.Name)
-		if !t.profile.HasPointerFile() {
+		if !t.profile.HasPointerFile() || private {
 			continue
 		}
 		if (rootProbe{root: root}).State(t.profile.PointerFile) == toolprofile.FileWired {
@@ -470,6 +474,23 @@ func (h *Host) rerenderStaleQuiet(ctx context.Context, root string) {
 	if err := h.runRender(ctx, rf); err != nil {
 		fmt.Fprintln(os.Stderr, h.decor.warn(syncLogPrefix+"re-render "+LoreMDRel+": "+err.Error()))
 	}
+}
+
+// rerenderUntrackedQuiet is rerenderStaleQuiet for a write and a session
+// start (devco:D-936, bug hunt H-197): only a render git does not track is
+// rewritten. A write always leaves uncommitted row files, so the sync's
+// hold (a clean committed render) never applied and every write rewrote a
+// committed .lore/LORE.md and created a LORE.full.md the repo never had:
+// `lore migrate run`'s one printed commit (git add .lore/data && git
+// commit) then left both behind. A committed render is the commit's to
+// refresh: lore's pre-commit hook re-renders it into the commit that
+// carries the row files (CommitRender, D-759), so nothing outside what the
+// write names changes in the work tree.
+func (h *Host) rerenderUntrackedQuiet(ctx context.Context, root string) {
+	if renderTracked(ctx, root) {
+		return
+	}
+	h.rerenderStaleQuiet(ctx, root)
 }
 
 // heldStaleNotice is HeldStaleNotice. It runs after rerenderStaleQuiet:

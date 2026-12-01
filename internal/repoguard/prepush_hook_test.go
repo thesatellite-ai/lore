@@ -36,7 +36,8 @@ var loreTaskfile = filepath.Join(repoRoot, "Taskfile.lore.yml")
 type hookRepo struct {
 	t   *testing.T
 	dir string
-	bin string // holds the stand-in `task`
+	bin string   // holds the stand-in `task`
+	env []string // extra environment for the hook (a test names list)
 }
 
 func newHookRepo(t *testing.T) *hookRepo {
@@ -47,6 +48,10 @@ func newHookRepo(t *testing.T) *hookRepo {
 		}
 	}
 	r := &hookRepo{t: t, dir: gitInitRepo(t), bin: t.TempDir()}
+	// The hook's names guard reads the machine's private list by default; a
+	// scratch push must not depend on it, so the list is absent unless a test
+	// writes one (TestPrePushRefusesListedWord).
+	r.env = []string{"NAMES_GUARD_FILE=" + filepath.Join(r.bin, "no-names-list.txt")}
 	r.git("config", "user.email", "t@example.com")
 	r.git("config", "user.name", "t")
 	r.write("a.txt", "one\n")
@@ -122,7 +127,7 @@ func (r *hookRepo) push(sha string, path string) (int, string, int) {
 	}
 	cmd := testCmd(r.t, "sh", hook, "origin", "git@example.com:x.git")
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "PATH="+path)
+	cmd.Env = append(append(os.Environ(), r.env...), "PATH="+path)
 	cmd.Stdin = strings.NewReader("refs/heads/main " + sha + " refs/heads/main " + zeroSHA + "\n")
 	out, err := cmd.CombinedOutput()
 	code := 0

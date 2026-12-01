@@ -89,6 +89,33 @@ Most agent memory tools bolt a vector database (a search engine that matches by 
 
 If you want a hosted, embeddings-based agent memory, plenty of those exist. If you want **deterministic, private, structured project memory that lands in the file your agent already trusts** — that's lore.
 
+### Why lore over notes files
+
+A folder of tidy markdown notes plus `grep` and `cat` is the honest alternative, so lore measures itself against exactly that. The recall gate ([tests/bench/recall](tests/bench/recall/README.md)) builds one synthetic personal store of about 6,200 rows (40 people, 36 projects, 700 notes, 500 journal days, 4,800 feed events, 110 owed tasks), writes the same facts as a markdown tree, and asks both 70 questions: who is X, project status, a decision and why, what I owe / who owes me, what happened on a day or in a week, everything about X, plus 20 harder ones (paraphrase, a typo in a name, "two Fridays ago", a nickname or role, a fact that changed). lore answers each with one `lore ask --query "who is alice-ng"` style call; the notes side runs the `grep`/`cat` steps a careful agent would. Numbers from the newest run (v0.1.30, 2026-11-21), which meets every bar of the gate:
+
+| | lore | notes + grep |
+|---|---|---|
+| answers right | 70/70 (harder set 20/20) | 70/70 |
+| right answer in the top 3 / first | 70/70 / 70/70, 0 stale facts, 0 noisy answers | (one pile of text) |
+| calls | 70 (one per question) | 114 |
+| characters read | 38,884 | 139,274 (3.6x more) |
+| everything about a person or project | 7,757 chars | 108,300 chars (14x more) |
+| who is X | 546 chars | 6,680 chars (12.2x more) |
+| what I owe / who owes me | 1,173 chars | 1,209 chars |
+| time per call | warm p50 32 ms, max 42 ms; cold max 230 ms (bars: warm under 50 ms, cold under 300 ms; on a loaded shared box) | — |
+
+The same 70 questions asked of two blind agents on one small model (one with only the `lore` command and its skill, one with `grep`/`cat` over the markdown tree, both graded by the same grader):
+
+| | lore agent | grep agent |
+|---|---|---|
+| answers right | 50/50, harder set 20/20 | 50/50, harder set 19/20 |
+| commands run | 133 | 245 |
+| tokens in / out | 4,797,810 / 41,857 | 1,167,430 / 71,582 |
+| cost | $0.87 | $1.28 |
+| wall time | 674 s | 895 s |
+
+The lore agent reads more input tokens (cached ones counted too: it carries the lore skill in every run) and still costs less, because it writes fewer tokens and runs about half the commands. The coding gate ([tests/bench/coding](tests/bench/coding/README.md)) passes too: before each of 30 coding tasks, lore puts every rule and trap the task needs in front of the agent (46/46 rows, 30/30 tasks) with 86% of what it prints applying to the task (bar 80%); in its blind trap run the agent with lore fell into none of 7 traps a hotfix warns about, the agent without lore into 4. Decisions and day/week questions still print more than grep's single matching lines (no bar on those beyond the total). Rerun it yourself with `task bench:recall` (report in `tmp/bench/recall.md`).
+
 ## Install
 
 > **lore needs two pieces, both required:**
@@ -418,7 +445,7 @@ lore keeps a fast local cache in its home folder (`~/.lore/cache/repo/<repo fold
 **Switches.** `LORE_SYNC=0` turns live rows off (like `LORE_LIVE=0`) and stops lore updating the version pin in `.github/workflows/lore-sync-merge.yml`; rows are still written to `.lore/data`, because since 0.1.18 the files are where lore keeps them. `LORE_SYNC_GIT=0` keeps the files but never touches git config, `.gitattributes` or hooks. `LORE_SYNC_QUIET=1` silences progress lines. `LORE_SYNC_ALLOW_SECRETS=1` is ignored since 0.1.18 (a warning says so).
 
 <!-- ds:block id=sync-hooklines-g87bgvsj lines=33-48 -->
-**Hooks.** lore chains a small marked block into the hooks directory git already uses (`.git/hooks`, or the one a hook manager such as husky owns via `core.hooksPath`); it never repoints `core.hooksPath` and never replaces your scripts. Every block is a no-op when lore is not installed, and the pre-commit block skips with an "upgrade it" note on a lore too old to have `sync hook`, so committed hooks do not block a teammate who has not upgraded; the one exception is a lore older than 0.1.18 when `.lore/data` already holds 0.1.18 rows, which refuses a commit that carries row files (and, from the `commit-msg` block, any commit in a client repo; any other commit goes through) with a note naming `doctor --fix` with a 0.1.18 build or installing lore 0.1.18 or newer, because that lore cannot read them (a block runs the build that set it up when that is not the first `lore` on `PATH`, so a preview run beside an older `lore` commits its own rows); and in a client repo (one a lore check has marked with `git config lore.clientrepo true`) the `commit-msg` block refuses the commit when no lore on `PATH` can check it for internal notes, instead of letting it through unchecked. The blocks are POSIX `sh`; on Windows, Git for Windows runs hooks and merge drivers through its bundled shell, so `lore.exe` only needs to be on `PATH`. Several lore projects in one repo (a monorepo) each get their own block. The `commit-msg` block adds a `Lore-Task:` trailer for the task you hold (so a squash merge is still recognised as finishing it) and runs the leak check (internal text pasted into a client repo is refused, see `lore check leaks`). In a client repo the `pre-push` block runs the same leak check on every commit the push sends, so a `git commit --no-verify` is still caught (`git push --no-verify` skips every local check). The `post-commit` and `pre-push` blocks carry finished live rows onto a protected `main` (a `lore: land N rows` commit that rides along with your push); they are one block per repo and skip quietly on a lore too old to have `lore land`.
+**Hooks.** lore chains a small marked block into the hooks directory git already uses (`.git/hooks`, or the one a hook manager such as husky owns via `core.hooksPath`); it never repoints `core.hooksPath` and never replaces your scripts. Every block is a no-op when lore is not installed, and the pre-commit block skips with an "upgrade it" note on a lore too old to have `sync hook`, so committed hooks do not block a teammate who has not upgraded; the one exception is a lore older than 0.1.18 when `.lore/data` already holds 0.1.18 rows, which refuses a commit that carries row files (and, from the `commit-msg` block, any commit in a client repo; any other commit goes through) with a note naming `doctor --fix --pin-hooks` run with a 0.1.18 build (so the hooks run that build) or installing lore 0.1.18 or newer, because that lore cannot read them (a block runs the build that set it up when that is not the first `lore` on `PATH`, so a preview run beside an older `lore` commits its own rows); and in a client repo (one a lore check has marked with `git config lore.clientrepo true`) the `commit-msg` block refuses the commit when no lore on `PATH` can check it for internal notes, instead of letting it through unchecked. The blocks are POSIX `sh`; on Windows, Git for Windows runs hooks and merge drivers through its bundled shell, so `lore.exe` only needs to be on `PATH`. Several lore projects in one repo (a monorepo) each get their own block. The `commit-msg` block adds a `Lore-Task:` trailer for the task you hold (so a squash merge is still recognised as finishing it) and runs the leak check (internal text pasted into a client repo is refused, see `lore check leaks`). In a client repo the `pre-push` block runs the same leak check on every commit the push sends, so a `git commit --no-verify` is still caught (`git push --no-verify` skips every local check). The `post-commit` and `pre-push` blocks carry finished live rows onto a protected `main` (a `lore: land N rows` commit that rides along with your push); they are one block per repo and skip quietly on a lore too old to have `lore land`.
 
 ### Merges and pull requests
 

@@ -22,6 +22,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/hlc"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
+	"github.com/thesatellite-ai/lore/model/value"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -55,6 +56,9 @@ const (
 	tblTables   = "_tables"
 	tblRefs     = "row_refs"
 	tblExpanded = "row_expanded"
+	// tblRefsStamp holds the refs stamp the file's row_refs and
+	// row_expanded were last expanded at (RefreshRefs, devco D-793).
+	tblRefsStamp = "_refs_stamp"
 )
 
 // internalDDL creates the internal tables (idempotent).
@@ -67,6 +71,7 @@ var internalDDL = []string{
 	`CREATE TABLE IF NOT EXISTS "` + tblRefs + `" (entity_table TEXT NOT NULL, entity_id TEXT NOT NULL, field TEXT NOT NULL, ref_id TEXT NOT NULL, PRIMARY KEY (entity_table, entity_id, field, ref_id))`,
 	`CREATE INDEX IF NOT EXISTS "ix_row_refs_ref" ON "` + tblRefs + `" (ref_id)`,
 	`CREATE TABLE IF NOT EXISTS "` + tblExpanded + `" (entity_table TEXT NOT NULL, entity_id TEXT NOT NULL, field TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (entity_table, entity_id, field))`,
+	`CREATE TABLE IF NOT EXISTS "` + tblRefsStamp + `" (stamp TEXT NOT NULL)`,
 	mirrorDDL,
 	mirrorTableIndexDDL,
 }
@@ -85,6 +90,28 @@ type Cache struct {
 	exp    Expander
 	st     state
 	closed bool
+	// unfoldReads counts the per-row reads unfoldSnippet made (devco:D-808:
+	// a search must not read every hit's row to restore a ı; tests read it).
+	unfoldReads int
+	// lazy is the current stamp a handle was opened from without
+	// connecting (stamp.go, devco:D-826): Cursor and RefreshRefs answer
+	// from it; anything that needs st runs init first (ensureInit), which
+	// clears it. nil once init ran.
+	lazy *fileStamp
+	// committed is true once this handle committed a write: only then does
+	// Close stamp the file again (devco:D-839: a read writes no stamp).
+	committed bool
+	// stamped is what the files looked like when this handle last wrote
+	// its stamp (stamp.go stampHolds: Close then needs no restamp).
+	stamped stampedFiles
+	// adoptStamp is true when the file's stamp was stale only because
+	// another lore binary wrote it (stampOtherBinary): a full open that
+	// finds the file current writes the stamp for this binary
+	// (devco:D-865, stamp.go).
+	adoptStamp bool
+	// noFresh turns the fresh-row path off (freshrow.go), so a test can
+	// build the same rows both ways and compare every table.
+	noFresh bool
 }
 
 var _ store.Cache = (*Cache)(nil)
@@ -112,13 +139,17 @@ func openCache(ctx context.Context, path string, reg *schema.Registry, exp Expan
 	if _, err := fileDSN(path); err != nil {
 		return nil, err // a bad path or a symlink is refused before any template copy
 	}
+	if c := takeHandle(ctx, path, reg, exp, free); c != nil {
+		return c, nil // handlepool.go: the read server kept this file's handle (devco:D-890)
+	}
 	dropOrphanWAL(path)
 	seedFromTemplate(ctx, path, reg, exp)
 	return openFile(ctx, path, reg, exp, free)
 }
 
 // walSuffixes are the files SQLite keeps beside a cache file in WAL mode.
-var walSuffixes = []string{"-wal", "-shm"}
+// The open stamp (stamp.go) goes with them: it describes the gone file.
+var walSuffixes = []string{"-wal", "-shm", stampSuffix}
 
 // dropOrphanWAL removes the -wal and -shm files of a cache file that is
 // gone. A cache is derived (deleting it loses nothing), but deleting it
@@ -150,10 +181,16 @@ func openFile(ctx context.Context, path string, reg *schema.Registry, exp Expand
 		return nil, openErr("cache", path, err)
 	}
 	db.SetMaxOpenConns(1)
+	st, fit := readStamp(path, reg)
+	if fit == stampCurrent {
+		// devco:D-826: a current stamp: no connection, no schema parse
+		// until something needs more than the cursors (ensureInit)
+		return &Cache{db: db, base: reg, exp: exp, writes: fileWrites{path: path, free: free}, lazy: &st}, nil
+	}
 	if err := connectBusy(ctx, db); err != nil {
 		return nil, errors.Join(explainOpen(path, openErr("cache", path, err), free), db.Close())
 	}
-	c := &Cache{db: db, base: reg, exp: exp, writes: fileWrites{path: path, free: free}}
+	c := &Cache{db: db, base: reg, exp: exp, writes: fileWrites{path: path, free: free}, adoptStamp: fit == stampOtherBinary}
 	if err := c.init(ctx); err != nil {
 		return nil, errors.Join(explainOpen(path, err, free), db.Close())
 	}
@@ -164,7 +201,20 @@ func openFile(ctx context.Context, path string, reg *schema.Registry, exp Expand
 // immediate transactions). The
 // path is made absolute and URI-escaped, so a '?' or '#' in a folder name
 // cannot be read as DSN options.
-func fileDSN(path string) (string, error) {
+func fileDSN(path string) (string, error) { return fileDSNMode(path, false) }
+
+// fileDSNExisting is fileDSN for a file that must already exist: the open
+// fails (SQLITE_CANTOPEN) instead of creating an empty database at path.
+// Why (devco:D-990, public issue #178): restamp opens a cache again after
+// its handle closed, and the daily cache sweep may have removed the file
+// in between (the read server holds a deleted repo copy's cache until it
+// exits); the plain DSN re-created an empty 4 KB file at the swept path,
+// which then waited a day for the next sweep.
+func fileDSNExisting(path string) (string, error) { return fileDSNMode(path, true) }
+
+// fileDSNMode builds fileDSN's DSN; existing adds mode=rw (read-write,
+// never create).
+func fileDSNMode(path string, existing bool) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", errs.Wrap(errs.BadPath, "sqlite cache: bad path", err)
@@ -174,6 +224,9 @@ func fileDSN(path string) (string, error) {
 	}
 	u := url.URL{Scheme: fileuri.Scheme, Path: fileuri.URLPath(abs)} // file:///C:/... on Windows, never C: as a host
 	q := url.Values{}
+	if existing {
+		q.Add("mode", "rw")
+	}
 	// busy_timeout first: the pragmas run in order on every new
 	// connection, and switching a fresh file to WAL needs a lock another
 	// process may hold; set after it, the switch failed at once with
@@ -223,7 +276,17 @@ func (c *Cache) init(ctx context.Context) error {
 			return err
 		}
 		if ok {
+			// devco:D-839: a read never writes the stamp of a file that
+			// changed since it (a dry run writes nothing under the lore
+			// home); the process that committed to the file stamps it again
+			// after its close (Close, restamp). devco:D-865: a stamp stale
+			// only because another lore binary wrote it is written again
+			// for this one, or no read after an upgrade is ever warm.
 			c.st = st
+			if c.adoptStamp {
+				c.adoptStamp = false
+				c.writeStamp(ctx)
+			}
 			return nil
 		}
 	}
@@ -252,8 +315,8 @@ func (c *Cache) init(ctx context.Context) error {
 		if err := tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app); err != nil {
 			return dbErr("read layout stamp", err)
 		}
-		if int32(app) != ddlStamp { // stamped once per DDL change, like user_version (B1-16)
-			if _, err := tx.ExecContext(ctx, qStampDDL); err != nil {
+		if int32(app) != ddlStamp() { // stamped once per DDL change, like user_version (B1-16)
+			if _, err := tx.ExecContext(ctx, qStampDDL()); err != nil {
 				return dbErr("stamp layout", err)
 			}
 		}
@@ -266,7 +329,18 @@ func (c *Cache) init(ctx context.Context) error {
 		return err
 	}
 	c.st = st
+	c.writeStamp(ctx)
 	return nil
+}
+
+// ensureInit runs init on a handle opened from a stamp (lazy), once: the
+// table state and the checks of a full open, before anything needs them.
+func (c *Cache) ensureInit(ctx context.Context) error {
+	if c.lazy == nil {
+		return nil
+	}
+	c.lazy = nil
+	return c.init(ctx)
 }
 
 // Prefixes of a view the internal DDL drops and creates again on every open
@@ -353,6 +427,9 @@ func escapeQuoted(s string) string {
 // once (`lore fix --all` children over a shared store cache) a writer
 // could lose every turn past busy_timeout and fail "database is locked".
 func (c *Cache) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if err := c.ensureInit(ctx); err != nil {
+		return err
+	}
 	tx, err := beginWrite(ctx, c.db)
 	if err != nil {
 		return dbErr("begin", err)
@@ -364,6 +441,8 @@ func (c *Cache) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err := tx.Commit(); err != nil {
 		return c.writes.explain(dbErr("commit", err))
 	}
+	c.committed = true
+	c.writeStamp(ctx) // stamp.go: the next read opens without connecting
 	return nil
 }
 
@@ -404,10 +483,15 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 			return err
 		}
 		applied := make([]store.Row, 0, len(rows))
+		fresh := make([]bool, 0, len(rows)) // per applied row: its id is new to the file (freshrow.go)
 		kindsChanged := false
 		var taskIDs []string // the applied tasks rows, for the closure (P3-PERF-1)
+		seen, err := newRawSeen(ctx, tx, source)
+		if err != nil {
+			return err
+		}
 		for _, r := range rows {
-			newer, err := keepRaw(ctx, tx, source, r)
+			newer, isNew, err := keepRaw(ctx, tx, source, r, seen)
 			if err != nil {
 				return err
 			}
@@ -415,6 +499,7 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 				continue
 			}
 			applied = append(applied, r)
+			fresh = append(fresh, isNew && !c.noFresh)
 			if r.Table == schema.TableTasks {
 				taskIDs = append(taskIDs, r.ID.String())
 			}
@@ -431,13 +516,21 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 				return err
 			}
 		}
-		for _, r := range applied {
-			if err := c.project(ctx, tx, st, source, r); err != nil {
+		metas := make([]map[ids.ID[ids.MetaKey]]value.JSON, len(applied)) // per applied row: its metadata, for the quarantine
+		for i, r := range applied {
+			d := decodeApplied(r) // once for project and the quarantine (H-284)
+			if err := c.projectDecoded(ctx, tx, st, source, r, d, fresh[i]); err != nil {
 				return err
 			}
+			if d.err == nil {
+				metas[i] = d.r.Meta
+			}
+		}
+		if err := flushFTS(ctx, tx, ""); err != nil { // the fresh rows' FTS entries (freshrow.go)
+			return err
 		}
 		// METADATA 3.13: quarantined metadata, counted and kept out of row_meta
-		if err := refreshMetaQuarantine(ctx, tx, source, applied); err != nil {
+		if err := refreshMetaQuarantine(ctx, tx, source, applied, fresh, metas); err != nil {
 			return err
 		}
 		if kindsChanged {
@@ -450,7 +543,7 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 			if err := syncTaskNodes(ctx, tx, string(source), taskIDs); err != nil {
 				return err
 			}
-			if err := updateTaskTree(ctx, tx); err != nil {
+			if err := updateTaskTree(ctx, tx, taskIDs); err != nil {
 				return err
 			}
 		}
@@ -469,35 +562,59 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 }
 
 // keepRaw stores r in `_rows` unless the held copy is newer; it reports
-// whether r was stored.
-func keepRaw(ctx context.Context, tx *sql.Tx, source store.Source, r store.Row) (bool, error) {
+// whether r was stored and whether no copy of r's id (any source, any
+// table) was held before (fresh, freshrow.go). seen (may be nil) skips
+// the lookups that cannot find anything (rawSeen).
+func keepRaw(ctx context.Context, tx *sql.Tx, source store.Source, r store.Row, seen *rawSeen) (stored, fresh bool, err error) {
 	if !r.Table.Valid() || r.ID.IsZero() || r.HLC.IsZero() || len(r.Doc) == 0 {
-		return false, errs.New(errs.InvalidInput, "sqlite cache: row without table, id, hlc or document")
+		return false, false, errs.New(errs.InvalidInput, "sqlite cache: row without table, id, hlc or document")
 	}
 	var (
 		held    string
 		heldDel int
 		heldDoc []byte
 	)
-	err := txQueryRow(ctx, tx, `SELECT hlc, deleted, doc FROM "`+tblRows+`" WHERE source = ? AND tbl = ? AND id = ?`,
-		string(source), r.Table.String(), r.ID.String()).Scan(&held, &heldDel, &heldDoc)
+	id := r.ID.String()
+	err = sql.ErrNoRows
+	if !seen.none(id) {
+		heldLookups.Add(1)
+		err = txQueryRow(ctx, tx, `SELECT hlc, deleted, doc FROM "`+tblRows+`" WHERE source = ? AND tbl = ? AND id = ?`,
+			string(source), r.Table.String(), id).Scan(&held, &heldDel, &heldDoc)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		other := false
+		if !seen.noneElsewhere(id) {
+			heldLookups.Add(1)
+			var herr error
+			if other, herr = idHeld(ctx, tx, id); herr != nil {
+				return false, false, herr
+			}
+		}
+		fresh = !other
 	case err != nil:
-		return false, dbErr("read held row", err)
+		return false, false, dbErr("read held row", err)
 	default:
 		h, err := hlc.Parse(held)
 		if err != nil {
-			return false, errs.Wrap(errs.DBCorrupt, "sqlite cache: held row has a bad hlc", err)
+			return false, false, errs.Wrap(errs.DBCorrupt, "sqlite cache: held row has a bad hlc", err)
 		}
 		switch c := r.HLC.Compare(h); {
 		case c < 0:
-			return false, nil
+			// An older copy than the held one: a refresh that read the row
+			// before a newer write was applied, so it is not put back,
+			// unless the backend holds exactly this copy now (the file went
+			// back to it: store.CurrentCheck, devco D-920). Then the files
+			// are the truth and the held copy, which no file has any more,
+			// goes.
+			if check := store.CurrentCheckOf(ctx); check == nil || !check(ctx, r) {
+				return false, false, nil
+			}
 		case c == 0 && (heldDel == 1) == r.Deleted && bytes.Equal(heldDoc, r.Doc):
 			// The same row again: a full re-read (the live ref moved, D-159)
 			// hands every row back, and re-projecting identical rows was a
 			// tenth of a second of every agent command under the live lock.
-			return false, nil
+			return false, false, nil
 		}
 	}
 	deleted := 0
@@ -506,10 +623,11 @@ func keepRaw(ctx context.Context, tx *sql.Tx, source store.Source, r store.Row) 
 	}
 	if _, err := txExec(ctx, tx,
 		`INSERT OR REPLACE INTO "`+tblRows+`" (source, tbl, id, hlc, deleted, doc) VALUES (?, ?, ?, ?, ?, ?)`,
-		string(source), r.Table.String(), r.ID.String(), r.HLC.String(), deleted, r.Doc); err != nil {
-		return false, dbErr("store row", err)
+		string(source), r.Table.String(), id, r.HLC.String(), deleted, r.Doc); err != nil {
+		return false, false, dbErr("store row", err)
 	}
-	return true, nil
+	seen.add(id)
+	return true, fresh, nil
 }
 
 // Cursor implements store.Cache.
@@ -518,6 +636,9 @@ func (c *Cache) Cursor(ctx context.Context, source store.Source) (store.Cursor, 
 	defer c.mu.Unlock()
 	if err := c.usable(); err != nil {
 		return "", err
+	}
+	if c.lazy != nil {
+		return store.Cursor(c.lazy.Cursors[string(source)]), nil // absent: never applied, as ErrNoRows below
 	}
 	var cur string
 	err := c.db.QueryRowContext(ctx, `SELECT cursor FROM "`+tblCursors+`" WHERE source = ?`, string(source)).Scan(&cur)
@@ -586,9 +707,18 @@ func (c *Cache) Close() error {
 	if c.closed {
 		return nil
 	}
+	if putHandle(context.Background(), c) {
+		c.closed = true // handlepool.go: kept idle for the read server's next command (devco:D-890)
+		return nil
+	}
 	c.closed = true
 	if err := c.db.Close(); err != nil {
 		return dbErr("close", err)
+	}
+	// stamp.go: the close folded the WAL into the file only when it was the
+	// file's last connection; otherwise the last commit's stamp holds (D-848)
+	if c.committed && !c.stampHolds() {
+		c.restamp(context.Background())
 	}
 	return nil
 }
@@ -619,6 +749,7 @@ func (c *Cache) ResolveID(ctx context.Context, id ids.AnyID) (LensHit, error) {
 func (c *Cache) Tables() []row.Table {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_ = c.ensureInit(context.Background()) // a failed init leaves no tables, which is what it can tell
 	return c.st.names()
 }
 

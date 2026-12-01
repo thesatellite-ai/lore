@@ -6,8 +6,8 @@ You want this page when you assign work to a group rather than a person, or keep
 
 ## Before you start
 
-- The org's store holds its roster (the `org` folder by default), and the people you add are on it: an admin added them with [`lore member add`](members.md) (which can put them on teams at once), they ran `lore actor register` in a repo of the org, or they joined from an [invite](invites.md). `lore actor list` shows them.
-- Anyone on the roster may change the teams, except a contractor: a person whose open stint is a `contractor` one writes only to their projects' folders, so their team commands (and company rules, `--to <org>/org`) are refused with one `E_REFUSED` line naming the stint. A coding agent runs the team commands as its person, like every other roster command (`agents.may_manage_people`, see [Agents](agents.md)).
+- The org's store holds its roster (the `org` folder by default), and the people you add are on it: an admin added them with [`lore member add`](members.md) (which can put them on teams at once), they ran `lore actor register` in a repo of the org, or they joined from an [invite](invites.md). `lore actor list` shows them; `lore actor list --with teams` adds the teams each person is on, and `lore actor show` names them on a `teams:` line.
+- In an org store only an admin of the org changes the teams (`team add`, `team rename`, `team remove`, `team member add`, `team member remove`, and the team contact commands): who is on `@web` decides who adds rules and notes in `<org>/web` and who changes its must rules and critical or high hotfixes (see [Members](members.md)), so a member who could put themselves on a team could add anywhere. A member who runs one is refused with `E_REFUSED` "only an admin of the org can change the team @web …", naming the admins and the exact line an admin runs (`lore team member add --handle @web --members @mo`), with nothing written; every member still reads the teams (`team list`, `team show`). A person taking up their own invite joins the teams it names. While the roster names no admin (an org from before org roles) anyone on it may change the teams. A contractor (a person whose open stint is a `contractor` one) writes only to their projects' folders, so their team commands (and company rules, `--to <org>/org`) are refused with one `E_REFUSED` line naming the stint. A coding agent runs the team commands as its person, like every other roster command (`agents.may_manage_people`, see [Agents](agents.md)).
 
 ## Step 1 — Make a team
 
@@ -35,6 +35,8 @@ members (2):
 <!-- /example -->
 
 `--members` takes `@handle`s, `act_` ids or emails, comma-separated or repeated. A handle is one lowercase word (letters, digits, `_` and `-`). Accents are dropped, never the rest of the word: `lore member add --handle chloé` stores `@chloe`, and `--assign @chloé` or `@Chloe` finds the same person. A handle that is not on the roster but close to one (a roster written by an older lore holds `@chlo` for chloé) is answered with that handle and the `lore member edit --who @chlo --handle chloe` that renames it; `member add` for someone already on the roster with another `--handle` says the handle is unchanged and names the same command.
+
+A team holds custom fields as a person does (an emoji, its chat room): `lore team add --handle @web --meta emoji=🕸️ --meta room=web-chat --yes` stores them on the team's row as [metadata](../knowledge/variables-and-metadata.md); `lore team show` prints them under `meta:` and `lore team show --json` and `lore team list --json` carry them as `meta`. `lore meta set --id <id> --pair room=web-ops` (the team's `tem_` id) changes one and `lore meta unset --id <id> --key room` removes it. A key can be required on teams: after `lore meta edit --id emoji --required-on teams --yes`, a `lore team add` without `--meta emoji=<value>` is refused with `E_META_REQUIRED`.
 
 ## Step 2 — Assign work to the team
 
@@ -106,6 +108,10 @@ $ lore team list --json
 <!-- /example -->
 
 To change the handle itself, `lore team rename --handle @web --to @frontend` keeps the team (same `tem_` id and members): tasks assigned to it show `@frontend` from then on, and a pending invite that named `@web` names `@frontend`. The new handle may not be a person's or another team's, removed ones included. The old handle names nobody afterwards: `--assign @web` is refused, and the hint lists the teams there are now, so the new handle is in it.
+
+## Step 3b — Give the team a contact
+
+A team keeps contacts the way a person does: its chat channel, its mailing list, its page. `lore team contact add --handle @web --type slack --value '#web-team' --label announcements` adds one; the type is checked like a person's contact (`lore contact-type list`: `slack`, `discord`, `email`, `website`, … and any type the org added), and an email or URL is normalised the same way. The first contact of a type is its primary; `--primary` makes another one primary. `lore team show --handle @web` prints the contacts under `contacts (n):` with their `tcn_` ids, `lore team list` adds the primary of each type to the team's line (`@web  Web  2 member(s)  slack #web-team`), and both carry them in `--json` as `contacts` (`type`, `value`, `value_norm`, `label`, `primary`, `url`). `lore team contact list` lists every team's contacts (`--handle @web` for one team, `--type slack` for one type, `--store <org>` from a folder no org applies to); `lore team contact edit --id <tcn_id>` changes `--value`, `--label`, `--note` or `--primary` / `--no-primary`, and `lore team contact remove --id <tcn_id>` moves one to the trash. A team contact is never an identity: no git email or login resolves to a team. Like the team itself, only an admin of the org changes its contacts, and a removed team takes none until `team add` brings it back.
 
 ## What lore refuses
 

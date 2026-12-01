@@ -15,6 +15,7 @@ import (
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/tasktree"
 	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/ops/internal/bulk"
 	"github.com/thesatellite-ai/lore/ops/internal/work"
 	"github.com/thesatellite-ai/lore/store"
@@ -58,6 +59,13 @@ func (o ops) split(ctx context.Context, in SplitIn) (SplitOut, error) {
 		return SplitOut{}, err
 	}
 	project := work.Field(pr, work.FieldProject)
+	// devco:D-777: the pieces join the parent's project as an id, never
+	// as a --project value (that resolves among the repo store's projects
+	// only, and a parent in a store folder is in the folder's project)
+	parentPID, err := rowProject(pr)
+	if err != nil {
+		return SplitOut{}, err
+	}
 	probe := AddIn{Parent: id.String(), Priority: in.Priority, Commitment: in.Commitment} // shared flags are not inherited
 	par, err := o.addParent(ctx, &probe, project)
 	if err != nil {
@@ -83,16 +91,14 @@ func (o ops) split(ctx context.Context, in SplitIn) (SplitOut, error) {
 		out.Added = append(out.Added, SplitAdded{Title: p.Title, Rank: rank, Priority: p.Priority, Commitment: p.Commitment, Assign: p.Assign, Due: p.Due})
 		rank = tasktree.After(rank)
 	}
-	if in.DryRun {
-		out.Human = "would add " + strconv.Itoa(len(pieces)) + " sub-tasks under " + id.String() + " " + par.title + ":\n" +
-			splitList(out.Added) + inheritedLine(par) + "nothing written (--dry-run)\n"
-		return out, nil
+	bctx := engine.WithCheckOnly(ctx) // the dry run's stage reads its own rows (engine.stagedView)
+	if !in.DryRun {
+		var batch ids.ID[ids.Batch]
+		if bctx, batch, err = bulk.Begin(ctx, bulk.KindTask); err != nil {
+			return SplitOut{}, err
+		}
+		out.Batch = batch.String()
 	}
-	bctx, batch, err := bulk.Begin(ctx, bulk.KindTask)
-	if err != nil {
-		return SplitOut{}, err
-	}
-	out.Batch = batch.String()
 	// run:plat:split-perf: every child (and the default list, the caller's
 	// actor row) is staged and written as ONE store commit, not one per
 	// child; a refused child writes nothing at all. Staged rows are not
@@ -109,16 +115,31 @@ func (o ops) split(ctx context.Context, in SplitIn) (SplitOut, error) {
 		a, aerr := o.add(sctx, AddIn{
 			Title: p.Title, Body: p.Body, Priority: p.Priority, Commitment: p.Commitment,
 			Assign: p.Assign, Due: p.Due, Tasklist: tasklist,
-			Parent: id.String(), Key: key, Project: project, rank: out.Added[i].Rank,
+			Parent: id.String(), Key: key, placeProject: parentPID, rank: out.Added[i].Rank,
 		})
 		if aerr != nil {
 			return SplitOut{}, aerr
 		}
-		out.Added[i].ID = a.Data.ID
+		// devco:D-943: a dry run's ids come from the discarded stage and
+		// are never the ids the write gives, so it shows none (as before
+		// D-932 ran the real adds): a printed id a later command cannot find
+		if !in.DryRun {
+			out.Added[i].ID = a.Data.ID
+		}
 		out.Added[i].Rank = a.Data.Rank
 		if tasklist == "" && !a.existed {
 			tasklist = a.Data.TaskListID
 		}
+	}
+	if in.DryRun {
+		// devco:D-932: the dry run ran every piece's real add into the
+		// stage (Run made ctx check-only too); discarding it writes
+		// nothing, so a piece the write refuses failed above with the
+		// write's code
+		engine.Discard(sctx)
+		out.Human = "would add " + strconv.Itoa(len(pieces)) + " sub-tasks under " + id.String() + " " + par.title + ":\n" +
+			splitList(out.Added) + inheritedLine(par) + "nothing written (--dry-run)\n"
+		return out, nil
 	}
 	if _, err = engine.Commit(sctx); err != nil {
 		return SplitOut{}, err

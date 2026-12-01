@@ -73,6 +73,9 @@ func (e *Engine) create(ctx context.Context, target store.Source, table row.Tabl
 		return Written{}, err
 	}
 	dropNulls(typed)
+	if typed, err = e.placeFolderProject(ctx, target, def, typed); err != nil { // D-718
+		return Written{}, err
+	}
 	names := slices.Sorted(maps.Keys(typed))
 	if err = refuseMarkers(typed, names); err != nil {
 		return Written{}, err
@@ -266,7 +269,13 @@ func (e *Engine) Update(ctx context.Context, ref Ref, patch map[string]value.Val
 	if err != nil {
 		return Written{}, err
 	}
-	return e.updateFrom(ctx, src, cur, patch)
+	// a field saved from a masked read keeps the stored value under each
+	// mask (devco:D-717, maskedit.go): the mask is never stored over it
+	patch, kept, err := e.keepMaskedSpans(ctx, src, cur, patch)
+	if err != nil {
+		return Written{}, err
+	}
+	return e.updateFrom(withKeptSpans(ctx, kept), src, cur, patch)
 }
 
 // updateFrom is Update of the row cur of store src: Update reads cur
@@ -892,13 +901,23 @@ func (e *Engine) applyStep(s step, actor ids.ID[ids.Actor]) (row.Row, Action) {
 }
 
 // Get returns one row, tombstones included (a tombstone answers "what was
-// this"). The source store is returned with it.
+// this"). The source store is returned with it. It is a read: the text is
+// masked as every read masks it (devco:R-14), unless ctx is WithRawRead.
 func (e *Engine) Get(ctx context.Context, ref Ref) (store.Source, row.Row, error) {
-	return e.locate(ctx, ref)
+	src, r, err := e.locate(ctx, ref)
+	if err != nil {
+		return src, r, err
+	}
+	return src, e.maskRead(ctx, src, r), nil
 }
 
 // locate finds ref's row and the store holding it. A purged id whose live
-// file came back reads as a tombstone (hidePurged).
+// file came back reads as a tombstone (hidePurged). The row is the stored
+// one, never read-masked: locate is the write paths' read (update, move,
+// delete, restore, revert), and a masked row there was scanned without its
+// secret and written back with "[redacted …]" in place of the stored text
+// (devco:D-717: a bulk move after `secrets allow rm` moved two keyed notes
+// unscreened). Get masks for the readers.
 func (e *Engine) locate(ctx context.Context, ref Ref) (store.Source, row.Row, error) {
 	src, r, _, err := e.locateRaw(ctx, ref)
 	return src, r, err
@@ -967,12 +986,12 @@ func (e *Engine) locateIn(ctx context.Context, names []store.Source, table row.T
 		if err != nil {
 			return "", row.Row{}, false, err
 		}
-		found = append(found, copyHit{src: name, row: e.readRow(ctx, name, got), hidden: res})
+		found = append(found, copyHit{src: name, row: e.readRow(WithRawRead(ctx), name, got), hidden: res}) // stored text: see locate
 	}
 	if len(found) == 0 {
 		return "", row.Row{}, false, errs.Wrap(errs.NotFound, "no row "+ref.ID.String(), store.ErrNotFound)
 	}
-	h, err := pickCopy(ref.ID, found)
+	h, err := e.pickCopy(ref.ID, found)
 	if err != nil {
 		return "", row.Row{}, false, err
 	}
@@ -994,12 +1013,18 @@ type copyHit struct {
 // copy the nearest tombstone answers (`show` says deleted, a purged id
 // says E_PURGED on a write). An actor id is the exception: its copies are
 // one person and the newest answers (newestCopy).
-func pickCopy(id ids.AnyID, found []copyHit) (copyHit, error) {
+//
+// A copy a move left behind (its tombstone has not arrived) yields to the
+// moved copy (moved_leftover.go, devco:D-749).
+func (e *Engine) pickCopy(id ids.AnyID, found []copyHit) (copyHit, error) {
 	var live []copyHit
 	for _, h := range found {
 		if !h.row.Deleted {
 			live = append(live, h)
 		}
+	}
+	if len(live) > 1 && id.Prefix() != ids.PrefixActor {
+		live = e.dropMoveLeftovers(live)
 	}
 	switch len(live) {
 	case 0:
@@ -1014,7 +1039,26 @@ func pickCopy(id ids.AnyID, found []copyHit) (copyHit, error) {
 	for i, h := range live {
 		parts[i] = string(h.src)
 	}
-	return copyHit{}, AmbiguousIDErr(id.String(), parts)
+	if e.repoFormatOld && slices.Contains(parts, string(store.SourceRepo)) {
+		return copyHit{}, ambiguousOldFormatErr(id.String(), parts)
+	}
+	// devco:D-934: the hint keeps the newest copy (the one every list
+	// read shows, staleCopyOf's rule), never just the last place named;
+	// copies at one version (a fresh lore store adopt) lose nothing either
+	// way, so the hint offers each place
+	return copyHit{}, AmbiguousIDErr(id.String(), parts, newestPlace(live))
+}
+
+// newestPlace is the place of the one newest copy of live (highest HLC),
+// "" when two or more copies share that HLC (one version: any can stay).
+func newestPlace(live []copyHit) string {
+	best := newestCopy(live)
+	for _, h := range live {
+		if h.src != best.src && h.row.HLC.Compare(best.row.HLC) == 0 {
+			return ""
+		}
+	}
+	return string(best.src)
 }
 
 // AmbiguousIDErr is the E_AMBIGUOUS_ID refusal of an id held live in two
@@ -1023,12 +1067,18 @@ func pickCopy(id ids.AnyID, found []copyHit) (copyHit, error) {
 // that settles copies of one row. One wording for every lookup by id: the
 // engine's (pickCopy) and the outside-a-repo folder scan (wire), which
 // before devco D-689 answered the first folder holding the id.
-func AmbiguousIDErr(id string, places []string) error {
-	// B1-5: the old hint ("name the store with --to") named a flag show,
-	// edit and migrate run do not take. row move does, and settles it: a
-	// move into a store that already holds the row only leaves a tombstone
-	// where the other copy was (Move, interrupted-move rule).
-	keep := places[len(places)-1]
+//
+// keep is the place of the newest copy (highest HLC, the copy list reads
+// show), "" when no one copy is newest (copies at one version) or the
+// caller cannot tell (wire's folder scan reads no HLC). Why (devco:D-934, bug hunt H-195): the hint used to say `lore row
+// move --id X --to <last place>` keeps the copy in <last place>, which
+// kept the stale copy and tombstoned the edited one when the edit was in
+// the other place, and in a repo attaching both places that move was
+// itself refused E_AMBIGUOUS_ID. The hint now names the bulk move of the
+// one row (the copied_id lint fix, verified to keep the --to copy) from
+// every other place into keep; with keep unknown it names both
+// directions so the person picks after reading each copy.
+func AmbiguousIDErr(id string, places []string, keep string) error {
 	// devco D-689: an id that repeats across folders (a natural id an older
 	// lore derived without the folder) is two rows, not two copies; the
 	// hint first says how to read each one, by its place
@@ -1037,7 +1087,50 @@ func AmbiguousIDErr(id string, places []string) error {
 		reads[i] = "`lore show --id " + id + " --store " + p + "`"
 	}
 	return errs.New(errs.AmbiguousID, id+" is in "+strings.Join(places, " and ")+": two live rows with one id").
-		WithHint("read each with " + strings.Join(reads, " or ") + "; if they are copies of one row, `lore row move --id " + id + " --to " + keep + "` keeps the copy in " + keep + " and leaves a tombstone in the other store; in a repo upgraded from lore 0.1.17, `lore fix` settles a row a newer lore moved")
+		WithHint("read each with " + strings.Join(reads, " or ") + "; " + keepCopyHint(id, places, keep) + "; in a repo upgraded from lore 0.1.17, `lore fix` settles a row a newer lore moved")
+}
+
+// keepCopyHint is the part of AmbiguousIDErr's hint that settles copies of
+// one row: the move that keeps the copy in keep (the newest) and leaves a
+// tombstone in every other place; with keep "" (unknown) or not among
+// places, the move keeping each place's copy, for the person to choose
+// (a move that would keep an older copy over a newer one is refused with
+// the right one: refuseOlderTarget).
+func keepCopyHint(id string, places []string, keep string) string {
+	if keep == "" || !slices.Contains(places, keep) {
+		var picks []string
+		for _, k := range places {
+			picks = append(picks, "to keep the copy in "+k+": "+keepMoves(id, places, k))
+		}
+		return "if they are copies of one row, " + strings.Join(picks, "; ") + " (each leaves a tombstone in the other places)"
+	}
+	return "if they are copies of one row, " + keepMoves(id, places, keep) + " keeps the newest copy, in " + keep + " (the one list, search and ask show), and leaves a tombstone in the other places"
+}
+
+// keepMoves is the bulk move of row id from every place but keep into
+// keep, one command per place, joined with "then".
+func keepMoves(id string, places []string, keep string) string {
+	var cmds []string
+	for _, p := range places {
+		if p != keep {
+			cmds = append(cmds, "`lore row move --from "+p+" --where id="+id+" --to "+keep+" --yes`")
+		}
+	}
+	return strings.Join(cmds, " then ")
+}
+
+// ambiguousOldFormatErr is AmbiguousIDErr in a repo still on the lore
+// 0.1.17 format (devco:D-749): row move and lore fix are refused there
+// (E_FORMAT_OLD), so the hint names what runs: reading each copy by its
+// store, and lore migrate run, whose moved-rows step merges the repo's
+// copy into the moved one.
+func ambiguousOldFormatErr(id string, places []string) error {
+	reads := make([]string, len(places))
+	for i, p := range places {
+		reads[i] = "`lore show --id " + id + " --store " + p + "`"
+	}
+	return errs.New(errs.AmbiguousID, id+" is in "+strings.Join(places, " and ")+": two live rows with one id").
+		WithHint("read each with " + strings.Join(reads, " or ") + "; this repo is still on the lore 0.1.17 format: `git pull` brings a teammate's migration, else `lore migrate run` upgrades it and settles a row a newer lore moved")
 }
 
 // newestCopy is the copy an unqualified actor ref means when several
@@ -1109,7 +1202,18 @@ func (e *Engine) put(ctx context.Context, st Attached, r row.Row, expect hlc.HLC
 		if err := staleNow(ctx, st, sr, expect); err != nil {
 			return stored{}, err
 		}
-		kept, err := s.addWrite(e, st, changes, evs)
+		// devco:D-1038: a check-only stage is discarded, never committed,
+		// so the role check its Commit would make runs here: a dry run is
+		// refused exactly where the write would be (the guard's verdict
+		// of a set of rows is the verdict of each row)
+		// (unstaged: the guard reads the store as Commit's would, before
+		// the stage's rows)
+		if CheckOnly(ctx) {
+			if err := e.guardWrites(unstaged(ctx), st, changes); err != nil {
+				return stored{}, err
+			}
+		}
+		kept, err := s.addWrite(e, st, changes, evs, CheckOnly(ctx) || stagedReadsAsked(ctx))
 		if err != nil {
 			return stored{}, err
 		}
@@ -1131,6 +1235,9 @@ func (e *Engine) put(ctx context.Context, st Attached, r row.Row, expect hlc.HLC
 // Commit as before (addWrite).
 func staleNow(ctx context.Context, st Attached, sr store.Row, expect hlc.HLC) error {
 	cur, err := st.Backend.Get(ctx, sr.Table, sr.ID)
+	if staged, ok := stagedView(ctx, st.Name, sr.Table, sr.ID); ok {
+		cur, err = staged, nil // D-932: a dry run's own earlier write
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		if expect.IsZero() {
@@ -1203,6 +1310,9 @@ func (e *Engine) finish(ctx context.Context, source store.Source, rows []store.R
 func (e *Engine) finishW(ctx context.Context, source store.Source, rows []store.Row, evs ...Event) ([]Warning, error) {
 	if s := stageOf(ctx); s != nil { // FB-RES-1: the cache and audit follow the write at Commit
 		s.addFinish(e, source, rows, evs)
+		return nil, nil
+	}
+	if CheckOnly(ctx) { // D-928: nothing was written, so nothing to cache or audit
 		return nil, nil
 	}
 	e.openMu.Lock()
@@ -1345,8 +1455,14 @@ func cacheFailed(rows []store.Row, cause error) error {
 // the tombstones and the purged ids (later 542): all land or none does.
 // Other backends get WritePurge and finishW records the audit after it.
 func (e *Engine) writePurge(ctx context.Context, st Attached, p Purger, changes []store.Change, purged []ids.AnyID, evs []Event) error {
+	if err := e.guardWrites(ctx, st, changes); err != nil {
+		return err // D-694: the role check of every write (writeguard.go)
+	}
 	if err := refuseNarrowedWrite(ctx, st, changes); err != nil {
 		return err // D-617: the run's first write lands where --store names (narrow.go)
+	}
+	if CheckOnly(ctx) { // D-928: a dry run checked everything; nothing is written
+		return checkChanges(ctx, st, changes)
 	}
 	dropSnapshot(ctx, st)
 	defer dropSnapshot(ctx, st) // readsnap.go: the next read sees this write
@@ -1380,8 +1496,14 @@ func (e *Engine) journalRecords(ctx context.Context, st Attached, evs []Event) (
 // (CLEANUP Qs). Other backends get a plain Write and finish records the
 // audit after it, as before.
 func (e *Engine) writeChanges(ctx context.Context, st Attached, changes []store.Change, evs []Event) error {
+	if err := e.guardWrites(ctx, st, changes); err != nil {
+		return err // D-694: the role check of every write (writeguard.go)
+	}
 	if err := refuseNarrowedWrite(ctx, st, changes); err != nil {
 		return err // D-617: the run's first write lands where --store names (narrow.go)
+	}
+	if CheckOnly(ctx) { // D-928: a dry run checked everything; nothing is written
+		return checkChanges(ctx, st, changes)
 	}
 	ctx = withBatchTrailer(ctx) // XQ1: the commit names its bulk action
 	dropSnapshot(ctx, st)

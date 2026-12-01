@@ -12,6 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/thesatellite-ai/lore/adapters/gitref"
+	"github.com/thesatellite-ai/lore/logic/formatgate"
 )
 
 const orgFileEditMessage = "lore: org %s: set %s"
@@ -56,10 +57,13 @@ func (g *GitLinks) EditOrgFile(ctx context.Context, e OrgFileEdit) (OrgFileResul
 			if !found {
 				return nil, fmt.Errorf("%w: %s has no %s", ErrNoOrgFile, norm, path)
 			}
-			raw = acceptedOrgRaw(ctx, dir, tip, e.OrgFolder, raw)
+			raw, err = acceptedOrgRaw(ctx, dir, tip, e.OrgFolder, raw)
+			if err != nil {
+				return nil, err
+			}
 			body, changed, serr := setOrgFileList(raw, e.Key, e.Values)
 			if serr != nil {
-				return nil, fmt.Errorf("orgcfg: %s in %s: %w", path, norm, serr)
+				return nil, orgFileError(path, norm, serr)
 			}
 			if !changed {
 				res.Existed = true
@@ -68,6 +72,7 @@ func (g *GitLinks) EditOrgFile(ctx context.Context, e OrgFileEdit) (OrgFileResul
 			return map[string][]byte{path: body}, nil
 		}})
 	res.Pushed, res.Offline = cr.Pushed, cr.Offline
+	res.NoPush = res.NoPush || cr.Held // committed on top of waiting work; lore sync sends it
 	return res, err
 }
 
@@ -75,14 +80,10 @@ func (g *GitLinks) EditOrgFile(ctx context.Context, e OrgFileEdit) (OrgFileResul
 // to values (removed when values is empty); changed is false when raw
 // already held exactly that list. Every other key keeps its place.
 func setOrgFileList(raw []byte, key string, values []string) (out []byte, changed bool, err error) {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
+	doc, top, err := orgFileMapping(raw)
+	if err != nil {
 		return nil, false, err
 	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil, false, fmt.Errorf("not a mapping")
-	}
-	top := doc.Content[0]
 	at := -1
 	var cur []string
 	for i := 0; i+1 < len(top.Content); i += 2 {
@@ -109,6 +110,37 @@ func setOrgFileList(raw []byte, key string, values []string) (out []byte, change
 	default:
 		top.Content = append(top.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, seq)
 	}
-	out, err = yaml.Marshal(&doc)
+	out, err = yaml.Marshal(doc)
 	return out, true, err
 }
+
+// raiseOrgFileFloor is raw (a lore-org.yaml) with the top-level
+// min_lore_version raised to floor (never lowered; added when absent);
+// changed is false when raw already declares floor or higher. Every other
+// key keeps its place (devco:D-735).
+func raiseOrgFileFloor(raw []byte, floor string) (out []byte, changed bool, err error) {
+	doc, top, err := orgFileMapping(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	val := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: floor}
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		if top.Content[i].Value != orgFileKeyMinLore {
+			continue
+		}
+		cur := top.Content[i+1]
+		if cur.Kind == yaml.ScalarNode && !formatgate.VersionBelow(cur.Value, floor) {
+			return nil, false, nil
+		}
+		top.Content[i+1] = val
+		out, err = yaml.Marshal(doc)
+		return out, true, err
+	}
+	top.Content = append(top.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: orgFileKeyMinLore}, val)
+	out, err = yaml.Marshal(doc)
+	return out, true, err
+}
+
+// orgFileKeyMinLore is lore-org.yaml's key for the org's floor
+// (OrgFileDoc.MinLoreVersion).
+const orgFileKeyMinLore = "min_lore_version"

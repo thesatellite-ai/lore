@@ -51,7 +51,7 @@ The cache holds nothing of its own. What lore keeps on your machine only (the [a
 
 ## Step 3 — Rebuild the search index and check the result
 
-`lore search rebuild` rebuilds the search index of every attached store from its row files. Then run `lore sync conflicts` to see whether anything was kept aside:
+`lore search rebuild` rebuilds the search index of every attached store from its row files. Outside a repo, name the store: `lore search rebuild --store me/notes`. When `lore search` or `lore ask` shows a text that `lore show --id` does not, `lore doctor` names the store (`search_index`) and `lore doctor --fix` rebuilds it. Then run `lore sync conflicts` to see whether anything was kept aside:
 
 <!-- example: ops#search-rebuild -->
 ```console
@@ -65,7 +65,7 @@ $ lore sync conflicts | head -3
 
 ## Try it
 
-Delete the cache on purpose and let the next command build it again. `ls ~/.lore/cache/repo` shows the repo's cache file gone, then back after one `lore doctor`:
+Delete the cache on purpose and let the next command build it again. `ls ~/.lore/cache/repo` shows the repo's cache file gone, then back after one `lore doctor`, with the `.stamp` beside it (what the next read needs to open the cache without reading its whole schema again; only a command that writes to the cache file writes its stamp, so a read or a `--dry-run` that finds the cache current leaves both as they were; the one exception is the first read after lore itself was upgraded or reinstalled, which puts the new binary's name on the stamp of each cache nothing changed since, so later reads stay fast):
 
 <!-- example: ops#try-cache -->
 ```console
@@ -76,6 +76,7 @@ $ lore doctor | grep '^Status'
 Status: HEALTHY
 $ ls ~/.lore/cache/repo | grep website | sed 's/-[0-9a-f]\{12\}\./-<hash>./'
 website-<hash>.db
+website-<hash>.db.stamp
 ```
 <!-- /example -->
 

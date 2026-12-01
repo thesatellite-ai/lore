@@ -47,6 +47,9 @@ func (e *Engine) refuseOrphanChild(ctx context.Context, to store.Source, cur row
 	if err != nil {
 		return errs.Wrap(errs.InvalidInput, ""+cur.ID.String()+" has a parent_id that is not an id: "+strconv.Quote(p), err)
 	}
+	if _, ok := stagedLive(ctx, to, cur.Table, pid); ok {
+		return nil // the parent moves in the same batch, before it (MoveMany, D-712)
+	}
 	_, gone, err := e.getRow(ctx, to, cur.Table, pid)
 	switch {
 	case err == nil && !gone:
@@ -80,6 +83,9 @@ func (e *Engine) noteMovedAlone(ctx context.Context, to store.Source, moved row.
 	pid, err := ids.ParseAny(p)
 	if err != nil {
 		return errs.Wrap(errs.InvalidInput, ""+moved.ID.String()+" has a parent_id that is not an id: "+strconv.Quote(p), err)
+	}
+	if _, ok := stagedLive(ctx, to, schema.TableTasks, pid); ok {
+		return nil // its parent moves in the same batch (MoveMany, D-712)
 	}
 	_, gone, err := e.getRow(ctx, to, schema.TableTasks, pid)
 	switch {
@@ -155,6 +161,15 @@ func (e *Engine) taskDescendants(ctx context.Context, to store.Source, id ids.An
 		out = append(out, did)
 	}
 	return out, nil
+}
+
+// TaskSubtree is the sub-tasks a `lore move --id <task> --with-children`
+// to to would move with id (taskDescendants: every attached place, those
+// already in to left out, parents first). Read before the move so a caller
+// can list what the subtree brings into to (devco D-854: the near-duplicate
+// check of a one-row move covers its sub-tasks too). Nothing is written.
+func (e *Engine) TaskSubtree(ctx context.Context, to store.Source, id ids.AnyID) ([]ids.AnyID, error) {
+	return e.taskDescendants(ctx, e.StoreName(to), id)
 }
 
 // moveChildren moves kids (taskDescendants order) to to after their root

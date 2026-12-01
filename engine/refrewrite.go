@@ -245,6 +245,20 @@ func (e *Engine) MergeRows(ctx context.Context, w RowWriter, table row.Table, ke
 			return res, errs.Wrap(errs.ReadOnly, "merge: "+string(r.Table)+" "+r.ID.String()+" names "+drop.String()+" but its store "+string(r.Store)+" is not writable; nothing changed", werr)
 		}
 	}
+	// devco:D-932/D-938: the dry run AND the write first run the real
+	// re-points and delete in a check-only stage they discard
+	// (CheckFirst): each write's checks run, the delete sees the
+	// re-pointed referrers as the write would (stagedView), and nothing is
+	// written; so a referrer the write refuses stops the merge before its
+	// first re-point, never leaving half the referrers moved
+	if err := CheckFirst(WithConfirmed(ctx), func(sctx context.Context) error {
+		return e.mergeWrites(sctx, w, table, keep, drop, refs)
+	}); err != nil {
+		if dryRun {
+			return res, errs.Prefix("merge --dry-run: would fail (nothing written)", err)
+		}
+		return res, errs.Prefix("merge: nothing written", err)
+	}
 	if dryRun {
 		return res, nil
 	}
@@ -262,26 +276,30 @@ func (e *Engine) MergeRows(ctx context.Context, w RowWriter, table row.Table, ke
 		ctx = WithBatch(ctx, b)
 	}
 	res.Batch = b.ID
+	return res, e.mergeWrites(ctx, w, table, keep, drop, refs)
+}
+
+// mergeWrites re-points every referrer of drop at keep through w, then
+// soft-deletes drop (MergeRows' writes; check-only in its dry run).
+func (e *Engine) mergeWrites(ctx context.Context, w RowWriter, table row.Table, keep, drop ids.AnyID, refs []Referrer) error {
 	for _, r := range refs {
 		_, cur, gerr := e.locate(ctx, Ref{Store: r.Store, Table: r.Table, ID: r.ID})
 		if gerr != nil {
-			return res, gerr
+			return gerr
 		}
 		patch, perr := RefPatch(cur, drop, keep, r.ID == keep)
 		if perr != nil {
-			return res, perr
+			return perr
 		}
 		if len(patch) == 0 {
 			continue
 		}
 		if _, uerr := w.Update(withRefRepoint(ctx), Ref{Store: r.Store, Table: r.Table, ID: r.ID}, patch); uerr != nil {
-			return res, errs.Prefix("merge: re-point "+string(r.Table)+" "+r.ID.String()+" from "+drop.String()+" to "+keep.String(), uerr)
+			return errs.Prefix("merge: re-point "+string(r.Table)+" "+r.ID.String()+" from "+drop.String()+" to "+keep.String(), uerr)
 		}
 	}
-	if _, derr := w.Delete(WithDeleteReason(ctx, MergedIntoReason+keep.String()), Ref{Table: table, ID: drop}); derr != nil {
-		return res, derr
-	}
-	return res, nil
+	_, derr := w.Delete(WithDeleteReason(ctx, MergedIntoReason+keep.String()), Ref{Table: table, ID: drop})
+	return derr
 }
 
 // liveRowOf checks that id is a live row of table: a row in the trash is

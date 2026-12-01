@@ -17,6 +17,7 @@ import (
 
 	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/ops/internal/upgrade"
+	"github.com/thesatellite-ai/lore/ops/profilestore"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -42,14 +43,20 @@ func (o ops) checkWritable(ctx context.Context, target store.Source) error {
 // (checkWritable), and company ground (the org folder, a store root, every
 // project folder of the company store, devco D-681) takes a policy from an
 // admin of the org only (devco D-637: the roster's
-// role rules; requirePolicyAdmin, which leaves the member keys of
-// policy.MemberWritable open). line is the command the admin runs.
+// role rules; requirePolicyAdmin, every key). line is the command the
+// admin runs.
 func (o ops) checkPolicyWrite(ctx context.Context, target store.Source, key policy.Key, line string) error {
 	if err := o.checkWritable(ctx, target); err != nil {
 		return err
 	}
 	return o.requirePolicyAdmin(ctx, target, key, line)
 }
+
+// QuestionRun opens the last part of a policy question, the exact
+// command that answers it with --yes: a command that runs a policy write
+// for the person (branch share) asks the same question and puts its own
+// command there.
+const QuestionRun = "; run `"
 
 // policySetQuestion is policy set's confirm question; "" (the generic
 // question) for an unknown key, which the operation itself refuses.
@@ -58,15 +65,18 @@ func (o ops) policySetQuestion(ctx context.Context, in PolicySetIn) (string, err
 	if !ok {
 		return "", nil
 	}
-	target := targetOf(in.To)
-	if err := o.checkPolicyWrite(ctx, target, d.Key, policyCommand("set", in.Key, in.Value, in.To)); err != nil {
+	target, herr := o.home(ctx, in.To)
+	if herr != nil {
+		return "", herr
+	}
+	if err := o.checkPolicyWrite(ctx, target, d.Key, policyCommand("set", in.Key, in.Value, o.adminTo(ctx, target, in.To))); err != nil {
 		return "", err
 	}
 	old, err := o.policyNow(ctx, d.Key)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("policy set %s in %s: %s -> %s; it applies to %s; run `%s`",
+	return fmt.Sprintf("policy set %s in %s: %s -> %s; it applies to %s"+QuestionRun+"%s`",
 		in.Key, o.policyPlace(target), old, in.Value, policyReach(storeLevel(o.env, target), o.placeLabel(target)), policyCommand("set", in.Key, in.Value, in.To)), nil
 }
 
@@ -76,15 +86,18 @@ func (o ops) policyUnsetQuestion(ctx context.Context, in PolicyUnsetIn) (string,
 	if !ok {
 		return "", nil
 	}
-	target := targetOf(in.To)
-	if err := o.checkPolicyWrite(ctx, target, d.Key, policyCommand("unset", in.Key, "", in.To)); err != nil {
+	target, herr := o.home(ctx, in.To)
+	if herr != nil {
+		return "", herr
+	}
+	if err := o.checkPolicyWrite(ctx, target, d.Key, policyCommand("unset", in.Key, "", o.adminTo(ctx, target, in.To))); err != nil {
 		return "", err
 	}
 	old, err := o.policyNow(ctx, d.Key)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("policy unset %s in %s (now %s; the next level up or the default applies); it applies to %s; run `%s`",
+	return fmt.Sprintf("policy unset %s in %s (now %s; the next level up or the default applies); it applies to %s"+QuestionRun+"%s`",
 		in.Key, o.policyPlace(target), old, policyReach(storeLevel(o.env, target), o.placeLabel(target)), policyCommand("unset", in.Key, "", in.To)), nil
 }
 
@@ -151,21 +164,5 @@ func policyReach(lv policy.Level, src string) string {
 
 // policyCommand is the exact command that answers the question with --yes.
 func policyCommand(verb, key, val, to string) string {
-	c := "lore policy " + verb + " --key " + key
-	if verb == "set" {
-		c += " --value " + shellWord(val)
-	}
-	if to != "" {
-		c += " --to " + to
-	}
-	return c + " --yes"
-}
-
-// shellWord quotes s for a printed command when it holds a space or a
-// shell character (a list value "a, b").
-func shellWord(s string) string {
-	if s != "" && !strings.ContainsAny(s, " \t'\"$`\\;&|<>*?()[]{}!#~") {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return profilestore.PolicyCommand(verb, key, val, to)
 }

@@ -5,6 +5,7 @@
 //	setup.run (ops/setup) ─► setupHost.PlanAgentHooks
 //	  ├─ plan: every toolprofile built-in, in its order (TOOL NEUTRAL)
 //	  │    ├─ confirmed hook + its config folder exists → add / remove / already
+//	  │    ├─ confirmed hook, folder missing, tool in context.targets → add (creates the folder)
 //	  │    ├─ confirmed hook, folder missing          → "not set up here"
 //	  │    └─ no confirmed hook                       → nothing to install
 //	  ├─ (the operation prints, stops on --dry-run, asks: ops/setup)
@@ -16,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,7 +76,7 @@ func (s *SetupHost) UpdateSchema(ctx context.Context, quiet bool) ([]string, err
 // PlanAgentHooks is the --agent-hooks plan of this git work tree. CQ5: the
 // per-prompt search hook only when the policy (or --prompt-search for
 // this machine) turns it on.
-func (s *SetupHost) PlanAgentHooks(ctx context.Context, remove, promptSearch bool) (_ []opssetup.HookPlan, err error) {
+func (s *SetupHost) PlanAgentHooks(ctx context.Context, remove, promptSearch bool, scope opssetup.HookScope) (_ []opssetup.HookPlan, err error) {
 	defer func() { err = s.h.hostError(err) }()
 	root, err := agentHooksRoot(ctx)
 	if err != nil {
@@ -90,7 +92,17 @@ func (s *SetupHost) PlanAgentHooks(ctx context.Context, remove, promptSearch boo
 			}
 		}
 	}
-	plans, err := planAgentHooks(root, remove, promptSearch)
+	// devco D-835: a tool the repo names in context.targets (lore init
+	// --target claude_code) is set up here even before its folder exists,
+	// by the explicit --agent-hooks only (D-839: doctor and --fix plan the
+	// tools present, so they agree and a fresh repo stays as it is)
+	var targets []string
+	if scope == opssetup.HookScopeTargets {
+		if targets, _, err = s.h.coreContextTargets(ctx); err != nil {
+			return nil, err
+		}
+	}
+	plans, err := planAgentHooks(ctx, root, remove, promptSearch, s.sharedHooks(ctx), targets...)
 	if err != nil {
 		return nil, err
 	}
@@ -115,13 +127,191 @@ func (s *SetupHost) WriteAgentHooks(ctx context.Context, plans []opssetup.HookPl
 	if wire.ProjectFormatOld(root) && slices.ContainsFunc(plans, func(p opssetup.HookPlan) bool { return p.Change }) {
 		return wire.FormatOldErr(root)
 	}
+	return writeHookPlans(ctx, root, plans, remove, s.sharedHooks(ctx))
+}
+
+// writeHookPlans writes every changed plan into its settings file under
+// root, moving lore's entry out of the tool's other file (D-732).
+func writeHookPlans(ctx context.Context, root string, plans []opssetup.HookPlan, remove, shared bool) error {
 	for _, p := range plans {
 		if !p.Change {
 			continue
 		}
-		if err := writeHookFile(root, filepath.Join(root, filepath.FromSlash(p.Hook.ConfigFile)), p.Hook, remove); err != nil {
+		path := filepath.Join(root, filepath.FromSlash(p.Hook.ConfigFile))
+		if has, herr := hookInstalled(path, p.Hook); herr != nil {
+			return herr
+		} else if has == remove {
+			if err := writeHookFile(root, path, p.Hook, remove); err != nil {
+				return err
+			}
+			// D-743: taking lore's last entry out leaves no bare {} behind
+			if remove {
+				if err := removeIfEmpty(path); err != nil {
+					return err
+				}
+			}
+		}
+		if !remove && p.Hook.ConfigFile == toolprofile.ClaudeLocalSettings {
+			if err := excludePersonal(ctx, root, p.Hook.ConfigFile); err != nil {
+				return err
+			}
+		}
+		// D-732: the same entry in the tool's other file (an older lore's
+		// .claude/settings.json, or the mode switched) moves: it leaves
+		// that file, the person's own entries there stay as they were.
+		if err := dropFromOther(ctx, root, p.Hook, remove, shared); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// sharedHooks reports whether the team opted in to committed agent hooks
+// (context.hooks.agent_hooks shared, D-732); personal otherwise.
+func (s *SetupHost) sharedHooks(ctx context.Context) bool {
+	set, ok := s.h.policySet(ctx)
+	if !ok {
+		return false
+	}
+	mode, _ := set.Text(policy.KeyContextAgentHooks)
+	return mode == policy.AgentHooksShared
+}
+
+// dropFromOther removes lore's entry for h from the settings file h is not
+// placed in for the mode, when it is there (D-732). A file left holding
+// nothing ({}) is removed, tracked or not: it held only lore's hooks, so
+// lore made it (D-743: a bare {} was left in a committed settings.json).
+// On a move (not remove) a file git tracks that holds more than lore's
+// hooks is the team's and is left untouched (otherKept); --remove asks
+// for lore's entries out of every file, so it takes them out there too.
+func dropFromOther(ctx context.Context, root string, h toolprofile.SessionHook, remove, shared bool) error {
+	other := h.OtherFile(shared)
+	if other == "" {
+		return nil
+	}
+	path := filepath.Join(root, filepath.FromSlash(other))
+	has, err := hookInstalled(path, h)
+	if err != nil || !has {
+		return err
+	}
+	if !remove {
+		if kept, kerr := otherKept(ctx, root, path); kerr != nil || kept {
+			return kerr
+		}
+	}
+	moved := h
+	moved.ConfigFile = other
+	if err := writeHookFile(root, path, moved, true); err != nil {
+		return err
+	}
+	return removeIfEmpty(path)
+}
+
+// otherKept reports whether the other settings file at path stays as it
+// is when lore's hooks move out of it (D-743): git tracks it and it holds
+// more than lore's hooks (the team's permissions, their own hooks), so
+// rewriting it would change, and reformat, a committed file of theirs.
+// A tracked file holding only lore's hooks is lore's and is not kept.
+func otherKept(ctx context.Context, root, path string) (bool, error) {
+	doc, err := readSettings(path)
+	if err != nil {
+		return false, err
+	}
+	if onlyLoreHooks(doc) {
+		return false, nil
+	}
+	return gitTracks(ctx, root, path)
+}
+
+// keptOtherNote is the plan's note on a hook whose older entry stays in a
+// kept other file (otherKept).
+const keptOtherNote = "lore's entry in %s stays: git tracks that file and it holds other settings"
+
+// onlyLoreHooks reports whether doc holds nothing but lore's hook entries
+// (every command one of the hook table's, for any tool and with the prompt
+// hook on): the shape of a settings file lore created.
+func onlyLoreHooks(doc settingsDoc) bool {
+	for k := range doc {
+		if k != "hooks" {
+			return false
+		}
+	}
+	raw, ok := doc["hooks"]
+	if !ok {
+		return true
+	}
+	var hooks map[string]json.RawMessage
+	if json.Unmarshal(raw, &hooks) != nil {
+		return false
+	}
+	lore := loreHookCommands()
+	for _, evRaw := range hooks {
+		var groups []hookGroup
+		if json.Unmarshal(evRaw, &groups) != nil {
+			return false
+		}
+		for _, g := range groups {
+			for k := range g {
+				if k != "hooks" && k != "matcher" {
+					return false
+				}
+			}
+			var es []hookEntry
+			if gr, has := g["hooks"]; has && json.Unmarshal(gr, &es) != nil {
+				return false
+			}
+			for _, e := range es {
+				var cmd string
+				if cr, has := e["command"]; !has || json.Unmarshal(cr, &cmd) != nil || !lore[strings.TrimSpace(cmd)] {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// loreHookCommands is every command line lore's hook table writes.
+func loreHookCommands() map[string]bool {
+	out := map[string]bool{}
+	all := append(append(toolprofile.SessionHooks(), toolprofile.SessionEndHooks()...), toolprofile.ContextHooks(true)...)
+	for _, h := range all {
+		out[h.Command()] = true
+	}
+	return out
+}
+
+// excludePersonal keeps the personal settings file rel (Claude Code's
+// settings.local.json) out of `git status` (D-732): Claude Code adds it
+// to git's ignore list only when Claude Code creates it, so a file lore
+// creates first would show as untracked. A file git already ignores or
+// tracks is left as it is; the line goes in the clone's info/exclude,
+// never in a tracked .gitignore.
+func excludePersonal(ctx context.Context, root, rel string) error {
+	if tracked, err := gitTracks(ctx, root, rel); err != nil || tracked {
+		return err
+	}
+	if _, err := runGit(ctx, false, "-C", root, "check-ignore", "-q", "--", rel); err == nil {
+		return nil
+	}
+	return excludeInGitAs(ctx, root, rel, "# lore: personal agent hooks (Claude Code's local settings, never committed)")
+}
+
+// removeIfEmpty removes the settings file at path when lore just took its
+// last entry out and it holds an empty JSON object (D-743): lore made it,
+// and a bare {} is neither a setting nor anything a person wrote. A
+// tracked one goes too; its deletion is the change to commit. A settings
+// file that is a link is left (the link is the person's).
+func removeIfEmpty(path string) error {
+	doc, err := readSettings(path)
+	if err != nil || len(doc) > 0 {
+		return err
+	}
+	if fi, lerr := os.Lstat(path); lerr != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return nil // gone already, or a link: nothing of lore's to remove
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return wire.WriteError("remove", path, err, renderWriteHint)
 	}
 	return nil
 }
@@ -167,7 +357,11 @@ func agentHooksRoot(ctx context.Context) (string, error) {
 }
 
 // planAgentHooks lists what --agent-hooks would do per built-in profile.
-func planAgentHooks(root string, remove, promptSearch bool) ([]hookPlan, error) {
+// targets are the repo's context.targets: a tool named there is set up
+// here even when its config folder does not exist yet (devco D-835: lore
+// init --target claude_code in a repo with no .claude/ left the agent
+// without the pre-edit context hook that shows a file's hotfixes).
+func planAgentHooks(ctx context.Context, root string, remove, promptSearch, shared bool, targets ...string) ([]hookPlan, error) {
 	var out []hookPlan
 	for _, prof := range toolprofile.Builtins() {
 		h, ok := toolprofile.SessionHookFor(prof.Name)
@@ -185,7 +379,7 @@ func planAgentHooks(root string, remove, promptSearch bool) ([]hookPlan, error) 
 			hooks = append(hooks, end)
 		}
 		for _, hk := range append(hooks, toolprofile.ContextHooksFor(prof.Name, promptSearch)...) {
-			p, err := planOneHook(root, prof.Name, hk, remove)
+			p, err := planOneHook(ctx, root, prof.Name, hk.In(shared), remove, shared, slices.Contains(targets, prof.Name))
 			if err != nil {
 				return nil, err
 			}
@@ -195,18 +389,42 @@ func planAgentHooks(root string, remove, promptSearch bool) ([]hookPlan, error) 
 	return out, nil
 }
 
-// planOneHook plans one hook of one tool.
-func planOneHook(root, tool string, h toolprofile.SessionHook, remove bool) (hookPlan, error) {
+// planOneHook plans one hook of one tool; targeted says the repo names
+// the tool in context.targets, so a missing config folder is created.
+func planOneHook(ctx context.Context, root, tool string, h toolprofile.SessionHook, remove, shared, targeted bool) (hookPlan, error) {
 	path := filepath.Join(root, filepath.FromSlash(h.ConfigFile))
-	if _, err := os.Stat(filepath.Dir(path)); err != nil {
+	if _, err := os.Stat(filepath.Dir(path)); err != nil && (remove || !targeted) {
 		return hookPlan{tool: tool, file: h.ConfigFile, note: "not set up here (" + filepath.ToSlash(filepath.Dir(h.ConfigFile)) + "/ missing)"}, nil
 	}
 	has, err := hookInstalled(path, h)
 	if err != nil {
 		return hookPlan{}, err
 	}
+	inOther, keptNote := false, ""
+	if other := h.OtherFile(shared); other != "" {
+		otherPath := filepath.Join(root, filepath.FromSlash(other))
+		if inOther, err = hookInstalled(otherPath, h); err != nil {
+			return hookPlan{}, err
+		}
+		// D-743: a move leaves a kept other file as it is, so its entry is
+		// no change to plan (every later run would plan it again)
+		if inOther && !remove {
+			kept, kerr := otherKept(ctx, root, otherPath)
+			if kerr != nil {
+				return hookPlan{}, kerr
+			}
+			if kept {
+				inOther, keptNote = false, " ("+fmt.Sprintf(keptOtherNote, other)+")"
+			}
+		}
+	}
 	p := hookPlan{tool: tool, file: h.ConfigFile, hook: h}
 	switch {
+	case remove && inOther:
+		p.note, p.change = "remove "+h.Event+" hook: "+h.Command()+" (also from "+h.OtherFile(shared)+")", true
+	case !remove && inOther:
+		// D-732: an entry an older lore wrote to the committed file
+		p.note, p.change = "move "+h.Event+" hook from "+h.OtherFile(shared)+": "+h.Command(), true
 	case remove && has:
 		p.note, p.change = "remove "+h.Event+" hook: "+h.Command(), true
 	case remove:
@@ -216,6 +434,7 @@ func planOneHook(root, tool string, h toolprofile.SessionHook, remove bool) (hoo
 	default:
 		p.note, p.change = "add "+h.Event+" hook: "+h.Command(), true
 	}
+	p.note += keptNote
 	return p, nil
 }
 
@@ -505,7 +724,7 @@ const (
 // attached store is rebuilt from the row files (App.RebuildSearch). quiet
 // (--schema-only after `lore upgrade`) reports nothing.
 func (h *Host) CoreSchema(ctx context.Context, quiet bool) ([]string, error) {
-	if _, err := h.app.RebuildSearch(ctx); err != nil {
+	if _, err := h.app.RebuildSearch(ctx, ""); err != nil {
 		// D-20: started in a git repo with no lore data, the open refuses
 		// (setup.run never sets a repo up, host.setsUpRepo): there is no
 		// index of this repo to rebuild, and nothing is made there. Outside
@@ -518,4 +737,34 @@ func (h *Host) CoreSchema(ctx context.Context, quiet bool) ([]string, error) {
 		return nil, nil
 	}
 	return []string{h.decor.muted(setupLineIndex), h.decor.check() + " " + setupLineDone}, nil
+}
+
+// agentHooksNextF is init's line when a tool it wired has hooks lore can
+// install that are not in yet (tools, the command).
+const agentHooksNextF = "the session and pre-edit context hooks of %s are not installed (they put the rules and hotfixes of a file in front of the agent before it edits it); install them with: %s\n"
+
+// agentHooksCmd installs the hooks with no prompt.
+const agentHooksCmd = "lore setup --agent-hooks --yes"
+
+// MissingAgentHooks lists the tools among names whose session or context
+// hooks --agent-hooks would add in the git work tree at root (devco
+// D-835): lore init names them, so the person who wires a repo for a tool
+// learns the hooks exist. Nothing in a client repo (setup refuses there).
+func (h *Host) MissingAgentHooks(ctx context.Context, root string, names []string) []string {
+	if h.app != nil {
+		if client, err := h.app.ClientRepo(ctx); err == nil && client {
+			return nil
+		}
+	}
+	plans, err := planAgentHooks(ctx, root, false, false, (&SetupHost{h: h}).sharedHooks(ctx), names...)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range plans {
+		if p.change && slices.Contains(names, p.tool) && !slices.Contains(out, p.tool) {
+			out = append(out, p.tool)
+		}
+	}
+	return out
 }

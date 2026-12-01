@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
@@ -85,11 +86,16 @@ func (a *App) rosterState(ctx context.Context, target store.Source, write bool) 
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains(st.eng.Stores(), target) {
+	if !slices.Contains(st.eng.Stores(), target) && !st.storeOnly {
 		// devco N-1: a long-lived App (the setup page, `lore api`) opened
 		// its state before this same request wrote the org entry that
 		// attaches target (the admin setup's team step): open it again
-		// from the files as they are now, once, before refusing.
+		// from the files as they are now, once, before refusing. A
+		// store-only state (openStoreOnlyOn) is never reopened: it is the
+		// one store it was opened on by design, and a full reopen outside
+		// a repo fails and sticks (devco D-694: the write guard's own
+		// roster lookup asks for the repo store, which it lacks, and left
+		// the App answering E_NOT_A_STORE to every later call).
 		if st, err = a.reopenForStore(ctx, target, write); err != nil {
 			return nil, err
 		}
@@ -234,11 +240,13 @@ func (a *App) RosterRegister(ctx context.Context, target store.Source, sp Roster
 	if err != nil {
 		return "", false, err
 	}
-	st.actorMu.Lock()
+	// a chain inside ensureActor already holds actorMu (D-738): its holder
+	// is parked in the call this one runs inside, so the map is set as is
+	_, unlock, _ := lockActors(ctx, st)
 	if aid == st.actor {
 		st.actorDone[target] = true // the caller's own row: ensureActor must not write it again
 	}
-	st.actorMu.Unlock()
+	unlock()
 	return aid.String(), true, nil
 }
 
@@ -370,13 +378,29 @@ func (a *App) rosterProject(ctx context.Context, st *state, target store.Source,
 		return value.Ref{}, errs.Wrap(errs.NotFound, "store "+string(target)+" has no project row yet, and a read never makes one", engine.ErrNoPlaceProject).
 			WithHint(noPlaceProjectHint(target))
 	}
+	// devco D-738: the audit's session lookup (chainAudit.Session ->
+	// CurrentSession -> Project) runs inside the write it records, often
+	// while ensureActor holds actorMu, so it must never write the folder's
+	// project row itself: that write took actorMu again and an agent's
+	// first write after lore org link waited on itself forever. The row is
+	// the folder's natural id, which the write in progress (or the next)
+	// creates, so the session links to that id; with no natural id there
+	// is no project to link yet.
+	if findingSessionOf(ctx) {
+		if !pid.IsZero() {
+			return value.RefOf(pid.Any())
+		}
+		return value.Ref{}, errs.Wrap(errs.NotFound, "store "+string(target)+" has no project row yet, and the session lookup never makes one", engine.ErrNoPlaceProject)
+	}
 	n, err := value.TextOf(folder)
 	if err != nil {
 		return value.Ref{}, errs.Wrap(errs.InvalidInput, "roster: the folder name is not valid text", err)
 	}
 	fields := map[string]value.Value{rosterFieldName: n}
 	if pid.IsZero() {
-		w, err := st.eng.Create(ctx, target, schema.TableProjects, fields)
+		w, err := a.withAgentRow(ctx, st, target, func(ctx context.Context) (engine.Written, error) {
+			return st.eng.Create(ctx, target, schema.TableProjects, fields)
+		})
 		a.wrote(err)
 		if err != nil {
 			return value.Ref{}, err
@@ -398,7 +422,9 @@ func (a *App) createFolderProject(ctx context.Context, st *state, target store.S
 	// named for it, "lore: project add prj_…: <folder>", never "lore: rule
 	// add prj_…" (a rule that is not in that commit).
 	ctx = store.WithCommitOp(ctx, folderProjectOp)
-	_, err := st.eng.CreateWithID(ctx, target, schema.TableProjects, pid.Any(), fields)
+	_, err := a.withAgentRow(ctx, st, target, func(ctx context.Context) (engine.Written, error) {
+		return st.eng.CreateWithID(ctx, target, schema.TableProjects, pid.Any(), fields)
+	})
 	if errors.Is(err, store.ErrStale) {
 		if _, rerr := st.eng.Refresh(ctx, target); rerr != nil {
 			return value.Ref{}, rerr
@@ -410,6 +436,28 @@ func (a *App) createFolderProject(ctx context.Context, st *state, target store.S
 		return value.Ref{}, err
 	}
 	return value.RefOf(pid.Any())
+}
+
+// withAgentRow runs create, lore's own write of a folder's project row,
+// after an agent caller's actor row is in place (ensureActor, in one batch
+// with the row when it lands in target itself). devco:D-694: the project
+// row is made when a command first resolves the folder's project
+// (memory add --to <org>/<team folder>, before its own write batch), so
+// it was committed stating the agent as its writer before the agent's row
+// existed anywhere; every reader's authority replay then held that gated
+// row back ("claims to be written by …") and the note that pointed at it
+// failed E_NOT_FOUND. A person's own row is not written here: their
+// register write or the roster already holds it.
+func (a *App) withAgentRow(ctx context.Context, st *state, target store.Source, create func(context.Context) (engine.Written, error)) (engine.Written, error) {
+	if actorKindOf(st.who.Kind) != schema.ActorKindAgent {
+		return create(ctx)
+	}
+	return a.withActorRows(ctx, st, func(ctx context.Context) (engine.Written, error) {
+		if err := a.ensureActor(ctx, st, target); err != nil {
+			return engine.Written{}, err
+		}
+		return create(ctx)
+	})
 }
 
 // folderProjectOp names the commit of a folder's project row
@@ -545,9 +593,15 @@ func StoreOnlyRoster(ctx context.Context, opts Options, target store.Source) (*A
 }
 
 // storeOnlyApp is an App opened on store one alone (openStoreOnlyOn),
-// for the roster commands run outside any repo (StoreOnlyRoster).
+// for the roster commands run outside any repo (StoreOnlyRoster) and the
+// roster a command reads beside its own App (rosterApp: the write guard,
+// devco D-694). It is opened without the command's audit sink
+// (detachedOpts): New would rebind that sink to this App, and once it is
+// closed the command's own audit record fails with "the app is closed"
+// (W_AUDIT_DEFERRED on every write to another store). A store-only open
+// records into its store's machine-local trail and never uses opts.Audit.
 func storeOnlyApp(ctx context.Context, opts Options, one attach.Store) (*App, error) {
-	a, err := New(opts)
+	a, err := New(detachedOpts(opts))
 	if err != nil {
 		return nil, err
 	}
@@ -566,13 +620,25 @@ func storeOnlyApp(ctx context.Context, opts Options, one attach.Store) (*App, er
 // also are attached beside one for reads (the org's company folder above
 // a project folder, so its kinds resolve); writes still go to one.
 func (a *App) openStoreOnlyOn(ctx context.Context, one attach.Store, here store.Source, also ...attach.Store) error {
-	st, err := openDetachedHere(ctx, a.opts, &one, here, also...) // a.opts: New filled the defaults (Wall)
-	if err != nil {
-		return err
+	key := ""
+	if stateReuseOn() { // statepool.go: the read server keeps a store-only open (devco:D-890)
+		key = stateKey(a.opts, one, here, also)
 	}
-	st.here = here                     // "" for the roster: its rows name no project folder
-	st.storeOnly = true                // its folders are the read's whole scope (lensFolders)
-	st.eng.SetRedactHook(a.redactTask) // D21, as App.state does
+	var st *state
+	if key != "" {
+		st = takeState(key, a.opts.Home, a.opts.RepoDir)
+	}
+	if st == nil {
+		var err error
+		st, err = openDetachedHere(ctx, a.opts, &one, here, also...) // a.opts: New filled the defaults (Wall)
+		if err != nil {
+			return err
+		}
+		st.poolKey, st.openedAt = key, time.Now()
+	}
+	st.here = here      // "" for the roster: its rows name no project folder
+	st.storeOnly = true // its folders are the read's whole scope (lensFolders)
+	a.armEngine(st)     // D21 and D-694, as App.state does
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.st != nil {

@@ -21,6 +21,11 @@ import (
 // the World's PATH shim; hooks git runs inside are not counted). The
 // owner's targets are a read at most 5 and a write at most 10; each budget
 // is the measured count plus one, so any new git call on these paths fails.
+// Every write also refreshes the renders it staled (devco:D-921); that
+// refresh reuses what the write already knows and starts no git process
+// of its own (devco:D-945, bug hunt H-203: memory add once started 4, a
+// write to a team store one more): the rule, hotfix and decision adds
+// re-render .lore/LORE.md and still start only what a memory add does.
 var gitBudget = []struct {
 	name string
 	args []string
@@ -32,6 +37,9 @@ var gitBudget = []struct {
 	{"render", []string{"render"}, 4},
 	{"task add", []string{"task", "add", "Second budget task", "--commitment", "accepted"}, 8},
 	{"memory add", []string{"memory", "add", "--body", "budget memory"}, 2},
+	{"rule add", []string{"rule", "add", "--body", "Budget rule: never log tokens", "--severity", "must"}, 3},
+	{"hotfix add", []string{"hotfix", "add", "--title", "Budget hotfix", "--body", "Rerun the job once", "--severity", "high"}, 3},
+	{"decision add", []string{"decision", "add", "--title", "Budget decision", "--body", "Local first; no server."}, 3},
 	{"doctor", []string{"doctor"}, 8},
 }
 
@@ -74,7 +82,7 @@ func TestJourneyGitExecBudget(t *testing.T) {
 // gitBudgetTeam is gitBudget for a repo whose org has a team store and a
 // personal store (each command also reads both store clones).
 var gitBudgetTeam = map[string]int{
-	"task list": 3, "task show": 4, "search": 3, "render": 3, "task add": 5, "memory add": 7, "doctor": 30,
+	"task list": 3, "task show": 4, "search": 3, "render": 3, "task add": 5, "memory add": 7, "rule add": 7, "hotfix add": 7, "decision add": 7, "doctor": 30,
 }
 
 func TestJourneyGitExecBudgetTeam(t *testing.T) {
@@ -121,9 +129,11 @@ func TestJourneyGitExecBudgetTeam(t *testing.T) {
 // subprocesses (the commit itself, its auto maintenance, what a push's
 // transport starts) are not counted: lore cannot change them. The owner's
 // target is at most 5 for a plain commit; each budget is the measured
-// count. A push here is 5 (the leak check's two rev-lists, the data folder
-// status, the two store clones' status); with live rows waiting it also
-// pushes refs/lore/live and lists the commits it sends (7).
+// count. A push here is 4 (the leak check's rev-list --objects and
+// diff-tree of the pushed commits, the data folder status, the store
+// clone's status; its other rev-lists of the pushed range are answered
+// in-process, devco:D-780); with live rows waiting it also pushes
+// refs/lore/live and lists the commits it sends.
 var hookBudget = map[string]int{"commit": 5, "commit -a": 5, "push": 5}
 
 // hookExecPath is a git exec path whose git logs every call with its
@@ -232,5 +242,36 @@ func TestJourneyHookGitExecBudget(t *testing.T) {
 		write("two\n")
 		run("commit -a", "commit", "-q", "-a", "-m", "budget two")
 		run("push", "push", "-q", "origin", "HEAD:refs/heads/budget")
+	})
+}
+
+// TestJourneyWarmReadOutsideRepoRunsNoGit: an agent asking its personal
+// store from a folder outside every repository starts no git process once
+// the caches are warm, and gets the same answer as the cold call
+// (devco:D-826: each such read started ten git processes, rev-parse
+// asking "where is the repository?" to hear "none", plus a config
+// listing).
+func TestJourneyWarmReadOutsideRepoRunsNoGit(t *testing.T) {
+	t.Parallel()
+	w := NewWorld(t)
+	ida := w.Persona("Ida Field", "ida.field@acme-co.example")
+	lap := ida.Laptop()
+	me := w.Remote("github.com/ida-field/lore-me")
+	w.Step("day1/notes-in-the-personal-store", func() {
+		lap.Lore(lap.Home, "store", "init", "--name", "me", "--url", me.SSHURL(), "--yes").OK(t)
+		lap.Lore(lap.Home, "store", "folder", "add", "me", "work").OK(t)
+		lap.Lore(lap.Home, "memory", "add", "--body", "Status update orbit: live with 9 customers.", "--to", "me/work", "--yes").OK(t)
+	})
+	w.Step("day1/ask-twice-from-home", func() {
+		cold := lap.Lore(lap.Home, "ask", "--store", "me", "--query", "what is the status of orbit").OK(t).
+			Says(t, "live with 9 customers").Out()
+		before := len(w.GitCalls(lap.Name))
+		warm := lap.Lore(lap.Home, "ask", "--store", "me", "--query", "what is the status of orbit").OK(t).Out()
+		if calls := w.GitCalls(lap.Name)[before:]; len(calls) != 0 {
+			t.Errorf("a warm read outside every repository started %d git processes (want 0):\n  %s", len(calls), strings.Join(calls, "\n  "))
+		}
+		if warm != cold {
+			t.Errorf("the warm answer differs from the cold one:\ncold:\n%s\nwarm:\n%s", cold, warm)
+		}
 	})
 }

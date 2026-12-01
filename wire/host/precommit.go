@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,7 +88,7 @@ func (h *liveHost) preCommit(ctx context.Context) error {
 	if err != nil {
 		return nil // not a git checkout (a hook copied around)
 	}
-	changed, junk, err := changedUnder(ctx, repo, root, loreDataPathspec)
+	changed, wholeStaged, junk, err := changedUnderStaged(ctx, repo, root, loreDataPathspec)
 	if err != nil {
 		return errs.Wrap(errs.Internal, "pre-commit: list the changed lore files", err)
 	}
@@ -119,15 +120,34 @@ func (h *liveHost) preCommit(ctx context.Context) error {
 	}
 	// S-8: a row file removed by hand is refused before anything is
 	// staged (handdelete.go): lore itself never deletes one
-	if herr := handDeleteError(handDeletedRows(ctx, repo, root, changed)); herr != nil {
+	// D-710: rows lore moved to a store (adopt, move, doctor --fix: D-736) are
+	// not; the marker keeps only what is still waiting to be committed
+	hand, moved, places, by := withoutMovedOut(ctx, root, handDeletedRows(ctx, repo, root, changed))
+	// D-719: `lore store adopt --move` of a 0.1.17-format repo removes its
+	// _meta.json too (no notes left, nothing to migrate) and records it;
+	// that deletion commits, one by hand is still refused (H-3)
+	metaMoved := metaMovedOut(ctx, root, changed)
+	waiting := rowPaths(moved)
+	if metaMoved {
+		waiting = append(waiting, metaFilePath)
+	}
+	wire.PruneMovedOut(ctx, root, waiting)
+	if herr := handDeleteError(hand); herr != nil {
 		wire.HookIndexRestore(ctx, root)
 		return herr
+	}
+	if l := movedOutLine(moved, places, by); l != "" {
+		h.line(l)
 	}
 	reg, err := schema.NewRegistry(schema.Builtin()...)
 	if err != nil {
 		return errs.Wrap(errs.Internal, "pre-commit: core registry", err)
 	}
-	bad, notes := checkChangedFiles(ctx, repo, root, reg, changed)
+	checked := changed
+	if metaMoved {
+		checked = slices.DeleteFunc(slices.Clone(changed), func(p string) bool { return p == metaFilePath })
+	}
+	bad, notes := checkChangedFiles(ctx, repo, root, reg, checked)
 	for _, n := range notes {
 		h.line(n)
 	}
@@ -145,11 +165,14 @@ func (h *liveHost) preCommit(ctx context.Context) error {
 		// commit them now.
 		wire.HookIndexBegin(ctx, root)
 		h.line(leftOutLine(ctx, repo, root, len(changed)))
+	} else if adds := toStage(changed, wholeStaged); len(adds) == 0 {
+		wire.HookIndexBegin(ctx, root) // D-715: all staged already, nothing to add
 	} else if len(changed) > 0 {
 		before := wire.HookIndexBegin(ctx, root) // the index as the person staged it
 		staged := indexEntries(ctx, repo, root)  // L-3: what the person staged themselves
 		inv := gitref.Invocation{Dir: root, Args: []string{"add", "-A", "--", loreDataPathspec}, Env: hookIndexEnv(ctx, repo, root)}
-		if shadowed || junk || len(pending) > 0 {
+		if shadowed || junk || len(pending) > 0 || len(adds) < len(changed) {
+			changed = adds
 			// stage the rest one by one, leaving the shadowed files, OS
 			// clutter and the pending migration out; the list goes on
 			// stdin (thousands of paths overflow a command line)
@@ -186,13 +209,28 @@ func (h *liveHost) preCommit(ctx context.Context) error {
 // junk reports that OS clutter (adapters/dataignore.IsOSJunk) was listed
 // and left out: staging then names the files instead of the folder.
 func changedUnder(ctx context.Context, repo *gitref.Repo, root, pathspec string) (paths []string, junk bool, err error) {
+	paths, _, junk, err = changedUnderStaged(ctx, repo, root, pathspec)
+	return paths, junk, err
+}
+
+// changedUnderStaged is changedUnder plus the paths among them already
+// staged whole: the work tree matches the index ("D " a staged deletion,
+// "M " a staged edit), so there is nothing left to add. devco D-715:
+// naming a staged deletion to `git add` fails ("pathspec did not match
+// any files": the file is in neither the work tree nor the index), so a
+// commit of row files removed and staged by the person (`git add -A
+// .lore/data`, then `LORE_ALLOW_ROW_DROP=1 git commit`) died with
+// E_INTERNAL "pre-commit: stage .lore/data"; the same removal unstaged
+// went through.
+func changedUnderStaged(ctx context.Context, repo *gitref.Repo, root, pathspec string) (paths []string, staged map[string]bool, junk bool, err error) {
+	staged = map[string]bool{}
 	out, err := repo.Run(ctx, gitref.Invocation{Dir: root, Args: []string{"-c", "core.quotePath=false", "status", "--porcelain", "-z", "--untracked-files=all", "--", pathspec}})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	top, err := repo.Run(ctx, gitref.Invocation{Dir: root, Args: []string{"rev-parse", "--show-prefix"}})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	prefix := strings.TrimSpace(string(top)) // root relative to the top, "" or "sub/"
 	fields := strings.Split(string(out), "\x00")
@@ -209,9 +247,25 @@ func changedUnder(ctx context.Context, repo *gitref.Repo, root, pathspec string)
 			junk = true // Finder's .DS_Store, ._name: not lore's, never checked or staged
 			continue
 		}
-		paths = append(paths, strings.TrimPrefix(p, prefix))
+		rel := strings.TrimPrefix(p, prefix)
+		paths = append(paths, rel)
+		if status[1] == ' ' && status[0] != '?' {
+			staged[rel] = true
+		}
 	}
-	return paths, junk, nil
+	return paths, staged, junk, nil
+}
+
+// toStage is changed without the paths already staged whole (staged): the
+// ones `git add` still has work for (see changedUnderStaged).
+func toStage(changed []string, staged map[string]bool) []string {
+	out := make([]string, 0, len(changed))
+	for _, p := range changed {
+		if !staged[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // unstagedCount is how many of paths (relative to root) differ between the
@@ -411,6 +465,20 @@ func checkChangedFiles(ctx context.Context, repo *gitref.Repo, root string, reg 
 		}
 	}
 	return bad, notes
+}
+
+// metaMovedOut reports whether this commit removes the project's
+// _meta.json because `lore store adopt --move` moved every note of a
+// 0.1.17-format repo out and recorded it (wire.RecordMovedOut, D-719):
+// the file is gone, among the changes, and in the marker.
+func metaMovedOut(ctx context.Context, root string, changed []string) bool {
+	if !slices.Contains(changed, metaFilePath) {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(metaFilePath))); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return wire.MovedOut(ctx, root)[metaFilePath] != ""
 }
 
 // checkChangedFile is checkChangedFiles for one file p with HEAD's copy
@@ -764,13 +832,39 @@ func (h *liveHost) stageCommitRender(ctx context.Context, render CommitRender) {
 	if len(files) == 0 {
 		return
 	}
+	added := notInIndex(ctx, repo, root, env, files)
 	if _, err := repo.Run(ctx, gitref.Invocation{Dir: root, Env: env, Args: append([]string{"add", "--"}, files...)}); err != nil {
 		h.line("lore: pre-commit: stage " + strings.Join(files, " and ") + ": " + err.Error())
 		return
 	}
 	if stagedDiffers(ctx, repo, root, env, files...) {
-		h.line(commitRenderLine)
+		line := commitRenderLine
+		if len(added) > 0 {
+			// D-759: a file the commit adds for the first time (the
+			// LORE.full.md a 0.1.17 project never had) is named, so a
+			// new file in the commit is never a surprise
+			line += fmt.Sprintf(commitRenderAddedLine, strings.Join(added, " and "))
+		}
+		h.line(line)
 	}
+}
+
+// commitRenderAddedLine ends commitRenderLine when the refresh added a
+// render file the index did not hold yet.
+const commitRenderAddedLine = " (and added %s beside it)"
+
+// notInIndex are the paths (relative to root) the index being committed
+// does not hold yet. A git failure counts the path as held: the line only
+// names what it is sure the commit adds.
+func notInIndex(ctx context.Context, repo *gitref.Repo, root string, env, paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		held, err := repo.Run(ctx, gitref.Invocation{Dir: root, Env: env, Args: []string{"ls-files", "--", p}})
+		if err == nil && len(bytes.TrimSpace(held)) == 0 {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // stagedDiffers reports whether the index being committed differs from

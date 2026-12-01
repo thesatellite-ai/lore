@@ -118,7 +118,24 @@ func ResolveTarget(in TargetInputs) (TargetDecision, error) {
 	if in.LinkUnknown {
 		return TargetDecision{}, ErrLinkUnknown
 	}
-	if in.Role != RoleClient || in.Org == "" {
+	if in.Org == "" {
+		return TargetDecision{Repo: true, Rule: "own repo or no org: this repo"}, nil
+	}
+	if in.Role != RoleClient {
+		// D-723, D-729: an own repo linked to a store folder writes to
+		// that folder, the place its reads come from, whatever its
+		// .lore/data still holds (old memories, a hotfix, actors): rows
+		// left there are a move not yet done (lore doctor names it), never
+		// a reason to file new rows next to them. Before, a linked repo
+		// that still held notes wrote the new row into the code repo, and
+		// it went out in a pull request. --to repo is the one way in.
+		if len(in.Links) > 0 {
+			f, why, err := defaultLink(in)
+			if err != nil {
+				return TargetDecision{}, err
+			}
+			return TargetDecision{Folder: f, Rule: "this repo is linked to " + in.Org + "/" + f + " (" + why + "); --to repo writes the repo"}, nil
+		}
 		return TargetDecision{Repo: true, Rule: "own repo or no org: this repo"}, nil
 	}
 	where, src := effectiveDefault(in.Kind, in.StoreDefaults, in.PersonalDefaults)

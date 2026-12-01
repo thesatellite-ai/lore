@@ -50,7 +50,7 @@ const (
 // Codes lists every finding code.
 func Codes() []Code {
 	return []Code{UnknownScheme, DanglingRef, VarOldName, VarShadowed, VarShareableDiffers,
-		ParentCycle, LongSpan, TimeEntriesMany, DuplicateImport, MetaUnknownKey, SecretFound, StaleHolderLabel, HolderArchived}
+		ParentCycle, LongSpan, TimeEntriesMany, DuplicateImport, MetaUnknownKey, SecretFound, StaleHolderLabel, HolderArchived, NearDuplicate, CopiedID, StaleFact, UncheckedFact, StaleClaim}
 }
 
 // ManyTimeEntries is where lint warns that a task should be split (TQ4,
@@ -86,6 +86,9 @@ type Finding struct {
 	Message string `json:"message"`
 	// Fix is the command that fixes it ("" when a person must decide).
 	Fix string `json:"fix,omitempty"`
+	// Rows is how many rows a finding without an id counts (unchecked_fact:
+	// the rows whose evidence this repo cannot check, bug hunt H-298).
+	Rows int `json:"rows,omitempty"`
 }
 
 // RunOut is the output of lint.run.
@@ -121,7 +124,7 @@ func (o RunOut) Text() string {
 func Ops(env Env) []op.Entry {
 	o := ops{env: env}
 	return []op.Entry{
-		op.Define(op.Spec{Name: OpRun, Summary: "Report problems in the attached stores (dangling references, shadowed variables, task cycles, long time spans, duplicate imports, unknown metadata keys, stored secrets)",
+		op.Define(op.Spec{Name: OpRun, Summary: "Report problems in the attached stores (dangling references, shadowed variables, task cycles, long time spans, duplicate imports, near-duplicate rows, unknown metadata keys, stored secrets, facts whose evidence changed after they were verified)",
 			Permission: op.PermRead, Access: op.AccessRead, Errors: []errs.Code{errs.InvalidInput, errs.Internal},
 			Examples: []op.Example{{Title: "every finding as JSON", CLI: "lore lint --json", Want: `"findings"`},
 				{Title: "LORE.md clean-up suggestions", CLI: "lore lint --context", Want: "finding"}}}, o.run),
@@ -173,6 +176,14 @@ func (o ops) run(ctx context.Context, in RunIn) (RunOut, error) {
 	out = append(out, varFindings(all[schema.TableVars])...)
 	out = append(out, taskFindings(all[schema.TableTasks])...)
 	out = append(out, metaFindings(all)...)
+	// devco D-926: rows that repeat each other, every archivable kind
+	out = append(out, nearDuplicates(nearDupRows(all), false)...)
+	// devco D-929: one row live in two stores (store adopt keeps ids)
+	out = append(out, copiedIDs(all)...)
+	// devco:D-941: a fact whose evidence changed after it was verified
+	out = append(out, o.staleFactsOf(ctx, all)...)
+	// devco:D-1027: a planned claim a newer row says is done
+	out = append(out, staleClaims(all, opclock.Now(o.env))...)
 	// SECRETS 5.2: stale holder labels
 	out = append(out, holderFindings(all)...)
 	secrets, err := o.secretScan(ctx, all) // SQ12: re-scan with today's team rules
@@ -200,24 +211,50 @@ func (o ops) run(ctx context.Context, in RunIn) (RunOut, error) {
 
 // rows lists every live row of every built-in table in every store.
 func (o ops) rows(ctx context.Context) (map[row.Table][]sourced, error) {
+	return o.rowsOf(ctx, builtinTables())
+}
+
+// builtinTables is every built-in table's name, in schema order.
+func builtinTables() []row.Table {
+	tables := make([]row.Table, 0, len(schema.Builtin()))
+	for _, def := range schema.Builtin() {
+		tables = append(tables, def.Name)
+	}
+	return tables
+}
+
+// rowsOf lists every live row of tables in every store.
+func (o ops) rowsOf(ctx context.Context, tables []row.Table) (map[row.Table][]sourced, error) {
 	out := map[row.Table][]sourced{}
+	err := o.eachRow(ctx, tables, func(t row.Table, s sourced) { out[t] = append(out[t], s) })
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// eachRow calls fn with every live row of tables in every store, in
+// rowsOf's order, reading one store's table at a time (devco:D-1016: lore
+// doctor's checks each held every decoded row of every folder; a check
+// that keeps only what it needs now holds one store's table at most).
+func (o ops) eachRow(ctx context.Context, tables []row.Table, fn func(row.Table, sourced)) error {
 	// devco:R-14: reads mask a stored secret match; secret_found must see
 	// the stored text to report it.
-	ctx = engine.WithRawRead(ctx)
-	for _, def := range schema.Builtin() {
+	ctx = engine.WithEveryCopy(engine.WithRawRead(ctx)) // devco:D-929: copied_id sees both copies
+	for _, t := range tables {
 		for _, src := range engine.ReadStoresOf(o.env) {
-			rs, err := o.env.List(ctx, src, def.Name)
+			rs, err := o.env.List(ctx, src, t)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for _, r := range rs {
 				if !r.Deleted {
-					out[def.Name] = append(out[def.Name], sourced{src: src, r: r})
+					fn(t, sourced{src: src, r: r})
 				}
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // code spans and fenced blocks: unknown schemes there are code, not

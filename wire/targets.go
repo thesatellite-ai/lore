@@ -3,6 +3,7 @@ package wire
 import (
 	"context"
 	"fmt"
+	opsrow "github.com/thesatellite-ai/lore/ops/row"
 	"io"
 	"os"
 	"slices"
@@ -11,12 +12,38 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/engine/attach"
+	"github.com/thesatellite-ai/lore/model/ids"
+	"github.com/thesatellite-ai/lore/model/value"
 	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/store"
 )
 
 // targetSep splits `--to <store>/<folder>` (STORE TARGETS).
 const targetSep = "/"
+
+// typedTarget is the write target the caller typed and the json name of
+// the field it is in: `to`, or the field an op.TargetFielder input names
+// instead (handoff add's --store, its --to being the old alias of --for).
+// Every wire step that reads a write's target reads it here, so a target
+// spelled --store reaches the same aliases, folders, setups and routing as
+// --to (devco D-966: `handoff add --store <store>/<folder>` in a repo
+// linked to another folder refused "no store named … is attached").
+func typedTarget(in op.Input) (field, name string) {
+	field = engine.InputTarget
+	if f, ok := in.TargetFieldName(); ok {
+		field = f
+	}
+	for _, tv := range in.Texts() {
+		if tv.Field == field {
+			name = tv.Text
+		}
+	}
+	return field, name
+}
+
+// targetFlag is how a refusal names the flag of a typed target field
+// ("--to", "--store"): the field's json name is its flag name.
+func targetFlag(field string) string { return "--" + field }
 
 // prepareTarget looks at the operation's `to` before the engine runs it:
 // `--to <store>/<folder>` attaches that folder of an attached store (or of
@@ -43,6 +70,11 @@ func (a *App) prepareTarget(ctx context.Context, e op.Entry, d op.Decoder, c op.
 	if err := a.checkMeTarget(ctx, e, d); err != nil {
 		return ctx, d, err
 	}
+	// devco D-992: a whole folder moving into another store of its org
+	// under its own name (foldercarry.go)
+	if fc, ok := a.folderCarryOf(ctx, e, d); ok {
+		ctx = context.WithValue(ctx, folderCarryKey{}, fc)
+	}
 	from, root, created, err := a.attachFolderTarget(ctx, e, d, c)
 	if err != nil {
 		return ctx, d, err
@@ -51,9 +83,43 @@ func (a *App) prepareTarget(ctx context.Context, e op.Entry, d op.Decoder, c op.
 		ctx = context.WithValue(ctx, newFolderKey{}, created)
 	}
 	if root != "" {
-		return op.WithTargetAlias(ctx, from, root), aliasDecoder{inner: d, from: from, to: root}, nil
+		ctx, d = op.WithTargetAlias(ctx, from, root), aliasDecoder{inner: d, from: from, to: root}
+	}
+	// devco D-712: the source of `lore move --from <store>/<folder>` is
+	// found the way a --to target is (a folder another attachment covers is
+	// that attachment's name; an org folder not attached is attached for
+	// this run), never created
+	if src := bulkMoveSource(e, d); src != "" {
+		sfrom, sroot, _, serr := a.attachFolderPlace(ctx, src, false, a.personalReadCommand(e, src))
+		if serr != nil {
+			return ctx, d, serr
+		}
+		if sroot != "" {
+			d = aliasDecoder{inner: d, field: bulkFromField, from: sfrom, to: sroot}
+		}
 	}
 	return ctx, d, nil
+}
+
+// bulkFromField is the json name of row.move's --from (opsrow.BulkFlags).
+const bulkFromField = "from"
+
+// bulkMoveSource is the --from value of a bulk `lore move` ("" for any
+// other op or input).
+func bulkMoveSource(e op.Entry, d op.Decoder) string {
+	if e.Spec().Name != opsrow.OpMove {
+		return ""
+	}
+	in, err := e.Decode(d)
+	if err != nil {
+		return ""
+	}
+	for _, tv := range in.Texts() {
+		if tv.Field == bulkFromField {
+			return strings.TrimSpace(tv.Text)
+		}
+	}
+	return ""
 }
 
 // attachFolderTarget is prepareTarget's attach step (see there). A
@@ -64,16 +130,48 @@ func (a *App) attachFolderTarget(ctx context.Context, e op.Entry, d op.Decoder, 
 	if err != nil {
 		return "", "", newFolder{}, nil // the engine's Run reports the decode error itself
 	}
-	to := ""
-	for _, tv := range in.Texts() {
-		if tv.Field == engine.InputTarget {
-			to = tv.Text
-		}
-	}
+	_, to := typedTarget(in)
 	if to == "" {
 		// mission apply names its target in the plan file (BUG-T8)
 		to, _ = in.NamedTarget()
 	}
+	return a.attachFolderPlace(ctx, to, c.Yes || createAsked(in), a.targetReadCommand(e, in, to))
+}
+
+// targetReadCommand is the read the unattached note of a `--to
+// <store>/<folder>` write names: for an op on one row by id (row move,
+// devco:D-923) the show of that row with the folder named, so the person
+// moving a row out of sight learns the exact read that still reaches it;
+// else the list or search of the folder (personalReadCommand).
+func (a *App) targetReadCommand(e op.Entry, in op.Input, to string) string {
+	if id := rowIDOf(in); id != "" {
+		if _, err := ids.ParseAny(id); err == nil && to != "" {
+			return showCommand + " --store " + to + " --id " + id
+		}
+	}
+	return a.personalReadCommand(e, to)
+}
+
+// personalReadCommand is the read the note of a `--to me/<folder>` write
+// names (unattachedNote, devco D-769): the list of the kind the op writes
+// when there is one (`lore task list --store me/notes` after a task add),
+// else a search of the folder. Both take --store from any folder.
+func (a *App) personalReadCommand(e op.Entry, to string) string {
+	noun, _, _ := strings.Cut(e.Spec().Name, ".")
+	if list := noun + ".list"; noun != "" {
+		if _, ok := a.Registry().Lookup(list); ok {
+			return OpCommandName(list) + " --store " + to
+		}
+	}
+	return OpCommandName("search") + " --store " + to + ` --query "<query>"`
+}
+
+// attachFolderPlace is attachFolderTarget for one place value to (a `--to`
+// target, or the `--from` source of a bulk move, D-712): mayCreate allows
+// a folder the store does not have yet (a yes or --create for a target;
+// never for a source, which must hold the rows it moves). readCmd is the
+// read a `me/<folder>` note names (personalReadCommand).
+func (a *App) attachFolderPlace(ctx context.Context, to string, mayCreate bool, readCmd string) (from, root string, created newFolder, err error) {
 	base, folderName, ok := strings.Cut(to, targetSep)
 	if !ok || base == "" || folderName == "" {
 		return "", "", newFolder{}, nil
@@ -111,7 +209,14 @@ func (a *App) attachFolderTarget(ctx context.Context, e op.Entry, d op.Decoder, 
 	if err != nil || !found {
 		return "", "", newFolder{}, err // not found: the engine answers "no store named … is attached"
 	}
-	if folderName != rowfs.FolderRoot {
+	_, carry := carryOf(ctx, name)
+	if carry {
+		// devco D-992: the folder moves here under its name (foldercarry.go),
+		// so the folder it leaves is no reason to look elsewhere and the
+		// name it keeps is no typo to confirm
+		mayCreate = true
+	}
+	if folderName != rowfs.FolderRoot && !carry {
 		// the folder may live in another store of the org (foldertarget.go):
 		// the target is that store's folder, never a new folder here
 		if f, ok := a.otherOrgStoreFolder(ctx, src, folderName); ok {
@@ -140,7 +245,7 @@ func (a *App) attachFolderTarget(ctx context.Context, e op.Entry, d op.Decoder, 
 			return "", "", newFolder{}, err
 		}
 	}
-	if !exists && !c.Yes && !createAsked(in) {
+	if !exists && !mayCreate {
 		return "", "", newFolder{}, a.missingFolder(ctx, src, base, folderName)
 	}
 	if !exists {
@@ -167,7 +272,7 @@ func (a *App) attachFolderTarget(ctx context.Context, e op.Entry, d op.Decoder, 
 		}
 	}
 	if !persist {
-		unattachedNote(os.Stderr, to, folderName, fromOrg)
+		unattachedNote(os.Stderr, base, to, folderName, readCmd)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -340,16 +445,30 @@ func (a *App) targetsTop(ctx context.Context) (string, bool, error) {
 // repos that attach it). INTEG-KNOWLEDGE-7: before it, the row seemed to
 // vanish. It goes to stderr so --json output stays one JSON document.
 //
-// For an org store's folder (fromOrg) the command carries --yes and says
+// It is printed only for a write that is not recorded (attachFolderPlace's
+// persist is false): a folder of the personal store or of an org store.
+// For an org store's folder the command carries --yes and says
 // why: store add asks before writing an org store's url into the committed
 // stores.yaml (INTEG-CFG7-1), so the note names the confirmed form rather
 // than a command that answers E_NEEDS_CONFIRM.
-func unattachedNote(w io.Writer, to, folderName string, fromOrg bool) {
-	if fromOrg {
-		fmt.Fprintf(w, "lore: %s is not attached in this repo, so lists here will not show its rows; to see them: lore store add --name <name> --url <store-url> --folder %s --yes (this commits the org store's url to .lore/stores.yaml, visible to everyone who can read this repo)\n", to, folderName)
+//
+// For a folder of the personal store (base me) no attach step is named:
+// its url is this machine's own, and `lore store add` would commit it into
+// the shared stores.yaml for everyone (devco D-769). A `--store me/<folder>`
+// read finds the rows from any folder instead, so the note names that read
+// (readCmd, a full command such as `lore task list --store me/notes`).
+func unattachedNote(w io.Writer, base, to, folderName, readCmd string) {
+	if base == attach.ReservedMe {
+		fmt.Fprintf(w, "lore: %s is a folder of your personal store, which no repo attaches (its url is this machine's own and .lore/stores.yaml is shared), so lists here will not show its rows; read them from any folder with --store %s: %s\n", to, to, readCmd)
 		return
 	}
-	fmt.Fprintf(w, "lore: %s is not attached in this repo, so lists here will not show its rows; to see them: lore store add --name <name> --url <store-url> --folder %s\n", to, folderName)
+	if strings.HasPrefix(readCmd, showCommand+" ") {
+		// devco:D-923: a row moved here is no longer in this repo's lists,
+		// but every command by id still finds it (idfolder.go)
+		fmt.Fprintf(w, "lore: %s is not attached in this repo, so lists here will not show its rows; every command by id still finds a row there from here, and --store %s reads the folder: %s; to list it here: lore store add --name <name> --url <store-url> --folder %s --yes (this commits the org store's url to .lore/stores.yaml, visible to everyone who can read this repo)\n", to, to, readCmd, folderName)
+		return
+	}
+	fmt.Fprintf(w, "lore: %s is not attached in this repo, so lists here will not show its rows; to see them: lore store add --name <name> --url <store-url> --folder %s --yes (this commits the org store's url to .lore/stores.yaml, visible to everyone who can read this repo)\n", to, folderName)
 }
 
 // newFolder is the store folder a `--to <store>/<folder>` write goes to
@@ -383,4 +502,59 @@ func (a *App) ensureFolderProject(ctx context.Context) {
 	if err != nil && a.opts.Notice != nil {
 		a.opts.Notice("the folder " + string(nf.target) + " has no project row yet (" + err.Error() + "); its rows are saved")
 	}
+}
+
+// folderProjectFirst records the folder project row of a `--to
+// <store>/<folder>` write before the row itself, in the same batch, when
+// the row names a project (devco D-718). ensureFolderProject runs only
+// after the write, so the first task or memory written into a fresh
+// folder found no folder project to belong to and kept the calling repo's
+// project_id; the engine (placeFolderProject) now finds the folder's row
+// and points the new row at it. A refused write leaves no project row
+// behind (the batch is dropped).
+func (a *App) folderProjectFirst(ctx context.Context, st *state, target store.Source, fields map[string]value.Value) error {
+	if _, named := fields[repoProjectField]; !named {
+		return nil
+	}
+	nf, ok := ctx.Value(newFolderKey{}).(newFolder)
+	// "" is the call's own target, the folder --to named (task add's
+	// default list is created that way)
+	if !ok || nf.target == "" || (target != "" && nf.target != target) {
+		return nil
+	}
+	if _, err := a.rosterProject(ctx, st, nf.target, nf.folder); err != nil {
+		return fmt.Errorf("folder project of %s: %w", target, err)
+	}
+	return nil
+}
+
+// targetFolderProject is the project of the store folder a `--to
+// <store>/<folder>` command names (devco D-718): its natural id from the
+// folder's _meta.json, so every noun resolves "this project" (the row's
+// project_id, a tag or parent looked up by name) in the folder the row
+// goes to, not in the repo the command runs in. ok is false when the
+// command names no folder or a store root, and the caller falls back to
+// the repo's project.
+//
+// It never writes, on a read or a write (devco:D-740): the folder's
+// project row, when the folder has none yet, is staged in the same batch
+// as the row that names it (Create -> folderProjectFirst), or made after
+// the command succeeded (ensureFolderProject). Before, a write committed
+// the row here on its own ("lore: project add prj_…") before the role
+// check judged the write, so a member's refused `rule add --to
+// <org>/<another team's folder>` left that commit in their store clone.
+func (a *App) targetFolderProject(ctx context.Context) (ids.ID[ids.Project], bool, error) {
+	nf, ok := ctx.Value(newFolderKey{}).(newFolder)
+	if !ok || nf.target == "" {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	st, err := a.state(ctx)
+	if err != nil {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	pid, err := folderProjectIDOf(ctx, st, nf.target)
+	if err != nil || pid.IsZero() {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	return pid, true, nil
 }

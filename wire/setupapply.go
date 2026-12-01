@@ -12,6 +12,7 @@ package wire
 //	ApplyPersonalStore ─▶ store.init me <url> when no personal store yet, else setups[].personal_store
 //	                      (+ push batch|manual ─▶ config.yaml personal.push, setupapply_push.go)
 //	ApplyTools / ApplySecrets / ApplyFolders ─▶ setups[].tools / .secrets.backend / .folders + default
+//	                   (tools also installs the lore skill each chosen tool lacks, setupapply_skill.go)
 //	ApplyNone (this_folder, summary) ─▶ nothing
 //	ApplyJoin / ApplyTeam ─▶ ops/team ApplyJoin / ApplyAdmin (org.import / org.create + roster rows), then setups[]
 //	                         (team + push batch|manual ─▶ the team store's lore-store.yaml, after setups[])
@@ -73,7 +74,13 @@ func (ap setupApplier) Apply(ctx context.Context, req opssetup.ApplyRequest) (op
 	switch req.Apply {
 	case onboard.ApplyNone:
 		return opssetup.ApplyResult{Wrote: []string{}, Setup: e}, nil
-	case onboard.ApplySetupEntry, onboard.ApplyTools, onboard.ApplySecrets, onboard.ApplyFolders:
+	case onboard.ApplyTools:
+		res, err := ap.putEntry(withStepAnswers(e, req.Apply, req.Answers), req.DryRun)
+		if err != nil {
+			return res, err
+		}
+		return ap.installToolSkills(ctx, res, req.Answers, req.DryRun), nil
+	case onboard.ApplySetupEntry, onboard.ApplySecrets, onboard.ApplyFolders:
 		return ap.putEntry(withStepAnswers(e, req.Apply, req.Answers), req.DryRun)
 	case onboard.ApplyIdentity:
 		return ap.applyIdentity(ctx, e, req)
@@ -807,8 +814,9 @@ func (ap setupApplier) applyRoster(ctx context.Context, e onboard.SetupEntry, re
 	if res.StorePushed {
 		out.Pushed = append(out.Pushed, pushedFirstCommit(teamURL))
 	}
-	// Now that setups[] holds the admin entry, this machine may set the
-	// team store's shared settings (isOrgAdmin).
+	// The team step made this person the org's first admin on its roster,
+	// so this machine may set the team store's shared settings
+	// (orgRosterAdmin).
 	changed, err := ap.applyTeamPush(ctx, teamOrg, teamURL, push)
 	if err != nil {
 		return out, err
@@ -1011,15 +1019,14 @@ func orgFolderStore(home, org string) (attach.Store, bool, error) {
 // caller closes it.
 func openOrgFolderApp(ctx context.Context, opts Options, org string, one attach.Store) (*App, error) {
 	opts.Org = func(context.Context) (*identity.Org, error) {
-		cfg, _, err := orgcfg.LoadConfig(opts.Home)
+		o, ok, err := orgIdentityOf(opts.Home, org)
 		if err != nil {
 			return nil, err
 		}
-		e := cfg.FindOrg(org)
-		if e == nil {
+		if !ok {
 			return nil, errs.New(errs.NotFound, "no org named "+org+" in "+lorehome.Shown()+"/"+ConfigFile).WithHint("lore org import --url <store-url> --as " + org)
 		}
-		return &identity.Org{Name: e.Name, Identity: identity.Entry{Key: e.Identity.Key, Name: e.Identity.Name, Handle: e.Identity.Handle}}, nil
+		return o, nil
 	}
 	x, err := New(detachedOpts(opts))
 	if err != nil {
@@ -1029,7 +1036,7 @@ func openOrgFolderApp(ctx context.Context, opts Options, org string, one attach.
 	if err != nil {
 		return nil, err
 	}
-	st.eng.SetRedactHook(x.redactTask) // D21, as App.state does
+	x.armEngine(st) // D21 and D-694, as App.state does
 	x.mu.Lock()
 	x.opened, x.st = true, st
 	x.cfgOpened = true
@@ -1099,6 +1106,12 @@ func (s setupStore) OrgStoreURLs(_ context.Context, org string) ([]string, bool,
 	return urls, true, nil
 }
 
+// sameStoreSpelling is sameStoreAs(a)(b), false when a is no store url.
+func sameStoreSpelling(a, b string) bool {
+	f := sameStoreAs(a)
+	return f != nil && f(b)
+}
+
 // memberOrg resolves a member join's answer (`lore setup join --invite <org-or-store-url>`):
 // an org entry on this machine, or the org's store url (imported first
 // when no entry names it, the entry named as the store suggests). It
@@ -1125,6 +1138,12 @@ func (ap setupApplier) memberOrg(ctx context.Context, host orgcmd.Host, answer s
 		return cmp.Or(orgForStoreURL(ap.a.opts.Home, answer), orgForStoreURL(ap.a.opts.Home, canon))
 	}
 	if org := find(); org != "" || dryRun {
+		// devco:D-721: an entry that lists the answer as one of the org's
+		// other stores joins by the entry's main store (the join's entry
+		// check compares that one)
+		if o, oerr := ap.a.TeamOrigin(ctx, org); org != "" && oerr == nil && o.Store != "" && !sameStoreSpelling(answer, o.Store) && !sameStoreSpelling(canon, o.Store) {
+			return org, o.Store, nil
+		}
 		return org, answer, nil
 	}
 	if len(emails) == 0 {
@@ -1144,7 +1163,11 @@ func (ap setupApplier) memberOrg(ctx context.Context, host orgcmd.Host, answer s
 		admitted = entry
 		return nil
 	}
-	rep, err := host.Import(ctx, orgcmd.ImportIn{URL: answer, Key: "human:" + emails[0], Name: name, Handle: handle, Admit: admit, SkipRegister: true}, true)
+	// devco:D-721: the answer may be another store of the org that names
+	// its main store; the import joins the main store, and so does this join
+	var followed string
+	rep, err := host.Import(ctx, orgcmd.ImportIn{URL: answer, Key: "human:" + emails[0], Name: name, Handle: handle, Admit: admit, SkipRegister: true,
+		Followed: func(m string) { followed = m }}, true)
 	if err != nil {
 		return "", "", errs.Prefix("setup join "+answer, err)
 	}
@@ -1162,6 +1185,9 @@ func (ap setupApplier) memberOrg(ctx context.Context, host orgcmd.Host, answer s
 	// existed, with an `org rename` hint that failed)
 	if o, oerr := ap.a.TeamOrigin(ctx, org); oerr == nil && o.Store != "" && sameStoreAs(answer) != nil && sameStoreAs(answer)(o.Store) {
 		return org, o.Store, nil
+	}
+	if o, oerr := ap.a.TeamOrigin(ctx, org); followed != "" && oerr == nil && o.Store != "" {
+		return org, o.Store, nil // the main store the import followed to (D-721)
 	}
 	return org, answer, nil
 }

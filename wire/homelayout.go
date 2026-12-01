@@ -18,6 +18,8 @@ import (
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
+	"github.com/thesatellite-ai/lore/adapters/identity"
+	opscache "github.com/thesatellite-ai/lore/ops/cache"
 )
 
 // homeEntry is one kind of path in the lore home.
@@ -67,6 +69,7 @@ var homeLayout = []homeEntry{
 	{Pattern: "state/local.db*", What: "the local state's file before it moved into state/machine.db; lore moves it on its next run", ByHand: "leave it: lore moves its rows and removes it"},
 	{Pattern: "state/" + "store-clones.json", What: "store clones that are not at their usual place: your own clone (`lore store use`) or a second store with the same name", ByHand: "deleting it makes lore use its own clones under stores/ again (your clone stays where it is)", Readme: true},
 	{Pattern: "state/trusted-stores.json", What: "stores a repo's .lore/stores.yaml attaches on a host outside your org that you trusted (`lore store trust`)", ByHand: "deleting it makes lore ask again before it reads them", Readme: true},
+	{Pattern: "state/" + droppedStoresFile + "*", What: "team or admins-only stores lore stopped reading for you, kept until your next `lore sync` says so once", ByHand: "safe to delete (only that note is lost)", Readme: true},
 	{Pattern: "state/store-addresses.json*", What: "store addresses lore remembers for this machine", ByHand: "deleting it makes lore ask for them again", Readme: true},
 	{Pattern: "state/discover-cache.json*", What: "what `lore setup` found on this machine (accounts, keys), kept for a while", ByHand: byHandRebuilt, Readme: true},
 	{Pattern: "state/suggest-again.json", What: "setup suggestions you put off", ByHand: "deleting it brings them back", Readme: true},
@@ -75,6 +78,8 @@ var homeLayout = []homeEntry{
 	{Pattern: "state/audit", Dir: true, Collapse: true, What: "the audit log of writes, one .jsonl file per store", ByHand: "deleting a file loses that store's local audit trail", Readme: true},
 	{Pattern: "state/batches", Dir: true, Collapse: true, What: "records of coordinated batch writes, so a batch can be undone", ByHand: "deleting them loses the undo of those batches", Readme: true},
 	{Pattern: "state/session-start", Dir: true, Collapse: true, What: "when each repo's last agent session started (for \"changed since your last session\")", ByHand: "safe to delete: the next session lists a little more", Readme: true},
+	{Pattern: identity.BindingsDir, Dir: true, Collapse: true, What: "the coding-tool sessions `lore agent start` bound to an agent, one file per session (<tool>-<hash of its session id>.json), so each new shell of that session writes as the agent", ByHand: "deleting one makes that session's next commands yours, via the tool (`lore agent stop` does it cleanly); lore removes one a month old", Readme: true},
+	{Pattern: identity.BindingsDir + "/.bind-*", What: "a half-written agent binding", ByHand: byHandTemp},
 	{Pattern: "state/hook-seen", Dir: true, Collapse: true, What: "the rows already sent to an agent in its current session", ByHand: "safe to delete: the agent gets them again", Readme: true},
 	{Pattern: "state/" + ReadNoticeDir, Dir: true, Collapse: true, What: "notices a read gave once (a repo not yet wired for lore), so it does not repeat them", ByHand: "safe to delete: the notice shows once more", Readme: true},
 	{Pattern: "state/upgrade-check.json", What: "when lore last looked for a new version", ByHand: "safe to delete", Readme: true},
@@ -86,6 +91,10 @@ var homeLayout = []homeEntry{
 	{Pattern: "cache", Dir: true, What: "rebuildable caches: everything here is made again from the row files when deleted", ByHand: byHandRebuilt, Readme: true},
 	{Pattern: "cache/**/*.corrupt-*", What: whatCorruptBak, ByHand: "safe to delete"},
 	{Pattern: "cache/" + machineCacheFile + "*", What: "the cache of state/machine.db, arranged for search", ByHand: byHandRebuilt, Readme: true},
+	// devco:D-812: the roster replay of a clone lore does not own
+	{Pattern: "cache/" + gitbackend.AuthorityCacheDir, Dir: true, Collapse: true, What: "the store history check of each store clone lore does not own (your own clone set with `lore store use`, a clone lore may not write), one file per clone (<folder>-<hash of its path>.gob, with a small <file>.rows beside it that a row read uses instead and a <file>.view the org file check uses), so a read never writes into that clone; lore's own clones keep it in their .git folder (lore-authority.gob, lore-authority.gob.rows, lore-authority.gob.view, and lore-authority.gob.base: the check at the remote tip a push builds on)", ByHand: "safe to delete: the next command checks the store history again and writes it back", Readme: true},
+	// devco:D-1001: the clone `lore store reclone` replaced, kept a week
+	{Pattern: "cache/" + gitbackend.ReplacedClonesName, Dir: true, Collapse: true, What: "store clones `lore store reclone` replaced (<folder>-<time>), kept a week in case the new clone misses something; the daily maintenance pass removes each after that", ByHand: "safe to delete once the new clone works", Readme: true},
 	// B4-7: 0.1.17 mirrored each store folder's checkout here
 	// (stores/<host>/<owner>/<repo>/<branch>/<folder>/.lore/…); a store id
 	// never holds a dot, a host does
@@ -102,10 +111,15 @@ var homeLayout = []homeEntry{
 	{Pattern: "cache/remote/**", What: "a linked repo's cache", ByHand: byHandRebuilt},
 	{Pattern: "cache/uses", Dir: true, What: "one record per repo of the cache files it uses: uses/<hash of the repo path>.json (`lore cache prune` keeps what a repo still uses)", ByHand: "deleting them lets `lore cache prune` remove caches a repo still uses (they are rebuilt)", Readme: true},
 	{Pattern: "cache/uses/**", What: "a repo's cache use record", ByHand: "safe to delete"},
+	{Pattern: "cache/" + opscache.AutoStampFile, What: "when the daily cache sweep last ran (it removes caches of repo copies that are gone, unused for cache.max_age or past cache.max_size)", ByHand: "safe to delete: the next command sweeps the cache again"},
+	{Pattern: "cache/" + opscache.AutoLockFile, What: "held while one lore sweeps the cache, so a second one skips", ByHand: byHandLock},
 	{Pattern: "cache/repos", Dir: true, What: "the cache use records as an older lore kept them; the next command moves them to cache/uses", ByHand: "safe to delete"},
 	{Pattern: "cache/repos/**", What: "a repo's cache use record (older layout)", ByHand: "safe to delete"},
 	// devco:D-418: git answers kept between commands (adapters/gitfast)
 	{Pattern: "cache/" + gitfast.CacheDirName, Dir: true, Collapse: true, What: "git answers kept between commands so an everyday command starts few git processes: each repo folder's git config with the files it came from, and the history and org checks of each store at one commit; an answer is dropped when a config file or git itself changes, and the oldest go past 256 files", ByHand: "safe to delete: the next command asks git again", Readme: true},
+	// devco:D-902: lore ask's row vectors (adapters/vecfile)
+	{Pattern: "cache/" + askVectorsFile, What: "the meaning vectors of the rows lore ask read, by a hash of each row's text, so a call computes only the vectors of rows that are new or changed", ByHand: "safe to delete: the next lore ask computes them again", Readme: true},
+	{Pattern: "cache/" + askVectorsFile + ".tmp-*", What: "a vector file being written (left by a stopped lore ask)", ByHand: "safe to delete while no lore command runs"},
 	{Pattern: "cache/doctor-health.json", What: "the last `lore doctor` summary, for the setup page", ByHand: "safe to delete", Readme: true},
 	{Pattern: "cache/prj_*", What: "a cache from lore 0.1.17; `lore cache prune` removes it", ByHand: "safe to delete"},
 	{Pattern: "cache/links-*.json", What: "lore 0.1.17's index of an org's store links; this lore reads the links from the store clones; `lore cache prune` removes it", ByHand: "safe to delete"},
@@ -119,6 +133,8 @@ var homeLayout = []homeEntry{
 	{Pattern: "render/*", Dir: true, Collapse: true, What: "private context of one repo (imported by its CLAUDE.local.md)", ByHand: "safe to delete: the next `lore render` writes it again"},
 	{Pattern: "logs", Dir: true, What: "logs", ByHand: "safe to delete", Readme: true},
 	{Pattern: "logs/hooks.log*", What: "errors of agent hooks (`lore context --hook`), which must never print into the agent; capped, one older copy kept", ByHand: "safe to delete", Readme: true},
+	// devco:D-833: the local read server (app/readserver.go)
+	{Pattern: "run", Dir: true, Collapse: true, What: "the local read server: read.sock, the socket only you can open, and its lock; a lore process that answers read commands (such as lore ask) with its caches already open, started by the first read and gone after 10 minutes without one", ByHand: "safe to delete: the server stops and the next read starts it again", Readme: true},
 	{Pattern: "tmp", Dir: true, Collapse: true, What: "scratch space for setup probes; lore removes what it left there after a day, and the folder once it is empty", ByHand: "safe to delete while no lore command runs", Readme: true},
 	{Pattern: "clones", Dir: true, Collapse: true, What: "store clones of lore 0.1.17 (<host>/<owner>/<repo>.git, a bare clone) or of an earlier 0.1.18 build (now under stores/; lore moves them itself)", ByHand: "safe to delete once `lore doctor` reports no unpushed work in it (`lore fix` removes the ones doctor proved safe)"},
 	{Pattern: "clones-v017", Dir: true, Collapse: true, What: "second store clones of an earlier 0.1.18 build (no longer used)", ByHand: "safe to delete"},

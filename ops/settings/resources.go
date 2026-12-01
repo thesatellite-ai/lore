@@ -18,6 +18,7 @@ import (
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/contextfit"
 	"github.com/thesatellite-ai/lore/logic/filter"
+	"github.com/thesatellite-ai/lore/logic/fuzzyname"
 	"github.com/thesatellite-ai/lore/logic/plural"
 	"github.com/thesatellite-ai/lore/logic/refpoint"
 	"github.com/thesatellite-ai/lore/logic/sortspec"
@@ -34,6 +35,8 @@ import (
 	"github.com/thesatellite-ai/lore/ops/internal/opclock"
 	"github.com/thesatellite-ai/lore/ops/internal/resname"
 	"github.com/thesatellite-ai/lore/ops/internal/trashline"
+	"github.com/thesatellite-ai/lore/ops/internal/upgrade"
+	"github.com/thesatellite-ai/lore/ops/internal/wheredel"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -100,7 +103,7 @@ type ResEditIn struct {
 	// --store <org>[/<folder>] (devco D-586): where the resource is, so
 	// the write runs from any folder, as resource list reads.
 	op.StoreFlag
-	Name  string   `json:"id,omitempty" arg:"0" desc:"the resource (name or res_ id); leave out for the bulk form --where"`
+	Name  string   `json:"id,omitempty" arg:"0" flag:"id" alias:"name" desc:"the resource (name or res_ id); leave out for the bulk form --where"`
 	Set   []string `json:"set,omitempty" flag:"set" desc:"field=value (repeatable)"`
 	Unset []string `json:"unset,omitempty" flag:"unset" desc:"field to remove (repeatable)"`
 	BulkWhere
@@ -112,7 +115,7 @@ type ResEditIn struct {
 
 // ResRef names one resource.
 type ResRef struct {
-	Name          string `json:"id" arg:"0" desc:"the resource (name or res_ id)"`
+	Name          string `json:"id" arg:"0" flag:"id" alias:"name" desc:"the resource (name or res_ id)"`
 	ShowSensitive bool   `json:"show_sensitive,omitempty" flag:"show-sensitive" desc:"print sensitive values (asks first)"`
 }
 
@@ -123,9 +126,37 @@ type ResRef struct {
 type ResShowIn struct {
 	// --store <store> (devco D-499): the read names its store.
 	op.StoreFlag
-	Name          string `json:"id" arg:"0" desc:"the resource (name or res_ id)"`
+	// Name takes --name as well as --id (devco D-792): "the person named
+	// alice-ng" reads as --kind person --name alice-ng.
+	Name string `json:"id" arg:"0" flag:"id" alias:"name" desc:"the resource (name or res_ id)"`
+	// Kind narrows the name to one kind, so a name two kinds share is not
+	// ambiguous (devco D-792).
+	Kind          string `json:"kind,omitempty" flag:"kind" desc:"only a resource of this kind (name or knd_ id)"`
 	ShowSensitive bool   `json:"show_sensitive,omitempty" flag:"show-sensitive" desc:"print sensitive values (asks first)"`
 	expand.Flag
+	// WithRefs adds every row whose text references the resource, body in
+	// full, newest first (devco D-792, owner P-19): everything about X in
+	// one read. MaxRefs caps how many are printed.
+	WithRefs bool `json:"with_refs,omitempty" flag:"with-refs" desc:"also print every row that references it (memories, tasks, decisions, …), body in full, newest first, from every folder of the store"`
+	MaxRefs  int  `json:"max_refs,omitempty" flag:"max-refs" min:"1" desc:"with --with-refs: print at most this many rows (default 20); the rest are counted"`
+}
+
+// RoutedStore implements op.StoreRouter. With --with-refs a --store that
+// names one folder (me/work) opens every folder of that store (me), so a
+// note in me/journal about a person kept in me/work is listed (devco
+// D-792); resShow still looks the resource up in the named folder only.
+func (in ResShowIn) RoutedStore() string {
+	if base, ok := in.widened(); ok {
+		return base
+	}
+	return in.Store
+}
+
+// widened is the store a --with-refs read of one folder opens instead
+// (me for --store me/work); ok is false when the read is not widened.
+func (in ResShowIn) widened() (string, bool) {
+	base, _, isFolder := strings.Cut(in.Store, "/")
+	return base, in.WithRefs && isFolder
 }
 
 // ResDeleteIn is the input of resource.delete: one resource by name, or
@@ -134,7 +165,7 @@ type ResDeleteIn struct {
 	// --store <org>[/<folder>] (alias --to, devco D-615): where the row it
 	// names is, so the write runs from any folder as reads take --store.
 	op.StoreFlag
-	Name   string   `json:"id,omitempty" arg:"0" desc:"the resource (name or res_ id); leave out for the bulk form --kind --where"`
+	Name   string   `json:"id,omitempty" arg:"0" flag:"id" alias:"name" desc:"the resource (name or res_ id); leave out for the bulk form --kind --where"`
 	Reason string   `json:"reason,omitempty" flag:"reason" desc:"why (recorded in the audit log)"`
 	Kind   string   `json:"kind,omitempty" flag:"kind" desc:"bulk: delete every resource of this kind matching --where (one batch)"`
 	Where  []string `json:"where,omitempty" flag:"where" desc:"bulk: filter on a field, as resource list --where (repeatable; all must match)"`
@@ -166,7 +197,7 @@ type ResNameIn struct {
 	// --store <org>[/<folder>] (devco D-586): where the resource is, so
 	// the write runs from any folder, as resource list reads.
 	op.StoreFlag
-	Name string `json:"id" arg:"0" desc:"the resource (name or res_ id)"`
+	Name string `json:"id" arg:"0" flag:"id" alias:"name" desc:"the resource (name or res_ id)"`
 }
 
 // ResListIn is the input of resource.list.
@@ -233,6 +264,9 @@ type Resource struct {
 	UpdatedAt string `json:"updated_at,omitempty"`
 	CreatedBy string `json:"created_by,omitempty"`
 	UpdatedBy string `json:"updated_by,omitempty"`
+	// Aliases are its other names (resource alias add, devco D-817); a
+	// lookup by one finds it.
+	Aliases []string `json:"aliases,omitempty"`
 	// types are the value types by field name, for the text forms only
 	// (shown): JSON keeps Values in the stored form (#22b).
 	types map[string]value.Kind
@@ -254,19 +288,33 @@ type ResOut struct {
 	// name (Values keeps the stored text); Refs lists every reference met.
 	Expanded map[string]string `json:"expanded,omitempty"`
 	Refs     []refpoint.Used   `json:"refs,omitempty"`
+	// ReferencedBy are the rows whose text references the resource, newest
+	// first (--with-refs, devco D-792); ReferencedTotal counts them all,
+	// also those --max-refs left out. Both are absent without --with-refs.
+	ReferencedBy    []RefBody `json:"referenced_by,omitempty"`
+	ReferencedTotal int       `json:"referenced_total,omitempty"`
+	// withRefs marks a --with-refs show, so Text says "none" too.
+	withRefs bool
+	// feedLast marks a --with-refs list holding rows a feed imported,
+	// listed after the rows people wrote (devco D-822).
+	feedLast bool
 }
 
 // Text implements op.Texter.
-// Text is the show text ending with the writers line (INTEG-AUDIT-2).
+// Text is the show text ending with the writers line (INTEG-AUDIT-2),
+// then the referencing rows of --with-refs.
 func (o ResOut) Text() string {
 	d := o.Data
-	return o.mainText() + auditrec.Line(d.CreatedAt, d.CreatedBy, d.UpdatedAt, d.UpdatedBy) + expand.Text(o.Expanded, o.Refs)
+	return o.mainText() + auditrec.Line(d.CreatedAt, d.CreatedBy, d.UpdatedAt, d.UpdatedBy) + expand.Text(o.Expanded, o.Refs) + o.refsText()
 }
 
 func (o ResOut) mainText() string {
 	r := o.Data
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s  %s  %s:%s/%s\n", r.ID, r.Kind, r.Store, r.Kind, r.Name)
+	if len(r.Aliases) > 0 {
+		fmt.Fprintf(&b, "  aliases: %s\n", strings.Join(r.Aliases, ", "))
+	}
 	keys := make([]string, 0, len(r.Values))
 	for k := range r.Values {
 		keys = append(keys, k)
@@ -569,8 +617,8 @@ func (o ops) resourceOps() []op.Entry {
 			Examples: []op.Example{{Title: "bulk edit", CLI: "lore resource edit --kind service --where runs_on=hub_prod --set runs_on=hub_prod_2 --yes", Want: "batch bat_"}}}, o.resEdit),
 		op.Define(op.Spec{Name: OpResShow, Summary: "Show one resource", Permission: op.PermRead, Access: op.AccessRead,
 			// XQ3: --show-sensitive always confirms; without a terminal it needs --yes.
-			Errors: append(slices.Clone(readErrors), errs.NeedsConfirm, errs.ResourceAmbiguous, errs.Unsupported), Confirm: op.ConfirmRule{When: "show_sensitive"},
-			Examples: []op.Example{{Title: "one resource", CLI: "lore resource show --id prod_db"}, {Title: "fill in its ${var:…} references", CLI: "lore resource show --id prod_db --expand"}}}, o.resShow),
+			Errors: append(slices.Clone(readErrors), errs.NeedsConfirm, errs.ResourceAmbiguous, errs.Unsupported, errs.KindUnknown, errs.KindConflict, errs.ResourceStale), Confirm: op.ConfirmRule{When: "show_sensitive"},
+			Examples: []op.Example{{Title: "one resource", CLI: "lore resource show --id prod_db"}, {Title: "fill in its ${var:…} references", CLI: "lore resource show --id prod_db --expand"}, {Title: "everything about a person: the resource and every note that mentions it, newest first", CLI: "lore resource show --kind person --name alice-ng --with-refs"}}}, o.resShow),
 		op.Define(op.Spec{Name: OpResList, Summary: "List resources of a kind (every kind when none is given)", Permission: op.PermRead, Access: op.AccessRead,
 			Errors: append(slices.Clone(readErrors), errs.KindUnknown, errs.KindConflict, errs.ResourceStale, errs.NeedsConfirm), Confirm: op.ConfirmRule{When: "show_sensitive"}, Examples: []op.Example{{Title: "every database", CLI: "lore resource list --kind database"}}}, o.resList),
 		// XQ2: MayAsk, not Always: the bulk form must count its rows before
@@ -585,7 +633,7 @@ func (o ops) resourceOps() []op.Entry {
 			Errors: append(slices.Clone(writeErrors), errs.KindUnknown, errs.KindConflict, errs.ResourceStale), Confirm: op.ConfirmRule{MayAsk: true}, Examples: []op.Example{{Title: "check every database resource", CLI: "lore resource check --kind database"}}}, o.resCheck),
 		op.Define(op.Spec{Name: OpResStale, Summary: "Resources whose last_checked is older than --days, or never set", Permission: op.PermRead, Access: op.AccessRead,
 			Errors: readErrors, Examples: []op.Example{{Title: "resources not checked for 90 days", CLI: "lore resource stale --days 90"}}}, o.resStale),
-	}, append(append(append(o.resourceIOOps(), o.graphOps()...), o.maintOps()...), o.historyOps()...)...) // history, report (resources_history.go); import, export, repoint, clone (resources_io.go); graph, impact (resources_graph.go)
+	}, append(append(append(append(o.resourceIOOps(), o.graphOps()...), o.maintOps()...), o.historyOps()...), o.aliasOps()...)...) // alias add|remove|list (resources_alias.go); history, report (resources_history.go); import, export, repoint, clone (resources_io.go); graph, impact (resources_graph.go)
 }
 
 // fieldEntry is one entry of a resource's `fields` object, the stored
@@ -923,6 +971,14 @@ func (o ops) fieldValue(ctx context.Context, d kindDef, name string, def located
 // The shared byNameOrID (nearest store wins) is not used here, because
 // other nouns keep that rule.
 func (o ops) resourceByName(ctx context.Context, key, kindID string) (located, error) {
+	return o.resourceIn(ctx, key, kindID, "")
+}
+
+// resourceIn is resourceByName limited to the resources of store only
+// ("" for every store of the view): resource show --with-refs --store
+// <store>/<folder> reads the whole store for the rows that reference the
+// resource but names it in that folder (devco D-792).
+func (o ops) resourceIn(ctx context.Context, key, kindID string, only store.Source) (located, error) {
 	kindName := func(id string) string { return o.kindName(ctx, id) }
 	if l, ok, err := pendingRow(ctx, key, kindID, kindName); ok { // FB-RES-1: a row this import creates
 		return l, err
@@ -933,14 +989,28 @@ func (o ops) resourceByName(ctx context.Context, key, kindID string) (located, e
 		return located{}, err
 	}
 	forms := resname.Forms(key)
-	match := func(l located) bool {
+	// by id or name first; an alias (Bobby, the CFO) only when no name
+	// matched, so a name always wins (resname.Pick, devco D-817)
+	inScope := func(l located) bool {
 		c := resname.Of(l.Src, l.Row)
-		return (kindID == "" || c.KindID == kindID) && resname.Matches(c, key, forms, kindName)
+		return (only == "" || l.Src == only) && (kindID == "" || c.KindID == kindID)
 	}
+	byName := func(l located) bool {
+		return inScope(l) && resname.Matches(resname.Of(l.Src, l.Row), key, forms, kindName)
+	}
+	byAlias := func(l located) bool {
+		return inScope(l) && resname.ByAlias(resname.Of(l.Src, l.Row), key, forms, kindName)
+	}
+	match := func(l located) bool { return byName(l) || byAlias(l) }
 	var hits []located
-	for _, l := range rows {
-		if match(l) {
-			hits = append(hits, l)
+	for _, by := range []func(located) bool{byName, byAlias} {
+		for _, l := range rows {
+			if by(l) {
+				hits = append(hits, l)
+			}
+		}
+		if len(hits) > 0 {
+			break
 		}
 	}
 	switch {
@@ -955,6 +1025,10 @@ func (o ops) resourceByName(ctx context.Context, key, kindID string) (located, e
 			// (`lore sync peek …`, TestNotFoundHintForEveryCoreNoun).
 			return located{}, nf
 		}
+		if near := nearNames(rows, key, inScope, kindName); len(near) > 0 && !strings.HasPrefix(key, string(ids.PrefixResource)+"_") {
+			// a typo of a name or an alias (devco D-817): say which
+			return located{}, nf.WithHint("did you mean " + strings.Join(near, " or ") + "? name it exactly, as <kind>/<name>, or by its res_ id")
+		}
 		return located{}, nf.WithHint("name it as <kind>/<name> or by its res_ id; lore resource list --kind <kind> prints them")
 	case len(hits) > 1:
 		cs := make([]resname.Candidate, len(hits))
@@ -964,6 +1038,39 @@ func (o ops) resourceByName(ctx context.Context, key, kindID string) (located, e
 		return located{}, resname.Ambiguous(key, cs, kindName)
 	}
 	return hits[0], nil
+}
+
+// nearNames are the resources of rows (those keep accepts) whose name or
+// alias is a letter or two off key, closest first, as <kind>/<name>
+// (with the alias it is near): a not-found lookup names them so a typo
+// is one step from the right resource (devco D-817).
+func nearNames(rows []located, key string, keep func(located) bool, kindName func(id string) string) []string {
+	idx := fuzzyname.New()
+	for i, l := range rows {
+		if !keep(l) {
+			continue
+		}
+		idx.Add(text(l.Row, rName), i)
+		for _, a := range texts(l.Row, rAliases) {
+			idx.Add(a, i)
+		}
+	}
+	_, bare, _ := strings.Cut(key, resname.KindSep)
+	if bare == "" {
+		bare = key
+	}
+	var out []string
+	for _, h := range idx.Near(bare, fuzzyname.Budget(bare)) {
+		l := rows[h.Owner]
+		s := kindName(text(l.Row, rKind)) + resname.KindSep + text(l.Row, rName)
+		if !strings.EqualFold(h.Term, text(l.Row, rName)) {
+			s += " (alias " + h.Term + ")"
+		}
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // resourceLabel is a resource id's "<kind> <name>" (the id when unseen).
@@ -1023,7 +1130,10 @@ func (o ops) resAdd(ctx context.Context, in ResAddIn) (RowOut, error) {
 	if err = checkResourceName(d, in.Name); err != nil {
 		return RowOut{}, err
 	}
-	target := targetOf(in.To)
+	target, herr := o.home(ctx, in.To)
+	if herr != nil {
+		return RowOut{}, herr
+	}
 	if string(target) == storeMe {
 		return RowOut{}, errs.New(errs.ResourcePlace, "--to me: resources are team facts, not personal ones").WithHint("--to repo or --to <store>[/<folder>]")
 	}
@@ -1046,32 +1156,11 @@ func (o ops) resAdd(ctx context.Context, in ResAddIn) (RowOut, error) {
 		return RowOut{}, errs.New(errs.ResourceTaken, d.name()+" "+in.Name+" already exists in "+string(target)+" ("+hit[0].Row.ID.String()+")").
 			WithHint("edit it with lore resource edit --id " + hit[0].Row.ID.String() + " --set …, or pick another name")
 	}
-	vals := map[string]json.RawMessage{}
-	if err = o.applySets(ctx, d, in.Name, sets, vals); err != nil {
+	fields, vals, defaults, err := o.resAddFields(ctx, d, in.Name, sets)
+	if err != nil {
 		return RowOut{}, err
 	}
 	notes := deprecationNotes(d, vals)
-	// RES 3.1: a default fills an unset field on add, before the required check.
-	defaults, err := o.applyDefaults(ctx, d, in.Name, vals)
-	if err != nil {
-		return RowOut{}, err
-	}
-	if err = requireFields(d, in.Name, vals); err != nil {
-		return RowOut{}, err
-	}
-	fields, err := o.valuesPatch(ctx, d, vals, resValues{})
-	if err != nil {
-		return RowOut{}, err
-	}
-	if fields[rKind], err = ref(d.kind.Row.ID); err != nil {
-		return RowOut{}, err
-	}
-	if fields[rName], err = txt(in.Name); err != nil {
-		return RowOut{}, err
-	}
-	if err = o.withHistory(ctx, d, nil, fields); err != nil { // RES 3.22
-		return RowOut{}, err
-	}
 	w, err := o.createRes(ctx, target, d.kind.Row.ID.String(), in.Name, fields)
 	if err != nil {
 		return RowOut{}, err
@@ -1088,6 +1177,39 @@ func (o ops) resAdd(ctx context.Context, in ResAddIn) (RowOut, error) {
 		human += metalist.NoteLine(string(x.Code), x.Message)
 	}
 	return RowOut{ID: w.Row.ID.String(), Store: string(target), Human: human}, nil
+}
+
+// resAddFields builds the row fields a resource add writes for name from
+// sets (values, defaults, the required check, kind, name, history), with
+// the values and the defaults note. Nothing is written: resource import
+// screens these exact fields for secrets before its first write (D-717).
+func (o ops) resAddFields(ctx context.Context, d kindDef, name string, sets []string) (map[string]value.Value, map[string]json.RawMessage, string, error) {
+	vals := map[string]json.RawMessage{}
+	if err := o.applySets(ctx, d, name, sets, vals); err != nil {
+		return nil, nil, "", err
+	}
+	// RES 3.1: a default fills an unset field on add, before the required check.
+	defaults, err := o.applyDefaults(ctx, d, name, vals)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if err = requireFields(d, name, vals); err != nil {
+		return nil, nil, "", err
+	}
+	fields, err := o.valuesPatch(ctx, d, vals, resValues{})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if fields[rKind], err = ref(d.kind.Row.ID); err != nil {
+		return nil, nil, "", err
+	}
+	if fields[rName], err = txt(name); err != nil {
+		return nil, nil, "", err
+	}
+	if err = o.withHistory(ctx, d, nil, fields); err != nil { // RES 3.22
+		return nil, nil, "", err
+	}
+	return fields, vals, defaults, nil
 }
 
 // valuesLine prints "f = v; …" (sensitive values masked unless shown).
@@ -1237,7 +1359,7 @@ func (o ops) view(ctx context.Context, r located, show bool) (Resource, error) {
 		CheckedBy: text(r.Row, rCheckedBy), CheckNote: text(r.Row, rCheckNote), Conflicts: o.conflictsView(d, stored, show), ReplacedBy: o.successor(ctx, r),
 		Quarantine: quarantineOf(d, stored),
 		CreatedAt:  auditStamp(r.Row.CreatedAt), UpdatedAt: auditStamp(r.Row.UpdatedAt),
-		CreatedBy: auditrec.Of(r.Row).CreatedBy, UpdatedBy: auditrec.Of(r.Row).UpdatedBy, types: d.types()}, nil
+		CreatedBy: auditrec.Of(r.Row).CreatedBy, UpdatedBy: auditrec.Of(r.Row).UpdatedBy, Aliases: texts(r.Row, rAliases), types: d.types()}, nil
 }
 
 // auditStamp is an envelope time as RFC 3339 UTC ("" when unset).
@@ -1268,7 +1390,19 @@ func (o ops) successor(ctx context.Context, r located) string {
 }
 
 func (o ops) resShow(ctx context.Context, in ResShowIn) (ResOut, error) {
-	r, err := o.resourceByName(ctx, in.Name, "")
+	kindID := ""
+	if strings.TrimSpace(in.Kind) != "" {
+		k, kerr := o.kindByName(ctx, in.Kind)
+		if kerr != nil {
+			return ResOut{}, kerr
+		}
+		kindID = k.Row.ID.String()
+	}
+	only := store.Source("")
+	if _, ok := in.widened(); ok { // the read opened the whole store: name the resource in its folder
+		only = store.Source(in.Store)
+	}
+	r, err := o.resourceIn(ctx, in.Name, kindID, only)
 	if err != nil {
 		return ResOut{}, err
 	}
@@ -1290,6 +1424,11 @@ func (o ops) resShow(ctx context.Context, in ResShowIn) (ResOut, error) {
 			return ResOut{}, xerr
 		}
 		out.Expanded, out.Refs = b.Expanded, b.Refs
+	}
+	if in.WithRefs {
+		if out, err = o.withRefs(ctx, out, r.Row.ID.String(), in.MaxRefs); err != nil {
+			return ResOut{}, err
+		}
 	}
 	return out, nil
 }
@@ -1658,6 +1797,15 @@ func (o ops) resDeleteWhere(ctx context.Context, in ResDeleteIn) (ResDeleteOut, 
 		return out, nil
 	}
 	if in.DryRun {
+		// D-931: every row's real delete, check-only (Run marks a preview
+		// so too): a row the write refuses (role, policy, a stale row) is
+		// refused here with the write's code, and nothing is written.
+		cctx := engine.WithConfirmed(engine.WithCheckOnly(ctx))
+		for _, r := range hits {
+			if _, derr := o.env.Delete(cctx, engine.Ref{Store: r.Src, Table: schema.TableResources, ID: r.Row.ID}); derr != nil {
+				return ResDeleteOut{}, errs.Prefix("resource delete --dry-run: "+text(r.Row, rName)+" would fail (nothing written)", derr)
+			}
+		}
 		var b strings.Builder
 		b.WriteString("would delete " + plural.Count(len(hits), d.name()+" resource") + " (dry run, nothing written)\n")
 		for _, it := range items {
@@ -1683,13 +1831,25 @@ func (o ops) resDeleteWhere(ctx context.Context, in ResDeleteIn) (ResDeleteOut, 
 		return ResDeleteOut{}, err
 	}
 	out.Batch = bid.String()
+	if md, ok := upgrade.As[wheredel.ManyDeleter](o.env); ok && !engine.PurgeAsked(bctx) {
+		// one delete for every resource: one store write per store, not
+		// one commit per row (devco:D-1000)
+		refs := make([]engine.Ref, 0, len(hits))
+		for _, r := range hits {
+			refs = append(refs, engine.Ref{Store: r.Src, Table: schema.TableResources, ID: r.Row.ID})
+		}
+		if derr := md.DeleteMany(bctx, refs); derr != nil {
+			return ResDeleteOut{}, errs.Prefix("resource delete: the "+plural.Count(len(hits), "resource")+" could not go to the trash (batch "+out.Batch+"; `lore trash restore --id "+out.Batch+"` brings back any that did)", derr)
+		}
+		hits = nil
+	}
 	for i, r := range hits {
 		if _, derr := o.env.Delete(bctx, engine.Ref{Store: r.Src, Table: schema.TableResources, ID: r.Row.ID}); derr != nil {
 			return ResDeleteOut{}, errors.Join(derr, errs.New(errs.InvalidInput, "resource delete: stopped after "+strconv.Itoa(i)+
 				" of "+strconv.Itoa(len(hits))+" resources; the ones deleted are in batch "+out.Batch))
 		}
 	}
-	out.Human = trashline.MovedBatch(plural.Count(len(hits), d.name()+" resource"), out.Batch)
+	out.Human = trashline.MovedBatch(plural.Count(len(out.IDs), d.name()+" resource"), out.Batch)
 	return out, nil
 }
 

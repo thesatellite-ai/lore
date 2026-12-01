@@ -8,12 +8,17 @@ package wire
 // next `lore org refresh` (or the automatic one) once it is pushed.
 
 import (
+	"cmp"
 	"context"
 
+	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
+	"github.com/thesatellite-ai/lore/logic/formatgate"
 	"github.com/thesatellite-ai/lore/logic/orgconf"
+	pluralword "github.com/thesatellite-ai/lore/logic/plural"
 	"github.com/thesatellite-ai/lore/logic/repourl"
+	"github.com/thesatellite-ai/lore/logic/storeaddr"
 	"github.com/thesatellite-ai/lore/model/errs"
 	opsorgcmd "github.com/thesatellite-ai/lore/ops/orgcmd"
 )
@@ -47,6 +52,16 @@ func (h *standaloneOrg) AddStore(ctx context.Context, in opsorgcmd.StoreAddIn, y
 		}
 		sc = &o.Stores[0]
 	}
+	if aud != orgconf.AudienceEveryone {
+		// D-727: keeping a store from some members is an org config
+		// change, an admin's (the rule of lore org store audience)
+		if !orgRosterAdmin(ctx, h.home, in.Org) {
+			return opsorgcmd.Report{}, orgAudienceRefusal(h.home, in.Org, opsorgcmd.StoreAddCommand(in.Org, in.URL)+" --audience "+aud.String())
+		}
+		if err := checkAudience(ctx, h.home, sc, in.Org, aud, opsorgcmd.StoreAddCommand(in.Org, in.URL)); err != nil {
+			return opsorgcmd.Report{}, err
+		}
+	}
 	named := ""
 	if in.Name == "" {
 		// devco T-5: the name the person gave the store in this repo
@@ -64,9 +79,21 @@ func (h *standaloneOrg) AddStore(ctx context.Context, in opsorgcmd.StoreAddIn, y
 	lines := []string{"add store " + want + " to org " + in.Org + ":", "  " + file + " lists it (" + push + ")", "  this machine's org entry " + in.Org + " copies it"}
 	if aud == orgconf.AudienceAdmins {
 		lines = append(lines, "  "+audienceAdminsLine)
+	} else if team, ok := aud.Team(); ok {
+		lines = append(lines, "  "+audienceTeamLine(team))
+		// devco:D-735: an older member's lore skips a team store silently;
+		// offer the org floor that makes it say so (never set unasked)
+		lines = append(lines, h.teamAudienceFloorLines(ctx, &orgcfg.GitLinks{Home: h.home, Config: cfg, Now: h.wall(), Route: h.router()}, in.Org, sc)...)
+	}
+	otherStore := !storeaddr.Same(in.URL, sc.URL)
+	if otherStore {
+		lines = append(lines, "  "+want+"'s lore-store.yaml names the org and its main store "+sc.URL+", so a join by its url finds the org")
 	}
 	if named != "" {
 		lines = append(lines, named)
+	}
+	if otherStore && formatgate.ValidVersion(o.MinLoreVersion) {
+		lines = append(lines, "  its folders get min_lore_version "+o.MinLoreVersion+", the lore version "+in.Org+"'s stores need (older lore reads it, writes refused)")
 	}
 	if !yes {
 		return opsorgcmd.Report{Lines: lines, Ask: "Add it?"}, nil
@@ -102,9 +129,39 @@ func (h *standaloneOrg) AddStore(ctx context.Context, in opsorgcmd.StoreAddIn, y
 	if err := writeOrgSource(h.home, configLockWait, in.Org, mine, sg.Source()); err != nil {
 		return opsorgcmd.Report{Lines: lines}, err
 	}
-	lines = append(lines, "✓ org entry "+in.Org+" lists it (version "+short(sg.Version)+")",
-		"  next: lore org link --org "+in.Org+" --project <folder> --store "+in.URL)
+	lines = append(lines, "✓ org entry "+in.Org+" lists it (version "+short(sg.Version)+")")
+	if otherStore {
+		lines = append(lines, markStoreOrg(ctx, g, orgcfg.OrgStoreMark{URL: in.URL, Branch: in.Branch, Org: cmp.Or(sg.Doc.Name, in.Org),
+			MainStore: sc.URL, Signature: storeSignature(o)}, want))
+		// devco:D-735: a store added after the org declared its floor gets
+		// it in its folders now (a store with no folder yet gets it in each
+		// folder a current lore creates there, from the org entry)
+		if floor := sg.Doc.MinLoreVersion; formatgate.ValidVersion(floor) {
+			lines = append(lines, addedStoreFloorLine(ctx, g, in, floor, storeSignature(o), want))
+		}
+	}
+	lines = append(lines, "  next: lore org link --org "+in.Org+" --project <folder> --store "+in.URL)
 	return opsorgcmd.Report{Lines: lines}, nil
+}
+
+// markStoreOrg names the org and its main store in the added store's
+// lore-store.yaml (devco:D-721) and says how that went in one line. The
+// commit waits in the store's clone for the next `lore sync`, also with
+// --push: pushing it would send the store's other waiting commits (a link
+// made before) under the org file's --push. It never fails the add: a
+// store that is no lore store yet, or that does not answer, is named by
+// an admin's next `lore sync`.
+func markStoreOrg(ctx context.Context, g *orgcfg.GitLinks, m orgcfg.OrgStoreMark, want string) string {
+	res, err := g.MarkOrgStore(ctx, m)
+	switch {
+	case err != nil:
+		return "· " + want + "'s lore-store.yaml does not name the org yet (" + err.Error() + "); the admin's next lore sync names it"
+	case res.NotAStore:
+		return "· " + want + " is no lore store yet; once it is, the admin's next lore sync names the org in its lore-store.yaml"
+	case res.Existed:
+		return "· " + want + "'s lore-store.yaml already names org " + m.Org
+	}
+	return "✓ " + want + "'s lore-store.yaml names org " + m.Org + " and its main store (committed; lore sync sends it)"
 }
 
 // storesFileName is the name top's .lore/stores.yaml gives the store of
@@ -127,3 +184,20 @@ func storesFileName(top, want string) string {
 
 // compile-time check: the org host offers org.store.add.
 var _ opsorgcmd.StoreAdder = (*standaloneOrg)(nil)
+
+// addedStoreFloorLine raises the folders of a store just added to org
+// in.Org to the org's floor (devco:D-735) and says what happened; a
+// failure is a line, not an error: the store is listed either way, and
+// lore org config set --key min_lore_version raises it again.
+func addedStoreFloorLine(ctx context.Context, g *orgcfg.GitLinks, in opsorgcmd.StoreAddIn, floor string, sig gitref.Signature, want string) string {
+	res, err := g.RaiseStoreFloor(ctx, orgcfg.StoreFloorEdit{URL: in.URL, Branch: in.Branch, Org: in.Org, Floor: floor, Push: in.Push, Signature: sig})
+	switch {
+	case err != nil:
+		return "✗ " + want + ": could not give its folders min_lore_version " + floor + " (" + err.Error() + "); run: " + opsorgcmd.MinLoreCommand(in.Org, floor)
+	case res.Empty:
+		return "· " + want + ": no folder yet; each folder created there needs lore " + floor + " or later"
+	case res.Folders == 0:
+		return "· " + want + ": every folder already needs lore " + floor + " or later"
+	}
+	return "✓ " + want + ": " + pluralword.Of(res.Folders, "folder", "folders") + " now need lore " + floor + storeFloorPushNote(res, in.URL)
+}

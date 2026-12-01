@@ -15,7 +15,7 @@ A row command reads its rows from the repository it runs in. It picks its projec
 | `LORE_REPO` | work in this repo of a multi-repo project (its mount name or `rep_` id) instead of the whole project |
 | `LORE_HOME` | moves lore's whole home folder (default `~/.lore`): `config.yaml` with your identity and setups, store clones (`stores/`), caches, state (`machine.db`), logs, locks, rendered files and `README.md` all live there instead. It must be an absolute folder: an empty value, a relative path or one starting with `~` is refused (`E_INVALID_INPUT`) with the fix. `HOME` is untouched, so git, ssh and gpg keep their own files. Use it to run two lore builds on one machine without them sharing state, for example a preview as `LORE_HOME=$HOME/.lore-dev lore-dev`. `lore where` names the home and where it came from, and `lore doctor` prints it when `LORE_HOME` set it. In an old shared-database pointer's `db_path`, `${LORE_HOME}` is this home |
 | `LORE_V017_HOME` | fills `${LORE_HOME}` in `db_path` of an old shared-database pointer (`.lore/lore.yaml`) during `lore migrate run`, without moving lore's home: lore 0.1.17's meaning of `LORE_HOME`, for shared databases kept in another folder |
-| `LORE_HOOK_BIN` | the absolute path of a wrapper script that starts lore (for example a `lore-dev` that sets `LORE_HOME` and runs a preview build): the git hooks the build sets up in a clone run that wrapper instead of the build itself. Unset, the hooks run the build that set them up, with the `LORE_HOME` it ran with, when it is not the `lore` first on PATH; a value that is not an executable file is ignored |
+| `LORE_HOOK_BIN` | the absolute path of a wrapper script that starts lore (for example a `lore-dev` that sets `LORE_HOME` and runs a preview build): the git hooks the build sets up in a clone run that wrapper instead of the first `lore` on PATH. It is ignored when it is not an executable file, sits in a `tmp` folder or a lore source tree, or `LORE_HOME` is not the default; `lore fix --pin-hooks` pins it (or the running build) anyway. Unset, the hooks call the first `lore` on PATH, whichever build set them up |
 | `LORE_ALLOW_DB_PATH_OUTSIDE` | `1` lets `lore migrate run` read an old pointer whose `db_path` has a `..` part (normally refused, so a pointer file cannot point somewhere unexpected) |
 
 <!-- example: reference#db-flag -->
@@ -68,16 +68,17 @@ ERROR: [E_NOT_FOUND] migrate: the shared lore.db ~/.lore/client-docs.db named by
 (exit 27)
 $ LORE_V017_HOME=~/shared-dbs lore migrate run
 lore: added .lore/lore.db, .lore/lore.db-shm, .lore/lore.db-wal, .lore/lore.db.broken.*, .lore/state/, .lore/backups/, .lore/lock to this clone's .git/info/exclude (never committed) so lore's local files stay out of git status; this repo holds no lore data, so lore changes none of its tracked files (`lore where` lists everything lore keeps here)
-Upgraded 1 row
-  mode-b: rules/rul_2537…6bbb → store shared (~/shared-dbs/stores/blog)
-  mode-b: .lore/stores.yaml: add store shared file://~/shared-dbs/stores/blog
+Upgraded 2 rows
+  mode-b: projects/prj_f147…5139 → store shared, folder blog (~/shared-dbs/stores/blog)
+  mode-b: rules/rul_2537…6bbb → store shared, folder blog (~/shared-dbs/stores/blog)
+  mode-b: .lore/stores.yaml: add store shared file://~/shared-dbs/stores/blog at its folder blog
   mode-b: .lore/lore.yaml → .lore/lore.yaml.migrated (kept)
 team lock: none (this machine's migration lock only; nothing written to the remote for it); `--team-lock --push` also holds refs/lore/signals on the remote while the run lasts, so a teammate cannot migrate at the same time
 backup: refs/lore-backup/migrate/2026-11-02 (local only, never pushed)
 undo: none for a shared-database conversion (`lore migrate rollback` refuses it); the shared lore.db was not changed
 $ lore rule list
 lore rule list: git is not set up for lore's row files in this clone: `lore sync` (or the next lore write here) sets up merge drivers lore and lore-keep-ours in ~/work/docs/.git/config; hook blocks in ~/work/docs/.git/hooks (commit-msg, post-checkout, post-commit, post-merge, post-rewrite, pre-commit, pre-push)
-rul_2537…6bbb [must/always] Posts go out on Tuesdays [shared]
+rul_2537…6bbb [must/always] Posts go out on Tuesdays [shared/blog]
 
 # alice, in ~
 $ ls ~/shared-dbs ~/shared-dbs/stores
@@ -103,16 +104,17 @@ ERROR: [E_BAD_PATH] migrate: db_path "../client.db" has a `..` part
 (exit 20)
 $ LORE_ALLOW_DB_PATH_OUTSIDE=1 lore migrate run
 lore: added .lore/lore.db, .lore/lore.db-shm, .lore/lore.db-wal, .lore/lore.db.broken.*, .lore/state/, .lore/backups/, .lore/lock to this clone's .git/info/exclude (never committed) so lore's local files stay out of git status; this repo holds no lore data, so lore changes none of its tracked files (`lore where` lists everything lore keeps here)
-Upgraded 1 row
-  mode-b: rules/rul_2537…6bbb → store shared (~/work/stores/blog)
-  mode-b: .lore/stores.yaml: add store shared file://~/work/stores/blog
+Upgraded 2 rows
+  mode-b: projects/prj_f147…5139 → store shared, folder blog (~/work/stores/blog)
+  mode-b: rules/rul_2537…6bbb → store shared, folder blog (~/work/stores/blog)
+  mode-b: .lore/stores.yaml: add store shared file://~/work/stores/blog at its folder blog
   mode-b: .lore/lore.yaml → .lore/lore.yaml.migrated (kept)
 team lock: none (this machine's migration lock only; nothing written to the remote for it); `--team-lock --push` also holds refs/lore/signals on the remote while the run lasts, so a teammate cannot migrate at the same time
 backup: refs/lore-backup/migrate/2026-11-02 (local only, never pushed)
 undo: none for a shared-database conversion (`lore migrate rollback` refuses it); the shared lore.db was not changed
 $ lore rule list
 lore rule list: git is not set up for lore's row files in this clone: `lore sync` (or the next lore write here) sets up merge drivers lore and lore-keep-ours in ~/work/blog/.git/config; hook blocks in ~/work/blog/.git/hooks (commit-msg, post-checkout, post-commit, post-merge, post-rewrite, pre-commit, pre-push)
-rul_2537…6bbb [must/always] Posts go out on Tuesdays [shared]
+rul_2537…6bbb [must/always] Posts go out on Tuesdays [shared/blog]
 ```
 <!-- /example -->
 
@@ -157,8 +159,8 @@ lore copies your notes into `.lore/data`, the folder git commits, before and aft
 <!-- ds:block id=sync-env-pe9vvf3f -->
 | Variable | What it does |
 |---|---|
-| `LORE_SYNC` | `0` turns live rows off for this command or shell (like `LORE_LIVE=0`) and stops lore updating the version pin in `.github/workflows/lore-sync-merge.yml`. Rows are still written to `.lore/data`: since 0.1.18 the files are where lore keeps your notes, and the clone is set up for git as with `LORE_LIVE=0` |
-| `LORE_SYNC_GIT` | `0` keeps syncing the files but stops lore from running git setup by itself: no hooks, no `.gitattributes`, no git config, no workflow pin update |
+| `LORE_SYNC` | `0` turns live rows off for this command or shell (like `LORE_LIVE=0`) and stops the line saying the version pin in `.github/workflows/lore-sync-merge.yml` is out of date. Rows are still written to `.lore/data`: since 0.1.18 the files are where lore keeps your notes, and the clone is set up for git as with `LORE_LIVE=0` |
+| `LORE_SYNC_GIT` | `0` keeps syncing the files but stops lore from running git setup by itself: no hooks, no `.gitattributes`, no git config, no stale workflow pin line |
 | `LORE_SYNC_QUIET` | `1` hides sync's progress lines; errors still print |
 | `LORE_SYNC_ALLOW_SECRETS` | removed in 0.1.18 and ignored; `lore doctor` warns while it is still set. A row you confirmed with `--not-a-secret --reason "<why>" --yes` is already in `.lore/data`; lore's commit hook still refuses a file that holds a credential pattern |
 
@@ -273,9 +275,10 @@ trace: git for-each-ref --format=%(objectname) %(refname) -- refs/lore/live (<ti
 |---|---|
 | `LORE_ORG` | use this org entry (a name under `orgs:` in `~/.lore/config.yaml`) for this shell or one command; it is checked first, before every other way lore picks an org |
 | `LORE_SETUP` | use this setup (a name under `setups:` in `~/.lore/config.yaml`) for this shell, like `--setup`; it wins over the folder, org and default choices, and an unknown name is refused with `E_SETUP_NOT_FOUND` |
-| `LORE_ACTOR` | who is writing, for agents: `agent:<label>`. `lore agent start` prints the line to export. In an org repo the agent must be on the org's people list (the roster). Approving a gate is refused while it is set, because a gate is approved by a person, never by an agent |
-| `LORE_SESSION` | the agent's session id, recorded on its claims; `lore agent start` prints it too |
-| `LORE_HUMAN` | `1` says a person is typing, even inside a coding agent's session: lore still notices the agent (`lore whoami` shows it), but writes are made as you instead of as `<you> via <tool>`. `LORE_ACTOR` wins over it |
+| `LORE_ACTOR` | who is writing, for agents: `agent:<label>`; for a bot that is not a coding agent (a nightly job, a plugin, an integration): `system:<label>`, `cron:<label>` or `plugin:<label>`. It wins over a detected coding tool: inside a Codex or other tool session a command with it set writes as that agent, and `lore whoami` shows the tool beside it. `lore agent start` prints the line to export; inside a coding tool, which runs each command in a new shell where an export does not carry over, it binds that tool session to the agent instead (when the tool names its session, as Codex, Claude Code and OpenCode do): every later command of the same tool session writes as the agent without the variable, `lore whoami` says `from: lore agent start in this <tool> session`, and `lore agent stop` (or the tool's session-end hook) ends it. In a tool that names no session it prints the prefix to put in front of every lore command. In an org repo the agent must be on the org's people list (the roster); a bot writes there only once a person registered it with an owner (`lore actor register --kind cron --label <name>`): every row it writes names that owner, its store commits are signed as the owner, and until it is registered (or after it is deactivated) each of its writes is refused with the register command. Any other value in an org repo (a `human:` key, say) is not used: every command says so on stderr and you act as the org identity. Approving a gate is refused while it is set, because a gate is approved by a person, never by an agent |
+| `LORE_SESSION` | the agent's session id, recorded on its claims; `lore agent start` prints it too, and inside a bound tool session it is used without being set |
+| `LORE_HUMAN` | `1` says a person is typing, even inside a coding agent's session: lore still notices the agent (`lore whoami` shows it), but writes are made as you instead of as `<you> via <tool>` or a tool session's bound agent. `LORE_ACTOR` wins over it |
+| `LORE_AGENT_DISPLAY` | how a detected coding tool is named in the files lore writes, for this shell or one command: `tool` (`<you> via <tool>`, the default), `agent` (`<you> (agent)`) or `person` (your own name). It sets the policy `identity.agent_display` at the machine level, so it can only hide more than the repo's, folder's or org's policy; another value is ignored with a warning. The actor id stays the same in every mode ([agents](../team/agents.md#your-coding-agent-acts-as-you)) |
 
 lore looks for a coding agent behind every command (its environment variables, then the programs that started lore). When you open a terminal inside an agent's session, your own commands would be written as that agent. `LORE_HUMAN=1` keeps them yours. Here `CODEX_CI=1` stands in for such a terminal (the example shell normally turns detection off, hence the `unset`):
 
@@ -297,7 +300,6 @@ agent      codex  (from: CODEX_CI)  LORE_HUMAN=1: writes stay yours
 |---|---|
 | `NO_COLOR` | any non-empty value turns colours off (when `--color` is `auto`) |
 | `FORCE_COLOR` | any non-empty value turns colours on (when `--color` is `auto` and `NO_COLOR` is not set) |
-| `OLLAMA_HOST` | address of a local model server for `lore skill compile` (default `localhost:11434`; `http://` is added when missing) |
 
 Into a pipe lore prints no colours; `FORCE_COLOR` turns them on (`cat -v` shows the colour codes), and `NO_COLOR` wins when both are set. The example shell sets `NO_COLOR` for every command, hence the `unset`:
 
@@ -316,10 +318,18 @@ Status: HEALTHY
 <!-- ds:block id=team-ci-markers-ec4tqnjs -->
 **CI variables.** When any of `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`, `JENKINS_URL`, `TF_BUILD` or `BITBUCKET_BUILD_NUMBER` is set, lore treats its output as something other people may read: `lore check leaks --as-client` then hides the details of what it found. Store URLs, org folders and local paths are printed as they are in every mode (a store's address is not a secret); only a credential inside a URL is shown as `<redacted>`. A tool session id is masked when the output does not go to a terminal or a CI variable is set.
 
+## Local models
+
+<!-- ds:block id=env-ollama-host-hj0y341b -->
+| Variable | What it does |
+|---|---|
+| `OLLAMA_HOST` | address of a local model server for `lore skill compile` (default `localhost:11434`; `http://` is added when missing) |
+
 ## Upgrades
 
 | Variable | What it does |
 |---|---|
+| `LORE_READ_SERVER` | `0` runs every command in its own process, without the local read server; `1` uses it even where it is off by default (in CI); unset follows the config key `read_server` (see [The local read server](../operations/where-lore-keeps-things.md#the-local-read-server)) |
 | `LORE_NO_UPGRADE_NOTICE` | `1` turns the once-a-day release check off in this shell: no "a new lore release is out" line, and no `auto_upgrade` either (the config keys `upgrade_notice` and `auto_upgrade` do the same for good). The line is never printed in CI, into a pipe or with `--json` anyway |
 | `LORE_VERSION_PIN` | the lore version this shell must use, for example `0.1.18`. It wins over the team pin `lore_version_pin` in `.lore/data/_meta.json`: `lore upgrade` installs that version, `lore upgrade --version` with another one is refused with `E_UPGRADE_PINNED` (unless `--ignore-pin`), and `lore doctor` notes when the running lore is not the pinned one. In CI, `lore upgrade` needs a pin or `--version` |
 
@@ -332,6 +342,7 @@ These are set by lore, or read only by lore's own tests. Never set them for real
 | `LORE_RIDE_ACTIVE` | lore sets it while it makes a ride-along commit (a commit that carries waiting notes to main), so its own git hooks do not run twice. Never set it by hand |
 | `LORE_NOW` | a fixed clock for lore's own test builds only (it also dates the commits lore makes in a store); normal lore ignores it |
 | `LORE_NO_DETECT` | `1` turns coding-agent detection off, in lore's own test builds only (so example output does not depend on where it runs); normal lore ignores it |
+| `LORE_TEST_AMBIENT_AGENT` | read only inside lore's own Go unit-test binaries. A test binary drops, when it starts, every variable agent and CI detection reads, `LORE_ACTOR`, `LORE_HUMAN`, `LORE_SESSION`, `USER` and `USERNAME`, and detects without the process-tree walk or the terminal, so a test gives the same result from a coding agent's shell and from a bare one; `1` keeps the shell's agent. A shipped lore never reads it |
 | `LORE_HOOK_TIMEOUT` | a longer deadline (a Go duration, e.g. `10m`) for `lore context --hook` in lore's own test builds only, so a busy test machine cannot turn a hook's answer into the 2 s deadline's empty one; normal lore ignores it and keeps 2 s |
 | `LORE_GITHUB_API` | the GitHub API address the guided setup's account checks call instead of `https://api.github.com`. It exists for lore's own tests, which point it at a local fake server; never set it for real use |
 
@@ -340,6 +351,7 @@ These are set by lore, or read only by lore's own tests. Never set them for real
 - `LORE_SYNC=0` also turns live rows off, so `LORE_LIVE=1` does nothing next to it.
 - `LORE_LIVE_AUTOPUSH=0` does not queue claims: a claim that cannot reach the server fails with `E_OFFLINE` instead of waiting.
 - `LORE_HOME` moves all of lore's machine state, not only the `${LORE_HOME}` of an old pointer: a shell that sets it for one migration and keeps it set runs every later command against that folder (an empty setup there). For the old meaning use `LORE_V017_HOME`. lore 0.1.17 read `LORE_HOME` only for `db_path`, so a machine running both builds keeps 0.1.17 on `~/.lore` as long as it is not set for 0.1.17.
+- Who writes, first answer wins: `--actor`, `LORE_ACTOR`, then `LORE_HUMAN=1` (you), then the agent `lore agent start` bound to this coding-tool session, then the detected tool (`<you> via <tool>`, or what `identity.agent_display` / `LORE_AGENT_DISPLAY` make of that name), then your own identity.
 - `LORE_HUMAN=1` changes who a write is made as, not whether lore sees the agent: `lore whoami` still names the agent, and `LORE_ACTOR` set in the same shell still wins.
 - `TRUE`, `yes` or `on` are not `1`: lore ignores them and the switch stays at its default.
 - An empty `NO_COLOR=` counts as not set.

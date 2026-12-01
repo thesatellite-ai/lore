@@ -8,7 +8,7 @@ First steps for anything odd:
 
 - `lore whoami` (add `--explain`): which org, which identity, which store, and why.
 - `lore explain --id <id>`: every copy of a row, which one won, and its landing decision.
-- `lore doctor`: hooks, fetch settings, live rows waiting, clock skew (a warning `clock_skew` names a store whose newest commit is stamped more than 5 minutes ahead of this machine's clock, and who made it), stores.
+- `lore doctor`: hooks, fetch settings, live rows waiting, clock skew (a warning `clock_skew` names a store whose newest commit is stamped more than 5 minutes ahead of this machine's clock, and who made it), commits an older lore signed as an agent (a warning `agent_commits` names each lore ref whose commits carry "<person> via <tool>", an `@lore.invalid` address or a `Lore-Agent:` trailer, how many, and the `git filter-repo` and `git push --force` commands that rewrite them as you), stores.
 - `lore store doctor`: every store this repo and machine use (`.lore/stores.yaml`, the org's stores, your personal store `me`): reachable, unpushed commits and how old the oldest is, a refused push, the clone folders; then every v0.1.17 org store (`orgs[].stores` in `~/.lore/config.yaml`). It prints every store, each marked ✓ (ok), ⚠ (a `warn:` line under it) or ✗ (a `fail:` line under it), then a `summary:` line counting them; it exits non-zero only when a store fails, after printing all of them (`--json` carries the same `summary` and the failure in `error`). A branch in a store clone that the store does not hold (a backup someone made there) is a warning naming the branch and the `git -C <clone> push origin <branch>` and `git -C <clone> branch -D <branch>` commands, never a failure. `lore sync status` prints one line per store: ahead and behind its remote, and the last push. When two people edited the same row, the conflict is listed once, under `refused pushes`, for the store folder that holds the row; the store's other folders are listed under `held pushes` as `held: waiting on <folder>'s conflict (<row>)`, because one clone pushes every folder of a store at once. Settle that one row and run `lore sync`; every folder's commits go out together. These lines, `lore sync conflicts` and `lore explain` name a store folder by its own name, with this repo's name for it beside it when they differ (`store acme/web`), as `lore sync` does; a refusal seen in the store's own folder and settled in a code repo (or the other way round) is cleared wherever the push lands.
 - `--trace` on any command (or `LORE_TRACE=1`): every git command lore runs for live rows, with timing; a fetch, push or ls-remote to a store also names the host it reached (`remote git@github-work` when a setup with a host alias owns the store), so a call that went out as the wrong account shows.
 
@@ -139,8 +139,8 @@ A **link** tells lore that a store folder holds the agency's private notes for t
 ```console
 # bob, in website
 $ lore memory add --body 'the client wants weekly demos'
-ERROR: [E_LINK_UNKNOWN] lore cannot tell whether this repo is a client repo: cannot read agency: github.com/agency/notes (never fetched)
-  hint: retry when the store is reachable, or pass --to repo|<org>|me to choose the target yourself
+ERROR: [E_LINK_UNKNOWN] cannot tell where this write belongs: org store agency, agency/org has no local copy and cannot be reached
+  hint: check which account the key logs in as (`ssh -T git@github.com`); a setup with that store's account (`lore setup`) reaches it through the account's host alias or key, or name the target: --to repo or --to <store>
 (exit 18)
 ```
 <!-- /example -->
@@ -184,6 +184,8 @@ Fix: reconnect and run the command again. Ordinary writes behave differently:
 - A memory or task written while the store is unreachable is committed in the local clone and pushed by a later command ("1 file(s) offline: committed in the local clone, pushed by the next command").
 - Live writes in a code repo wait as "(live, not pushed yet: N waiting)".
 - On a network that times out (a train, captive Wi-Fi), lore tries the remote once per command, never twice, and a try that fails is remembered (`.git/lore/fetch-failed`): until `live.fetch_ttl` has passed (5 minutes by default), later reads and writes make no network call at all and run at local speed. A read still names the local commits that wait to be pushed, and a write to a store that pushes only on `lore sync` (the default) still says it was committed locally. `lore sync` always tries the remote, so run it when you are back online to send what waits at once.
+- A search that reads a store whose remote does not answer (its fetch failed, or lore backs off after a failure a moment ago) uses this machine's copy and says so: `lore search`, `lore ask`, every `lore <kind> search` and `lore context` end with `notes: unreachable, results from the copy of 2026-11-20 16:20 UTC` (then `lore store doctor` says why) (an empty answer puts the line right under its `searched:` line), `--json` lists the store in the top-level `unreachable` list (`store`, `copy_of`), and `lore doctor` names the date of the copy beside the store it could not reach. The line goes once a fetch reaches the store again (`lore sync`).
+- In a repo with no lore data that is linked to its org folder by its remote, offline for longer than `link_index.max_age` (1h), the link cannot be decided, so the folder is not read. Every search, ask and context there, and `lore doctor`, name it: `acme/web: link unknown (offline since 2026-11-20 16:20 UTC, link index older than 1h); not searched`, then the way back (reconnect, then run `lore sync`) (`--json`: `link_unknown`). Once the store answers, `lore sync` reads the link again and the line goes.
 
 `E_CONTENDED` (exit 11) on the same commands is different: the remote answered every time, but another writer got in first on every retry. Nothing was written; wait a few seconds and run the command again.
 
@@ -212,8 +214,8 @@ A **leak** is internal or personal content reaching something the client can rea
 # alice, in website
 $ git commit -m 'add notes'
 ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with the client repo:
-  commit src/notes.ts                      matches internal note mem_c0f3…b5b8 (10 words in a row; the check blocks a verbatim copy of 8 or more words)
-  hint: Remove the internal text from src/notes.ts
+  commit src/notes.ts:1                    matches internal note mem_c0f3…b5b8 (10 words in a row; the check blocks a verbatim copy of 8 or more words)
+  hint: Remove the internal text from src/notes.ts; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --file src/notes.ts --match-hash 1314822779 --reason "<why it is public>"
 (exit 1)
 ```
 <!-- /example -->
@@ -222,7 +224,9 @@ ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with t
 - When the leaking file is a lore row of this repo (a rule, memory or task file), the hint names that row: `lore move --id <row> --to <org>` to keep it internal, or `lore <kind> delete <row> --confirm` to remove it.
 - When a `lore <kind> add --to repo` is refused, the hint says "Nothing written": nothing was saved; write it with `--to <org>` instead.
 - It really should be shared with the client: `lore move --id <id> --to repo` (it keeps the id; see [Sharing an internal note](use-cases/sharing-a-note.md)).
+- The passage is public text the note quotes on purpose (approved product wording, a release note, an error message): run the `lore leaks allow` line the refusal prints, with a reason (see [Allowing public text a note quotes](how-it-works.md#allowing-public-text-a-note-quotes)).
 - `lore check leaks --explain` shows the rule and the matched words.
+- A commit's own message never matches its commit link (`cml_…`): the text rule does not read the message `lore link add` copied from git, so a rebase or `git commit --amend` after linking pushes as before.
 - When the file is a team profile row (`actor_contacts`, `actor_periods`, `project_members`, `roles` or `contact_types` under `.lore/data/`) or an actor file with a profile field, the message says "team profile rows live only in the org store; remove the file". Remove the file from the commit: those rows belong only in the org's store (see [Team profiles](profiles.md#client-repos)).
 
 The same check runs again at push (the `pre-push` hook), on every commit the push would send; there the fix is to rewrite the commits that carry the text (`git commit --amend`, or `git rebase`). Never bypass either check with `git commit --no-verify` or `git push --no-verify` in a client repo: they skip every local check, and only `lore check leaks --ci` in the client's CI (secrets and ids, not sentences) is left. If something already reached the client, follow [Cleaning up after a leak](use-cases/leak-cleanup.md).
@@ -346,6 +350,14 @@ A date would make two company periods overlap, end a period before it starts, or
 
 An agent ran a command that changes profiles, contacts, statuses, stints, memberships, roles or contact types, and a team set the policy flag `agents.may_manage_people` to false. The flag is true by default (an agent acts for its person), so this refusal only comes from a team's choice; `lore policy show --id agents.may_manage_people` names the level that set it. Hand the change to a person, or have a person unset the flag at that level (`lore policy unset --key agents.may_manage_people --to <store>/org`) if agents should manage people. Reading (`show`, `list`) is always allowed. Creating an org or a team is never refused by the flag's default or by a team's value: the new store has no policy yet. The one exception is this machine's own `policies:` map in `~/.lore/config.yaml` (it can only tighten, and every store's writes on the machine obey it): with `agents.may_manage_people: false` there, an agent saving the team step is refused before anything is written (no store commit, no org entry), and the person saves the step instead.
 
+### `E_POLICY_DENIED` naming `agents.person_only`
+
+An agent ran a command a team keeps to people: `agents.person_only` lists it (`lore policy show --id agents.person_only` names the level that set it). The message names the command, the policy row and what lore saw ("this looks like agent:auto/codex/…"). It applies wherever the agent runs: in a repo with a lore project, and from a git repo lore is not set up in or a plain folder too, where the write names its store with `--to`, and on the commands that open an org store by themselves (`lore task next`, `lore task heartbeat` and `lore hold claim|release` on an org store from a folder with no code repo or with `--store <org>`, `lore actor register|deactivate|merge`, `lore sync` and `lore sync status` from the setup). Hand the command to a person, who runs it in their own terminal; a person who wants agents to run it removes it from the list at that level (`lore policy set --key agents.person_only --value <commands> --to <store>/org --yes`, listing the commands it keeps).
+
+### `E_POLICY_DENIED` naming `agents.no_write`
+
+An agent or a bot (`LORE_ACTOR=plugin:<label>`, `cron:<label>`, `system:<label>`) tried to write into a folder whose own policies keep it out (`agents.no_write` lists `*`, its key or its label). The message names the folder, the policy row and what lore saw ("this looks like agent:auto/codex/…"); nothing was written. Hand the change to a person, who runs the same command in their own terminal. A person who wants agents back in that folder changes the list there: `lore policy unset --key agents.no_write --to <store>/<folder> --yes` (in an org's company folder only an admin can). The agent itself cannot: removing the policy is a write into the same folder.
+
 ### "has no person behind it"
 
 A coding agent acts for its person: what it changes on the roster (the team step of an admin setup, `lore actor register`, `lore agent start --label`) is made as that person, and the rows record the agent as the writer. lore refuses only an agent with no person behind it: an agent actor (`LORE_ACTOR=agent:<label>`) whose roster row names no owner. Its person runs the command in their own terminal, or registers the agent with an owner: `lore agent start --label <label> --owner @<person>`. A team that wants roster changes left to people sets `agents.may_manage_people` to false (see above).
@@ -396,7 +408,7 @@ Lore keeps a local cache (under `~/.lore/cache/`) and takes a short lock while i
 
 **What do hooks not protect against?** `--no-verify`, edits in the GitHub web interface, teammates without lore, reworded text, text pasted into PR bodies or chat without `lore check pr-body`, client-owned machines with your stores configured, and backups of `~/.lore`. The guards catch copy-paste mistakes; they are not a wall.
 
-**Can two agents end up working on the same task?** No. A claim is a compare-and-swap push: git accepts it only if nobody changed the list since lore read it, so exactly one agent wins. A holder whose lease ran out is fenced out (lore refuses its writes with `E_LOST_CLAIM`) and cannot finish the task.
+**Can two agents end up working on the same task?** No. A claim is a compare-and-swap push: git accepts it only if nobody changed the list since lore read it, so exactly one agent wins. A holder whose task was taken over after its lease ran out is fenced out (lore refuses its writes with `E_LOST_CLAIM`) and cannot finish the task; a holder whose lease ran out while nobody took the task keeps it, and its next claim, heartbeat or done renews or finishes it.
 
 **Do heartbeats fill the repo with commits?** No. Signals live on `refs/lore/signals`, which always holds exactly one commit; each heartbeat replaces it.
 

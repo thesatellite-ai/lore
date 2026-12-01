@@ -6,7 +6,6 @@ package gitfast
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -34,6 +33,8 @@ func harmlessConfig(kv string) bool {
 	k = strings.ToLower(k)
 	switch {
 	case k == "commit.gpgsign", k == "core.autocrlf", k == "core.quotepath", k == "core.hookspath":
+		return true
+	case k == "gc.auto", k == "maintenance.auto": // store clones: git's own auto gc off (devco:D-996)
 		return true
 	case strings.HasPrefix(k, "merge.") && strings.HasSuffix(k, ".driver"):
 		return true
@@ -208,10 +209,13 @@ func answerRead(r *repo, inv invocation, stdin []byte) (Reply, bool) {
 		}
 		return diffTrees(r, inv)
 	case "rev-list":
-		if len(inv.args) > 0 && inv.args[0] == "-1" {
+		switch {
+		case len(inv.args) > 0 && inv.args[0] == "-1":
 			return revListUnpushed(r, inv.args)
+		case len(inv.args) > 0 && inv.args[0] == "--count":
+			return revList(r, inv.args)
 		}
-		return revList(r, inv.args)
+		return revListRange(r, inv.args)
 	case "log":
 		return logOne(r, inv.args)
 	case "merge-base":
@@ -643,7 +647,7 @@ func catFile(r *repo, args []string, stdin []byte) (Reply, bool) {
 				continue
 			}
 			o, err := objs.read(res.id)
-			if errors.Is(err, errMissing) {
+			if r.absent(err) {
 				fmt.Fprintf(&out, "%s missing\n", line)
 				continue
 			}

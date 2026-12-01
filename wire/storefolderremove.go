@@ -82,8 +82,8 @@ func (a *App) FolderContents(ctx context.Context, name, folderName string) (opss
 		return opsstores.FolderContents{}, cerr // who may remove is read from it: fail closed
 	}
 	place, org := a.removePlace(src, name, dir)
-	if place == placeOrg && !isOrgAdmin(a.opts.Home, org) {
-		return opsstores.FolderContents{}, errs.New(errs.Refused, folderRemoveVerb+": store "+label+" belongs to org "+org+" and only an admin of "+org+" removes its folders; this machine has no admin setup of "+org).
+	if place == placeOrg && !orgRosterAdmin(ctx, a.opts.Home, org) {
+		return opsstores.FolderContents{}, errs.New(errs.Refused, folderRemoveVerb+": store "+label+" belongs to org "+org+" and only an admin of "+org+" removes its folders: "+notOrgAdminWhy(a.opts.Home, org)).
 			WithHint("ask the org admin to run `lore store folder remove --store " + name + " --folder " + folderName + "`")
 	}
 	if a.isOrgFolder(src, folderName) {
@@ -399,7 +399,7 @@ func (a *App) openFolderApp(ctx context.Context, org string, one attach.Store) (
 	if err != nil {
 		return nil, err
 	}
-	st.eng.SetRedactHook(x.redactTask)
+	x.armEngine(st) // D21 and D-694, as App.state does
 	x.mu.Lock()
 	x.opened, x.st = true, st
 	x.cfgOpened = true

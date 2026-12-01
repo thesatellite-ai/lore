@@ -523,7 +523,7 @@ s_personal() {
   on alice work/scratch "lore memory add --body 'I prefer tabs over spaces' --to me"
   on alice work/website "lore memory list"
   on alice work/scratch "lore memory list"
-  on alice . "find ~/.lore/personal -name '*.json' -path '*memories*' | sed 's#.*/personal/##'"
+  on alice . "find ~/.lore/personal -name '*.json' -path '*memories*' | sed 's#.*/personal/##' | sort"
 
   note "git personal store"
   remote alice/lore-me
@@ -673,8 +673,8 @@ s_leak_cleanup() {
   note "purge"
   on alice work/website "lore live purge --ids $t --confirm"
   on alice work/website "lore live compact --dry-run"
-  on alice work/website "lore live compact"
-  on alice work/website "lore live log"
+  on alice work/website "lore live compact --yes"
+  on alice work/website "lore sync >/dev/null; lore live log"
   on carol work/app "lore sync >/dev/null; lore task list"
   person newdev newdev@client.example
   on newdev work "git clone -q --mirror https://github.com/client/website app.git && cd app.git && git for-each-ref --format='%(refname)' && for c in \$(git rev-list --all); do git grep -q -i 'unpaid March' \$c && echo \"found in \$c\"; done; echo 'searched every commit the remote serves'"
@@ -993,12 +993,17 @@ Y
   note "compact"
   # Bob's write waits for his next batch: his clone holds work the remote has not seen.
   on bob work/website "lore memory add --body 'the client wants the invoice on the 1st' --to agency"
-  on alice work/website "lore store compact --store agency --before 30d --dry-run"
-  on! alice work/website "lore store compact --store agency --before 30d"
-  on alice work/website "lore store compact --store agency --before 30d --yes"
+  # Compaction with an archive is behind a flag while it is new (store growth item 6): the store setting and LORE_COMPACT_V2=1.
+  on alice work/website "lore store set --store agency --settings compact_archive=on"
+  # the org's floor a compaction needs (this org entry is written by hand, so it goes into Alice's config.yaml)
+  quiet alice . "sed -i 's/^  - name: agency\$/  - name: agency\\n    min_lore_version: \"0.1.57\"/' .lore/config.yaml"
+  on alice work/website "LORE_COMPACT_V2=1 lore store compact --store agency --before 30d --dry-run"
+  on! alice work/website "LORE_COMPACT_V2=1 lore store compact --store agency --before 30d"
+  on alice work/website "LORE_COMPACT_V2=1 lore store compact --store agency --before 30d --yes"
   on bob work/website "lore sync"
   on bob work/website "lore memory list"
   on bob work/website "git fetch -q https://github.com/agency/notes main && git log --format=%s FETCH_HEAD"
+  on bob work/website "lore store compact --store agency --verify"
 
   note "auto compact"
   on alice work/website "lore store set --store me --settings compact=on --settings compact_after=90d"
@@ -1006,7 +1011,7 @@ Y
 
 # ---------------------------------------------------------------------------
 # live-repair: the live ref deleted on the server and put back with `lore live
-# restore`, and --trace showing the git commands lore runs (docs/team/commands.md,
+# restore --publish` (plain restore refuses: devco D-914), and --trace showing the git commands lore runs (docs/team/commands.md,
 # docs/team/troubleshooting.md).
 s_live_repair() {
   section live-repair
@@ -1019,10 +1024,11 @@ s_live_repair() {
   on alice work/billing "lore task add --title 'chase the unpaid February invoice'"
   on alice work/billing "git push -q origin :refs/lore/live && git ls-remote origin"
   on! alice work/billing "lore task add --title 'close the books for Q1'"
-  on alice work/billing "lore doctor | grep 'remote live ref'"
+  on alice work/billing "lore doctor | grep 'no live ref'"
 
   note "live restore"
-  on alice work/billing "lore live restore"
+  on! alice work/billing "lore live restore"
+  on alice work/billing "lore live restore --publish"
   on alice work/billing "git ls-remote origin refs/lore/live"
   on alice work/billing "lore task add --title 'close the books for Q1'"
   on alice work/billing "lore task list"
@@ -1148,8 +1154,10 @@ s_profiles() {
 
   note "machines"
   on tomas work/acme-hub "lore machine label --label 'office desktop'"
-  # Only the columns that do not describe the build machine's hardware (and never its OS user).
-  on tomas work/acme-hub "lore machine list | cut -c1-38"
+  # Only the ID and LABEL columns: the others describe the build machine (its hostname, whose
+  # length also sets the HOST column's width, its hardware and OS user); machine show below
+  # prints the host, which the runner turns into "devbox".
+  on tomas work/acme-hub "lore machine list | cut -c1-30"
   local m; m=$(grep -o 'mch_[0-9a-f]\{8\}' <<<"$LAST_OUT" | head -1 || true)
   on tomas work/acme-hub "lore machine show --id ${m:-mch_missing} | grep -e '^mch_' -e 'label:' -e 'host:' -e 'runtime:' -e 'last_write:'"
   on tomas work/acme-hub "lore machine label --label ''"
@@ -1265,13 +1273,13 @@ setups:
 Y
 
   note "invite"
-  on tomas work/acme-hub "lore team invite mira@agency.example --role dev,reviewer --project acme-hub"
-  on tomas work/acme-hub "lore team invite ana@agency.example --type contractor --expires 30d"
+  on tomas work/acme-hub "lore team invite --email mira@agency.example --role dev,reviewer --project acme-hub"
+  on tomas work/acme-hub "lore team invite --email ana@agency.example --type contractor --expires 30d"
 
   note "invite refusals"
-  on! tomas work/acme-hub "lore team invite mira@agency.example"
-  on! tomas work/acme-hub "lore team invite bo@agency.example --role dev"
-  on! tomas work/acme-hub "lore --setup personal team invite bo@agency.example"
+  on! tomas work/acme-hub "lore team invite --email mira@agency.example"
+  on! tomas work/acme-hub "lore team invite --email bo@agency.example --role dev"
+  on! tomas work/acme-hub "lore --setup personal team invite --email bo@agency.example"
 
   note "list"
   on tomas work/acme-hub "lore team invite list"
@@ -1476,7 +1484,7 @@ Y
 
   note "invite and join"
   quiet tomas work/agency/site "lore actor register"
-  on tomas work/agency/site "lore team invite mira@agency.example"
+  on tomas work/agency/site "lore team invite --email mira@agency.example"
   # The line holds the random invite id: Mira's command reads it from $INVITE, so the
   # transcript stays the same on every run.
   local invite

@@ -29,7 +29,6 @@ import (
 	"github.com/thesatellite-ai/lore/logic/orgresolve"
 	"github.com/thesatellite-ai/lore/logic/origin"
 	"github.com/thesatellite-ai/lore/logic/policy"
-	"github.com/thesatellite-ai/lore/logic/refs"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/schema"
@@ -81,6 +80,9 @@ const (
 // repoOnly opens just the repo store (the store operations' engine). On
 // any failure everything opened so far is closed.
 func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool) (*state, error) {
+	// bug hunt H-214: the open's helpers list the same small tables of
+	// every store; each store's table is read once for the whole open
+	ctx = engine.WithTableSnapshot(ctx)
 	// Hand edits are picked up before any store fetches or pushes
 	// (handedit.go, App.state runs the pick-up once the open is done):
 	// until then the stores read their last commits only.
@@ -131,7 +133,7 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 			return nil, err
 		}
 	}
-	fail := func(err error) (*state, error) { return nil, errors.Join(err, st.close()) }
+	fail := func(err error) (*state, error) { return nil, joinFlat(err, st.close()) } // flat: replaceErr swaps the refusal (devco:D-840)
 
 	repo, err := git.OpenRepo(ctx, opts.RepoDir, rowfs.FolderRoot, opts.openOptions())
 	if err != nil {
@@ -141,9 +143,11 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 	// link` in a client repo, never `lore init`) is never written to: its
 	// repo store is read-only and its cache lives under ~/.lore. Decided
 	// from the root OpenRepo found (no further git call), and only for a
-	// repo with no .lore/, so a lore project pays nothing for it.
+	// repo with no project id of its own (ownProjectAt: a .lore/ holding
+	// only stores.yaml is still one, D-750), so a lore project pays
+	// nothing for it.
 	remote := ""
-	if !repoOnly && opts.RepoLinkedByRemote != nil && !loreFolderAt(repo.Dir()) && !settingUpHere(ctx, repo.Dir()) {
+	if !repoOnly && opts.RepoLinkedByRemote != nil && !ownProjectAt(repo.Dir()) && !settingUpHere(ctx, repo.Dir()) {
 		if remote = opts.RepoLinkedByRemote(ctx); remote != "" {
 			// devco:V-3: an own repo linked to a store folder is not called a
 			// client repo (repoIsClient fails closed: an unknown answer keeps
@@ -221,11 +225,23 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 		}
 	}
 
-	st.caches = newCaches()
+	st.caches = newCachesFor(opts.Home)
+	// AGENT_IDENTITY 6.1 / OQ9: a detected agent whose 6-hex key another
+	// owner already holds uses 10 hex; its store reads start now and run
+	// beside the cache opens below (devco:D-826), settled before the
+	// engine stamps anything with the actor. Every failure from here on
+	// waits for them first, so the backends never close under them.
+	backends := map[store.Source]store.Backend{store.SourceRepo: repoBackend}
+	for _, o := range attached {
+		backends[o.Name] = o.Backend
+	}
+	settled := st.startSettleAgentKey(ctx, backends)
+	failOpen := fail
+	fail = func(err error) (*state, error) { return failOpen(joinFlat(err, settled())) }
 	// SQ3 / VARS ARE DATA: var, res and row references resolve from the row
 	// files (wire/resolver.go); st.eng is read lazily, set below.
 	rv := newResolver(st)
-	exp := refs.Expander{Resolver: rv}
+	exp := cacheExpander{rv: rv} // rowcites.go: every ${row:<id>} keeps a row_refs line
 	// The repo store's cache lives under the lore home, never in the work
 	// tree (owner item 16): a read then creates nothing in the repo, so it
 	// has nothing to hide through .git/info/exclude.
@@ -236,7 +252,7 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 			return fail(err)
 		}
 	case NoCreate(ctx) && !loreFolderAt(st.repoTop): // doctor_nocreate.go: a read (or a write that may not set up, S-2) never creates .lore/
-		return fail(withOwnOrgLink(noProjectErr(ctx, st.repoTop), ownOrgOf(ctx, opts)))
+		return fail(withUnknownLinkErr(ctx, withOwnOrgLink(noProjectErr(ctx, st.repoTop), ownOrgOf(ctx, opts)), opts)) // linkunknown.go (devco:D-860)
 	default:
 		// Only a command that sets a repo up on purpose (init, setup,
 		// link, store add, sync: host.setsUpRepo) or an in-process caller
@@ -308,19 +324,19 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 		// the record. A failed write is ignored: it can only make prune
 		// drop a cache that the next command rebuilds.
 		_ = sqlite.RecordUse(cacheRoot, st.repoTop, uses)
+		// devco D-930, D-933 (#142): rows under a key this open does not
+		// use (an older lore's copies under an attach name) go now, not at
+		// the next `lore search rebuild`; a failure leaves them to doctor's
+		// search_index check.
+		_ = st.caches.dropUnusedNames(ctx)
 	}
 
-	backends := map[store.Source]store.Backend{store.SourceRepo: repoBackend}
 	st.folders = map[store.Source]string{}
 	for _, o := range attached {
-		backends[o.Name] = o.Backend
 		st.folders[o.Name] = o.Folder
 	}
 	st.byName = backends
-	// AGENT_IDENTITY 6.1 / OQ9: a detected agent whose 6-hex key another
-	// owner already holds uses 10 hex; settled now that the stores are
-	// open, before the engine stamps anything with the actor.
-	if err = st.settleAgentKey(ctx, backends); err != nil {
+	if err = settled(); err != nil {
 		return fail(err)
 	}
 	// read after settleAgentKey, which may lengthen an agent's key (OQ9)
@@ -390,11 +406,17 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 	st.defaultTarget = store.SourceRepo
 	engOpts = append(engOpts, aliasOpts...)
 	linkRosterSources(attached) // contractorgate.go: a client store is checked against its org's roster (R-15)
+	if ProjectFormatOld(st.repoTop) {
+		engOpts = append(engOpts, engine.WithRepoFormatOld()) // devco:D-749: its E_AMBIGUOUS_ID hint names what runs there
+	}
 	if st.eng, err = engine.New(engOpts...); err != nil {
 		return fail(err)
 	}
 	scanner.bindEngine(st.eng) // D8: secrets.use_repo_gitleaks decides whether the repo .gitleaks.toml allow applies
 	if err = st.refreshUnlessDeferred(ctx); err != nil {
+		return fail(err)
+	}
+	if err = st.caches.refreshRefs(ctx); err != nil { // refsversion.go: an older binary's references (devco D-793)
 		return fail(err)
 	}
 	// TEAM_PROFILES 6.3 (TP-4): a second email or login of a person writes
@@ -403,9 +425,12 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 	if err = st.canonicalActor(ctx, opts.Notice); err != nil {
 		return fail(err)
 	}
-	st.refuseWritesIfLeft(ctx, opts.Home, attached)           // leftgate.go: a removed person writes only to their personal store (B2-12)
-	st.refuseOrgFolderIfContractor(ctx, attached, repoClient) // contractorgate.go: a contractor writes only to their client folders (J-15, R-16)
-	st.armLeftHold(opts.Home, attached)                       // leftgate.go: the sync that brings a removal holds later writes (F-9)
+	st.applyAgentDisplayPolicy(ctx, opts)                                                // #113: org/folder/store rows of identity.agent_display, before any write
+	linkedFolder := func() string { return linkedFolderTargetOf(ctx, opts, st.repoTop) } // D-736: a cleaned linked repo's project row is there
+	st.refuseWritesIfLeft(ctx, opts.Home, attached)                                      // leftgate.go: a removed person writes only to their personal store (B2-12)
+	st.refuseOrgFolderIfContractor(ctx, attached, repoClient, linkedFolder)              // contractorgate.go: a contractor writes only to their client folders (J-15, R-16)
+	st.bindBotOwner(ctx, opts.Home, attached)                                            // botgate.go: a bot actor writes only when the roster names its owner (H-116)
+	st.armLeftHold(opts.Home, attached)                                                  // leftgate.go: the sync that brings a removal holds later writes (F-9)
 	if repoClient && st.who.Kind == identity.KindAgent {
 		// D8 / LORE_TEAM_SPEC 7.6: by default (agent_details: internal) an
 		// agent in a client repo is recorded as its owning person; an org
@@ -467,6 +492,9 @@ func (st *state) resolveActor(ctx context.Context, opts Options, notice bool) er
 		st.who = who
 		if who.Detection != nil && who.Detection.Note != "" && opts.Notice != nil && notice {
 			opts.Notice(who.Detection.Note)
+		}
+		if who.ActorNote != "" && opts.Notice != nil && notice {
+			opts.Notice(who.ActorNote) // H-116: an explicit actor lore does not use is said, never dropped
 		}
 	}
 	return nil
@@ -676,7 +704,7 @@ func openAttached(ctx context.Context, repoTop string, opts Options, reg *schema
 			if unreachable == nil {
 				unreachable = map[store.Source]error{}
 			}
-			unreachable[s.Name] = oerr
+			unreachable[s.Name] = orgNoAccessError(home, s.URL, oerr) // D-726
 			continue
 		case oerr != nil:
 			for _, o := range opened {
@@ -1100,8 +1128,9 @@ func remoteRepoCachePath(home, repoTop string) (string, error) {
 }
 
 // linkedByRemote is the remote a store link names the repo of opts by
-// when the repo holds no lore data (no .lore/ at its top); "" when it has
-// .lore/, is not a git repo, or no store links it by its remote.
+// when the repo holds no project id of its own (ownProjectAt; a .lore/
+// with only stores.yaml in it counts as none, D-750); "" when it has one,
+// is not a git repo, or no store links it by its remote.
 func linkedByRemote(ctx context.Context, opts Options) string {
 	if opts.RepoLinkedByRemote == nil {
 		return ""
@@ -1111,7 +1140,7 @@ func linkedByRemote(ctx context.Context, opts Options) string {
 		return ""
 	}
 	top, err := git.RepoRoot(ctx, opts.RepoDir, opts.Home)
-	if err != nil || loreFolderAt(top) {
+	if err != nil || ownProjectAt(top) {
 		return ""
 	}
 	return remote
@@ -1343,6 +1372,7 @@ func openDetached(ctx context.Context, opts Options, one *attach.Store) (*state,
 // also are attached beside one (never the default target): the company
 // folder a store-only open on a project folder reads kinds and policy from.
 func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here store.Source, also ...attach.Store) (*state, error) {
+	ctx = engine.WithTableSnapshot(ctx) // as open (bug hunt H-214)
 	st := &state{actorDone: map[store.Source]bool{}}
 	if err := st.resolveActor(ctx, opts, true); err != nil {
 		return nil, err
@@ -1390,7 +1420,7 @@ func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here
 			return nil, err
 		}
 	}
-	fail := func(err error) (*state, error) { return nil, errors.Join(err, st.close()) }
+	fail := func(err error) (*state, error) { return nil, joinFlat(err, st.close()) } // flat: replaceErr swaps the refusal (devco:D-840)
 	for i := range attached {
 		st.backends = append(st.backends, attached[i].Backend)
 		attached[i].Level = levelOf(attached[i])
@@ -1401,19 +1431,22 @@ func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here
 			}
 		}
 	}
-	st.caches = newCaches()
+	st.caches = newCachesFor(opts.Home)
 	rv := newResolver(st)
-	exp := refs.Expander{Resolver: rv}
+	exp := cacheExpander{rv: rv} // rowcites.go: every ${row:<id>} keeps a row_refs line
 	st.byName = map[store.Source]store.Backend{}
 	st.folders = map[store.Source]string{}
-	if err = openDetachedCaches(ctx, opts.Home, st.caches, attached, reg, exp); err != nil {
-		return fail(err)
-	}
 	for _, o := range attached {
 		st.byName[o.Name] = o.Backend
 		st.folders[o.Name] = o.Folder
 	}
-	if err = st.settleAgentKey(ctx, st.byName); err != nil {
+	// devco:D-826: the agent key's store reads run beside the cache opens
+	settled := st.startSettleAgentKey(ctx, st.byName)
+	if err = openDetachedCaches(ctx, opts.Home, st.caches, attached, reg, exp); err != nil {
+		return fail(joinFlat(err, settled()))
+	}
+	_ = st.caches.dropUnusedNames(ctx) // devco D-933: as a repo's open does
+	if err = settled(); err != nil {
 		return fail(err)
 	}
 	scanner, err := newScanner(ctx, st.byName, withRepoGitleaks(""), withFolders(st.folders), withLazyBuild()) // SECRETS 3.8, P3-SEC-5
@@ -1463,6 +1496,9 @@ func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here
 		engOpts = append(engOpts, engine.WithDefaultTarget(store.SourceMachine))
 	}
 	linkRosterSources(attached) // contractorgate.go: a client store is checked against its org's roster (R-15)
+	if ProjectFormatOld(st.repoTop) {
+		engOpts = append(engOpts, engine.WithRepoFormatOld()) // devco:D-749: its E_AMBIGUOUS_ID hint names what runs there
+	}
 	if st.eng, err = engine.New(engOpts...); err != nil {
 		return fail(err)
 	}
@@ -1470,12 +1506,17 @@ func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here
 	if err = st.refreshUnlessDeferred(ctx); err != nil {
 		return fail(err)
 	}
+	if err = st.caches.refreshRefs(ctx); err != nil { // refsversion.go: an older binary's references (devco D-793)
+		return fail(err)
+	}
 	if err = st.canonicalActor(ctx, opts.Notice); err != nil { // TEAM_PROFILES 6.3, as in open
 		return fail(err)
 	}
-	st.refuseWritesIfLeft(ctx, opts.Home, attached)     // leftgate.go: inside a store clone too (B2-25)
-	st.refuseOrgFolderIfContractor(ctx, attached, true) // contractorgate.go (J-15); a store clone has no code repo
-	st.armLeftHold(opts.Home, attached)                 // leftgate.go: the sync that brings a removal holds later writes (F-9)
+	st.applyAgentDisplayPolicy(ctx, opts)                    // #113, as in open
+	st.refuseWritesIfLeft(ctx, opts.Home, attached)          // leftgate.go: inside a store clone too (B2-25)
+	st.refuseOrgFolderIfContractor(ctx, attached, true, nil) // contractorgate.go (J-15); a store clone has no code repo
+	st.bindBotOwner(ctx, opts.Home, attached)                // botgate.go (H-116), as in open
+	st.armLeftHold(opts.Home, attached)                      // leftgate.go: the sync that brings a removal holds later writes (F-9)
 	// rowState: App.finishOpen reads the formats before the first write
 	if !st.refreshPending {
 		if err = st.readFormats(ctx, opts); err != nil {

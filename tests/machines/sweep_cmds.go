@@ -68,24 +68,24 @@ type knowledgeKind struct {
 const sampleWord = "sweepsample"
 
 var knowledgeKinds = []knowledgeKind{
-	{Kind: "architecturenote", Add: tb("Layering"), Edit: []string{"--title", "Layers"}},
-	{Kind: "behaviour", Add: tb("Careful"), Edit: []string{"--body", sampleWord + " edited"}},
-	{Kind: "cookbookrecipe", Add: tb("Retry"), Edit: []string{"--title", "Retry twice"}},
+	{Kind: "architecturenote", Add: tb("Layering"), Edit: []string{"--title", "Layers"}, Archive: true},
+	{Kind: "behaviour", Add: tb("Careful"), Edit: []string{"--body", sampleWord + " edited"}, Archive: true},
+	{Kind: "cookbookrecipe", Add: tb("Retry"), Edit: []string{"--title", "Retry twice"}, Archive: true},
 	{Kind: "decision", Add: tb("Use files"), Edit: []string{"--title", "Use row files"}, Archive: true},
 	{Kind: "hotfix", Add: tb("Flaky CI", "--severity", "high"), Edit: []string{"--summary", "rerun once"}, Archive: true},
-	{Kind: "incident", Add: tb("Outage"), Edit: []string{"--title", "Short outage"}},
+	{Kind: "incident", Add: tb("Outage"), Edit: []string{"--title", "Short outage"}, Archive: true},
 	{Kind: "memory", Add: []string{"--body", sampleWord + " memory"}, Edit: []string{"--body", sampleWord + " memory edited"}, Archive: true},
 	{Kind: "pattern", Add: tb("Retry wrapper"), Edit: []string{"--title", "Retry helper"}, Archive: true},
 	{Kind: "playbook", Add: tb("Release"), Edit: []string{"--body", sampleWord + " 1. tag 2. push"}, Archive: true},
 	{Kind: "prompt", Add: tb("Review"), Edit: []string{"--body", sampleWord + " review this"}, Archive: true},
 	{Kind: "rule", Add: []string{"--body", sampleWord + " never log tokens", "--severity", "must"}, Edit: []string{"--summary", "no tokens in logs"}, Archive: true},
 	{Kind: "snapshot", Add: tb("Release 1"), Edit: nil, NoEdit: true, Archive: true},
-	{Kind: "suggestion", Add: tb("Cache"), Edit: []string{"--title", "Cache more"}},
+	{Kind: "suggestion", Add: tb("Cache"), Edit: []string{"--title", "Cache more"}, Archive: true},
 	{Kind: "tasklist", Add: tb("Sprint 4"), Edit: []string{"--title", "Sprint 5"}},
-	{Kind: "tastepref", Add: []string{"--body", sampleWord + " short names"}, Edit: []string{"--body", sampleWord + " shorter names"}},
-	{Kind: "techdoc", Add: []string{"--name", sampleWord + " stdlib", "--base-url", "https://docs.example.test/std"}, NoEdit: true},
-	{Kind: "workflow", Add: tb("Ship"), Edit: []string{"--body", sampleWord + " ship it"}},
-	{Kind: "workspace", Add: tb("Main desk"), Edit: []string{"--name", "Desk"}},
+	{Kind: "tastepref", Add: []string{"--body", sampleWord + " short names"}, Edit: []string{"--body", sampleWord + " shorter names"}, Archive: true},
+	{Kind: "techdoc", Add: []string{"--name", sampleWord + " stdlib", "--base-url", "https://docs.example.test/std"}, Edit: []string{"--description", sampleWord + " the standard library"}, Archive: true}, // H-182: techdoc edit, archive, unarchive
+	{Kind: "workflow", Add: tb("Ship"), Edit: []string{"--body", sampleWord + " ship it"}, Archive: true},
+	{Kind: "workspace", Add: tb("Main desk"), Edit: []string{"--name", "Desk"}, Archive: true},
 	{Kind: "plan", Add: tb("Invite flow"), Edit: []string{"--title", "Invite flow v2"}},
 	{Kind: "mission", Add: []string{sampleWord + " ship the invite flow", "--target", "2027-12-31"}, Edit: []string{"--target", "2028-01-31"}},
 	{Kind: "task", Add: []string{sampleWord + " fix the login redirect", "--priority", "high"}, Edit: []string{"--priority", "urgent"}},
@@ -140,6 +140,8 @@ var reads = []sweepStep{
 	{Cmd: "fix run", Args: []string{"--dry-run"}, In: inBoth, Exits: doctorExits},
 	{Cmd: "version", In: inHome},
 	{Cmd: "whoami show", In: inBoth},
+	// agent stop outside a coding tool has nothing to stop and says so (devco:D-895)
+	{Cmd: "agent stop", In: inBoth},
 	{Cmd: "where show", In: inBoth}, {Cmd: "where show", Args: []string{"--json"}, In: inBoth},
 	{Cmd: "identity show", In: inBoth},
 	{Cmd: "config check", In: inHome},
@@ -159,6 +161,15 @@ var reads = []sweepStep{
 	{Cmd: "store folder list", In: inBoth},
 	{Cmd: "store show", In: inRepo},
 	{Cmd: "store doctor", In: inRepo},
+	// store maintain packs this machine's store clones (local only, no row,
+	// no ref of the store, no network; devco:D-996)
+	{Cmd: "store maintain", Args: []string{"--all"}, In: inBoth},
+	// store prefetch / reclone (devco:D-1001): no store is named repo, a
+	// documented refusal (E_NOT_FOUND) that fetches and moves nothing
+	// (both run on a blobless clone in tests/journeys
+	// TestJourneyBloblessStoreClone)
+	{Cmd: "store prefetch", Args: []string{"--store", "repo"}, In: inRepo},
+	{Cmd: "store reclone", Args: []string{"--store", "repo"}, In: inRepo},
 	// The code repo is never a push-mode store: both answer E_REFUSED with
 	// a hint, and neither changes a file (a real set or compaction runs in
 	// the store push tests).
@@ -222,6 +233,8 @@ var reads = []sweepStep{
 	{Cmd: "session list", In: inRepo},
 	{Cmd: "actor list", In: inRepo},
 	{Cmd: "actor contact list", In: inRepo},
+	// devco:D-880: a team's contacts read like a person's (none in a repo with no org)
+	{Cmd: "team contact list", In: inRepo},
 	{Cmd: "role list", In: inRepo},
 	{Cmd: "contact-type list", In: inRepo},
 	{Cmd: "tag list", In: inRepo},
@@ -367,6 +380,9 @@ var rowChains = []sweepChain{
 	{Name: "resource", Steps: []sweepStep{
 		r("resource kind add", "sweephost", "--description", "a server"), r("resource kind show", "sweephost"),
 		rs("resource add", "sweephost", "hub1"), r("resource show", varID), r("resource history", varID),
+		// an alias, and lore ask finding the resource by it (devco D-831)
+		r("resource alias add", "--id", varID, "--alias", "sweepnick", "--yes"), r("resource alias list", "--id", varID),
+		r("ask run", "--query", "who is sweepnick"), r("resource alias remove", "--id", varID, "--alias", "sweepnick", "--yes"),
 		r("resource graph", varID), r("resource impact", varID), r("resource delete", varID, "--yes"),
 	}},
 	{Name: "task-view", Steps: []sweepStep{
@@ -382,8 +398,17 @@ var rowChains = []sweepChain{
 		r("secrets rule off", "sweep-token", "--reason", "fixtures hold sample tokens", "--yes"),
 		r("secrets rule on", "sweep-token", "--yes"), r("secrets rule edit", "sweep-token", "--regex", "sweep_[a-z]{9}", "--yes"),
 	}},
+	// a public passage an internal note quotes, allowed for the commit and
+	// push leak check's text rule (#129), then the reads that show it
+	{Name: "leaks-allow", Steps: []sweepStep{
+		rs("memory add", "--body", sampleWord+" the banner says Your order ships within two days of payment."),
+		r("leaks allow", "--note", varID, "--phrase", "Your order ships within two days of payment.", "--reason", "approved public copy", "--yes"),
+		r("secrets allow list"), r("check leaks"),
+	}},
 	{Name: "tools", Steps: []sweepStep{
 		{Cmd: "skill install", Args: []string{"--all"}, In: inHome}, {Cmd: "skill status", In: inBoth},
+		// H-185: refresh re-installs a skill older than this lore (none here: just installed)
+		{Cmd: "skill refresh", Args: []string{"--dry-run"}, In: inBoth}, {Cmd: "skill refresh", Args: []string{"--yes"}, In: inHome},
 		{Cmd: "directive install", In: inRepo}, {Cmd: "directive show", In: inRepo},
 	}},
 	{Name: "store-reads", Steps: []sweepStep{
@@ -471,6 +496,7 @@ const (
 	whyStoreMove   = "moves rows to a second attached store, which these shapes do not attach; the move tests run it"
 	whyRepoAdmin   = "changes which repos and projects a store knows; TestInitInEveryFolder and the repo tests run it"
 	whyTaskFixture = "needs another person, a running timer or a merged branch; the task scenario tests run it"
+	whyMachineHook = "changes the machine's global git config (core.hooksPath) for every repo; TestStoryOMachineGuard and the adapters/machineguard tests run it"
 	whyBatch       = "needs a bulk action's batch id; the trash and batch tests run it"
 	whyNoCommit    = "needs a commit; the shapes' repos have none"
 	whyIdentity    = "replaces who the person is on this machine; the identity lifecycle tests run it"
@@ -506,6 +532,7 @@ var notUserRun = map[string]string{
 	"project member add": whyTeam, "project member edit": whyTeam, "project member list": whyTeam, "project member remove": whyTeam,
 	"project shared-init": whyTeam, "team invite list": whyTeam, "team invite resend": whyTeam, "team invite revoke": whyTeam,
 	"team add": whyTeam, "team list": whyTeam, "team show": whyTeam, "team remove": whyTeam, "team rename": whyTeam, "team member add": whyTeam, "team member remove": whyTeam,
+	"team contact add": whyTeam, "team contact edit": whyTeam, "team contact remove": whyTeam,
 	"member add": whyTeam, "member list": whyTeam, "member show": whyTeam, "member edit": whyTeam, "member remove": whyTeam, // journey TestJourneyStaff runs them
 	"handoff add": whyTeam, "handoff ack": whyTeam, "handoff show": whyTeam, "handoff delete": whyTeam, "machine label": whyTeam,
 	"setup suggest-again": whyTeam,
@@ -524,6 +551,7 @@ var notUserRun = map[string]string{
 	"pii-pattern add": whyRetired, "pii-pattern disable": whyRetired, "pii-pattern enable": whyRetired,
 	"setup fix": whyLifecycle, "setup repair": whyLifecycle, "setup import": whyLifecycle, "setup import-dismiss": whyLifecycle,
 	"setup leftovers clear": whyLifecycle, "setup use": whyLifecycle,
+	"setup guard install": whyMachineHook, "setup guard remove": whyMachineHook,
 	"move": whyStoreMove, "row move": whyStoreMove, "memory move": whyStoreMove, "meta move": whyStoreMove, "meta rehome": whyStoreMove,
 	"resource rehome": whyStoreMove, "secrets move": whyStoreMove, "scope move": whyStoreMove,
 	"init": whyRepoAdmin, "repo init": whyRepoAdmin, "repo add": whyRepoAdmin, "repo archive": whyRepoAdmin, "repo unarchive": whyRepoAdmin,
@@ -532,7 +560,7 @@ var notUserRun = map[string]string{
 	"task reassign": whyTaskFixture,
 
 	"task time stop": whyTaskFixture,
-	"batch show":     whyBatch, "batch undo": whyBatch,
+	"batch show":     whyBatch, "batch undo": whyBatch, "batch apply": whyFixtureFile, "docs import": whyFixtureFile,
 	"link add": whyNoCommit, "link remove": whyNoCommit, "land run": whyNoCommit, "link remap": whyHook,
 	"identity set": whyIdentity, "identity unset": whyIdentity,
 	"store init": whyStoreAdmin, "store folder add": whyStoreAdmin, "store folder remove": whyStoreAdmin, "store adopt": whyStoreAdopt, "store visibility": whyStoreAdmin, "store use": whyStoreUse,

@@ -20,23 +20,31 @@ lore's home: ~/.lore
       this map of lore's home, written by lore and rewritten when the layout changes
   cache
       rebuildable caches: everything here is made again from the row files when deleted
+  cache/.auto-prune
+      when the daily cache sweep last ran (it removes caches of repo copies that are gone, unused for cache.max_age or past cache.max_size)
   cache/gitfast
       git answers kept between commands so an everyday command starts few git processes: each repo folder's git config with the files it came from, and the history and org checks of each store at one commit; an answer is dropped when a config file or git itself changes, and the oldest go past 256 files
   cache/machine-store.db
       the cache of state/machine.db, arranged for search
+  cache/machine-store.db.stamp
+      the open stamp beside a cache file (what a read needs to open it without parsing its schema; a command that writes the cache writes it, and so does the first read after lore is upgraded or reinstalled): the cache of state/machine.db, arranged for search
   cache/repo
       one cache per code repo checkout, of the rows in its .lore/data: repo/<repo folder name>-<short hash of the repo path>.db (kept here so a command never creates a file in the repo)
   cache/repo/website-<hash>.db
       a code repo's cache; used by ~/work/website
   cache/repo/website-<hash>.db.lore-dir-ignored
       a code repo's cache
+  cache/repo/website-<hash>.db.stamp
+      the open stamp beside a cache file (what a read needs to open it without parsing its schema; a command that writes the cache writes it, and so does the first read after lore is upgraded or reinstalled): a code repo's cache; used by ~/work/website
   cache/stores
       one cache file per store folder: stores/<store id>/<branch>/<folder>.db (`lore where` names the store and the repos that use each); a code branch that keeps its own notes (isolated: `lore branch mode`) reads a store folder through its own cache, stores/<store id>/<branch>/_layers/<repo key>/<branch key>/<folder>.db (repo key: 12 hex digits of the repo's remote; branch key: the branch name with / written %2F), while a shared branch (the default branch, dev, staging, release/*, one marked `lore branch share`) reads the folder's own cache; a layer cache is removed when that branch's notes are landed, dropped or purged, when the branch becomes shared, by `lore doctor --fix` (doctor lists a stray one), and by `lore cache prune` once no repo reads it
   cache/stores/sto_7a67…9504/main/root.db
       a store folder's cache; store notes; used by ~/work/website
+  cache/stores/sto_7a67…9504/main/root.db.stamp
+      the open stamp beside a cache file (what a read needs to open it without parsing its schema; a command that writes the cache writes it, and so does the first read after lore is upgraded or reinstalled): a store folder's cache; store notes; used by ~/work/website
   cache/uses
       one record per repo of the cache files it uses: uses/<hash of the repo path>.json (`lore cache prune` keeps what a repo still uses)
-  cache/uses/05513aa29b7881f12bc94eb06be8acf0d03eaed2c5b80873f8e40d2805d7e0ce.json
+  cache/uses/dfd8dc87ab36569644249d3a03cd835408aea9b7d622772bf8470b374c57ed46.json
       a repo's cache use record
   machine.json
       this machine's id, kept so it stays the same between runs
@@ -59,6 +67,8 @@ store clones:
       the user.email lore wrote into this clone's .git/config, so lore keeps only its own value current and never changes one you set
   ~/.lore/stores/acme/notes/.git/lore/lock (store git@github.com:acme/notes)
       the store lock (holds no data)
+  ~/.lore/stores/acme/notes/.git/lore/maint-stamp (store git@github.com:acme/notes)
+      when lore last packed this clone (lore store maintain; at most once a day by itself)
   ~/.lore/stores/acme/notes/.git/lore/remote-tip (store git@github.com:acme/notes)
       the store branch's tip on the remote when lore last saw it, so a store repo deleted and made again is noticed, never refilled
   ~/.lore/stores/acme/notes/.git/lore/state (store git@github.com:acme/notes)
@@ -87,7 +97,7 @@ this repo: ~/work/website
   .git/config [remote.origin.fetch]
       fetches lore's live refs with every git fetch
   .git/config [lore.initedhere]
-      this clone ran lore init or the migration, so its commit brings the repo's first render and wiring files (teammates' clones keep theirs out of git status until then)
+      this clone ran lore init or the migration, so its commit brings the repo's first render (teammates' clones keep theirs out of git status until then)
   .git/config [merge.lore.name]
       the merge driver git runs for lore's row files (lore merges them field by field)
   .git/config [merge.lore.driver]
@@ -145,7 +155,7 @@ machine.json
 state
 stores
 $ head -20 ~/.lore/README.md
-<!-- written by lore, layout 2026-11-15.2; lore rewrites this file when its layout changes -->
+<!-- written by lore, layout 2026-11-22.1; lore rewrites this file when its layout changes -->
 # lore's home on this machine
 This folder is where lore keeps what belongs to this machine: its settings, the stores it cloned, caches and small state files. Your notes themselves live in stores (git repositories or folders) and in your code repos' .lore/data folders; nothing here is synced by itself.
 `lore where` lists every file lore keeps on this machine and in the repo you run it in, one line each, with the store and repo each cache file belongs to (`lore where --json` for scripts). It also names anything in this folder lore does not recognise; lore never deletes such a file.
@@ -170,11 +180,12 @@ Store cache files are named by a store id, not by a store name: two repos that c
 | `config.yaml` | this machine's settings: setups, orgs, stores | you may edit it; deleting it forgets every setup, org and store on this machine |
 | `identity`, `machine.json` | your actor salt and this machine's id | deleting them makes you (or this machine) look new |
 | `state/` | machine-local state, never synced, not rebuildable: `machine.db` (agent sessions, runs, the audit chain, small local state), the audit logs, batch records, store clones not at their usual place | do not delete |
-| `cache/` | caches, all rebuilt from the row files: `machine-store.db`, one file per store folder under `stores/<store id>/<branch>/`, `combined/` and `remote/` per repo, `repos/` (which caches each repo uses); lore 0.1.17's caches (`prj_….db`, `links-<org>.json` and the `stores/<host>/…` tree) are listed as such, and `lore cache prune` removes them (a project's `prj_….db` once its repo is migrated) | safe to delete |
+| `cache/` | caches, all rebuilt from the row files: `machine-store.db`, `authority/` (the store history check of each store clone lore does not own, one file per clone, so a read never writes into your own clone), one file per store folder under `stores/<store id>/<branch>/`, `combined/` and `remote/` per repo, `repos/` (which caches each repo uses); lore 0.1.17's caches (`prj_….db`, `links-<org>.json` and the `stores/<host>/…` tree) are listed as such, and `lore cache prune` removes them (a project's `prj_….db` once its repo is migrated). Once a day the first lore command cleans the folder by itself, silently and after its output: the caches of repo copies that are gone or moved, caches unused for `cache.max_age` (14 days), and past `cache.max_size` (2 GB) the least recently used ones; `lore doctor` notes the size and the stale part (`cache_size`), and `lore cache prune` removes the same set at once | safe to delete |
 | `stores/<owner>/<repo>/` | a plain git clone of each store; rows are JSON files you may open and edit | a clone with no unpushed work is safe to delete; `lore store forget` removes it cleanly |
 | `stores/_me/` | your personal store `me` when it is a plain folder (`file://`), not a git repo; the `_` keeps it apart from any owner folder | it holds your notes: do not delete it unless you mean to lose them |
 | `render/` | private context for repos, imported by their `CLAUDE.local.md` | rewritten by `lore render` |
 | `logs/hooks.log` | errors of agent hooks (capped, one older copy kept) | safe to delete |
+| `run/` | the local read server's socket (`read.sock`, only you can open it) and its lock | safe to delete: the server stops and the next read starts it again |
 | `tmp/` | scratch space for setup probes | safe to delete while no lore runs |
 
 Cache files are named by a store id or by a hash of a repo's path, not by a name: two repos that call the same store by different names share one cache, and a moved repo gets a fresh one. `lore where` prints the store and the repos each cache file serves.
@@ -200,11 +211,11 @@ Cache files are named by a store id or by a hash of a repo's path, not by a name
 
 The first time lore writes any of these it says so, with the file and the lines or keys, for example `lore sync: set up git for lore's row files in this clone: merge drivers lore and lore-keep-ours in …/.git/config; lore's merge rules in …/.gitattributes; hook blocks in …/.git/hooks (commit-msg, pre-commit, …)`.
 
-A repo that holds no lore data of its own (a client repo whose notes live in a store folder, with at most `.lore/stores.yaml`) never gets a tracked file changed by lore, `lore fix` included: no `.gitignore` lines and no `.gitattributes` block. lore's local files stay out of git status through `.git/info/exclude`, and lore says so the first time. In a project someone migrated with `lore migrate run`, only the clone that ran it (git config `lore.migratedhere`) adds lore's lines to the tracked `.gitignore` and `.gitattributes` on its next write; other clones keep the same rules in `.git/info/exclude` and `.git/info/attributes` until that commit reaches them, and `lore doctor --fix` or `lore fix` writes the tracked lines anywhere ([Upgrading](upgrade.md)).
+A repo that holds no lore data of its own (a client repo whose notes live in a store folder, with at most `.lore/stores.yaml`) never gets a tracked file changed by lore, `lore fix` included: no `.gitignore` lines and no `.gitattributes` block. lore's local files stay out of git status through `.git/info/exclude`, and lore says so the first time. The same holds in a client repo that still has row files (set up as an own project before the org named it a client repo): lore's merge rules go to `.git/info/attributes` and its local files to `.git/info/exclude`, `lore doctor --fix`, `lore fix` and `lore sync` included, and a `.gitignore` rule hiding row files there is reported, never rewritten. In a project with lore data, an ordinary lore write (a note, a task, `lore sync`) changes no tracked file outside `.lore/` either: when the tracked `.gitignore` or `.gitattributes` lacks some of lore's lines (right after `lore migrate run`, or after an upgrade that added a line), the write keeps the same rules in the clone's own `.git/info/exclude` and `.git/info/attributes` and says so once; `lore init`, `lore doctor --fix` and `lore fix` write the tracked lines, in any clone but a client repo's, for you to commit ([Upgrading](upgrade.md)).
 
-A repo whose `.gitignore` ignores `.lore/` keeps the project private to this machine: lore writes into no file the repo tracks (no `.gitattributes` block, no pointer block in `CLAUDE.md` or `AGENTS.md`, no hook block in a committed hooks folder) and says so once, in one line that starts `git ignores lore data` and names the `.gitignore` rule. A client repo is not such a project: its `.lore/` is committed, so its pointer stays in its tools' files. `.lore/LORE.md` is still rendered, and Claude Code reads it through the pointer in `CLAUDE.local.md`, which lore excludes in `.git/info/exclude`; a tool with no such local file gets the notes from `lore context` or the agent hooks.
+A repo whose `.gitignore` (or the clone's own `.git/info/exclude`, or your global excludes file) ignores `.lore/` keeps the project private to this machine: lore writes into no file the repo tracks (no `.gitignore` lines, no `.gitattributes` block, no pointer block in `CLAUDE.md` or `AGENTS.md`, no hook block in a committed hooks folder) and says so once, in one line that starts `git ignores lore data` and names the rule. A `# lore` block an older lore appended to such a repo's `.gitignore` is named by `lore doctor`, and `lore doctor --fix` takes lore's lines out. A client repo is not such a project: its `.lore/` is committed, so its pointer stays in its tools' files. `.lore/LORE.md` is still rendered, and Claude Code reads it through the pointer in `CLAUDE.local.md`, which lore excludes in `.git/info/exclude`; a tool with no such local file gets the notes from `lore context` or the agent hooks.
 
-`lore fix` (and `lore doctor --fix`, which runs the same steps) checks again after fixing: the status it prints is the state after the fixes, and a `Fixed` list under it names what changed (`fixed` in `--json`).
+`lore fix` (and `lore doctor --fix`, which runs the same steps) checks again after fixing: the status it prints is the state after the fixes, and a `Fixed` list under it names what changed (`fixed` in `--json`). When the fixing pass repaired nothing and found nothing a repair names, that pass is already the state now and the second check is skipped, so `lore fix` on a project with nothing to fix takes about as long as `lore doctor`.
 
 ## Reads change nothing; writes say where
 
@@ -213,6 +224,14 @@ A command that only reads (`list`, `show`, `search`, `whoami`, `doctor`, `where`
 A command that writes names each row file it wrote (`lore: wrote /home/pat/code/app/.lore/data/memories/mem_….json`, or a count per folder when there are many), and every push names the store, the commit and the branch, with the commits and row files it sent as `git rev-list` and `git diff` count them: `lore: pushed store notes: commit 1a2b3c4 to branch main (3 commits, 4 row files)`. A row written to a folder of an org store is named by its folder (`(store acme/web)`), as search and the lists name it, and one push that carried several folders of a store clone is one line for the whole clone: `lore: pushed store acme (the store clone: folders org, web): …`.
 
 A command that only reads also never sets up git: it does not install the merge driver, hooks, attributes or a clone's identity, in a code repo or a store clone. When something is missing it prints at most one line naming the command that sets it up (`lore sync`, `lore fix`, or the next write), and that command says what it wrote.
+
+## The local read server
+
+On Linux and macOS a read such as `lore ask`, `lore search` or a `list`/`show` is answered by a lore process that keeps running between commands, with its folder caches and lookups already open: a warm `lore ask` takes about 40-50 ms instead of about 100 ms. The first read starts it in the background (that read still runs on its own); it listens on `run/read.sock` in lore's home, a socket only you can open, in a folder only you can enter. It exits after 10 minutes without a call, an hour after it started, after a call that left it holding more than 128 MB of live memory beyond what it keeps between calls on purpose (the answers `lore ask` keeps, which hold every row's text of the stores it reads, and the git objects it has read; all of it is bounded by the store it reads, not by how many writes it has seen since it started, so on a store of several thousand rows it stays at about 150 MB in all and on a store of 100,000 rows it keeps serving with a few hundred MB), when its socket is deleted, and when the lore binary changes (an upgrade), and the next read starts it again.
+
+Between calls it keeps each folder cache's open connection (its schema already read), and the opened stores themselves: for a read that names its store (`--store`) that store, and for a read in a code repo the repo with every store it attaches and who you are (your identity, the agent lore detected). A kept store is used again only for the same environment and caller, while nothing it was built from changed (`config.yaml`, `state/`, the folder caches, each store clone's HEAD, index and refs, the repo's `.lore`; for a code repo also the files at the top of lore's home, every file of each store clone and of the repo's `.lore` folder, a file changed from two seconds before the open on by its content (a file that only grows older keeps the kept open), and the repo's HEAD, index and refs) and for at most 30 seconds, so a row a sync brought, a hand edit, a commit or branch switch, a write from another process or a deleted cache shows in the very next read, exactly as without the server; a repo whose hand edits wait (a line about them on every read) is opened again for each read. A cache file replaced on disk is never read through its old connection.
+
+It runs exactly the command you typed, in your folder, with your environment and your terminal, so the output, the exit code and the agent lore sees are the same as without it. It answers only commands that only read, one at a time, and only for the same lore binary (the same file and version, whether you start it through a link such as a package manager's `bin/lore` or through its real path; a copy is another binary): anything else, a busy server, or a server that is gone runs the command in its own process as before. A server stopped before it started the command leaves the command to run in its own process; a server stopped while it was answering never makes lore run it again (the start of the answer would show twice): the command exits 1 and says the answer may be cut short, so run it again. A read whose output pipe closes early (`lore sql … | head -c 5`) ends as it does without the server: killed by SIGPIPE, nothing more printed. Turn it off with `read_server: false` in `config.yaml`, or for one shell with `LORE_READ_SERVER=0`; it is off in CI (`CI` set) unless `LORE_READ_SERVER=1`. On Windows every command runs in its own process.
 
 ## Try it
 

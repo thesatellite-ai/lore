@@ -129,7 +129,7 @@ func Interactive(ctx context.Context) bool {
 //	error / no Commit → nothing was written
 //
 // Staged rows are NOT visible to reads made with the staging ctx (List,
-// Get read the backend): the caller resolves references between its own
+// Get read the backend; a check-only stage is the exception, stagedView): the caller resolves references between its own
 // rows itself (the import pins ids). A stage that spans two stores is
 // refused at Commit before any write, because no backend batch covers two
 // stores.
@@ -167,6 +167,17 @@ type stagedStore struct {
 	journal []Event // put's events, for the backend's audit journal
 	docs    []store.Row
 	events  []Event // finishW's full events, recorded after the write
+}
+
+// stages reports whether r is the version of its row the part's changes
+// hold (a dropped duplicate create is not).
+func (p *stagedStore) stages(r store.Row) bool {
+	for _, c := range p.changes {
+		if c.Row.Key() == r.Key() {
+			return c.Row.HLC == r.HLC
+		}
+	}
+	return false
 }
 
 // stageKey is the context key of the current stage.
@@ -376,23 +387,36 @@ func (s *stage) part(e *Engine, st Attached) *stagedStore {
 // addWrite holds one put's changes and journal events. A second create of
 // a row the stage already creates (an actor row two staged writes both
 // ensure) is dropped: the first one stands. Any other second write of a
-// staged row is ErrBatch: the stage cannot read its own rows back, so it
-// cannot check that write against the staged version.
-func (s *stage) addWrite(e *Engine, st Attached, changes []store.Change, evs []Event) (bool, error) {
+// staged row is ErrBatch unless the stage reads its rows back (over: a
+// check-only stage, or WithStagedReads): the write was then checked
+// against the staged version and replaces it. In a stage that commits,
+// the replacing change keeps the first change's Expect, the store state
+// the whole batch was checked against (D-1002: an import sets a status on
+// a task it created in the same batch).
+func (s *stage) addWrite(e *Engine, st Attached, changes []store.Change, evs []Event, over bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	main := changes[0].Row.Key()
-	if s.written[main] {
-		if changes[0].Expect.IsZero() {
-			return false, nil
-		}
-		return false, errs.Wrap(errs.InvalidInput, "staged batch writes "+main.ID.String()+" twice", store.ErrBatch)
+	if s.written[main] && changes[0].Expect.IsZero() {
+		return false, nil
 	}
 	p := s.part(e, st)
-	for _, c := range changes {
+	changes = slices.Clone(changes) // the caller's slice keeps its own Expects
+	for i, c := range changes {
 		k := c.Row.Key()
 		if s.written[k] {
-			return false, errs.Wrap(errs.InvalidInput, "staged batch writes "+k.ID.String()+" twice", store.ErrBatch)
+			if !over {
+				return false, errs.Wrap(errs.InvalidInput, "staged batch writes "+k.ID.String()+" twice", store.ErrBatch)
+			}
+			// devco:D-932: a check-only stage is never committed, so a
+			// later write of a row it holds (an add, then its checklist)
+			// replaces the staged copy the later reads see (stagedView)
+			for _, x := range p.changes {
+				if x.Row.Key() == k {
+					changes[i].Expect = x.Expect // D-1002: the store as the batch found it
+				}
+			}
+			p.changes = slices.DeleteFunc(p.changes, func(x store.Change) bool { return x.Row.Key() == k })
 		}
 		s.written[k] = true
 	}
@@ -420,6 +444,16 @@ func (s *stage) addFinish(e *Engine, source store.Source, rows []store.Row, evs 
 		if !have[r.Key()] {
 			p.docs = append(p.docs, r)
 			have[r.Key()] = true
+			continue
+		}
+		if p.stages(r) {
+			// a later write replaced the row (addWrite, over): the cache
+			// gets the version Commit writes, not the first
+			for i := range p.docs {
+				if p.docs[i].Key() == r.Key() {
+					p.docs[i] = r
+				}
+			}
 		}
 	}
 	for _, ev := range evs {

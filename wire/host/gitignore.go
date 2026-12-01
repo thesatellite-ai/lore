@@ -10,7 +10,14 @@ package host
 //	  ─► project root: nearest folder holding .lore/ from the working
 //	     folder up to the git top (none: not a lore project, nothing done)
 //	  ─► each line of GitignoreLines that is neither in .gitignore nor
-//	     already ignored by git (git check-ignore) is appended under "# lore"
+//	     already ignored by git (git check-ignore):
+//	       an install step (lore init, lore doctor --fix, lore fix)
+//	          ─► appended to the tracked .gitignore under "# lore"
+//	       any other write ─► the clone's own .git/info/exclude (devco:D-753:
+//	          a plain write changes no tracked file outside .lore/)
+//	  ─► a private project (git ignores .lore/, info/exclude included):
+//	     no line is missing; an install step takes an older lore's block
+//	     out of the tracked .gitignore (devco:D-856)
 //
 // The git wiring v0.1.17 did at the same point (merge driver,
 // .gitattributes, the commit/push hooks) is not here: its hooks call the
@@ -54,12 +61,17 @@ const gitignoreMode = 0o644
 
 // GitignoreHook appends the missing GitignoreLines once per process, on
 // the first operation that is not read-only. workDir is the folder the
-// command runs in.
-func GitignoreHook(workDir string) Hook {
+// command runs in. It knows no client repo; GitignoreHookFor does.
+func GitignoreHook(workDir string) Hook { return GitignoreHookFor(workDir, nil) }
+
+// GitignoreHookFor is GitignoreHook that asks client whether the repo is a
+// client repo of an org (clientwiring.go): there lore's lines go to the
+// clone's .git/info/exclude and lore fix rewires no tracked file.
+func GitignoreHookFor(workDir string, client ClientRepoFunc) Hook {
 	var once sync.Once
 	var wrote []string // tracked files Before wrote (devco N-5: lore fix names them)
 	return Hook{Name: HookGitignore, Around: func(ctx context.Context, run *Run, next Next) (op.Result, error) {
-		hw := &wire.HostWiring{Rewire: rewireTracked}
+		hw := &wire.HostWiring{Rewire: func(ctx context.Context, root string) []string { return rewireTracked(ctx, root, client) }}
 		hw.Note(wrote...)
 		return next(wire.WithHostWiring(ctx, hw))
 	}, Before: func(ctx context.Context, run *Run) error {
@@ -85,19 +97,33 @@ func GitignoreHook(workDir string) Hook {
 			}
 			// fmt1: a project on the 0.1.17 format gets no tracked file
 			// edited before lore migrate run either (doctor --fix and
-			// lore fix agree): its .gitignore lines wait for the first
-			// command after the migration.
-			// A-1: in a migrated project only the migrator's clone (or an
-			// install step) adds the tracked lines; a teammate's write
-			// keeps them local so their git pull of the migrator's
-			// commit never meets the same lines uncommitted.
+			// lore fix agree).
+			// devco:D-753 (A-1 widened): only an install step adds the
+			// tracked lines. A plain write keeps them local in every
+			// clone: the migrator's next write once edited .gitignore
+			// although the migration had just said only doctor --fix
+			// does, and two teammates' writes adding the same lines
+			// uncommitted made the git pull of either commit abort.
 			install := run.Entry != nil && runWireMode(run) == wireInstall
-			if why, local := excludeReason(ctx, root, onlyData, install); local {
+			// devco:D-856: in a private project (git ignores .lore/, by
+			// any rule) no lore line belongs in the tracked .gitignore; an
+			// install step takes out a block an older lore appended there
+			if install && !onlyData && !wire.ProjectFormatOld(root) {
+				if removed, derr := wire.DropPrivateGitignoreBlock(ctx, root); derr != nil {
+					err = errs.Wrap(errs.Internal, "update "+gitignoreName, derr)
+					return
+				} else if len(removed) > 0 {
+					announcePrivateDrop(os.Stderr, root, removed)
+				}
+			}
+			if why, local := excludeReason(ctx, root, onlyData, install, client); local {
 				// A repo that holds no lore data (a client repo linked to
 				// a store folder; plain files sweep 3.8) never gets a
 				// tracked file changed, by any command, doctor --fix
 				// included: lore's local files go to .git/info/exclude.
 				// A migration edits no tracked file but .lore/data (M-6).
+				// devco:D-754: nor does any command in a client repo that
+				// still holds row files from before it was one.
 				if added, _ := wire.EnsureLocalExclude(ctx, root); len(added) > 0 {
 					announceExclude(os.Stderr, root, added, why)
 				}
@@ -121,12 +147,12 @@ func GitignoreHook(workDir string) Hook {
 }
 
 // NeedsGitignore reports whether run may add the .gitignore lines: never
-// under --read-only (v0.1.17 wrote nothing then), never for a store-only
+// under --read-only (v0.1.17 wrote nothing then) or a dry run, never for a store-only
 // command (leavesWorkRepo), and never for a live ref
 // operation (ops/live), which writes no row file; v0.1.17's `lore live …`
 // left the checkout as it was (P3-LIVE-1).
 func NeedsGitignore(run *Run) bool {
-	if run.ReadOnly || run.OldRows {
+	if run.WritesNothing() || run.OldRows {
 		return false
 	}
 	if run.Entry == nil {
@@ -264,6 +290,13 @@ func announceGitignore(w io.Writer, root string, added []string) {
 		strings.Join(added, ", "), filepath.Join(root, gitignoreName))
 }
 
+// announcePrivateDrop says which lore lines an install step took out of
+// a private project's tracked .gitignore (devco:D-856).
+func announcePrivateDrop(w io.Writer, root string, removed []string) {
+	_, _ = fmt.Fprintf(w, "lore: took lore's block (%s) out of %s: git ignores .lore/ here, so the project is private and its tracked files need no lore line (commit .gitignore if the block was committed)\n",
+		strings.Join(removed, ", "), filepath.Join(root, gitignoreName))
+}
+
 // excludeWhy is why a write keeps lore's .gitignore lines in the clone's
 // own info/exclude instead of the tracked .gitignore (excludeReason).
 type excludeWhy int
@@ -275,16 +308,20 @@ const (
 	excludeFormatOld
 	// excludeMigration: the command is a migration (M-6).
 	excludeMigration
-	// excludeTeammate: a migrated project whose tracked lines come from
-	// the migrator's clone (A-1, wire.TrackedWiringHere).
-	excludeTeammate
+	// excludeClient: a client repo of an org that still holds row files
+	// (devco:D-754): lore changes none of its tracked files.
+	excludeClient
+	// excludeWrite: a plain write, which changes no tracked file outside
+	// .lore/ (devco:D-753); an install step writes the tracked lines.
+	excludeWrite
 )
 
 // excludeReason reports whether a write in root keeps the .gitignore lines
 // local, and why. onlyData is a migration's run; install is an install
-// step (doctor --fix, lore fix), which a teammate's clone also lets write
-// the tracked file.
-func excludeReason(ctx context.Context, root string, onlyData, install bool) (excludeWhy, bool) {
+// step (doctor --fix, lore fix), the only kind of run that writes the
+// tracked file. client may resolve the org: a client repo keeps the lines
+// local even for an install step (devco:D-754).
+func excludeReason(ctx context.Context, root string, onlyData, install bool, client ClientRepoFunc) (excludeWhy, bool) {
 	switch {
 	case !wire.HoldsLoreData(root):
 		return excludeNoData, true
@@ -292,15 +329,17 @@ func excludeReason(ctx context.Context, root string, onlyData, install bool) (ex
 		return excludeMigration, true
 	case wire.ProjectFormatOld(root):
 		return excludeFormatOld, true
-	case !install && !wire.TrackedWiringHere(ctx, root):
-		return excludeTeammate, true
+	case clientRepoHere(ctx, client):
+		return excludeClient, true
+	case !install:
+		return excludeWrite, true
 	}
 	return 0, false
 }
 
-// announceExclude says which lines a read, a migration or a teammate's
-// write added to the clone's own exclude file (never committed; the
-// tracked .gitignore is a write's).
+// announceExclude says which lines a read, a migration or a plain write
+// added to the clone's own exclude file (never committed; the tracked
+// .gitignore is an install step's).
 func announceExclude(w io.Writer, root string, added []string, why excludeWhy) {
 	reason := "`lore doctor --fix` adds them to " + filepath.Join(root, gitignoreName)
 	switch why {
@@ -311,11 +350,12 @@ func announceExclude(w io.Writer, root string, added []string, why excludeWhy) {
 		reason = filepath.Base(root) + " is on the lore 0.1.17 format, so lore changes none of its tracked files until lore migrate run"
 	case excludeMigration:
 		reason = "a migration changes no tracked file but .lore/data: " + reason
-	case excludeTeammate:
-		// devco:M-3: the migration commit carries only .lore/data, so the
-		// note never says it brings these lines; the migrating clone's next
-		// write adds them to .gitignore, for its owner to commit
-		reason = "this project was migrated in another clone; its migration commit holds only .lore/data, and that clone's next lore write adds these lines to " + filepath.Join(root, gitignoreName) + " for its owner to commit; until that commit reaches you they stay here, so your git pull of it is never blocked (`lore doctor --fix` adds them to " + gitignoreName + " here instead; commit it)"
+	case excludeClient:
+		reason = clientExcludeReason
+	case excludeWrite:
+		// devco:D-753: an ordinary write never edits the tracked file; the
+		// note names the step that does, so nobody waits for a later write
+		reason = "a lore write changes no tracked file outside .lore/: " + reason + " for you to commit"
 	}
 	_, _ = fmt.Fprintf(w, "lore: added %s to this clone's .git/info/exclude (never committed) so lore's local files stay out of git status; %s (`lore where` lists everything lore keeps here)\n",
 		strings.Join(added, ", "), reason)
@@ -327,10 +367,14 @@ func announceExclude(w io.Writer, root string, added []string, why excludeWhy) {
 // changed. lore fix calls it (wire.HostWiring.Rewire) right after its
 // migrate step raised the project's format, so the run that migrated also
 // leaves the wiring for the same commit (devco N-5). A repo with no lore
-// data, or one still on the 0.1.17 format, gets nothing.
-func rewireTracked(ctx context.Context, root string) []string {
-	if !wire.HoldsLoreData(root) || wire.ProjectFormatOld(root) || os.Getenv(EnvSyncGit) == envOff {
+// data, one still on the 0.1.17 format, or a client repo (client,
+// devco:D-754) gets nothing.
+func rewireTracked(ctx context.Context, root string, client ClientRepoFunc) []string {
+	if !wire.HoldsLoreData(root) || wire.ProjectFormatOld(root) || os.Getenv(EnvSyncGit) == envOff || clientRepoHere(ctx, client) {
 		return nil
+	}
+	if !wire.RepoMayHoldLoreFiles(ctx, root) {
+		return nil // devco:D-856 (D-500): a private project gets neither the .gitignore lines nor the .gitattributes block
 	}
 	var out []string
 	if added, err := ensureGitignore(ctx, root); err == nil && len(added) > 0 {

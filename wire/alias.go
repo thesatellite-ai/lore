@@ -56,12 +56,7 @@ func (a *App) resolveAlias(ctx context.Context, e op.Entry, d op.Decoder) (op.De
 	if err != nil {
 		return d, nil // the engine's Run reports the decode error itself
 	}
-	to := ""
-	for _, tv := range in.Texts() {
-		if tv.Field == engine.InputTarget {
-			to = tv.Text
-		}
-	}
+	field, to := typedTarget(in)
 	if to == "" || strings.Contains(to, targetSep) {
 		return d, nil // `<store>/<folder>` and `<store>/.` name their place explicitly
 	}
@@ -90,8 +85,8 @@ func (a *App) resolveAlias(ctx context.Context, e op.Entry, d op.Decoder) (op.De
 	}
 	name, ok := orgAliases(ctx, a.opts, top)[to]
 	if !ok {
-		return nil, errs.New(errs.NotFound, "--to "+to+": this repository has no org store "+aliasWhat[to]).
-			WithHint("link the repo to an org (`lore org link --org <org> --project <folder>`), or name the store: --to <store>/<folder>")
+		return nil, errs.New(errs.NotFound, targetFlag(field)+" "+to+": this repository has no org store "+aliasWhat[to]).
+			WithHint("link the repo to an org (`lore org link --org <org> --project <folder>`), or name the store: " + targetFlag(field) + " <store>/<folder>")
 	}
 	return aliasDecoder{inner: d, from: to, to: string(name)}, nil
 }
@@ -129,7 +124,10 @@ var aliasWhat = map[string]string{
 // aliasDecoder decodes through inner, then replaces the input's `to` field
 // (json name engine.InputTarget) when it equals from.
 type aliasDecoder struct {
-	inner    op.Decoder
+	inner op.Decoder
+	// field is the json name of the input field rewritten ("" = the
+	// target, engine.InputTarget; bulkFromField for a bulk move's source)
+	field    string
 	from, to string
 }
 
@@ -138,13 +136,51 @@ func (d aliasDecoder) Decode(dst reflect.Value, fields []op.FieldInfo) error {
 	if err := d.inner.Decode(dst, fields); err != nil {
 		return err
 	}
-	setTarget(dst, d.from, d.to)
+	field := d.field
+	if field == "" {
+		field = targetFieldOf(dst)
+	}
+	setField(dst, field, d.from, d.to)
 	return nil
+}
+
+// targetFieldOf is the json name of a decoded input's write target:
+// engine.InputTarget, or the field an op.TargetFielder input names
+// (handoff add's "store", devco D-966), so a rewrite of the target
+// (team, company, a linked or bare folder, `<store>/.`) reaches it.
+func targetFieldOf(v reflect.Value) string {
+	for v.Kind() == reflect.Pointer && !v.IsNil() {
+		if f, ok := fielderOf(v); ok {
+			return f
+		}
+		v = v.Elem()
+	}
+	if f, ok := fielderOf(v); ok {
+		return f
+	}
+	return engine.InputTarget
+}
+
+// fielderOf is v's op.TargetFielder field name, when v implements it.
+func fielderOf(v reflect.Value) (string, bool) {
+	if !v.IsValid() || !v.CanInterface() {
+		return "", false
+	}
+	// reflect.Value.Interface returns the stdlib's untyped value; it is
+	// narrowed to op.TargetFielder on this line and never kept untyped.
+	t, ok := v.Interface().(op.TargetFielder)
+	if !ok || t.TargetField() == "" {
+		return "", false
+	}
+	return t.TargetField(), true
 }
 
 // setTarget walks a decoded input struct (embedded structs included) and
 // sets every string field tagged json:"to" holding from to to.
-func setTarget(v reflect.Value, from, to string) {
+func setTarget(v reflect.Value, from, to string) { setField(v, engine.InputTarget, from, to) }
+
+// setField is setTarget for the string fields tagged json:"<field>".
+func setField(v reflect.Value, field, from, to string) {
 	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			return
@@ -158,11 +194,11 @@ func setTarget(v reflect.Value, from, to string) {
 	for i := range t.NumField() {
 		f, fv := t.Field(i), v.Field(i)
 		if f.Anonymous {
-			setTarget(fv, from, to)
+			setField(fv, field, from, to)
 			continue
 		}
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-		if name == engine.InputTarget && fv.Kind() == reflect.String && fv.CanSet() && fv.String() == from {
+		if name == field && fv.Kind() == reflect.String && fv.CanSet() && fv.String() == from {
 			fv.SetString(to)
 		}
 	}

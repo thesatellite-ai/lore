@@ -251,8 +251,13 @@ func (o ops) everydayPatch(k located, in MetaEditIn, patch map[string]value.Valu
 		default:
 			tables := splitList(v)
 			for _, t := range tables {
+				flag := "--" + strings.ReplaceAll(f, "_", "-")
+				takes := "; " + flag + " takes: " + strings.Join(engine.MetaRuleTables(), ", ")
 				if !engine.AcceptsMeta(row.Table(t)) {
-					return errs.New(errs.InvalidInput, "--"+strings.ReplaceAll(f, "_", "-")+": "+quote(t)+" is not a table that takes metadata")
+					return errs.New(errs.InvalidInput, flag+": "+quote(t)+" is not a table that takes metadata"+takes)
+				}
+				if !engine.AcceptsMetaRules(row.Table(t)) {
+					return errs.New(errs.InvalidInput, flag+": "+quote(t)+" holds metadata but no required or default key (lore writes most of those rows itself: a person's first write, actor register, member add, all without --meta)"+takes)
 				}
 			}
 			j, jerr := jsonList(tables)
@@ -320,7 +325,7 @@ func (o ops) editValues(ctx context.Context, k located, in MetaEditIn) ([]string
 	var notes []string
 	if in.Values != "" {
 		want := splitList(in.Values)
-		if err := checkMetaValues(want); err != nil {
+		if err := checkMetaValues("--values", want); err != nil {
 			return nil, errs.New(errs.MetaKey, err.Error()).WithHint("allowed values are snake_case names; give display text with --value-label name=Text")
 		}
 		have, err := o.metaValues(ctx, k)
@@ -502,7 +507,7 @@ func (o ops) metaMergeInto(ctx context.Context, k located, into string) (RowOut,
 	}
 	if len(clash) > 0 {
 		return RowOut{}, errs.New(errs.MetaConflict, fmt.Sprintf("%d rows hold different values under both %s and %s: %s", len(clash), name, sname, strings.Join(clash, ", "))).
-			WithHint("settle each row first: lore meta unset --id <id> " + name + " (or set " + sname + " to the value to keep), then fold")
+			WithHint("settle each row first: lore meta unset --id <id> --key " + name + " (or set " + sname + " to the value to keep), then fold")
 	}
 	if err = bulk.Ask(ctx, fmt.Sprintf("fold %s (%s) into %s (%s)? %d rows are rewritten", name, short(k.Row.ID), sname, short(sv.Row.ID), len(hits))); err != nil {
 		return RowOut{}, err

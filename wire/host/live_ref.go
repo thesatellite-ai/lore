@@ -126,7 +126,10 @@ func (a *liveRefAdapter) Log(ctx context.Context, n int) (opslive.History, error
 // errLiveBlocked refuses a ref write after the remote ref was rewritten.
 func errLiveBlocked(blocked error) error {
 	if errors.Is(blocked, live.ErrRemoteGoneURLUnknown) {
-		return errs.New(errs.ReadOnly, liveGoneURLUnknownText).WithHint(liveGoneURLUnknownHint)
+		return errs.New(errs.ReadOnly, liveGoneURLUnknownText).WithHint(liveGoneHint)
+	}
+	if errors.Is(blocked, live.ErrRemoteLiveGone) {
+		return errs.New(errs.ReadOnly, liveGoneText).WithHint(liveGoneHint)
 	}
 	return errs.New(errs.ReadOnly, "the remote live ref was deleted or rewritten").WithHint("run `lore live restore` first")
 }
@@ -137,32 +140,56 @@ func (a *liveRefAdapter) Compact(ctx context.Context, dryRun bool) (opslive.Comp
 	if s.blocked != nil {
 		return opslive.Compacted{}, errLiveBlocked(s.blocked)
 	}
-	res, err := s.ref.Compact(ctx, dryRun)
+	res, err := s.ref.Compact(ctx, live.CompactRequest{DryRun: dryRun, PushWaiting: s.mayPushWaiting()})
 	if err != nil {
 		return opslive.Compacted{}, errs.Wrap(errs.Internal, "compact", err)
+	}
+	if res.Status == live.PushWaiting {
+		return opslive.Compacted{}, errCompactWritesWait(s.ref.RemoteName)
 	}
 	p := res.Plan
 	out := opslive.Compacted{Backup: res.Backup, Plan: opslive.CompactPlan{
 		Ref: s.ref.Name, Commits: p.Commits, Threshold: s.cfg.CompactAfter, Files: p.Files,
-		FromEpoch: p.FromEpoch, ToEpoch: p.ToEpoch, Purged: p.Purged,
+		FromEpoch: p.FromEpoch, ToEpoch: p.ToEpoch, Purged: p.Purged, KeptLocal: res.KeptLocal,
 	}}
+	if s.ref.Remote != nil {
+		// the question and result line name where the rewrite goes (D-751)
+		out.Plan.Remote = s.ref.RemoteName
+	}
 	if res.Status == live.PushNothing {
 		// No live ref yet, or already one commit with nothing purged
 		// (live.CompactNeeded): the same answer with and without --dry-run.
 		out.Nothing = true
 		return out, nil
 	}
-	if dryRun {
+	if dryRun && res.Status == "" {
+		// a plan read from a fresh fetch; an offline fetch (PushOffline)
+		// has no plan and answers E_OFFLINE below, never a zero plan that a
+		// confirm question would quote (D-751)
 		return out, nil
 	}
 	switch res.Status {
-	case live.PushDone, live.PushNoRemote:
+	case live.PushDone, live.PushNoRemote, live.PushKeptLocal:
 		s.finished = true
+		if res.Status == live.PushNoRemote {
+			out.Plan.Remote = "" // nothing left this machine
+		}
 		return out, nil
 	default: // offline, refused, retries out (PushNothing answered above)
 	}
 	return opslive.Compacted{}, errs.New(errs.Offline, "compaction not confirmed by the remote ("+string(res.Status)+")").
 		WithHint("nothing was lost; run it again when the remote is reachable")
+}
+
+// errCompactWritesWait refuses a compaction that would carry live writes
+// waiting for lore sync to the remote under live.autopush off (S-1, devco
+// D-881): the yes to the rewrite names the rewrite, not those writes. The
+// person sends them first (lore sync is a push they ask for), then the
+// compaction pushes only its own rewrite.
+func errCompactWritesWait(remote string) error {
+	return errs.New(errs.Refused, "live compact: live writes on this machine wait for `lore sync run`, and compacting would push them to the remote "+remote+" with the rewrite; nothing changed").
+		WithHint("send them with `lore sync run`, then run `lore live compact --yes`").
+		WithNext("lore", "sync", "run")
 }
 
 // Purge implements opslive.Ref (§6.6); the run's finish pushes it.
@@ -180,9 +207,15 @@ func (a *liveRefAdapter) Purge(ctx context.Context, ids []string) error {
 
 // Restore implements opslive.Ref (§6.6): it runs while the ref is blocked,
 // it is the repair. The newest local copy (or backup) goes back to the
-// remote without landed and purged rows.
-func (a *liveRefAdapter) Restore(ctx context.Context) (opslive.Restored, error) {
+// remote without landed and purged rows. When the remote has no live ref
+// any more (live.RemoteGone: a new repository at the same url, or the ref
+// deleted there) it pushes only with publish, the person's --publish:
+// that remote may be about to be public (#136, devco D-914).
+func (a *liveRefAdapter) Restore(ctx context.Context, publish bool) (opslive.Restored, error) {
 	s := a.s
+	if s.blocked != nil && live.RemoteGone(s.blocked) && !publish {
+		return opslive.Restored{}, errRestoreNeedsPublish(s.blocked)
+	}
 	src, err := s.restoreSource(ctx)
 	if err != nil {
 		return opslive.Restored{}, err
@@ -223,11 +256,27 @@ func (a *liveRefAdapter) Restore(ctx context.Context) (opslive.Restored, error) 
 	}
 	if out.Status != live.PushDone && out.Status != live.PushNoRemote {
 		return opslive.Restored{}, errs.New(errs.Offline, "the restored live ref was not confirmed by the remote ("+string(out.Status)+")").
-			WithHint("the local copy is kept; run `lore live restore` again when the remote is reachable")
+			WithHint("the local copy is kept; run `" + restoreAgain(publish) + "` again when the remote is reachable")
 	}
 	s.blocked = nil
 	s.finished = true
 	return opslive.Restored{Rows: keep, LeftOut: len(dropped)}, nil
+}
+
+// StartFresh implements opslive.Ref (lore live restore --fresh, #136): it
+// runs while the ref is blocked and pushes nothing. The local live ref is
+// kept as a backup and removed, so writes go on and the next live write
+// starts a new live ref; `lore live restore` can still publish the backup.
+func (a *liveRefAdapter) StartFresh(ctx context.Context) (opslive.Restored, error) {
+	s := a.s
+	backup, err := s.ref.StartFresh(ctx)
+	if err != nil {
+		return opslive.Restored{}, errs.Wrap(errs.Internal, "start a new live ref", err)
+	}
+	s.blocked = nil
+	s.finished = true
+	s.cache.Invalidate()
+	return opslive.Restored{Fresh: true, Backup: backup}, nil
 }
 
 // restoreSource is the local live ref when it exists, else the newest backup.
@@ -282,4 +331,27 @@ func (s *liveSession) restorableTree(ctx context.Context, tree live.Tree) (int, 
 	}
 	sort.Strings(dropped)
 	return keep, dropped, nil
+}
+
+// errRestoreNeedsPublish refuses a plain `lore live restore` while the
+// remote has no live ref any more (#136, devco D-914): lore cannot tell a
+// new repository at the same url from a deleted ref, and restoring would
+// publish every old live row there. Nothing was pushed; the hint names the
+// choice that publishes nothing first, then the explicit --publish.
+func errRestoreNeedsPublish(blocked error) error {
+	text := liveGoneText
+	if errors.Is(blocked, live.ErrRemoteGoneURLUnknown) {
+		text = liveGoneURLUnknownText
+	}
+	return errs.New(errs.Refused, text+"; `lore live restore` would publish every old live row there, so it runs only with --publish; nothing was pushed").
+		WithHint(liveGoneHint)
+}
+
+// restoreAgain is the restore command to run again after an unconfirmed
+// push: the same flags the person gave, so a --publish retry stays one.
+func restoreAgain(publish bool) string {
+	if publish {
+		return "lore live restore --publish"
+	}
+	return "lore live restore"
 }

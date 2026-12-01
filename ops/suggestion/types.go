@@ -8,7 +8,9 @@ import (
 	"github.com/thesatellite-ai/lore/logic/refpoint"
 	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/ops/content"
+	"github.com/thesatellite-ai/lore/ops/internal/wheredel"
 
+	"github.com/thesatellite-ai/lore/ops/internal/morehits"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -37,7 +39,7 @@ type AddIn struct {
 	Body    string `json:"body,omitempty" flag:"body" desc:"body" ui:"widget=markdown"`
 	Text    string `json:"text,omitempty" arg:"0" argof:"body" desc:"the body, instead of --body"`
 	Project string `json:"project,omitempty" flag:"project" desc:"the project (prj_ id or name; default the repo's one project)"`
-	To      string `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	To      string `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 }
 
 // ListIn is the input of suggestion.list.
@@ -81,9 +83,11 @@ func (o ListOut) rowsText() string {
 // TagIDs (O11) and Store (`_source`, a row of a store other than repo) are
 // 0.1.18 additions, absent on a v0.1.17-shaped row.
 type Record struct {
-	ID               string          `json:"id,omitempty"`
-	CreatedAt        time.Time       `json:"created_at,omitempty"`
-	UpdatedAt        time.Time       `json:"updated_at,omitempty"`
+	ID        string    `json:"id,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	// ArchivedAt is set while the row is archived (devco D-924: `lore suggestion archive`).
+	ArchivedAt       time.Time       `json:"archived_at,omitempty,omitzero"`
 	ProjectID        string          `json:"project_id,omitempty"`
 	Title            string          `json:"title,omitempty"`
 	Body             string          `json:"body,omitempty"`
@@ -107,6 +111,13 @@ type Record struct {
 // IDIn is the input of the operations that take one suggestion id.
 type IDIn struct {
 	ID string `json:"id" arg:"0" desc:"the suggestion id (sug_…)"`
+}
+
+// ArchiveIn is the input of suggestion.archive: one id, or --where for many as
+// one batch (devco D-924, as playbook archive).
+type ArchiveIn struct {
+	ID string `json:"id,omitempty" arg:"0" desc:"the suggestion id (sug_…); leave out with --where"`
+	wheredel.ArchiveFlags
 }
 
 // DeleteIn is the input of suggestion.delete.
@@ -169,6 +180,9 @@ type SearchOut struct {
 	Query         string      `json:"query"`
 	Count         int         `json:"count"`
 	Data          []SearchHit `json:"data"`
+	// More says the hits are cut at --limit: more rows in scope match
+	// (devco D-770; ten listed of fifty read as the whole answer).
+	More bool `json:"more,omitempty" desc:"more rows match than are listed; raise --limit to list more"`
 }
 
 // Text prints v0.1.17's "<id> <title>" lines, or "(no matches)".
@@ -180,6 +194,7 @@ func (o SearchOut) Text() string {
 	for _, h := range o.Data {
 		b.WriteString(h.ID + " " + h.Row.Title + "\n")
 	}
+	b.WriteString(morehits.Line(o.More, len(o.Data)))
 	return b.String()
 }
 

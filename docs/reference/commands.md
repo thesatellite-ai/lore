@@ -13,9 +13,9 @@ The list below is written by `tests/docs/commands_index.py` from `lore --help` a
 Three hidden commands are left out on purpose: `lore merge-driver`, `lore sync hook` and `lore task hook commit-msg`. Git runs them from the hooks and the merge setting that lore installs; you never run them by hand.
 
 <!-- commands -->
-645 commands, 541 of them leaf commands (the ones you run; a command marked … only groups others).
+683 commands, 574 of them leaf commands (the ones you run; a command marked … only groups others).
 
-Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [architecturenote](#lore-architecturenote) · [audit](#lore-audit) · [batch](#lore-batch) · [behaviour](#lore-behaviour) · [branch](#lore-branch) · [cache](#lore-cache) · [check](#lore-check) · [comment](#lore-comment) · [commit](#lore-commit) · [completion](#lore-completion) · [config](#lore-config) · [contact-type](#lore-contact-type) · [context](#lore-context) · [cookbookrecipe](#lore-cookbookrecipe) · [decision](#lore-decision) · [directive](#lore-directive) · [doctor](#lore-doctor) · [edit](#lore-edit) · [explain](#lore-explain) · [external-source](#lore-external-source) · [fix](#lore-fix) · [gate](#lore-gate) · [handoff](#lore-handoff) · [hold](#lore-hold) · [hotfix](#lore-hotfix) · [identity](#lore-identity) · [inbox](#lore-inbox) · [incident](#lore-incident) · [init](#lore-init) · [land](#lore-land) · [link](#lore-link) · [lint](#lore-lint) · [live](#lore-live) · [machine](#lore-machine) · [member](#lore-member) · [memory](#lore-memory) · [meta](#lore-meta) · [migrate](#lore-migrate) · [mission](#lore-mission) · [move](#lore-move) · [onboard](#lore-onboard) · [org](#lore-org) · [path](#lore-path) · [pattern](#lore-pattern) · [pii-pattern](#lore-pii-pattern) · [pin](#lore-pin) · [plan](#lore-plan) · [playbook](#lore-playbook) · [policy](#lore-policy) · [project](#lore-project) · [prompt](#lore-prompt) · [reminder](#lore-reminder) · [render](#lore-render) · [repo](#lore-repo) · [resource](#lore-resource) · [role](#lore-role) · [row](#lore-row) · [rule](#lore-rule) · [run](#lore-run) · [scope](#lore-scope) · [search](#lore-search) · [secrets](#lore-secrets) · [session](#lore-session) · [setup](#lore-setup) · [show](#lore-show) · [skill](#lore-skill) · [snapshot](#lore-snapshot) · [spec](#lore-spec) · [sql](#lore-sql) · [store](#lore-store) · [suggestion](#lore-suggestion) · [support-bundle](#lore-support-bundle) · [sync](#lore-sync) · [tag](#lore-tag) · [task](#lore-task) · [tasklist](#lore-tasklist) · [tastepref](#lore-tastepref) · [techdoc](#lore-techdoc) · [trash](#lore-trash) · [tui](#lore-tui) · [upgrade](#lore-upgrade) · [vars](#lore-vars) · [version](#lore-version) · [where](#lore-where) · [whoami](#lore-whoami) · [why-context](#lore-why-context) · [workflow](#lore-workflow) · [workspace](#lore-workspace)
+Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [architecturenote](#lore-architecturenote) · [ask](#lore-ask) · [audit](#lore-audit) · [batch](#lore-batch) · [behaviour](#lore-behaviour) · [branch](#lore-branch) · [cache](#lore-cache) · [check](#lore-check) · [comment](#lore-comment) · [commit](#lore-commit) · [completion](#lore-completion) · [config](#lore-config) · [contact-type](#lore-contact-type) · [context](#lore-context) · [cookbookrecipe](#lore-cookbookrecipe) · [decision](#lore-decision) · [directive](#lore-directive) · [docs](#lore-docs) · [doctor](#lore-doctor) · [edit](#lore-edit) · [explain](#lore-explain) · [external-source](#lore-external-source) · [fix](#lore-fix) · [gate](#lore-gate) · [handoff](#lore-handoff) · [hold](#lore-hold) · [hotfix](#lore-hotfix) · [identity](#lore-identity) · [inbox](#lore-inbox) · [incident](#lore-incident) · [init](#lore-init) · [land](#lore-land) · [leaks](#lore-leaks) · [link](#lore-link) · [lint](#lore-lint) · [live](#lore-live) · [machine](#lore-machine) · [member](#lore-member) · [memory](#lore-memory) · [meta](#lore-meta) · [migrate](#lore-migrate) · [mission](#lore-mission) · [move](#lore-move) · [onboard](#lore-onboard) · [org](#lore-org) · [path](#lore-path) · [pattern](#lore-pattern) · [pii-pattern](#lore-pii-pattern) · [pin](#lore-pin) · [plan](#lore-plan) · [playbook](#lore-playbook) · [policy](#lore-policy) · [project](#lore-project) · [prompt](#lore-prompt) · [reminder](#lore-reminder) · [render](#lore-render) · [repo](#lore-repo) · [resource](#lore-resource) · [role](#lore-role) · [row](#lore-row) · [rule](#lore-rule) · [run](#lore-run) · [scope](#lore-scope) · [search](#lore-search) · [secrets](#lore-secrets) · [session](#lore-session) · [setup](#lore-setup) · [show](#lore-show) · [skill](#lore-skill) · [snapshot](#lore-snapshot) · [spec](#lore-spec) · [sql](#lore-sql) · [store](#lore-store) · [suggestion](#lore-suggestion) · [support-bundle](#lore-support-bundle) · [sync](#lore-sync) · [tag](#lore-tag) · [task](#lore-task) · [tasklist](#lore-tasklist) · [tastepref](#lore-tastepref) · [techdoc](#lore-techdoc) · [trash](#lore-trash) · [tui](#lore-tui) · [upgrade](#lore-upgrade) · [vars](#lore-vars) · [version](#lore-version) · [where](#lore-where) · [whoami](#lore-whoami) · [why-context](#lore-why-context) · [workflow](#lore-workflow) · [workspace](#lore-workspace)
 
 ### lore actor
 
@@ -31,14 +31,14 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore actor delete` | Refused: actors are never deleted (use `lore actor deactivate`) | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
 | `lore actor edit` | Edit a person's profile: title, timezone, location, photo, bio, birthday (team profiles) | [team/profiles › Step 1 — Fill in a profile](../../docs/team/profiles.md#step-1--fill-in-a-profile), [Step 6 — Leave and come back](../../docs/team/profiles.md#step-6--leave-and-come-back) |
 | `lore actor list` | List actors | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
-| `lore actor merge` | Merge one actor into another (one person, two actor ids): rows naming it are edited to name the other; its row stays, marked merged_into; asks first | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
+| `lore actor merge` | Merge one actor into another (one person, two actor ids): rows naming it are edited to name the other (a row the other already has, such as a stint starting the same day, is folded into it); its row stays, marked merged_into once every row is moved; asks first; a row a write refuses is named and the rest are merged (a rerun finishes) | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
 | `lore actor offboard` | A person leaves: end their stint and project memberships, list their open tasks, mark their agents inactive; asks first | [team/profiles › Step 7 — Offboard someone who leaves](../../docs/team/profiles.md#step-7--offboard-someone-who-leaves), [Step 8 — Rejoin](../../docs/team/profiles.md#step-8--rejoin) |
 | `lore actor period` … | A person's company stints (list, add, edit); offboard and rejoin end and start them | [team/profiles › Step 4 — Record the company period](../../docs/team/profiles.md#step-4--record-the-company-period) |
 | `lore actor period add` | Record a past or current stint by hand (overlaps are refused) | [team/profiles › Step 4 — Record the company period](../../docs/team/profiles.md#step-4--record-the-company-period) |
 | `lore actor period edit` | Fix a stint's dates or fields (overlap rules still apply) | [team/profiles › Step 4 — Record the company period](../../docs/team/profiles.md#step-4--record-the-company-period) |
 | `lore actor period list` | List a person's company stints (with the one read from active/left_at) | [team/profiles › Step 4 — Record the company period](../../docs/team/profiles.md#step-4--record-the-company-period) |
 | `lore actor refresh` | Rewrite stale copies of an actor from its source (the roster row in a team, your identity in solo) | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
-| `lore actor register` | Put yourself (or, with --kind agent, an agent you own) on the org roster | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
+| `lore actor register` | Put yourself (or, with --kind agent\|system\|cron\|plugin, an agent or bot you own) on the org roster | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
 | `lore actor rejoin` | A person who left comes back: a new stint on the same actor (memberships are not restored); asks first | [team/profiles › Step 7 — Offboard someone who leaves](../../docs/team/profiles.md#step-7--offboard-someone-who-leaves), [Step 8 — Rejoin](../../docs/team/profiles.md#step-8--rejoin) |
 | `lore actor show` | Show actor details | [team/commands › lore actor register](../../docs/team/commands.md#lore-actor-register) |
 | `lore actor status` | Set a person's status: active, on_leave (--from, --until), left or archived | [team/profiles › Step 1 — Fill in a profile](../../docs/team/profiles.md#step-1--fill-in-a-profile), [Step 6 — Leave and come back](../../docs/team/profiles.md#step-6--leave-and-come-back) |
@@ -49,6 +49,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore agent` … | Agent sessions (one actor per session label) | — |
 | `lore agent start` | Register an agent actor for this session and print its environment; --tool: record a tool session's details (session hook) | [team/commands › lore agent start](../../docs/team/commands.md#lore-agent-start) |
+| `lore agent stop` | End the agent this coding-tool session was bound to by `lore agent start`: its next commands are yours again | [team/commands › lore agent stop](../../docs/team/commands.md#lore-agent-stop) |
 
 ### lore api
 
@@ -64,11 +65,20 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore architecturenote` … | Manage architecture notes | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore architecturenote add` | Add a new architecture note | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore architecturenote archive` | Archive an architecture note (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore architecturenote delete` | Delete a architecture note (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore architecturenote edit` | Edit architecture-note fields | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore architecturenote list` | List architecturenotes | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore architecturenote search` | Full-text search across architecture note title + body | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore architecturenote show` | Show architecture note details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore architecturenote unarchive` | Bring an archived architecture note back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+
+### lore ask
+
+| Command | What it does | Guide |
+|---|---|---|
+| `lore ask` … | Answer a question in one call: the resources it names, their open tasks and the best rows in full, capped | — |
+| `lore ask run` | Answer a question in one call: the resources it names, their open tasks and the best rows in full, capped | — |
 
 ### lore audit
 
@@ -83,6 +93,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | Command | What it does | Guide |
 |---|---|---|
 | `lore batch` … | Bulk changes: list, show and undo a batch | [sync/trash-and-purge › Step 5 — Undo a bulk delete](../../docs/sync/trash-and-purge.md#step-5--undo-a-bulk-delete) |
+| `lore batch apply` | Apply a file of row writes (adds, edits, archives, metadata) as one commit per store, every line checked like the single command | [sync/trash-and-purge › Step 5 — Undo a bulk delete](../../docs/sync/trash-and-purge.md#step-5--undo-a-bulk-delete) |
 | `lore batch list` | List bulk actions (batches) run on this machine | [sync/trash-and-purge › Step 5 — Undo a bulk delete](../../docs/sync/trash-and-purge.md#step-5--undo-a-bulk-delete) |
 | `lore batch show` | Show one batch: its kind, who ran it and the rows it wrote | [sync/trash-and-purge › Step 5 — Undo a bulk delete](../../docs/sync/trash-and-purge.md#step-5--undo-a-bulk-delete) |
 | `lore batch undo` | Undo a bulk action: restore a delete batch, put the rows an edit batch changed back, or move the rows a create batch added to the trash | [sync/trash-and-purge › Step 5 — Undo a bulk delete](../../docs/sync/trash-and-purge.md#step-5--undo-a-bulk-delete) |
@@ -93,11 +104,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore behaviour` … | Manage behaviours | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore behaviour add` | Add a new behaviour | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore behaviour archive` | Archive a behaviour (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore behaviour delete` | Delete a behaviour (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore behaviour edit` | Edit behaviour fields | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore behaviour list` | List behaviours | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore behaviour search` | Full-text search across behaviour name + body | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore behaviour show` | Show behaviour details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore behaviour unarchive` | Bring an archived behaviour back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 
 ### lore branch
 
@@ -130,7 +143,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | Command | What it does | Guide |
 |---|---|---|
 | `lore check` … | Leak checks: internal or personal content must never reach the client | — |
-| `lore check leaks` | Check staged files and the commit message (hooks), or the tree structure (--ci), for internal or personal content | [team/commands › lore check leaks](../../docs/team/commands.md#lore-check-leaks) |
+| `lore check leaks` | Check staged files and the commit message (hooks), the tree structure (--ci) or the whole history (--history), for internal or personal content | [team/commands › lore check leaks](../../docs/team/commands.md#lore-check-leaks) |
 | `lore check pr-body` | Check a pull request body or comment before posting it (agents: always) | [team/commands › lore check pr-body](../../docs/team/commands.md#lore-check-pr-body) |
 
 ### lore comment
@@ -190,11 +203,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore cookbookrecipe` … | Manage cookbook recipes | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore cookbookrecipe add` | Add a new cookbookrecipe | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore cookbookrecipe archive` | Archive a cookbook recipe (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore cookbookrecipe delete` | Delete a cookbookrecipe (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore cookbookrecipe edit` | Edit cookbook-recipe fields | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore cookbookrecipe list` | List cookbookrecipes | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore cookbookrecipe search` | Full-text search across cookbookrecipe title + body + language | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore cookbookrecipe show` | Show cookbookrecipe details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore cookbookrecipe unarchive` | Bring an archived cookbook recipe back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 
 ### lore decision
 
@@ -217,6 +232,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore directive` … | Install or show the lore agent-directive block in agent-loaded markdown | [knowledge/render-and-agent-files › Step 6 — Add only the directive](../../docs/knowledge/render-and-agent-files.md#step-6--add-only-the-directive) |
 | `lore directive install` | Install (or refresh) the directive block at the top of one or more files | [knowledge/render-and-agent-files › Step 6 — Add only the directive](../../docs/knowledge/render-and-agent-files.md#step-6--add-only-the-directive) |
 | `lore directive show` | Print the directive block (compact; --full for the long form) without writing any file | [knowledge/render-and-agent-files › Step 6 — Add only the directive](../../docs/knowledge/render-and-agent-files.md#step-6--add-only-the-directive) |
+
+### lore docs
+
+| Command | What it does | Guide |
+|---|---|---|
+| `lore docs` … | Draft unverified notes from the repo's own markdown docs (import) | — |
+| `lore docs import` | Draft unverified as-built notes (memories for facts, proposed decisions for stated choices) from markdown docs, each with its doc line as evidence | [knowledge/import-existing-notes › Draft notes from a technical doc: lore docs import](../../docs/knowledge/import-existing-notes.md#draft-notes-from-a-technical-doc-lore-docs-import) |
 
 ### lore doctor
 
@@ -322,11 +344,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore incident` … | Manage incidents | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore incident add` | Add a new incident | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore incident archive` | Archive an incident (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore incident delete` | Delete a incident (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore incident edit` | Edit incident fields or add --ref pointers (only the flags given change) | [knowledge/other-row-kinds › Step 4 — Read, change and search one kind](../../docs/knowledge/other-row-kinds.md#step-4--read-change-and-search-one-kind) |
 | `lore incident list` | List incidents | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore incident search` | Full-text search across incident title + body | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore incident show` | Show incident details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore incident unarchive` | Bring an archived incident back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 
 ### lore init
 
@@ -340,6 +364,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore land` … | Write live rows to main now (finished rows land; open rows are copied and stay live) | [team/commands › lore land](../../docs/team/commands.md#lore-land) |
 | `lore land run` | Write live rows to main now (finished rows land; open rows are copied and stay live) | [team/commands › lore land](../../docs/team/commands.md#lore-land) |
+
+### lore leaks
+
+| Command | What it does | Guide |
+|---|---|---|
+| `lore leaks` … | Allow public text an internal note quotes (the commit and push leak check's text rule) | — |
+| `lore leaks allow` | Allow one public passage an internal note quotes verbatim, or one public metadata value of a row (a text, exact-token or key-pair finding) | — |
 
 ### lore link
 
@@ -355,19 +386,19 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 
 | Command | What it does | Guide |
 |---|---|---|
-| `lore lint` … | Report problems in the attached stores (dangling references, shadowed variables, task cycles, long time spans, duplicate imports, unknown metadata keys, stored secrets) | [sync/conflicts-and-duplicates › Try it — check the notes after a merge with lore lint](../../docs/sync/conflicts-and-duplicates.md#try-it--check-the-notes-after-a-merge-with-lore-lint) |
-| `lore lint run` | Report problems in the attached stores (dangling references, shadowed variables, task cycles, long time spans, duplicate imports, unknown metadata keys, stored secrets) | [sync/conflicts-and-duplicates › Try it — check the notes after a merge with lore lint](../../docs/sync/conflicts-and-duplicates.md#try-it--check-the-notes-after-a-merge-with-lore-lint) |
+| `lore lint` … | Report problems in the attached stores (dangling references, shadowed variables, task cycles, long time spans, duplicate imports, near-duplicate rows, unknown metadata keys, stored secrets, facts whose evidence changed after they were verified) | [sync/conflicts-and-duplicates › Try it — check the notes after a merge with lore lint](../../docs/sync/conflicts-and-duplicates.md#try-it--check-the-notes-after-a-merge-with-lore-lint) |
+| `lore lint run` | Report problems in the attached stores (dangling references, shadowed variables, task cycles, long time spans, duplicate imports, near-duplicate rows, unknown metadata keys, stored secrets, facts whose evidence changed after they were verified) | [sync/conflicts-and-duplicates › Try it — check the notes after a merge with lore lint](../../docs/sync/conflicts-and-duplicates.md#try-it--check-the-notes-after-a-merge-with-lore-lint) |
 
 ### lore live
 
 | Command | What it does | Guide |
 |---|---|---|
 | `lore live` … | Inspect and maintain the live ref (refs/lore/live) | — |
-| `lore live compact` | Rewrite the live ref to one commit with a higher epoch (keeps every row; a local backup is kept) | [team/commands › lore live compact](../../docs/team/commands.md#lore-live-compact) |
+| `lore live compact` | Rewrite the live ref to one commit with a higher epoch and force-push it to the code repo's remote, which every clone fetches (keeps every row and a local backup; asks first, --yes without a terminal) | [team/commands › lore live compact](../../docs/team/commands.md#lore-live-compact) |
 | `lore live diff` | Local, tracking and remote live ref, and the writes not pushed yet | [team/commands › lore live diff](../../docs/team/commands.md#lore-live-diff) |
 | `lore live log` | History of the live ref with its epoch | [team/commands › lore live log](../../docs/team/commands.md#lore-live-log) |
 | `lore live purge` | Remove rows from live for good (leak cleanup): no clone can push them back | [team/commands › lore live purge](../../docs/team/commands.md#lore-live-purge) |
-| `lore live restore` | Put the live rows back on the remote from the local copy after it was deleted or rewritten | [team/commands › lore live restore](../../docs/team/commands.md#lore-live-restore) |
+| `lore live restore` | Put the live rows back on the remote from the local copy after it was deleted or rewritten (--fresh: push nothing, keep them in a local backup and start a new live ref; a remote with no live ref gets the old rows only with --publish) | [team/commands › lore live restore](../../docs/team/commands.md#lore-live-restore) |
 | `lore live show` | List this project's live rows, or print one live file | [team/commands › lore live show](../../docs/team/commands.md#lore-live-show) |
 
 ### lore machine
@@ -388,7 +419,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore member` … | The org's people: add your staff straight to the roster (role, teams, projects; one or a CSV), list, show, edit, remove; they join with lore setup join --invite <store-url> | — |
 | `lore member add` | Add your own staff straight to the org roster (no invite): role, teams and projects apply at once; they join with lore setup join --invite <store-url> | — |
-| `lore member edit` | Change a person's name, @handle or org-level role | — |
+| `lore member edit` | Change a person's name, @handle, email, GitHub login or org-level role | — |
 | `lore member list` | List the org's people: email, name, org role, handle, teams | — |
 | `lore member remove` | Take a person off the org (actor offboard: their stint and memberships end; the row stays for history) | — |
 | `lore member show` | Show one person on the org roster | — |
@@ -483,8 +514,8 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore org` … | Choose and inspect which org a repo belongs to | — |
 | `lore org config` … | Read and edit the org file's own and repos patterns (get, set) | — |
-| `lore org config get` | Show the org's shared lore-org.yaml: own and repos patterns, stores | — |
-| `lore org config set` | Change the org's shared lore-org.yaml (admin only): own or repos patterns; committed in the org store and copied to this machine's org entry | — |
+| `lore org config get` | Show the org's shared lore-org.yaml: own and repos patterns, stores; and min_lore_version, the lore version its stores need | — |
+| `lore org config set` | Change the org's shared lore-org.yaml (admin only): own or repos patterns, committed in the org store and copied to this machine's org entry; or min_lore_version, the lore version the org's stores need (an older lore goes read-only there) | — |
 | `lore org create` | Start a new org on a lore store: suggest it to teammates, add it with your identity, join its roster | [team/profiles › Step 9 — Create or rename an org](../../docs/team/profiles.md#step-9--create-or-rename-an-org) |
 | `lore org import` | Adopt the org entry a team suggests in its store, with your identity, and join its roster | [team/identity-and-stores › Step 4 — Join your company's setup in one command: lore org import](../../docs/team/identity-and-stores.md#step-4--join-your-companys-setup-in-one-command-lore-org-import) |
 | `lore org link` | Link this repo to an internal project in the org's store | [team/commands › lore org link](../../docs/team/commands.md#lore-org-link) |
@@ -494,7 +525,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore org set` | Write the committed .lore/org.yaml (only in the org's own repos) | [team/identity-and-stores › Step 5 — Let a repo name its org for everyone: lore org set](../../docs/team/identity-and-stores.md#step-5--let-a-repo-name-its-org-for-everyone-lore-org-set) |
 | `lore org store` … | The stores of an org (add) | — |
 | `lore org store add` | Add a store to an org: its lore-org.yaml (committed in the org store's clone; --push sends it) and this machine's org entry | — |
-| `lore org store audience` | Set who in an org uses one of its stores (admin only): admins (members' lore never reads it) or everyone | — |
+| `lore org store audience` | Set who in an org uses one of its stores (admin only): admins (members' lore never reads it), team:@<team> (only that team and the admins) or everyone | — |
 | `lore org store remove` | Retire a store from an org (admin only): drop it from its lore-org.yaml so members stop cloning and fetching it; the store and its notes are kept | — |
 | `lore org use` | Choose the org entry for this project on this machine (not committed) | [team/commands › lore org use](../../docs/team/commands.md#lore-org-use) |
 
@@ -642,6 +673,10 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore resource` … | Infrastructure facts: servers, domains, accounts and the refs between them | [operations/resources](../../docs/operations/resources.md) |
 | `lore resource add` | Add a resource of a kind | [operations/resources](../../docs/operations/resources.md) |
 | `lore resource adopt` | Move another place's resource kind and field rows into this place (ids kept) | [operations/resources](../../docs/operations/resources.md) |
+| `lore resource alias` … | Other names of a resource: nicknames, full names, roles (add, remove, list) | [operations/resources](../../docs/operations/resources.md) |
+| `lore resource alias add` | Give a resource another name (a nickname, full name or role) that every lookup and lore ask find it by | [operations/resources](../../docs/operations/resources.md) |
+| `lore resource alias list` | List the aliases of a resource, or of every resource that has one | [operations/resources](../../docs/operations/resources.md) |
+| `lore resource alias remove` | Remove an alias of a resource | [operations/resources](../../docs/operations/resources.md) |
 | `lore resource archive` | Archive a resource (refs stay; new refs are refused) | [operations/resources](../../docs/operations/resources.md) |
 | `lore resource check` | Stamp last_checked: a person or agent looked and the facts are right | [operations/resources](../../docs/operations/resources.md) |
 | `lore resource clone` | Add a resource with another resource's values (--set overrides) | [operations/resources](../../docs/operations/resources.md) |
@@ -780,10 +815,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore setup enable` | Enable a disabled setup again | [team/setup-cli › Step 5 — Disable and enable](../../docs/team/setup-cli.md#step-5--disable-and-enable) |
 | `lore setup fix` | Run a failing check's fix command after a confirmation | [team/setup-cli](../../docs/team/setup-cli.md) |
 | `lore setup folders` | Suggest folders for a setup: where lore setup was started, its git repo and parent, and the gitconfig includeIf folders | [team/setup-cli](../../docs/team/setup-cli.md) |
+| `lore setup guard` … | Opt in to lore's client leak guard for every clone on this machine (a global core.hooksPath entry): install or remove it | [knowledge/first-project › Step 2 — Nothing else to set up](../../docs/knowledge/first-project.md#step-2--nothing-else-to-set-up) *(brief)* |
+| `lore setup guard install` | Opt in: check commits and pushes in every client repo on this machine for internal notes, also clones where lore never ran (a global core.hooksPath entry that runs each repo's own hooks first) | [team/client-folders › Step 5 — A client repo that holds no lore files](../../docs/team/client-folders.md#step-5--a-client-repo-that-holds-no-lore-files) |
+| `lore setup guard remove` | Remove the machine guard: the global core.hooksPath goes back to exactly what it was before the install | [team/client-folders › Step 5 — A client repo that holds no lore files](../../docs/team/client-folders.md#step-5--a-client-repo-that-holds-no-lore-files) |
 | `lore setup import` | Write setup entries (as setup.import_scan proposes them) to config.yaml; a taken name is skipped | [team/setup-cli › Step 8 — Import from an existing install](../../docs/team/setup-cli.md#step-8--import-from-an-existing-install) |
 | `lore setup import-dismiss` | Hide Home's import banner for the values it names (remembered in ~/.lore/state) | [team/setup-cli › Step 5 — Disable and enable](../../docs/team/setup-cli.md#step-5--disable-and-enable) |
 | `lore setup import-scan` | Read an existing lore install (config.yaml, old identity files, known repos, stores.yaml) and propose setups to import; writes nothing | [team/setup-cli › Step 8 — Import from an existing install](../../docs/team/setup-cli.md#step-8--import-from-an-existing-install) |
-| `lore setup join` | Join your org: by its name or store url when an admin added you (lore member add; matched by your email), or from an invite line; prints the lore setup apply lines that join, and on a terminal (or --web) opens the setup page on the join step | [team/guided-setup › Join a team from an invite](../../docs/team/guided-setup.md#step-6--join-a-team-from-an-invite) |
+| `lore setup join` | Join your org: by its store url when an admin added you (lore member add printed it; matched by your email; the org's name works only on a machine that already has the org), or from an invite line; prints the lore setup apply lines that join, and on a terminal (or --web) opens the setup page on the join step | [team/guided-setup › Join a team from an invite](../../docs/team/guided-setup.md#step-6--join-a-team-from-an-invite) |
 | `lore setup leftovers` … | The identity or personal.store of ~/.lore/config.yaml no setup uses any more: clear one (lore setup list shows them) | [knowledge/first-project › Step 2 — Nothing else to set up](../../docs/knowledge/first-project.md#step-2--nothing-else-to-set-up) *(brief)* |
 | `lore setup leftovers clear` | Clear the identity or personal.store of ~/.lore/config.yaml once no setup uses it (setup list shows them) | [knowledge/first-project › Step 2 — Nothing else to set up](../../docs/knowledge/first-project.md#step-2--nothing-else-to-set-up) *(brief)* |
 | `lore setup list` | List the setups on this machine and the one active here | [team/setup-cli](../../docs/team/setup-cli.md) |
@@ -814,6 +852,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore skill` … | Meta-tools for the skill bundle | — |
 | `lore skill compile` | Compress the canonical bundle into a smaller .md with a model | [knowledge/render-and-agent-files › Build a skill file](../../docs/knowledge/render-and-agent-files.md#build-a-skill-file) *(brief)* |
 | `lore skill install` | Install the lore skill bundle into each coding tool's skill folder, stamped with this binary's version | [knowledge/skill-install](../../docs/knowledge/skill-install.md) |
+| `lore skill refresh` | Re-install every installed lore skill that is older than this lore (a link into a source checkout gets the git pull to run) | [knowledge/skill-install](../../docs/knowledge/skill-install.md) |
 | `lore skill status` | Show each coding tool's installed lore skill: folder, version, hand edits and the version check | [knowledge/skill-install](../../docs/knowledge/skill-install.md) |
 
 ### lore snapshot
@@ -860,8 +899,11 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore store forget` | Delete this machine's clone of a store (refused while it holds unpushed work) | [team/identity-and-stores › Step 7 — Look inside a store, or drop your copy: lore store open and forget](../../docs/team/identity-and-stores.md#step-7--look-inside-a-store-or-drop-your-copy-lore-store-open-and-forget) |
 | `lore store init` | Make a git repo or folder a lore store and attach it (me = your personal store); a git url gets the store's first commit pushed | [team/commands › lore store init](../../docs/team/commands.md#lore-store-init) |
 | `lore store list` | List the stores this repo sees, in precedence order (outside a repo: the stores of the setup) | [sync/stores › Step 1 — Make a store and look at it](../../docs/sync/stores.md#step-1--make-a-store-and-look-at-it) |
+| `lore store maintain` | Pack this machine's store clones now (lore does it by itself at most once a day): repack loose objects, prune old unreachable ones, write the commit-graph | [sync/store-clones › Lore keeps the clone packed](../../docs/sync/store-clones.md#lore-keeps-the-clone-packed) |
 | `lore store open` | Print the store's own clone of a branch to browse (~/.lore/stores/<owner>/<repo>, or <repo>@<branch>), fetched first | [team/identity-and-stores › Step 7 — Look inside a store, or drop your copy: lore store open and forget](../../docs/team/identity-and-stores.md#step-7--look-inside-a-store-or-drop-your-copy-lore-store-open-and-forget) |
+| `lore store prefetch` | Fetch every old version a blobless store clone lacks, in one request, so every history read works offline (a full clone has them all) | [sync/store-clones › Blobless clones](../../docs/sync/store-clones.md#blobless-clones-opt-in) |
 | `lore store push` | Push a store's local commits now; --restore puts this machine's copy back into a store remote that was deleted and made again | [sync/stores › Step 3 — Follow a store that moved](../../docs/sync/stores.md#step-3--follow-a-store-that-moved) |
+| `lore store reclone` | Make this machine's clone of a store again, blobless (--filter blob:none) or full (--filter none); the old clone is kept aside for a week | [sync/store-clones › Blobless clones](../../docs/sync/store-clones.md#blobless-clones-opt-in) |
 | `lore store remove` | Detach a store from this repo (its rows stay in the store); asks first | [sync/stores › Step 6 — Detach a store](../../docs/sync/stores.md#step-6--detach-a-store) |
 | `lore store set` | Set a store's push mode and history compaction (me, an org store as its admin, or a .lore/stores.yaml store) | [team/identity-and-stores › How writes reach the remote](../../docs/team/identity-and-stores.md#how-writes-reach-the-remote) |
 | `lore store set-url` | Record a store's new address (the store repo moved or was renamed); its id and rows stay | [sync/stores › Step 3 — Follow a store that moved](../../docs/sync/stores.md#step-3--follow-a-store-that-moved) |
@@ -876,11 +918,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore suggestion` … | Manage suggestions | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore suggestion add` | Add a new suggestion | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore suggestion archive` | Archive a suggestion (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore suggestion delete` | Delete a suggestion (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore suggestion edit` | Edit suggestion fields | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore suggestion list` | List suggestions | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore suggestion search` | Full-text search across suggestion title + body + status | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore suggestion show` | Show suggestion details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore suggestion unarchive` | Bring an archived suggestion back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 
 ### lore support-bundle
 
@@ -900,7 +944,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | `lore sync install-action` | Add a GitHub workflow that merges lore data in pull requests (opt-in) | [sync/github-workflow › Step 4 — Or let it run by itself, or remove it](../../docs/sync/github-workflow.md#step-4--or-let-it-run-by-itself-or-remove-it) |
 | `lore sync merge-rows` | Fold a duplicate row into another (references move, the dropped row is trashed) | [sync/conflicts-and-duplicates › Step 4 — The same fact written twice](../../docs/sync/conflicts-and-duplicates.md#step-4--the-same-fact-written-twice) |
 | `lore sync peek` | List the lore rows another branch carries, without checking it out | [sync/branches-peek-promote › Step 2 — Peek at a teammate's branch](../../docs/sync/branches-peek-promote.md#step-2--peek-at-a-teammates-branch) |
-| `lore sync promote` | Commit rows onto another local branch (e.g. an urgent rule onto main) | [sync/branches-peek-promote › Step 3 — Promote one rule to main](../../docs/sync/branches-peek-promote.md#step-3--promote-one-rule-to-main) |
+| `lore sync promote` | Commit rows onto another local branch (e.g. an urgent rule onto main), merged field by field with that branch's newer edits | [sync/branches-peek-promote › Step 3 — Promote one rule to main](../../docs/sync/branches-peek-promote.md#step-3--promote-one-rule-to-main) |
 | `lore sync purge` | Durably remove rows archived before a cutoff (moved: lore trash purge --archived-before) | [sync/how-notes-travel-with-git › Try it — turn sync off for one command](../../docs/sync/how-notes-travel-with-git.md#try-it--turn-sync-off-for-one-command) |
 | `lore sync resolve` | Close a conflict, keeping the current version or the saved other one | [sync/conflicts-and-duplicates › Step 3 — The file and your database both changed](../../docs/sync/conflicts-and-duplicates.md#step-3--the-file-and-your-database-both-changed) |
 | `lore sync run` | Sync now: exchange every store, reconcile .lore/data, and print what changed | [sync/how-notes-travel-with-git › Try it — turn sync off for one command](../../docs/sync/how-notes-travel-with-git.md#try-it--turn-sync-off-for-one-command) |
@@ -1012,11 +1056,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore tastepref` … | Manage taste preferences | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore tastepref add` | Add a new tastepref | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
+| `lore tastepref archive` | Archive a taste preference (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore tastepref delete` | Delete a tastepref (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore tastepref edit` | Edit tastepref fields | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore tastepref list` | List tasteprefs | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore tastepref search` | Full-text search across tastepref body + scope | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore tastepref show` | Show tastepref details | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
+| `lore tastepref unarchive` | Bring an archived taste preference back | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 
 ### lore techdoc
 
@@ -1024,10 +1070,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore techdoc` … | Manage external documentation references | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore techdoc add` | Register external documentation (name + base URL) | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
+| `lore techdoc archive` | Archive a techdoc (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore techdoc delete` | Delete a techdoc (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
+| `lore techdoc edit` | Edit techdoc fields (name, base URL, description) | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore techdoc list` | List techdoc registrations | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore techdoc search` | Full-text search across techdoc name + description + base_url | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 | `lore techdoc show` | Show techdoc details | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
+| `lore techdoc unarchive` | Bring an archived techdoc back | [knowledge/other-row-kinds › Step 3 — Add a taste preference and a tech doc](../../docs/knowledge/other-row-kinds.md#step-3--add-a-taste-preference-and-a-tech-doc) *(brief)* |
 
 ### lore trash
 
@@ -1099,11 +1148,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore workflow` … | Manage workflows | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workflow add` | Add a new workflow | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore workflow archive` | Archive a workflow (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workflow delete` | Delete a workflow (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workflow edit` | Edit workflow fields | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workflow list` | List workflows | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workflow search` | Full-text search across workflow name + body | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workflow show` | Show workflow details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore workflow unarchive` | Bring an archived workflow back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 
 ### lore workspace
 
@@ -1111,11 +1162,13 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore workspace` … | Manage workspaces | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workspace add` | Add a new workspace | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore workspace archive` | Archive a workspace (hidden from list and search; kept; unarchive brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workspace delete` | Delete a workspace (it goes to the trash; lore trash restore brings it back) | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workspace edit` | Edit workspace fields | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workspace list` | List workspaces | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workspace search` | Full-text search across workspace name + body | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 | `lore workspace show` | Show workspace details | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
+| `lore workspace unarchive` | Bring an archived workspace back | [knowledge/other-row-kinds › Step 2 — Add the other kinds](../../docs/knowledge/other-row-kinds.md#step-2--add-the-other-kinds) *(brief)* |
 
 <!-- /commands -->
 

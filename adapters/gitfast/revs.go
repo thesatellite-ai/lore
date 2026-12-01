@@ -8,7 +8,6 @@ package gitfast
 import (
 	"bytes"
 	"encoding/hex"
-	"errors"
 	"strconv"
 	"strings"
 )
@@ -122,7 +121,7 @@ func (r *repo) resolve(expr string) resolved {
 		id = ps[0]
 	}
 	o, err := objs.read(id)
-	if errors.Is(err, errMissing) {
+	if r.absent(err) {
 		return notFound
 	}
 	if err != nil {
@@ -135,7 +134,7 @@ func (r *repo) resolve(expr string) resolved {
 			want = typeTree // x:path, x^{commit}:path and x^{tree}:path all read x's tree
 		}
 		id, typ, o, err = peelTo(objs, id, o, want)
-		if errors.Is(err, errMissing) {
+		if r.absent(err) {
 			return notFound
 		}
 		if err != nil {
@@ -148,7 +147,7 @@ func (r *repo) resolve(expr string) resolved {
 	if path == "" {
 		return resolved{id: id, typ: typeTree, found: true, ok: true, treePath: true}
 	}
-	eid, etyp, found, ok := lookupPath(objs, o.data, path)
+	eid, etyp, found, ok := lookupPath(objs, id, o.data, path)
 	if !ok {
 		return notOK
 	}
@@ -240,22 +239,20 @@ func parseTree(data []byte) ([]treeEntry, bool) {
 	return out, true
 }
 
-// lookupPath walks a slash path down from a tree.
-func lookupPath(objs *objectStore, tree []byte, path string) (id, typ string, found, ok bool) {
+// lookupPath walks a slash path down from the tree treeID (its content
+// tree). Each tree is parsed once per object store (treeIndex): a
+// `cat-file --batch` of 5,000 "<commit>:<folder>/<table>/<id>.json" names
+// parsed the 5,000-entry table tree again for every name, which was most
+// of a 4 s read of a big store folder (devco D-790).
+func lookupPath(objs *objectStore, treeID string, tree []byte, path string) (id, typ string, found, ok bool) {
 	parts := strings.Split(path, "/")
 	for i, part := range parts {
-		entries, pok := parseTree(tree)
+		entries, pok := objs.treeIndex(treeID, tree)
 		if !pok {
 			return "", "", false, false
 		}
-		var hit *treeEntry
-		for k := range entries {
-			if entries[k].name == part {
-				hit = &entries[k]
-				break
-			}
-		}
-		if hit == nil {
+		hit, in := entries[part]
+		if !in {
 			return "", "", false, true
 		}
 		if i == len(parts)-1 {
@@ -268,10 +265,57 @@ func lookupPath(objs *objectStore, tree []byte, path string) (id, typ string, fo
 		if err != nil {
 			return "", "", false, false
 		}
-		tree = o.data
+		treeID, tree = hit.id, o.data
 	}
 	return "", "", false, false
 }
+
+// treeIndex is the tree treeID's entries by name, parsed from data on the
+// first ask and kept: an object id names one content forever, so the
+// index never goes stale. ok is false for a tree that does not parse. A
+// name git lists twice (a broken tree) keeps its first entry, as the
+// linear search before it did. Each index is counted in s.bytes and
+// stamped with the use that read it, so a kept store drops the indexes of
+// tree versions a write replaced (beginUse, devco:D-866).
+func (s *objectStore) treeIndex(treeID string, data []byte) (map[string]treeEntry, bool) {
+	s.mu.Lock()
+	t, hit := s.trees[treeID]
+	if hit {
+		t.used = s.use
+	}
+	s.mu.Unlock()
+	if hit {
+		return t.entries, t.entries != nil
+	}
+	entries, ok := parseTree(data)
+	var idx map[string]treeEntry
+	size := treeIdxOverhead
+	if ok {
+		idx = make(map[string]treeEntry, len(entries))
+		for _, e := range entries {
+			if _, dup := idx[e.name]; !dup {
+				idx[e.name] = e
+				size += treeEntryOverhead + len(e.name) + len(e.mode) + len(e.id)
+			}
+		}
+	}
+	s.mu.Lock()
+	if _, raced := s.trees[treeID]; !raced {
+		s.trees[treeID] = &treeIdx{entries: idx, size: size, used: s.use} // nil entries: does not parse
+		s.bytes += size
+	}
+	s.mu.Unlock()
+	return idx, ok
+}
+
+// treeIdxOverhead and treeEntryOverhead estimate the heap a tree index
+// takes beyond its strings: the map header and a map slot (key and
+// treeEntry headers, bucket share) per entry. Rough on purpose: the
+// estimate only has to grow with what is kept (objPoolMaxBytes).
+const (
+	treeIdxOverhead   = 96
+	treeEntryOverhead = 96
+)
 
 // cutAncestry strips trailing first-parent steps ("~", "~N", "^", "^1")
 // and returns how many; ok=false for any other suffix (^2, ~^…{…}).

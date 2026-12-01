@@ -19,7 +19,7 @@ package team
 //	       same email is marked accepted (its teams and projects kept)
 //	member.list / member.show <who>   ──▶ people on the roster: email,
 //	       handle, org role, teams, status
-//	member.edit <who> [--name --handle --role]
+//	member.edit <who> [--name --handle --email --github --role]
 //	member.remove <who> [--reason]    ──▶ actor offboard (period ended,
 //	       memberships ended, status left)
 //
@@ -115,7 +115,10 @@ type StaffAddOut struct {
 	Already []StaffRow `json:"already,omitempty"`
 	Where   string     `json:"where"`
 	// label is Roster.Label, for "the roster of …" (devco D-647).
-	label  string
+	label string
+	// setup is op.SetupFlag of the run, so the printed lore sync runs
+	// where printed (devco D-961).
+	setup  string
 	DryRun bool `json:"dry_run,omitempty"`
 	// Rows is how many roster rows the add wrote (one store commit).
 	Rows     int      `json:"rows"`
@@ -186,7 +189,7 @@ func (o StaffAddOut) Text() string {
 		join := cmp.Or(o.JoinWith, joinPlaceholder)
 		// C5: the roster commit waits for the admin's lore sync (unless the
 		// store is push=now), and a newcomer's join reads the remote roster
-		b.WriteString(fmt.Sprintf("  %d roster rows in the roster of %s, one store commit; once the roster is sent (`lore sync`), each person joins on their machine with: %s (matched by their email, no invite)\n", o.Rows, o.Where, join))
+		b.WriteString(fmt.Sprintf("  %d roster rows in the roster of %s, one store commit; once the roster is sent (`lore sync%s`), each person joins on their machine with: %s (matched by their email, no invite)\n", o.Rows, o.Where, o.setup, join))
 	}
 	return b.String() + profilestore.WarningText(o.Warnings)
 }
@@ -206,12 +209,14 @@ type StaffListOut struct {
 	Where   string     `json:"where"`
 	// label is Roster.Label, for "the roster of …" (devco D-647).
 	label string
+	// setup is op.SetupFlag of the run (devco D-961).
+	setup string
 }
 
 // Text is a table of the members.
 func (o StaffListOut) Text() string {
 	if len(o.Members) == 0 {
-		return "no members on the roster of " + o.label + " (lore member add --email <email>)\n"
+		return "no members on the roster of " + o.label + " (lore member add --email <email>" + o.setup + ")\n"
 	}
 	// N-2: every column is as wide as its widest cell, counted in terminal
 	// cells (a CJK name takes two a character), never a fixed width a long
@@ -324,7 +329,20 @@ type StaffEditIn struct {
 	Who    string `json:"who" arg:"0" flag:"who" alias:"id,actor" desc:"the person: email, @handle or act_ id"`
 	Name   string `json:"name,omitempty" flag:"name" desc:"new display name"`
 	Handle string `json:"handle,omitempty" flag:"handle" desc:"new @handle"`
+	// Email changes the person's email, the key the roster knows them by
+	// (devco D-995): the same actor row takes the new key, the earlier
+	// one stays an alias and an identity contact so their past commits,
+	// rows and machines still resolve to them; stints and teams are kept.
+	Email string `json:"email,omitempty" flag:"email" desc:"new email: becomes their key and primary email on the same person (actor id, stints and teams kept); the old email stays theirs for past commits"`
+	// GitHub changes the person's GitHub login (devco D-959, issue #161):
+	// it becomes their primary github identity contact, the old login
+	// stays an identity contact so their past commits still resolve.
+	GitHub string `json:"github,omitempty" flag:"github" desc:"new GitHub login: becomes their primary github contact; the old login stays theirs for past commits (the handle is unchanged unless --handle)"`
 	Role   string `json:"role,omitempty" flag:"role" desc:"new org-level role (on their open stint)"`
+	// --meta / --meta-json / --meta-stdin: the person's custom fields,
+	// bound by the direct runner to this op's actors write (owner
+	// org-setup item 3), as on actor edit.
+	engine.RowMetaFlags
 }
 
 // StaffRemoveIn is the input of member.remove.
@@ -452,9 +470,11 @@ func (o ops) staffOps(base, writeErrs []errs.Code) []op.Entry {
 			Permission: op.PermRead, Access: op.AccessRead, Errors: base,
 			Examples: []op.Example{{Title: "by email", CLI: "lore member show --who mira@agency.example", Want: "email"}}},
 			func(ctx context.Context, in StaffShowIn) (StaffShowOut, error) { return o.staffShow(ctx, in) }),
-		op.Define(op.Spec{Name: OpStaffEdit, Summary: "Change a person's name, @handle or org-level role",
-			Permission: op.PermWrite, Access: op.AccessWrite, Errors: writeErrs,
-			Examples: []op.Example{{Title: "a new org role", CLI: "lore member edit --who mira@agency.example --role pm", Want: "updated"}}},
+		op.Define(op.Spec{Name: OpStaffEdit, Summary: "Change a person's name, @handle, email, GitHub login or org-level role",
+			Permission: op.PermWrite, Access: op.AccessWrite, Errors: append(slices.Clone(writeErrs), errs.ContactTaken),
+			Examples: []op.Example{{Title: "a new org role", CLI: "lore member edit --who mira@agency.example --role pm", Want: "updated"},
+				{Title: "a new GitHub login (the old one stays theirs for past commits)", CLI: "lore member edit --who mira@agency.example --github mira-work --yes", Want: "updated"},
+				{Title: "a new email (the same person; the old address stays theirs for past commits)", CLI: "lore member edit --who mira@agency.example --email mira@agency.test --yes", Want: "updated"}}},
 			func(ctx context.Context, in StaffEditIn) (StaffWriteOut, error) { return o.staffEdit(ctx, in) }),
 		op.Define(asking(op.Spec{Name: OpStaffRemove, Summary: "Take a person off the org (actor offboard: their stint and memberships end; the row stays for history)",
 			Permission: op.PermWrite, Access: op.AccessWrite, Errors: append([]errs.Code{errs.StatusChange}, writeErrs...),
@@ -519,13 +539,21 @@ func (o ops) staffAdd(ctx context.Context, in StaffAddIn) (StaffAddOut, error) {
 	}
 	if given != 1 {
 		return StaffAddOut{}, errs.New(errs.InvalidInput, "member add: give one of <email>, --from <file> or --from-invites").
-			WithHint("lore member add --email mira@agency.example --team @web")
+			WithHint("lore member add --email mira@agency.example --team @web" + op.SetupFlag(ctx))
 	}
 	if in.StartedOn != "" && in.Email == "" {
 		return StaffAddOut{}, errs.New(errs.InvalidInput, "member add: --started-on goes with one <email>, not --from or --from-invites").
-			WithHint("lore member add --email <email> --started-on YYYY-MM-DD; for the others run lore actor period edit --period <apd_id> --started-on YYYY-MM-DD after the add")
+			WithHint("lore member add --email <email> --started-on YYYY-MM-DD" + op.SetupFlag(ctx) + "; for the others run lore actor period edit --period <apd_id> --started-on YYYY-MM-DD" + op.SetupFlag(ctx) + " after the add")
 	}
-	r, done, err := o.env.Roster(ctx, !in.DryRun)
+	// devco:D-938: the dry run opens the roster as the write does (its
+	// refusals: no org store, a client repo's store, an agent the policy
+	// does not let manage people), check-only so an agent's actor row is
+	// not written; a read-only open passed where the write is refused
+	rctx := ctx
+	if in.DryRun {
+		rctx = engine.WithCheckOnly(ctx)
+	}
+	r, done, err := o.env.Roster(rctx, true)
 	defer done()
 	if err != nil {
 		return StaffAddOut{}, err
@@ -547,7 +575,7 @@ func (o ops) staffAdd(ctx context.Context, in StaffAddIn) (StaffAddOut, error) {
 	var specs []staffSpec
 	switch {
 	case in.From != "":
-		if specs, err = readStaffFile(in.From); err != nil {
+		if specs, err = readStaffFile(in.From, op.SetupFlag(ctx)); err != nil {
 			return StaffAddOut{}, err
 		}
 	case in.FromInvites:
@@ -559,20 +587,25 @@ func (o ops) staffAdd(ctx context.Context, in StaffAddIn) (StaffAddOut, error) {
 		specs = []staffSpec{{Email: in.Email, Name: in.Name, Handle: in.Handle, GitHub: in.GitHub, Role: in.Role, Type: in.Type,
 			Teams: splitList(in.Teams), Projects: splitList(in.Projects), ProjectRoles: splitList(in.ProjectRoles), StartedOn: startedOn}}
 	}
-	out := StaffAddOut{Added: []StaffRow{}, Where: r.Where(), label: r.Label(), DryRun: in.DryRun, JoinWith: joinCommand(ctx, o.env, e.Org)}
+	out := StaffAddOut{Added: []StaffRow{}, Where: r.Where(), label: r.Label(), setup: op.SetupFlag(ctx), DryRun: in.DryRun, JoinWith: joinCommand(ctx, o.env, e.Org)}
 	plans, err := o.planStaff(ctx, r, specs, in.From, pending, &out)
 	if err != nil {
 		return StaffAddOut{}, err
 	}
-	if in.DryRun || len(plans) == 0 {
+	if len(plans) == 0 {
 		return out, nil
 	}
-	if !op.Confirmed(ctx) && !engine.Confirmed(ctx) {
+	if !in.DryRun && !op.Confirmed(ctx) && !engine.Confirmed(ctx) {
 		q := fmt.Sprintf("add %d people to the roster of %s as members (%s)?", len(plans), r.Label(), staffEmails(plans))
 		return StaffAddOut{}, errs.New(errs.NeedsConfirm, "member add: "+q).WithQuestion(q).WithHint("ask the person, then rerun with --yes")
 	}
-	// every row of the run in ONE store commit (engine stage), one push
-	sctx := engine.Staging(store.WithCommitTitle(ctx, "member add: "+staffEmails(plans)))
+	// every row of the run in ONE store commit (engine stage), one push;
+	// a dry run's stage is check-only and discarded (devco:D-932)
+	wctx := ctx
+	if in.DryRun {
+		wctx = engine.WithCheckOnly(ctx)
+	}
+	sctx := engine.Staging(store.WithCommitTitle(wctx, "member add: "+staffEmails(plans)))
 	rows := 0
 	teamAdds := map[string][]string{}
 	for _, p := range plans {
@@ -592,6 +625,14 @@ func (o ops) staffAdd(ctx context.Context, in StaffAddIn) (StaffAddOut, error) {
 		return StaffAddOut{}, errs.Prefix("member add (nothing written)", err)
 	}
 	rows += n
+	if in.DryRun {
+		// devco:D-932: the dry run ran every person's real roster write
+		// into the stage (Run made ctx check-only too), so a person the
+		// write refuses failed above with the write's code; discarding
+		// the stage writes nothing and pushes nothing
+		engine.Discard(sctx)
+		return out, nil
+	}
 	if _, err := engine.Commit(sctx); err != nil {
 		return StaffAddOut{}, errs.Prefix("member add: the roster write (nothing written)", err)
 	}
@@ -632,6 +673,12 @@ func (o ops) planStaff(ctx context.Context, r profilestore.Roster, specs []staff
 	var bad []fromfile.Problem
 	seen := map[string]string{} // email -> where it was first listed
 	taken, err := takenHandles(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	// contacts: an already-member's GitHub login, read as member show reads
+	// it (PrimaryGitHub), to refuse an add that names another (#161).
+	contacts, err := r.List(ctx, schema.TableActorContacts)
 	if err != nil {
 		return nil, err
 	}
@@ -705,7 +752,7 @@ func (o ops) planStaff(ctx context.Context, r profilestore.Roster, specs []staff
 			return nil, err
 		}
 		if derived != "" && h != "" && taken[h] {
-			notes = append(notes, email+": no handle (@"+h+" is taken; member edit "+email+" --handle <h> sets one)")
+			notes = append(notes, email+": no handle (@"+h+" is taken; lore member edit --who "+email+" --handle <h>"+op.SetupFlag(ctx)+" --yes sets one)")
 			h = ""
 		}
 		if h != "" {
@@ -754,11 +801,20 @@ func (o ops) planStaff(ctx context.Context, r profilestore.Roster, specs []staff
 		if found {
 			p.id = mustActorID(cur.ID)
 			if isMember(ctx, r, cur) {
+				// devco D-959 (#161): an add naming another GitHub login
+				// changed nothing and said "nothing to add" with exit 0, so
+				// the login looked changed. It is refused (E_INVALID_INPUT,
+				// nothing written) with what differs and the edit that does it.
+				if p := githubDiffers(contacts, cur.ID.String(), email, s.GitHub, from, op.SetupFlag(ctx)); p != nil {
+					p.At = at
+					bad = append(bad, *p)
+					continue
+				}
 				out.Already = append(out.Already, StaffRow{ID: cur.ID.String(), Email: email, Name: fieldText(cur, actorFieldName)})
 				// I-10: an add naming another handle changed nothing; say
 				// which handle stands and the command that changes it.
 				if was := fieldText(cur, actorFieldHandle); strings.TrimSpace(specs[i].Handle) != "" && s.Handle != "" && s.Handle != was {
-					out.Notes = append(out.Notes, email+": already a member as @"+was+"; the handle is unchanged (lore member edit --who "+email+" --handle "+s.Handle+" changes it)")
+					out.Notes = append(out.Notes, email+": already a member as @"+was+"; the handle is unchanged (lore member edit --who "+email+" --handle "+s.Handle+op.SetupFlag(ctx)+" --yes changes it)")
 				}
 				continue
 			}
@@ -783,13 +839,36 @@ func (o ops) planStaff(ctx context.Context, r profilestore.Roster, specs []staff
 		plans = append(plans, p)
 	}
 	if from != "" {
-		if e := fromfile.Refuse("member add --from", from, bad, "lore member add --from "+from+" --dry-run"); e != nil {
+		if e := fromfile.Refuse("member add --from", from, bad, "lore member add --from "+from+op.SetupFlag(ctx)+" --dry-run"); e != nil {
 			return nil, e
 		}
 	} else if e := fromfile.Refuse("member add", "", bad, ""); e != nil {
 		return nil, e
 	}
 	return plans, nil
+}
+
+// githubDiffers is the refusal of a member add that names a GitHub login
+// other than the one the member already has (nil when it names none or the
+// same): add never changes a member, `lore member edit --github` does.
+func githubDiffers(contacts []row.Row, actorID, email, login, from, setupFlag string) *fromfile.Problem {
+	if strings.TrimSpace(login) == "" {
+		return nil
+	}
+	norm, err := GitHubLogin(login)
+	have := PrimaryGitHub(contacts, actorID)
+	if err != nil || strings.EqualFold(have, norm) {
+		return nil
+	}
+	reason := email + " is already a member with GitHub login " + have + ", not " + norm + "; member add does not change a member"
+	if have == "" {
+		reason = email + " is already a member with no GitHub login; member add does not change a member"
+	}
+	fix := "lore member edit --who " + email + " --github " + norm + setupFlag + " --yes"
+	if from != "" {
+		fix = "run " + fix + " (or put " + cmp.Or(have, "nothing") + " in the github column)"
+	}
+	return &fromfile.Problem{Reason: reason, Fix: fix, Code: errs.InvalidInput}
 }
 
 // staffFixable are the codes of a member add check that the person fixes
@@ -933,12 +1012,12 @@ const staffHeader = "email,name,handle,github,role,type,teams,projects,project_r
 // its JSON entry), so every refusal points at the line to edit. A line with
 // the wrong number of cells is listed with the others; a quote that breaks
 // the rest of the file stops the read, naming its line and the reason.
-func readStaffFile(path string) ([]staffSpec, error) {
+func readStaffFile(path, setupFlag string) ([]staffSpec, error) {
 	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, fromfile.Unreadable("member add --from", path, err).WithHint("give a .csv or .json file")
 	}
-	recheck := "lore member add --from " + path + " --dry-run"
+	recheck := "lore member add --from " + path + setupFlag + " --dry-run"
 	if strings.EqualFold(filepath.Ext(path), ".json") {
 		var rows []struct {
 			Email        string   `json:"email"`
@@ -1057,18 +1136,13 @@ func staffRows(ctx context.Context, r profilestore.Roster, all bool) ([]StaffRow
 		if !all && !teamprofile.Pickable(st) {
 			continue
 		}
-		m := StaffRow{ID: id, Name: fieldText(a, actorFieldName), Handle: fieldText(a, actorFieldHandle), Status: st}
+		m := StaffRow{ID: id, Name: fieldText(a, actorFieldName), Handle: fieldText(a, actorFieldHandle), Status: st, GitHub: PrimaryGitHub(contacts, id)}
 		for _, c := range contacts {
-			if fieldText(c, schema.FieldContactActor) != id {
+			if c.Deleted || fieldText(c, schema.FieldContactActor) != id || fieldText(c, schema.FieldContactType) != teamprofile.ContactTypeEmail {
 				continue
 			}
-			switch fieldText(c, schema.FieldContactType) {
-			case teamprofile.ContactTypeEmail:
-				if m.Email == "" || fieldText(c, schema.FieldContactPrimary) == boolTrue {
-					m.Email = fieldText(c, schema.FieldContactValueNorm)
-				}
-			case teamprofile.ContactTypeGitHub:
-				m.GitHub = cmp.Or(fieldText(c, schema.FieldContactValue), fieldText(c, schema.FieldContactValueNorm)) // the login as given
+			if m.Email == "" || fieldText(c, schema.FieldContactPrimary) == boolTrue {
+				m.Email = fieldText(c, schema.FieldContactValueNorm)
 			}
 		}
 		if m.Email == "" {
@@ -1109,7 +1183,7 @@ func (o ops) staffList(ctx context.Context, in StaffListIn) (StaffListOut, error
 	if rows == nil {
 		rows = []StaffRow{}
 	}
-	return StaffListOut{Members: rows, Where: r.Where(), label: r.Label()}, nil
+	return StaffListOut{Members: rows, Where: r.Where(), label: r.Label(), setup: op.SetupFlag(ctx)}, nil
 }
 
 // staffFind resolves who on r (email, @handle, act_ id) to its StaffRow.
@@ -1127,7 +1201,7 @@ func staffFind(ctx context.Context, r profilestore.Roster, who string) (row.Row,
 			return a, m, nil
 		}
 	}
-	return row.Row{}, StaffRow{}, errs.New(errs.NotFound, who+" is not a person on the roster of "+r.Label()).WithHint("lore member list")
+	return row.Row{}, StaffRow{}, errs.New(errs.NotFound, who+" is not a person on the roster of "+r.Label()).WithHint("lore member list" + op.SetupFlag(ctx))
 }
 
 // orIDs is names when set, else the ids (a show built without names).
@@ -1196,8 +1270,21 @@ func (o ops) staffShow(ctx context.Context, in StaffShowIn) (StaffShowOut, error
 }
 
 func (o ops) staffEdit(ctx context.Context, in StaffEditIn) (StaffWriteOut, error) {
-	if in.Name == "" && in.Handle == "" && in.Role == "" {
-		return StaffWriteOut{}, errs.New(errs.InvalidInput, "member edit: nothing to change").WithHint("give --name, --handle or --role")
+	if in.Name == "" && in.Handle == "" && in.Email == "" && in.GitHub == "" && in.Role == "" && in.RowMetaFlags.Empty() {
+		return StaffWriteOut{}, errs.New(errs.InvalidInput, "member edit: nothing to change").WithHint("give --name, --handle, --email, --github, --role or --meta key=value")
+	}
+	if in.Email != "" {
+		if _, err := memberEmail(in.Email); err != nil {
+			return StaffWriteOut{}, errs.Prefix("member edit --email", err)
+		}
+	}
+	if in.GitHub != "" {
+		if _, err := GitHubLogin(in.GitHub); err != nil {
+			return StaffWriteOut{}, errs.Prefix("member edit --github", err)
+		}
+	}
+	if err := metaNamesAFlag(in, op.SetupFlag(ctx)); err != nil {
+		return StaffWriteOut{}, err
 	}
 	if _, err := adminSetup(ctx, o.env); err != nil {
 		return StaffWriteOut{}, errs.Prefix("member edit", err)
@@ -1207,7 +1294,7 @@ func (o ops) staffEdit(ctx context.Context, in StaffEditIn) (StaffWriteOut, erro
 	if err != nil {
 		return StaffWriteOut{}, err
 	}
-	a, _, err := staffFind(ctx, r, in.Who)
+	a, was, err := staffFind(ctx, r, in.Who)
 	if err != nil {
 		return StaffWriteOut{}, err
 	}
@@ -1226,13 +1313,37 @@ func (o ops) staffEdit(ctx context.Context, in StaffEditIn) (StaffWriteOut, erro
 			return StaffWriteOut{}, err
 		}
 	}
+	if in.Email != "" {
+		// refused before anything is staged: one address names one person
+		if err := emailTaken(ctx, r, a, in.Email); err != nil {
+			return StaffWriteOut{}, errs.Prefix("member edit --email", err)
+		}
+	}
 	// the actor row and the stint's role in ONE store commit (B1-21)
 	sctx := engine.Staging(store.WithCommitTitle(ctx, "member edit: "+in.Who))
-	if len(patch) > 0 {
+	if len(patch) > 0 || !in.RowMetaFlags.Empty() {
+		// a --meta-only edit writes an empty patch its metadata rides on
 		if _, err := r.Update(sctx, schema.TableActors, a.ID, patch); err != nil {
 			engine.Discard(sctx)
 			return StaffWriteOut{}, err
 		}
+	}
+	if in.Email != "" {
+		w := &writer{r: r, actor: a, today: r.Today()}
+		if err := w.setEmail(sctx, in.Email); err != nil {
+			engine.Discard(sctx)
+			return StaffWriteOut{}, errs.Prefix("member edit --email", err)
+		}
+		a = w.actor
+		note = joinNotes(note, emailEditNote(was, in, op.SetupFlag(ctx)))
+	}
+	if in.GitHub != "" {
+		w := &writer{r: r, actor: a, today: r.Today()}
+		if _, err := w.setGitHub(sctx, in.GitHub); err != nil {
+			engine.Discard(sctx)
+			return StaffWriteOut{}, errs.Prefix("member edit --github", err)
+		}
+		note = joinNotes(note, githubEditNote(was, in, op.SetupFlag(ctx)))
 	}
 	if in.Role != "" {
 		w := &writer{r: r, actor: a, today: r.Today(), orgRole: in.Role}
@@ -1252,10 +1363,81 @@ func (o ops) staffEdit(ctx context.Context, in StaffEditIn) (StaffWriteOut, erro
 	return StaffWriteOut{Member: m, Verb: "updated", Where: r.Where(), label: r.Label(), Note: note}, nil
 }
 
+// staffEditFlags are the member edit flags whose name a --meta key may
+// take by mistake: such a key is a roster field, never a custom field.
+var staffEditFlags = []string{"email", "github", "handle", "name", "role"}
+
+// metaNamesAFlag refuses a --meta/--meta-json key that is one of member
+// edit's own fields (issue #161: `--meta github=<login>` was refused as a
+// reserved key with the hint "--name item_github", which on member edit
+// renames the person) and names the flag that changes it.
+func metaNamesAFlag(in StaffEditIn, setupFlag string) error {
+	for _, kv := range slices.Concat(in.Meta, in.MetaJSON) {
+		k, v, _ := strings.Cut(kv, "=")
+		k, _, _ = strings.Cut(strings.TrimSpace(k), ":")
+		if !slices.Contains(staffEditFlags, k) {
+			continue
+		}
+		return errs.New(errs.InvalidInput, "member edit: "+k+" is a roster field, not a custom field (--meta)").
+			WithHint("lore member edit --who " + in.Who + " --" + k + " " + work.Quote(v) + setupFlag + " --yes")
+	}
+	return nil
+}
+
+// githubEditNote says what a --github edit left as it was: the earlier
+// login (still theirs for past commits) and a handle that was derived
+// from it, with the command that changes the handle too (issue #161: the
+// handle is never renamed silently).
+func githubEditNote(was StaffRow, in StaffEditIn, setupFlag string) string {
+	old := strings.TrimSpace(was.GitHub)
+	norm, _ := GitHubLogin(in.GitHub)
+	if old == "" || strings.EqualFold(old, norm) {
+		return ""
+	}
+	n := "the earlier GitHub login " + old + " stays theirs (not primary), so their past commits still resolve to them"
+	if in.Handle == "" && strings.EqualFold(strings.TrimPrefix(was.Handle, handleMark), old) {
+		n += "; the handle @" + strings.TrimPrefix(was.Handle, handleMark) + " is unchanged (lore member edit --who " + cmp.Or(was.Email, was.ID) + " --handle " + norm + setupFlag + " --yes changes it)"
+	}
+	return n
+}
+
+// emailEditNote says what an --email edit kept (devco D-995): the earlier
+// address stays theirs, so their past commits and a machine that joined
+// with it still resolve to the same person, and a handle that was the old
+// address's name part, with the command that changes it too.
+func emailEditNote(was StaffRow, in StaffEditIn, setupFlag string) string {
+	old := strings.TrimSpace(was.Email)
+	norm, _ := memberEmail(in.Email)
+	if old == "" || strings.EqualFold(old, norm) {
+		return ""
+	}
+	n := "the earlier email " + old + " stays theirs (not primary), so their past commits and a machine that joined with it still resolve to them; their actor id, stints and teams are unchanged"
+	h := strings.TrimPrefix(was.Handle, handleMark)
+	oldLocal, _, _ := strings.Cut(old, "@")
+	newLocal, _, _ := strings.Cut(norm, "@")
+	// the printed handle is one --handle takes as it is (printed commands run)
+	if nh, _, err := personHandle(newLocal); err == nil && nh != "" && in.Handle == "" && h != "" && strings.EqualFold(h, oldLocal) && !strings.EqualFold(h, nh) {
+		n += "; the handle @" + h + " is unchanged (lore member edit --who " + norm + " --handle " + nh + setupFlag + " --yes changes it)"
+	}
+	return n
+}
+
+// joinNotes is the notes of one member edit, in the order they were
+// made, "; "-joined (an edit of the email and the GitHub login says both).
+func joinNotes(notes ...string) string {
+	var out []string
+	for _, n := range notes {
+		if n != "" {
+			out = append(out, n)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
 func (o ops) staffRemove(ctx context.Context, in StaffRemoveIn) (StaffWriteOut, error) {
 	rm, ok := o.env.(Remover)
 	if !ok {
-		return StaffWriteOut{}, errs.New(errs.Unsupported, "member remove: this lore build cannot offboard").WithHint("lore actor offboard --actor " + in.Who)
+		return StaffWriteOut{}, errs.New(errs.Unsupported, "member remove: this lore build cannot offboard").WithHint("lore actor offboard --actor " + in.Who + op.SetupFlag(ctx))
 	}
 	r, done, err := o.env.Roster(ctx, false)
 	if err != nil {

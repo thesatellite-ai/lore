@@ -50,6 +50,7 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		{DoctorCheckInternalOff, a.DoctorInternalOff},
 		{DoctorCheckResurrected, a.DoctorResurrected},
 		{DoctorCheckCache, a.DoctorCaches},
+		{DoctorCheckSearchIndex, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorSearchIndex(c, fix) }}, // doctor_searchindex.go (devco D-920)
 		{DoctorCheckRemovedEnv, a.DoctorRemovedEnv},
 		{DoctorCheckProjectMarker, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorProjectMarker(c, fix) }}, // doctor_projectmeta.go (H-3)
 		{DoctorCheckRowBOM, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorRowBOM(c, fix) }},               // doctor_projectmeta.go (I-15)
@@ -77,6 +78,7 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		{DoctorCheckStoreReadme, a.DoctorStoreReadmes},                                                                          // doctor_storereadme.go
 		{DoctorCheckStoreFiles, a.DoctorStoreFiles},                                                                             // doctor_storefiles.go
 		{DoctorCheckStoreIdentity, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorStoreIdentities(c, fix) }}, // doctor_storeidentity.go
+		{DoctorCheckAgentCommits, a.DoctorAgentCommits},                                                                         // doctor_agentcommits.go (devco:D-983)
 		{DoctorCheckConfigStyle, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorConfigStyle(c, fix) }},       // doctor_configstyle.go
 		{DoctorCheckActorRoster, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorActorRoster(c, fix) }},       // doctor_roster.go
 		{DoctorCheckActorCopies, a.DoctorActorCopies},                                                                           // doctor_actorcopies.go (SOURCE_OF_TRUTH rows 2-3)
@@ -88,15 +90,17 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		{DoctorCheckEmptyRef, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorEmptyRefs(c, fix) }},            // doctor_emptyref.go
 		{DoctorCheckIdentitySource, a.DoctorIdentitySource},                                                                     // doctor_identitysource.go (SOURCE_OF_TRUTH row 1)
 		{DoctorCheckRenderedCopy, a.DoctorRenderedCopies},                                                                       // doctor_render.go (SOURCE_OF_TRUTH rows 10-12)
-		{DoctorCheckSkillCopy, a.DoctorSkillCopies},                                                                             // doctor_skillcopies.go (SOURCE_OF_TRUTH row 13)
+		{DoctorCheckSkillCopy, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorSkillCopies(c, fix) }},         // doctor_skillcopies.go (SOURCE_OF_TRUTH row 13)
 		{DoctorCheckStoreAccess, a.storeAccess(fix)},                                                                            // doctor_storeaccess.go (brief 3.7)
 		{DoctorCheckStoreAddress, a.DoctorStoreAddresses},                                                                       // storeaddr.go (SOURCE_OF_TRUTH row 7)
 		{DoctorCheckOrgSource, a.DoctorOrgSources},                                                                              // orgsource.go (SOURCE_OF_TRUTH row 9)
 		{DoctorCheckRowFormat, a.DoctorRowFormat},                                                                               // doctor_rowformat.go
 		{DoctorCheckOldDBEdits, a.DoctorOldDBEdits},                                                                             // v017edits.go
 		{DoctorCheckHomeLeftovers, a.DoctorHomeLeftovers},                                                                       // hometidy.go
+		{DoctorCheckCacheSize, a.DoctorCacheSize},                                                                               // cache_prune.go (public issue #178)
 		{DoctorCheckOldRepoCache, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorOldRepoCache(c, fix) }},     // doctor_oldrepocache.go (owner item 16)
 		{DoctorCheckOldClones, a.DoctorOldClones},                                                                               // doctor_oldclones.go (plain files 1.6)
+		{DoctorCheckStoreMaintenance, a.DoctorStoreMaintenance},                                                                 // storemaint.go (devco:D-996)
 	}
 	// A repo linked to a store folder by its remote opens without making
 	// anything (its rows live in the folder), so the store checks run
@@ -117,7 +121,22 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 				level = opsdoctor.LevelError // H-1: every row file is gone, never "HEALTHY"
 			}
 		}
-		return []opsdoctor.CheckRun{{Check: string(DoctorCheckRepoClass), Findings: []opsdoctor.Finding{{Check: string(DoctorCheckRepoClass), Level: level, Line: line}}}}
+		runs := []opsdoctor.CheckRun{{Check: string(DoctorCheckRepoClass), Findings: []opsdoctor.Finding{{Check: string(DoctorCheckRepoClass), Level: level, Line: line}}}}
+		if fs := a.unknownLinkFindings(ctx); len(fs) > 0 {
+			// devco:D-860: a repo linked by its remote, offline past
+			// link_index.max_age, is "not linked" here; the link that
+			// dropped out is named, never "lore init sets one up"
+			runs[0].Findings[0].Line = doctorUnknownLinkNote
+			run := opsdoctor.CheckRun{Check: string(DoctorCheckStoreAccess)}
+			for _, f := range fs {
+				run.Findings = append(run.Findings, opsdoctor.Finding{Check: string(f.Check), Level: doctorLevel(f.Level), Line: f.Line()})
+			}
+			runs = append(runs, run)
+		}
+		// devco:D-858: the setup's stores are still checked for changes
+		// every reader holds back (rosterhold.go), so a hold is named by
+		// doctor in every folder, not only in sync
+		return append(runs, a.setupDoctorRuns(ctx)...)
 	}
 	// Outside any git work tree there is no repo store to open: a check
 	// that needs it is skipped (one note below), not counted as a check
@@ -131,7 +150,15 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 	// (item 41). The engine's own writes drop what they change; a check
 	// that fixed something (or failed part way) may have changed files
 	// around the engine, so the next check starts a new snapshot.
+	//
+	// A plain doctor run shares the snapshot its base checks already filled
+	// (ops/doctor runRepo makes one per pass, D-739): before, the base and
+	// the checks each read and decoded the whole store, twice per run on a
+	// 2,400-task project. A fixing run starts its own, as its writes need.
 	shared := engine.WithReadSnapshot(ctx)
+	if !fix {
+		shared = withTeamVersionsMemo(engine.EnsureReadSnapshot(ctx))
+	}
 	type ran struct {
 		found []DoctorFinding
 		err   error
@@ -177,6 +204,11 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		out = append(out, run)
 	}
 	if skipped {
+		// devco:D-858, as above: outside a git repo the folder opens at
+		// most the personal store, so the setup's stores are read too
+		out = withSetupHeld(out, a.setupDoctorRuns(ctx))
+	}
+	if skipped {
 		note := doctorNoRepoNote
 		if gitBareRepo(ctx, a.projectDir()) {
 			note = doctorBareRepoNote
@@ -184,6 +216,43 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		out = append(out, opsdoctor.CheckRun{Check: string(DoctorCheckRepoClass), Findings: []opsdoctor.Finding{{Check: string(DoctorCheckRepoClass), Level: opsdoctor.LevelNote, Line: note}}})
 	}
 	return out
+}
+
+// setupDoctorRuns are the store checks doctor runs over the setup's
+// stores where the folder opens no lore project: the changes every reader
+// holds back in each store of the setup cloned on this machine
+// (setupHeldChanges). Only findings are reported: a store that cannot be
+// read is no failure of this folder.
+func (a *App) setupDoctorRuns(ctx context.Context) []opsdoctor.CheckRun {
+	found := a.heldFindings(ctx, a.setupHeldChanges(ctx))
+	if len(found) == 0 {
+		return nil
+	}
+	run := opsdoctor.CheckRun{Check: string(DoctorCheckHeldChanges)}
+	for _, f := range found {
+		run.Findings = append(run.Findings, opsdoctor.Finding{Check: string(f.Check), Level: doctorLevel(f.Level), Line: f.Line()})
+	}
+	return []opsdoctor.CheckRun{run}
+}
+
+// withSetupHeld puts the setup's held-change runs into out: in place of
+// a held-change run that found nothing, else after the others; a run
+// that already names holds is kept as it is (the same clone is not read
+// twice).
+func withSetupHeld(out, setup []opsdoctor.CheckRun) []opsdoctor.CheckRun {
+	if len(setup) == 0 {
+		return out
+	}
+	for i, r := range out {
+		if r.Check != string(DoctorCheckHeldChanges) {
+			continue
+		}
+		if len(r.Findings) > 0 || r.Err != nil {
+			return out
+		}
+		return append(append(out[:i:i], setup...), out[i+1:]...)
+	}
+	return append(out, setup...)
 }
 
 // anyFixed reports whether a check fixed any of its findings.

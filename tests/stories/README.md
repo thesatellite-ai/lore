@@ -2,7 +2,7 @@
 
 ## Every scenario and every bug is a replayable regression
 
-A story is one scenario lore was tried against, written down so it can run again: who the people are, what they do in plain words, and what must hold afterwards (`tests/stories/<id>-<name>.md`), plus a hermetic Go test that replays it end to end with the real binary. Every finding ever fixed has a row in `REGRESSIONS.md` naming the test that guards it, and a guard test fails when a row names a test that does not exist or a finding has no test. The stories run in the full gate (`task check` and `task check:after-land`, in two steps: `stories-ww` runs story WW, the write matrix and the suite's longest test, and `stories` every other story), not in `task check:fast`.
+A story is one scenario lore was tried against, written down so it can run again: who the people are, what they do in plain words, and what must hold afterwards (`tests/stories/<id>-<name>.md`), plus a hermetic Go test that replays it end to end with the real binary. Every finding ever fixed has a row in `REGRESSIONS.md` naming the test that guards it, and a guard test fails when a row names a test that does not exist or a finding has no test. The stories run in the full gate (`task check` and `task check:after-land`, in nine steps: `stories-ww-writes` and `stories-ww-stand` run story WW's two matrices (`TestStoryWWWrites`, `TestStoryWWhereYouStand`, the suite's longest tests) each alone with its places in parallel, `stories-ww` the other WW tests, `stories-an` the stories A to N after `TestStory` but the landings BL, `stories-bl` the landing stories BL, `stories-o` and `stories-oz` story O (the owner-shaped machine; `stories-o` its stories named A to N, `stories-oz` the rest), `stories-wuct` the W stories WU and WCT, and `stories` every other story), not in `task check:fast`.
 
 Every new scenario, bug fix or feature lands with its story, its test and its REGRESSIONS.md row in the same commit, or it does not land.
 
@@ -22,6 +22,7 @@ A story is a [journeys](../journeys/README.md) World (`New(t, "<id>")`): the fak
 | `ownershape.go` | the owner-shaped machine every store or setup story can use (`OwnerShaped`): two git identities by folder (includeIf), the org account behind an ssh host alias with url.insteadOf and git carried over it, a GitHub org move (`MoveRemote`), `GitignoredLore`, `ClaudeLinkOut` (story O) |
 | `harness_test.go` | the harness's own tests: every rule check bites, the generators build their shapes, one short replay |
 | `<id>-<name>.md` + `<id>_<name>_test.go` | one story |
+| `GRID.md` + `GRID_*_test.go` | the feature grid: one line per pair of features (live rows, branch layers, linked stores, client guards, tracked hooks, 0.1.17 data, audiences, moves, org links, migrate) saying what must hold and which test replays it; one `TestStoryGRID…` per cell no other test covered |
 
 Every fixture is generated: no file is copied from a real repo, and every name, email, URL and text is made up.
 

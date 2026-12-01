@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/gitref"
+	"github.com/thesatellite-ai/lore/adapters/machineguard"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/fspath"
 	"github.com/thesatellite-ai/lore/wire"
@@ -83,7 +84,7 @@ func (s *liveSession) guardOffText(ctx context.Context, dir string, missing []st
 		}
 	}
 	where := dir
-	if out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--get", "core.hooksPath"}}); err == nil && strings.TrimSpace(string(out)) != "" {
+	if out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--get", "core.hooksPath"}}); err == nil && strings.TrimSpace(string(out)) != "" && !s.machineGuarded(string(out)) {
 		where += " (core.hooksPath=" + strings.TrimSpace(string(out)) + ")"
 	}
 	head := "leak guard off in this clone"
@@ -91,6 +92,14 @@ func (s *liveSession) guardOffText(ctx context.Context, dir string, missing []st
 		head = "lore's commit check is off in this clone"
 	}
 	return head + ": lore's hook blocks are missing in " + where + " (" + strings.Join(missing, ", ") + "), so " + strings.Join(what, " and ")
+}
+
+// machineGuarded reports whether hooksPath (git's core.hooksPath text)
+// is the machine guard's folder (devco H-119): no hook manager owns it,
+// and lore's blocks live where its dispatchers chain (hooksFolder).
+func (s *liveSession) machineGuarded(hooksPath string) bool {
+	_, ok := machineguard.Chained(strings.TrimSpace(hooksPath), s.h.cfg.Home)
+	return ok && s.h.cfg.Home != ""
 }
 
 // guardNextStep is the one next step of every leak-guard-off line (doctor
@@ -103,14 +112,35 @@ func (s *liveSession) guardOffText(ctx context.Context, dir string, missing []st
 // plain `lore fix` leaves it alone, so the step is `lore fix
 // --tracked-hooks` (with the local way in trackedHooksSkipped).
 func (s *liveSession) guardNextStep(ctx context.Context) string {
-	step := "; run `lore fix` to restore them"
-	if dir, _, err := s.hooksFolder(ctx); err == nil && s.trackedHooksFolder(ctx, dir) {
-		step = "; run `lore fix --" + fixTrackedHooksFlag + "` to restore them (" + dir + " is committed with the repo: commit the blocks after; to keep them on this machine only, copy that folder's hooks into .git/hooks, run `git config --local core.hooksPath .git/hooks`, then `lore fix`)"
+	dir, _, err := s.hooksFolder(ctx)
+	if err != nil {
+		return "; run `lore fix` to restore them"
 	}
-	if out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--get", "core.hooksPath"}}); err == nil && strings.TrimSpace(string(out)) != "" {
-		step += " (core.hooksPath belongs to a hook manager: run `lore fix` again after it reinstalls its hooks)"
+	cmd := s.hookBlocksCommand(ctx, dir)
+	step := "; run `" + cmd + "` to restore them"
+	if cmd == trackedHooksCommand {
+		step += " (" + dir + " is committed with the repo: commit the blocks after; to keep them on this machine only, copy that folder's hooks into .git/hooks, run `git config --local core.hooksPath .git/hooks`, then `lore fix`)"
+	}
+	if out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--get", "core.hooksPath"}}); err == nil && strings.TrimSpace(string(out)) != "" && !s.machineGuarded(string(out)) {
+		// D-709: a tracked folder needs the flag again after a reinstall
+		step += " (core.hooksPath belongs to a hook manager: run `" + cmd + "` again after it reinstalls its hooks)"
 	}
 	return step
+}
+
+// hookBlocksCommand is the one answer every line gives to "which command
+// puts lore's hook blocks into dir" (devco D-709): `lore fix` for a hooks
+// folder lore may write, `lore fix --tracked-hooks` for one committed with
+// the repo, where `lore sync`, a write, init, doctor --fix and plain
+// `lore fix` all leave the blocks out (D-501). A line that named one of
+// those there sent the person round a loop: sync refused, the pre-commit
+// named sync again. Every hint about missing or stale hook blocks asks
+// this function, so the command printed is one that works where printed.
+func (s *liveSession) hookBlocksCommand(ctx context.Context, dir string) string {
+	if s.trackedHooksFolder(ctx, dir) {
+		return trackedHooksCommand
+	}
+	return "lore fix"
 }
 
 // guardOff lists the missing guard hooks of dir when doctor's leak-guard
@@ -183,8 +213,13 @@ func (s *liveSession) teamHookWrites(ctx context.Context, dir string, writes []h
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			continue // unreadable: ensureHookBlock reports it
 		}
-		if exists && hookBlockNext(string(cur), w.marker, w.lines) == string(cur) {
-			continue // lore's block is there as it would write it
+		if exists && hookBlockNext(string(cur), w.marker, w.lines) == string(cur) && hookFileRuns(p) {
+			// lore's block is there as it would write it. A file git holds
+			// without the exec bit counts as changed (D-732): ensureHookBlock
+			// would chmod it, and git tracks that bit, so a teammate's clone
+			// showed the committed post-checkout, post-merge and post-rewrite
+			// modified after a plain lore sync.
+			continue
 		}
 		if _, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"check-ignore", "-q", "--no-index", "--", p}}); err == nil {
 			continue // ignored: never part of the tree
@@ -223,6 +258,9 @@ const trackedHooksSkipped = "lore did not %s in %s: that folder is in the work t
 // fixTrackedHooksFlag is lore fix's flag giving the explicit yes to write
 // lore's hook blocks into a hooks folder committed with the repo (D-501).
 const fixTrackedHooksFlag = "tracked-hooks"
+
+// trackedHooksCommand is the command giving that yes, as hints print it.
+const trackedHooksCommand = "lore fix --" + fixTrackedHooksFlag
 
 // trackedHooksKey marks a context whose run said yes to tracked hooks.
 type trackedHooksKey struct{}
@@ -296,11 +334,7 @@ func (s *liveSession) unguardedLeaks(ctx context.Context) string {
 	if s.ref != nil {
 		remote = s.ref.RemoteName
 	}
-	notRemote := "--remotes"
-	if remote != "" {
-		notRemote += "=" + remote
-	}
-	out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"rev-list", "--count", head, "--not", notRemote}})
+	out, err := s.repo.Run(ctx, gitref.Invocation{Args: append([]string{"rev-list", "--count", head}, notOnRemote(ctx, s.repo, remote)...)})
 	if err != nil {
 		return ""
 	}
@@ -313,14 +347,18 @@ func (s *liveSession) unguardedLeaks(ctx context.Context) string {
 		return ""
 	}
 	if c > maxUnguardedCommits {
-		return n + " commit(s) here are on no remote and were not scanned now; once `lore fix` restores the pre-push block, `git push` checks them"
+		cmd := "lore fix"
+		if dir, _, herr := s.hooksFolder(ctx); herr == nil {
+			cmd = s.hookBlocksCommand(ctx, dir) // D-709
+		}
+		return n + " commit(s) here are on no remote and were not scanned now; once `" + cmd + "` restores the pre-push block, `git push` checks them"
 	}
 	updates := []pushUpdate{{localRef: "HEAD", localSHA: head, remoteRef: "HEAD", remoteSHA: strings.Repeat("0", len(head))}}
 	sets, err := pushDocs(ctx, s.repo, remote, updates)
 	if err != nil || len(sets) == 0 {
 		return ""
 	}
-	cerr := checkPushDocs(wire.WithPushBases(ctx, pushBases(ctx, s.repo, remote, updates)), s.h.cfg.LeakCheck, sets)
+	cerr := checkPushDocs(wire.WithPushBases(ctx, pushBases(ctx, s.repo, remote, updates)), s.h.cfg.LeakCheck, sets, pushAddedLines(ctx, s.repo, remote, updates), pushKnown(ctx, s.repo, remote, updates))
 	if cerr == nil {
 		return ""
 	}
@@ -345,4 +383,13 @@ func (s *liveSession) headOID(ctx context.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// hookFileRuns reports whether the hook file at p has an exec bit, the
+// one thing besides its bytes that ensureHookBlock changes and git tracks
+// (100644 vs 100755): teamHookWrites lists a file without it as changed.
+// An unreadable file reads as running: ensureHookBlock reports it.
+func hookFileRuns(p string) bool {
+	info, err := os.Stat(filepath.Clean(p))
+	return err != nil || info.Mode().Perm()&rideExecBits != 0
 }

@@ -41,6 +41,8 @@ There is no importer in 0.1.18 (`learn-from` and `learn` are dropped). Read CLAU
 ```bash
 # add
 lore memory add --body "Tailwind v4 only" [--repo web] [--kind procedural] [--tag frontend] [--yes]
+# a fact about code with its evidence: lint (stale_fact), doctor, search and ask flag it once the file changes in git
+lore memory add --body "Refunds are capped at the order total" --meta fact_evidence=billing/refund.go:42 --meta fact_verified_at=2026-11-02
 
 # search (FTS5 BM25; LIKE fallback)
 lore memory search --query "tailwind" [--limit 10] [--all-repos|--master-only|--no-inherit] [--include-archived] [--json]
@@ -301,6 +303,24 @@ lore comment search --query "<query>"
 
 `task search` eager-loads tasklist + mission + plan. Other entities load their per-schema relations (e.g. handoff loads from_actor + to_actor).
 
+## Ask a question (one call, the recall command)
+
+```bash
+lore ask --query "who is alice-ng"                         # one line led by the name: alice-ng (person; aka Ali): fields (a changed one says when and what it was)
+lore ask --store me --query "what do I owe alice-ng"       # one line per open task owed by me to alice-ng (and "what does alice-ng owe me")
+lore ask --store me --query "what happened last week"      # the journal rows of those days, oldest first
+lore ask --store me --query "where did I go hiking last weekend"  # dates and words: the best rows, those dated near the dates ranked higher
+lore ask --query "what did we decide for orbit and why"    # the best rows, best match first, as many in full as fit --max-chars (8000)
+lore ask --store me --query "everything about alice-ng"   # who:, latest (newest row per folder + newest decision/status/budget/meeting, one quoted line each), open tasks, more rows; ids only in cited:
+lore ask --store me --query "what is my gym now"          # a changed fact starts with now: <newest> (changed <day>; before that: <older>)
+lore ask --query "everything about alise-ng" --json        # a typo, a nickname or a role finds the resource too
+lore resource alias add --kind person --id robert-kim --alias Bobby --alias CFO   # other names every lookup and ask find it by (alias list / alias remove)
+lore ask --query "status of orbit" --max-chars 12000 --top 5
+lore ask --query "add partial refunds in billing/refund.go"  # names a file: its rules and hotfixes first (as lore context --for-file)
+```
+
+The answer is capped at `--max-chars` (default 8000) and ends with `cited:` and the id of every resource, task and row in it. Two answers are kept short on purpose: "who is X" is one line per resource (contact values such as an email only when the question names that field, no linked resources, no id: `lore resource show --kind <kind> --name <name>` prints the whole resource), and a debt question is one line per open task (the title, its status when not todo, who owes whom when the title does not say) with the task ids once in `cited:`. `--json` always holds every field, id and link.
+
 ## Global search (cross-entity, one call)
 
 ```bash
@@ -321,13 +341,14 @@ lore search --query "how do we deploy orbit"     # a plain question works
 
 **Flags:**
 - `--tables <a,b,c>` restrict to specific entities (memory, rule, decision, …)
-- `--limit N` total hits after merge (default 20)
-- `--per-table N` per-entity top-K before merge (default 10)
+- `--limit N` total hits after merge (default 20); alone it raises `--per-table` too
+- `--per-table N` per-entity top-K before merge (default 10, or `--limit` when given)
+- a cut list starts `Showing the best N hits`, ends with `note: more rows match than the N listed …; add --limit M to list more`, and `--json` has `"more": true`; every `<kind> search` ends with the same note and `"more": true` when its `--limit` cut it
 - `--include-archived` include soft-deleted rows
 - `--repo / --all-repos / --master-only` scope flags
 - `--json` envelope output
 
-**How it works:** plain words or a question ("how do we deploy orbit") are read as their topic words (how, do, we, the … skipped; deploy also finds deploying and deployment); a row needs only some of them. Every kind's index is searched, and all hits are ranked in one list by one score from 0 to 1: words held first, then words in the title, then the index's own rank. A hit holding only some words has `partial: true`, and the text says when no row holds every word. FTS5 syntax ("phrase", word*, AND/OR/NOT) is run as written. Each hit has `entity_table`, `id`, score, snippet, `title` (title or name), and `resource_kind` for a resource.
+**How it works:** plain words or a question ("how do we deploy orbit") are read as their topic words (how, do, we, the … skipped; deploy also finds deploying and deployment); a row needs only some of them. Every kind's index is searched, and all hits are ranked in one list by one score from 0 to 1: words held first, then a row whose title or first line opens with the words (an overview row "Alice Ng (person) — …", the resource alice_ng) before one that only mentions them, then words in the title or first line (the newest first among rows holding them all there, so a changed fact shows its newest value), then the index's own rank. A hit holding only some words has `partial: true`, and the text says when no row holds every word. FTS5 syntax ("phrase", word*, AND/OR/NOT) is run as written. Each hit has `entity_table`, `id`, score, snippet, `title` (title or name), and `resource_kind` for a resource.
 
 **Per-entity search** (`lore <kind> search "X"`) still works when you want to scope to one type. Global is the cross-cutting hammer.
 
@@ -669,7 +690,8 @@ lore check pr-body --file body.md                               # before posting
 Agents (one actor per session; claims have a lease):
 
 ```bash
-lore agent start --label agent-backend --owner @alice        # prints LORE_ACTOR / LORE_SESSION to export
+lore agent start --label agent-backend --owner @alice        # prints LORE_ACTOR / LORE_SESSION to export; inside a coding tool it binds the tool session (no export needed)
+lore agent stop                                              # inside the coding tool: its next commands are the person's again
 lore inbox
 lore task next --mission mis_12                          # shows the best ready task and why (writes nothing)
 lore task next --claim --mission mis_12                  # claims it (exit 10 = no work)
@@ -724,6 +746,17 @@ lore <cmd> --help                 # per-command help
 ## Skill — meta-tools for the bundle itself
 
 The `skill` group manages the SKILL.md bundle (the docs you're reading right now).
+
+### `lore skill status` / `lore skill refresh` — is this skill current?
+
+```bash
+lore skill status            # per tool: folder, lore_version, ok / warn / skip / stale, and the fix
+lore skill refresh           # re-install every installed skill older than this lore
+lore skill refresh --dry-run # list what it would refresh
+lore skill install --all     # install (or reinstall) for every tool with a skill folder
+```
+
+Any lore command refreshes a stale skill by itself once a day and right after lore was upgraded, printing one stderr line. A skill folder linked into a lore source checkout is never overwritten: the line names `git -C <checkout> pull`. If this skill lacks a command you expected, run `lore skill status`: it may be older than the lore you run.
 
 ### `lore skill compile` — model-compressed bundle (DRAFT GENERATOR — not ship-ready)
 
