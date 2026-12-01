@@ -380,7 +380,7 @@ func (o *MoveOut) addRowWarnings(rows []engine.Written) {
 // target place (devco D-891).
 func noteCode(c engine.WarnCode) bool {
 	switch c {
-	case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals, engine.WarnTagCopied:
+	case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals, engine.WarnTagCopied, engine.WarnOverlapShared:
 		return true
 	}
 	return false

@@ -505,7 +505,7 @@ $ mkdir -p src && echo '// they approve estimates faster when we send them on Wh
 $ git commit -m 'add notes'
 ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with the client repo:
   commit src/notes.ts:1                    matches internal note mem_c0f3…b5b8 (10 words in a row; the check blocks a verbatim copy of 8 or more words)
-  hint: Remove the internal text from src/notes.ts; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --file src/notes.ts --match-hash 1314822779 --reason "<why it is public>"
+  hint: Remove the internal text from src/notes.ts; if that passage is approved public text the note quotes: lore leaks allow --note mem_c0f3…b5b8 --file src/notes.ts --match-hash 1314822779 --reason "<why it is public>"; if every passage listed is public text: lore leaks allow --from-refusal --reason "<why it is public>"
 (exit 1)
 ```
 <!-- /example -->
@@ -530,9 +530,11 @@ A metadata finding names the row it comes from (`holds an internal or sensitive 
 
 An internal note sometimes quotes text that is meant to ship: wording the client approved, recorded in a decision; a release note; an error message. The text rule blocks every commit that carries it, so the refusal prints a second way out, the exact allow line for that passage, note and file (`lore leaks allow --note <id> --file <path> --match-hash <n> --reason "<why it is public>"`; `--phrase "<the passage>"` instead of `--match-hash` names it by its text). An allow is narrow and auditable, never a blanket bypass:
 
-- It covers one passage of one note: the hash of the exact run of words the check matched (case, punctuation and line breaks aside). When the note's wording or the shipped passage changes, the run changes and the allow stops applying; any other passage of the same note, and the same words in another note, still block.
+- It covers one passage of one note, named by the hash of the run of words the check matched (case, punctuation and line breaks aside). lore finds that passage in the note and the allow covers its words, not only that exact run: a re-render (`.lore/LORE.md`, list markers, bold, reflowed lines), a word dropped inside the passage or a sentence added outside it keep the allow, and two allowed passages printed side by side pass. A run that grows into words of the note the passage does not hold blocks again, and so do any other passage of the same note and the same words in another note: an allow never covers text it did not approve. When the note itself no longer holds the passage, only that exact run stays covered.
 - With `--file` it covers that repo file only; without it, that passage anywhere in the repo.
 - A reason is required, and its author is the person who ran it. The allow is kept in the note's own store (a `secret_allows` row with rule `internal-note`), never in the client repo, and a teammate gets it with `lore sync`.
+- A refusal lists every passage of every note it found (each with its own allow line), and `lore leaks allow --from-refusal --reason "<why it is public>"` allows all of them at once with one reason: lore keeps the last refused commit, push or write of the repo (ids and hashes only, in `.git/lore/leak-refusal.json`), lists what it allows, asks first when that is more than `batch.preview_rows`, skips a passage already allowed and writes them in one batch (`lore batch undo --id <bat_…>` takes them back).
+- `lore move` of rows out of a client repo (one row, or `--from repo`) records the text the rows kept there already share with the moved rows as allowed, in the moved rows' new store, with the reason `already in the client repo: …`: the kept rows held that text all along, so editing them after the move needs no approvals. The move says how many passages it recorded; `lore secrets allow list` shows them.
 - A commit it lets through says so: `lore: copy.txt:1 matches internal note dec_… (16 words in a row), allowed by sal_… (approved public copy; by Ann)`. `lore doctor` lists every allow with its note, file, reason and author, `lore secrets allow list` shows it beside the secret allows, and `lore secrets allow rm --id <sal_…>` removes it.
 
 What hooks cannot stop, honestly:

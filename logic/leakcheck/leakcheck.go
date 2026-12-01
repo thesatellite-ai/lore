@@ -860,7 +860,8 @@ func emailHits(it Item, content string, idx *Index) []Finding {
 }
 
 // textHits finds runs of ≥ MinRunWords words shared with an internal row:
-// one finding per (item, internal row), with the longest run's length.
+// one finding per run (#226: per passage, not only the longest run of each
+// row, so the refusal lists every passage an allow must name).
 // Rows in allowed are skipped (a deliberate shared copy of them). A run a
 // text allow covers (#129) is reported apart, as an allowed (Warn)
 // finding, and never hides a second run of the same row that is not
@@ -887,8 +888,8 @@ func textHits(it Item, content string, idx *Index, allowed map[string]bool, allo
 		}
 		return strings.Join(parts, " ")
 	}
-	best := map[string]Finding{}
-	var covered []Finding
+	seen := map[string]bool{}
+	var blocking, covered []Finding
 	for i := 0; i+MinRunWords <= len(words); i++ {
 		key := window(i)
 		for _, row := range idx.shingles[key] {
@@ -909,21 +910,21 @@ func textHits(it Item, content string, idx *Index, allowed map[string]bool, allo
 			h := PassageHash(run)
 			f := Finding{Rule: RuleText, Where: it.Where, Line: words[i].line, RowID: row, Label: idx.IDs[row], Words: n,
 				Detail: TextDetail(row, n), Hash: h}
-			if a, ok := matchTextAllow(allows, row, h, it.Path); ok {
+			if a, ok := coveringAllow(allows, row, run, h, it.Path); ok {
 				f.Warn, f.Allowed, f.Detail = true, a, AllowedDetail(row, n, a)
 				covered = append(covered, f)
 				continue
 			}
-			if b, ok := best[row]; !ok || n > b.Words {
-				best[row] = f
+			// #226: every uncovered run is its own finding (one per passage
+			// of the note), so one round of allows covers them all; the
+			// same passage twice in the item is named once
+			if k := row + "\x00" + strconv.FormatUint(uint64(h), 10); !seen[k] {
+				seen[k] = true
+				blocking = append(blocking, f)
 			}
 		}
 	}
-	out := make([]Finding, 0, len(best)+len(covered))
-	for _, f := range best {
-		out = append(out, f)
-	}
-	return append(out, covered...)
+	return append(blocking, covered...)
 }
 
 func lineOf(s string, off int) int {
