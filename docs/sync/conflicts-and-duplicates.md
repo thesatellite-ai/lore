@@ -194,7 +194,7 @@ If two people ran `lore init` on separate branches before either was merged, eac
 $ git fetch -q origin && git merge --no-edit origin/bob-setup
 Auto-merging .lore/data/_meta.json
 Auto-merging .lore/data/policies/pol_d431…313a.json
-ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with the client repo:
+ERROR: [E_LEAK_BLOCKED] blocked, this commit would share internal content with this repo (a personal repo, no org):
   commit .lore/data/repos/rep_77cb…76c4.json row of another project
   hint: this repository holds rows of a second project (two `lore init`s merged?): run `lore sync fix-projects` to keep one project and re-point its rows, then commit again
 Not committing merge; use 'git commit' to complete the merge.
