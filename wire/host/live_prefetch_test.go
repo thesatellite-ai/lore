@@ -111,9 +111,17 @@ func TestReadLiveFetchOverlapsOrgLookup(t *testing.T) {
 	if live.FetchStamp(s.stateDir).IsZero() {
 		t.Fatal("the early fetch must be stamped like any fetch of the run")
 	}
-	if s.lock == nil {
-		t.Fatal("the session must hold the live lock the early fetch took")
+	// the session took over the lock the early fetch held, and, as a read,
+	// let it go once the fetch was integrated (devco:D-1043): nothing holds
+	// it for the rest of the read
+	if s.lock != nil || !s.readUnlocked {
+		t.Fatal("a read's session must take the early fetch's lock and let it go after the integration")
 	}
+	l, err := tryLiveLock(filepath.Join(s.stateDir, liveLockFile))
+	if err != nil {
+		t.Fatalf("the early fetch's live lock is still held after the read's prepare: %v", err)
+	}
+	_ = l.release()
 }
 
 // TestWriteLiveFetchWaitsForOrgSettings: a write decides its fetch with the

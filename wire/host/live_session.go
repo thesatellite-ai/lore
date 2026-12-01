@@ -118,6 +118,9 @@ type liveSession struct {
 	agent bool
 	// read: the command is a read (liveRun.read): it writes no git config.
 	read bool
+	// readUnlocked: a read let the live lock go after prepare (its fetch
+	// and integration); relock takes it back for a refetch or a write.
+	readUnlocked bool
 	// asked: the command is a push the person asked for (liveRun.asked):
 	// it pushes waiting live writes even with live.autopush off.
 	asked bool
@@ -349,6 +352,35 @@ func (s *liveSession) prepare(ctx context.Context) {
 		s.fetch(ctx, now)
 	}
 	s.integrate(ctx)
+	if s.read {
+		// A read moves no ref after the fetch and the integration: it lets
+		// the lock go now instead of after the whole command (its search,
+		// its stores' fetches, its rendering), so the commands queued behind
+		// it in a busy clone wait for a fetch, not for a read (devco:D-1043).
+		// What it reads from here on is the live ref as integrated, or a
+		// newer one a writer moved meanwhile: each is a whole commit.
+		s.release()
+		s.readUnlocked = true
+	}
+}
+
+// relock takes the live lock again for a session that let it go after
+// prepare (a read, readUnlocked) and now has to move a ref: a refetch, or
+// a write a read run makes after all. A session that holds it, or never
+// took it (still), is left as it is.
+func (s *liveSession) relock(ctx context.Context) error {
+	if s.lock != nil || !s.readUnlocked {
+		return nil
+	}
+	l, err := acquireLiveLock(ctx, s.stateDir)
+	if err != nil {
+		return err
+	}
+	s.lock, s.readUnlocked = l, false
+	if s.cache != nil {
+		s.cache.Invalidate() // another process may have moved refs while it was free
+	}
+	return nil
 }
 
 // fetchInputs is the fetch decision's inputs at now: the session's TTL (a
@@ -434,8 +466,17 @@ func (s *liveSession) fetchDone(now time.Time, err error) {
 func (s *liveSession) refetch(ctx context.Context) bool {
 	// a fetch of this run that failed is not tried again: offline, the
 	// second try only waited for the network's timeout once more (devco:U-6)
-	if s.lock == nil || s.fetched || s.fetchErr != nil || s.blocked != nil || s.ref.Remote == nil {
+	if (s.lock == nil && !s.readUnlocked) || s.fetched || s.fetchErr != nil || s.blocked != nil || s.ref.Remote == nil {
 		return false
+	}
+	if s.readUnlocked {
+		// a read let the lock go after prepare: it takes it back for the
+		// fetch and the integration only (devco:D-1043)
+		if err := s.relock(ctx); err != nil {
+			s.warn(err.Error())
+			return false
+		}
+		defer s.unlockRead()
 	}
 	s.fetch(ctx, s.clk.Now())
 	if !s.fetched {
@@ -500,6 +541,14 @@ func (s *liveSession) finish(ctx context.Context) {
 	if s.neverPushed != "" {
 		s.warn(s.neverPushed)
 		s.neverPushed = ""
+	}
+}
+
+// unlockRead lets a read's lock go again after relock (readUnlocked).
+func (s *liveSession) unlockRead() {
+	if s.read && s.lock != nil {
+		s.release()
+		s.readUnlocked = true
 	}
 }
 
