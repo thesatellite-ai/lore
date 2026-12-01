@@ -54,7 +54,7 @@ func TestStoryOAgentPersonOnlyDirect(t *testing.T) {
 	s.Step("D-877/agent-refused-on-every-direct-path", func() {
 		codex.Lore("whoami").Says(t, "codex")
 		r := codex.Lore("hold", "claim", "--name", "staging", "--store", oOrg, "--push").
-			Refused(t, "E_POLICY_DENIED", "agents.person_only lists hold.claim", "codex", "a person runs it in their own terminal")
+			Refused(t, "E_POLICY_DENIED", "agents.person_only lists hold.claim", "codex", "must be run by a person in a terminal outside Codex", "`lore hold claim --name staging --store "+oOrg+" --push`")
 		refused("D-877/hold-claim", "hold claim", r, r.Code)
 		r = codex.Lore("task", "next", "--store", oOrg).
 			Refused(t, "E_POLICY_DENIED", "agents.person_only lists task.next", "codex")

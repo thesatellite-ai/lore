@@ -52,6 +52,9 @@ func replaceActorIDs(text string, name func(string) string) string {
 // E_LOST_CLAIM, "deleted by act_…" in E_IN_TRASH; bug hunt D-1). The
 // --json envelope goes to stdout untouched, ids and all.
 func (c config) printNamedError(cmd *cobra.Command, err error, asJSON bool) int {
+	if c.toolSeen != nil {
+		err = OutsideTool(err, c.toolSeen(cmd.Context()), c.args)
+	}
 	if asJSON {
 		return printError(cmd.OutOrStdout(), cmd.ErrOrStderr(), err, true, c.color(StreamErr), cmd.CommandPath())
 	}

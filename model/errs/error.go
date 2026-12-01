@@ -124,6 +124,13 @@ func Wrap(code Code, msg string, cause error) *Error {
 	return &Error{Code: code, Message: msg, Cause: cause}
 }
 
+// HintOr joins a needs-person hint's first way (a person runs the command)
+// to the other way out it offers (an admin's policy change, registering
+// an agent): "<a person runs it …>; or <the other way>". A surface that
+// knows more about the caller replaces the first part and keeps the rest
+// (surface/cli OutsideTool, devco D-1042).
+const HintOr = "; or "
+
 // WithHint returns a copy of e with the hint set, so a shared sentinel is
 // never mutated.
 func (e *Error) WithHint(hint string) *Error {

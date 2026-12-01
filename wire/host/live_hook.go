@@ -242,6 +242,10 @@ func (h *liveHost) line(text string) {
 	_, _ = io.WriteString(w, text+"\n") // a status line that cannot be printed is lost, the write is not
 }
 
+// lockNotice prints a lock wait's line (lockholder.Wait) on the host's
+// stderr.
+func (h *liveHost) lockNotice(line string) { h.line("lore: " + line) }
+
 // liveRun is one operation's live sessions, keyed by git top level.
 type liveRun struct {
 	h     *liveHost
