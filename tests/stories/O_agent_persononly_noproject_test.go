@@ -42,7 +42,7 @@ func TestStoryOAgentPersonOnlyNoProject(t *testing.T) {
 	s.Step("D-872/agent-in-a-repo-with-no-project-is-refused", func() {
 		codex.Lore("whoami").Says(t, "codex")
 		r := codex.Lore("rule", "add", "--body", body, "--to", org, "--yes").
-			Refused(t, "E_POLICY_DENIED", "agents.person_only lists rule.add", `codex`, "a person runs it in their own terminal")
+			Refused(t, "E_POLICY_DENIED", "agents.person_only lists rule.add", `codex`, "must be run by a person in a terminal outside Codex (lore saw CODEX_THREAD_ID set in the environment")
 		oCheck(t, "D-872/refused", r.Code == 23, "agent rule add from a repo with no lore project: want exit 23 (E_POLICY_DENIED): %s", r)
 		ada.LoreIn(pc, "rule", "list", "--store", org).Never(t, body)
 		// a command the list does not name still runs for the agent there
