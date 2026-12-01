@@ -75,7 +75,9 @@ func leakTextAllows(ctx context.Context, a leakReader, rows []leakcheck.IndexRow
 				Path: fieldText(r, textAllowPath), Reason: fieldText(r, textAllowReason), By: by})
 		}
 	}
-	return out, nil
+	// #226: each allow covers its passage as the note holds it, so a
+	// re-render or a small edit of the shipped text keeps it
+	return leakcheck.ResolveTextAllows(out, rows), nil
 }
 
 // textAllowHashOf reads match_hash as the uint32 PassageHash.
