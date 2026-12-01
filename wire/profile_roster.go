@@ -147,7 +147,7 @@ func peopleWriteByAgent(set policy.Set, agent string) error {
 		}
 	}
 	e := errs.New(errs.PolicyDenied, string(policy.KeyAgentsMayManagePeople)+" is false: an agent may not change team profiles; this looks like "+agent).
-		WithHint("a person runs it in their own terminal, or sets `lore policy set --key " + string(policy.KeyAgentsMayManagePeople) + " --value true`")
+		WithHint("a person runs it in their own terminal" + errs.HintOr + "a person lets agents do it: `lore policy set --key " + string(policy.KeyAgentsMayManagePeople) + " --value true`")
 	e.NeedsPerson = true
 	return e
 }

@@ -197,7 +197,7 @@ func Detect(in Inputs) (Result, error) {
 		for _, d := range in.Extra {
 			for _, s := range d.Strong {
 				if s.matches(getenv) {
-					strong = append(strong, hit{d: d, signal: "plugin:" + d.Tool + "/" + s.Env})
+					strong = append(strong, hit{d: d, signal: pluginSignalPrefix + d.Tool + "/" + s.Env})
 					break
 				}
 			}
@@ -309,7 +309,7 @@ func staleMarker(tty bool, procs []Process, h hit) bool {
 	if !tty || len(procs) == 0 || h.weak || h.near >= 0 || len(h.d.Procs) == 0 {
 		return false
 	}
-	return !strings.HasPrefix(h.signal, processSignalPrefix) && !strings.HasPrefix(h.signal, "plugin:")
+	return !strings.HasPrefix(h.signal, processSignalPrefix) && !strings.HasPrefix(h.signal, pluginSignalPrefix)
 }
 
 // reachesSSHD reports whether an ancestor is the ssh daemon (10.2).
@@ -327,7 +327,7 @@ func sourceOfSignal(sig string) string {
 	switch {
 	case strings.HasPrefix(sig, processSignalPrefix):
 		return "process"
-	case strings.HasPrefix(sig, "plugin:"):
+	case strings.HasPrefix(sig, pluginSignalPrefix):
 		return "plugin"
 	}
 	return SourceEnv

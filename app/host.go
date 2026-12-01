@@ -228,5 +228,15 @@ func printHostErrorNamed(ctx context.Context, app *wire.App, err error) int {
 		}
 		return named(id)
 	}
+	err = cli.OutsideTool(err, toolSeenOf(app)(ctx), os.Args[1:])
 	return cli.PrintErrorNamed(os.Stdout, os.Stderr, err, cli.JSONRequested(os.Args[1:]), lazy)
+}
+
+// toolSeenOf is the coding tool app detected for a run, for a person-only
+// refusal's hint (cli.OutsideTool, devco D-1042).
+func toolSeenOf(app *wire.App) func(context.Context) cli.ToolSeen {
+	return func(ctx context.Context) cli.ToolSeen {
+		tool, seen := app.CallerTool(ctx)
+		return cli.ToolSeen{Tool: tool, Seen: seen}
+	}
 }

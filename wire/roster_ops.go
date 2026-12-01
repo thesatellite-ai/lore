@@ -618,7 +618,7 @@ func (a *App) personBehind(ctx context.Context, r rosterAt, who identity.Resolve
 		}
 	}
 	e := errs.New(errs.InvalidInput, "the agent "+who.StableKey+" has no person behind it on "+r.of()+", so it cannot "+what).
-		WithHint("its person runs it in their own terminal, or registers the agent with an owner: `lore agent start --label <l> --owner @<person>`")
+		WithHint("its person runs it in their own terminal" + errs.HintOr + "register the agent with an owner: `lore agent start --label <l> --owner @<person>`")
 	e.NeedsPerson = true
 	return whoIs{}, e
 }
