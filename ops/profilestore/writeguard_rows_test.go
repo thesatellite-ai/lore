@@ -65,42 +65,57 @@ func TestWriteGuardNamesEachRefusedRow(t *testing.T) {
 	mine := []engine.GuardedWrite{{After: addMust}, {After: addShould}, edit(webShould, "small, typed components")}
 
 	// one refused row among the member's own: that row, never his adds
-	err = profilestore.WriteGuard{Env: mem}.GuardWrite(ctx, "agency/web", append(mine, edit(webMust, "always behind a flag")))
+	// nor his edit of web's must rule (devco:D-1039: web is his team's)
+	err = profilestore.WriteGuard{Env: mem}.GuardWrite(ctx, "agency/web", append(mine, edit(webMust, "always behind a flag"), engine.GuardedWrite{After: pol}))
 	msg := messageOf(err)
-	if !errs.Has(err, errs.Refused) || !strings.Contains(msg, webMust.ID.String()) {
-		t.Fatalf("an edit of a must rule of web among his adds: %v, want E_REFUSED naming %s", err, webMust.ID)
+	if !errs.Has(err, errs.Refused) || !strings.Contains(msg, "a policy of the company folder agency/web") {
+		t.Fatalf("a policy of web among his adds: %v, want E_REFUSED for the policy", err)
 	}
-	for _, bad := range []string{addMust.ID.String(), addShould.ID.String(), webShould.ID.String(), "lore team", "a member adds rules"} {
+	for _, bad := range []string{addMust.ID.String(), addShould.ID.String(), webShould.ID.String(), webMust.ID.String(), "lore team", "a member adds rules"} {
 		if strings.Contains(msg, bad) || strings.Contains(hintOf(err), bad) {
 			t.Errorf("devco:D-1038: the refusal says %q (a change the member may make, or join a team he is on):\n%s\nhint: %s", bad, msg, hintOf(err))
 		}
 	}
-	refusedRows(t, err, webMust.ID.String())
+	refusedRows(t, err, pol.ID.String())
 
-	// several: each listed with why, per kind; raising his own should
-	// rule to must in web is his (a folder of a team he is on)
+	// devco:D-1039: his team's folder's must rules and hotfixes are his:
+	// the same batch with an edit of web's must rule, a removed critical
+	// hotfix and a should rule raised to must passes
 	gone := hfx
 	gone.Deleted = true
-	err = profilestore.WriteGuard{Env: mem}.GuardWrite(ctx, "agency/web", append(mine, edit(webMust, "x"), engine.GuardedWrite{Before: &hfx, After: gone}, engine.GuardedWrite{After: pol}, engine.GuardedWrite{Before: &webShould, After: webMust}))
+	if err = (profilestore.WriteGuard{Env: mem}).GuardWrite(ctx, "agency/web", append(mine, edit(webMust, "x"), engine.GuardedWrite{Before: &hfx, After: gone}, engine.GuardedWrite{Before: &webShould, After: webMust})); err != nil {
+		t.Errorf("devco:D-1039: his changes of web's must rule and hotfix: %v, want ok", err)
+	}
+
+	// several, in org/ (no team's folder): each listed with why, per kind;
+	// his free edit of a should rule is not named
+	err = profilestore.WriteGuard{Env: mem}.GuardWrite(ctx, "agency/org", []engine.GuardedWrite{edit(webShould, "small, typed components"), edit(webMust, "x"), {Before: &hfx, After: gone}, {After: pol}})
 	msg = messageOf(err)
 	for _, want := range []string{
-		"make 3 of these changes to agency/web",
-		webMust.ID.String() + " is a must rule of the company folder agency/web; only an admin of the org changes it",
-		hfx.ID.String() + " is a critical hotfix of the company folder agency/web; only an admin of the org changes it",
-		pol.ID.String() + " is a policy of the company folder agency/web; only an admin of the org changes it",
+		"make 3 of these changes to agency/org",
+		webMust.ID.String() + " is a must rule of the company folder agency/org; only an admin of the org changes it",
+		hfx.ID.String() + " is a critical hotfix of the company folder agency/org; only an admin of the org changes it",
+		pol.ID.String() + " is a policy of the company folder agency/org; only an admin of the org changes it",
 		"nothing was written",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("devco:D-1038: the refusal misses %q:\n%s", want, msg)
 		}
 	}
-	if strings.Contains(msg, addMust.ID.String()) || strings.Contains(msg, "lore team") {
-		t.Errorf("devco:D-1038: the refusal names an allowed add or a team command:\n%s", msg)
+	if strings.Contains(msg, webShould.ID.String()) || strings.Contains(msg, "lore team") {
+		t.Errorf("devco:D-1038: the refusal names an allowed edit or a team command:\n%s", msg)
 	}
 	if !strings.Contains(hintOf(err), "ask an admin of agency (Ada Admin) to run: ") {
 		t.Errorf("hint %q does not send them to the admin", hintOf(err))
 	}
 	refusedRows(t, err, webMust.ID.String(), hfx.ID.String(), pol.ID.String())
+
+	// another team's folder: its must rule is that team's and the admins'
+	err = profilestore.WriteGuard{Env: mem}.GuardWrite(ctx, "agency/app", []engine.GuardedWrite{edit(webMust, "z")})
+	var gr *engine.GuardRefused
+	if want := webMust.ID.String() + " is a must rule of the company folder agency/app; only an admin of the org or a member of @app changes it"; !errors.As(err, &gr) || len(gr.Rows) != 1 || gr.Rows[0].Why != want {
+		t.Errorf("devco:D-1039: in agency/app the refused row is %v, want %q", err, want)
+	}
 
 	// an add outside his teams' folders is refused with why; the org
 	// folder names no team

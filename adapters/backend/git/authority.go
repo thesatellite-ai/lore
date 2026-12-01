@@ -1375,7 +1375,7 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 				reason, credited = st.fileRefusal(c, actor, f, docOf)
 			}
 			if reason == "" && !c.snapshot {
-				reason = st.roleRefusal(c, actor, f, accepted[f.path], docOf)
+				reason = st.roleRefusal(c, actor, f, accepted[f.path], b.orgFolderName(), docOf)
 			}
 			if reason != "" {
 				a.refused[c.id] = true
@@ -1733,17 +1733,19 @@ func (d rosterDoc) pinned(table string) bool {
 // writeguard.go) applied to a commit made without lore (devco D-851): in
 // a store that holds the org folder every folder is company ground, so a
 // commit whose author is not an admin (or not on the roster at all) may
-// not change a policy, change or remove a company pinned row, or add one
-// (or raise a row to pinned) outside a folder of a team the author is on.
-// Without it a member's plain `git commit` of a must rule, with any
-// created_by it liked, reached every teammate's context as a company
+// not change a policy, and may change, remove, add or raise to pinned a
+// company pinned row only in the folder of a team the author is on at
+// that commit (devco D-1039: the team owns its folder's must rules and
+// critical/high hotfixes; orgFolder and the store's root stay an
+// admin's). Without it a member's plain `git commit` of a must rule, with
+// any created_by it liked, reached every teammate's context as a company
 // must. The author is judged, never the writer the row states: a forged
 // created_by cannot make a row an admin's. acceptedBlob is the version
 // the replay accepted last ("" none); a version whose stamp and content
 // an admin committed before (a conflict settled with --take other, a
 // revert) and a rewrite that leaves the content as it was (a format
 // migration) pass. "" = allowed.
-func (s *rosterState) roleRefusal(c replayCommit, actor string, f fileChange, acceptedBlob string, docOf func(string) (rosterDoc, bool)) string {
+func (s *rosterState) roleRefusal(c replayCommit, actor string, f fileChange, acceptedBlob, orgFolder string, docOf func(string) (rosterDoc, bool)) string {
 	if s.orgless || !s.hasAdmin() || (actor != "" && s.isAdmin(actor)) {
 		return ""
 	}
@@ -1765,6 +1767,17 @@ func (s *rosterState) roleRefusal(c replayCommit, actor string, f fileChange, ac
 	if table == schema.TablePolicies {
 		return "changes a company policy without lore and " + who
 	}
+	// the author's own team folder: membership as the replay has the
+	// roster at this commit, so a leaver's later edit and a newcomer's
+	// earlier one are both held (devco D-1039)
+	folder, _, placed := rowPlace(f.path)
+	teamOwned := placed && teamFolder(folder, orgFolder)
+	if teamOwned && actor != "" && s.onTeamOf(actor, folder) {
+		return "" // a member changes the rules of their own team's folder
+	}
+	if teamOwned {
+		who += " nor on the team @" + folder + " that owns the folder " + folder
+	}
 	var prevs []rosterDoc
 	for _, sha := range []string{f.oldBlob, acceptedBlob} {
 		if d, ok := docOf(sha); ok && !zeroBlob(sha) {
@@ -1783,11 +1796,23 @@ func (s *rosterState) roleRefusal(c replayCommit, actor string, f fileChange, ac
 	if !hasNext || !next.pinned(table) {
 		return ""
 	}
-	if folder, _, ok := rowPlace(f.path); ok && actor != "" && s.onTeamOf(actor, folder) {
-		return "" // a member adds in the folder of a team they are on
-	}
 	return "adds " + pinnedName(table) + " to the company folder, outside a folder of a team the author is on, and " + who
 }
+
+// teamFolder reports whether folder can be a team's own folder (the one
+// named like the team's handle, @web -> web): never the org folder
+// (orgFolder, "org" when the store names none) nor the store's root,
+// which stay an admin's whatever teams exist (devco D-1039).
+func teamFolder(folder, orgFolder string) bool {
+	if orgFolder == "" {
+		orgFolder = rowfs.FolderOrg
+	}
+	return folder != "" && folder != rowfs.FolderRoot && folder != rowfs.StoreDataDir && folder != orgFolder
+}
+
+// orgFolderName is the org folder this clone's store names (lore-store.yaml
+// org_folder), "" when it names none.
+func (b *Backend) orgFolderName() string { return b.marker.OrgFolder }
 
 // pinnedName names a pinned row of table in a hold's reason.
 func pinnedName(table string) string {

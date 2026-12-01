@@ -5,8 +5,9 @@ package stories
 // WW_rolecells_test.go — story WW, devco D-694 (owner use pass 5 wrong 1
 // and 2, the owner's role rule): one matrix cell per write op on company
 // ground. In an org store a member may not change a company must rule in
-// any way nor any folder policy, and adds rules only in the folder of a
-// team they are on; an admin may do everything. Every cell runs the op as
+// any way outside the folder of a team they are on (devco D-1039: inside
+// it the team owns its must rules), nor any folder policy, and adds rules
+// only in the folder of a team they are on; an admin may do everything. Every cell runs the op as
 // the member (refused with the ask-an-admin hint, and the member's store
 // clone gets no commit), then as the admin (it works). The cells share one
 // setup so the whole matrix stays a few seconds of wall time. Every name,
@@ -79,17 +80,24 @@ func TestStoryWWRoleCellPerOp(t *testing.T) {
 	m.MoveClone(t, wc, filepath.Join(m.Home, "code", "web"))
 	m.Lore(wc.Dir, "org", "link", "--org", wOrg, "--project", wubFolder, "--own", "--yes").OK(t)
 	inWeb, inOther, inOrg := wOrg+"/"+wubFolder, wOrg+"/"+wrcOther, wOrg+"/org"
-	// the company must rules the cells change, one per op that takes a row away
+	// the company must rules the cells change, one per op that takes a row
+	// away: the refused cells' in org/ (and api, another team's folder);
+	// Mo is on @web, so web's must rules are his to change (devco D-1039,
+	// the own-* cells)
 	must := map[string]string{}
-	for _, k := range []string{"edit", "delete", "move", "archive", "pin", "org"} {
-		to := inWeb
-		if k == "org" {
-			to = inOrg
+	for _, k := range []string{"edit", "delete", "move", "archive", "pin", "org", "api", "own-edit", "own-lower", "own-archive", "own-delete"} {
+		to := inOrg
+		switch {
+		case k == "api":
+			to = inOther
+		case strings.HasPrefix(k, "own-"):
+			to = inWeb
 		}
 		must[k] = wubRuleID.FindString(m.Lore(wc.Dir, "rule", "add", "--to", to, "--severity", "must", "--body", "role cell "+k+" keeps its text", "--yes").OK(t).Out())
 	}
+	ownHotfix := wrcHotfixID.FindString(m.Lore(wc.Dir, "hotfix", "add", "--to", inWeb, "--severity", "critical", "--title", "web cache poisoned", "--body", "flush the edge cache after a deploy", "--yes").OK(t).Out())
 	for i := 0; i < 2; i++ {
-		m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "role bulk cell "+strconv.Itoa(i), "--yes").OK(t)
+		m.Lore(wc.Dir, "rule", "add", "--to", inOrg, "--severity", "must", "--body", "role bulk cell "+strconv.Itoa(i), "--yes").OK(t)
 		m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "role batch cell "+strconv.Itoa(i), "--yes").OK(t)
 	}
 	m.Lore(wc.Dir, "sync").OK(t)
@@ -130,13 +138,16 @@ func TestStoryWWRoleCellPerOp(t *testing.T) {
 			refused(c.cell, c.args...)
 		}
 		mo.Lore(mc.Dir, "rule", "show", "--id", id).OK(t).Says(t, "role cell edit keeps its text", "must").Never(t, "changed by a member")
-		// pass 5 wrong 1: the org/ folder's must rule body too
+		// pass 5 wrong 1: the org/ folder's must rule body too; and another
+		// team's folder (devco D-1039: only web is Mo's)
 		refused("rule edit --body (org)", "rule", "edit", "--id", must["org"], "--body", "changed by a member")
+		refused("rule edit --severity (other team)", "rule", "edit", "--id", must["api"], "--severity", "should")
 		admin("rule", "edit", "--id", id, "--body", "role cell edit changed by the admin")
 		admin("rule", "edit", "--id", id, "--summary", "the admin's title")
 		admin("rule", "edit", "--id", id, "--activation", "manual")
 		admin("rule", "edit", "--id", id, "--severity", "should")
 		admin("rule", "edit", "--id", must["org"], "--body", "role cell org changed by the admin")
+		admin("rule", "edit", "--id", must["api"], "--severity", "should")
 	})
 
 	s.Step("D-694/rule-file-import-of-a-company-must-rule", func() {
@@ -178,9 +189,9 @@ func TestStoryWWRoleCellPerOp(t *testing.T) {
 		refused("rule archive --where", "rule", "archive", "--where", "body~=role bulk cell", "--yes")
 		// devco D-712: the bulk move runs the one-row move's role check for
 		// every row it takes, before the question and before any write
-		refused("move --from --where", "move", "--from", inWeb, "--to", inOther, "--where", "body~=role bulk cell", "--yes")
+		refused("move --from --where", "move", "--from", inOrg, "--to", inOther, "--where", "body~=role bulk cell", "--yes")
 		admin("rule", "archive", "--where", "body~=role bulk cell", "--yes")
-		admin("move", "--from", inWeb, "--to", inOther, "--where", "body~=role bulk cell", "--yes")
+		admin("move", "--from", inOrg, "--to", inOther, "--where", "body~=role bulk cell", "--yes")
 		// a batch log is the machine's own, so the member's undo is of
 		// their own batch: Mo bulk-deletes two should rules of web (a
 		// free change), Ada restores them and raises them to must; Mo's
@@ -277,6 +288,32 @@ func TestStoryWWRoleCellPerOp(t *testing.T) {
 		// the same folder web: the guard judged that alias, found no folder
 		// in it and refused Mo ("company folder acme")
 		mo.Lore(mc.Dir, "rule", "add", "--to", wOrg, "--severity", "must", "--body", "web forms escape every field", "--yes").OK(t)
+	})
+
+	s.Step("D-1039/member-changes-own-teams-folder-must-rules", func() {
+		// the owner's decision (2026-12-01): Mo is on @web, so he edits,
+		// lowers, archives and deletes web's must rules and lowers its
+		// critical hotfix himself; the admin's clone reads every change
+		// after a sync, nothing held back
+		mo.Lore(mc.Dir, "rule", "edit", "--id", must["own-edit"], "--body", "role cell own-edit reworded by mo").OK(t)
+		mo.Lore(mc.Dir, "rule", "edit", "--id", must["own-lower"], "--severity", "should").OK(t)
+		mo.Lore(mc.Dir, "rule", "archive", "--id", must["own-archive"]).OK(t)
+		mo.Lore(mc.Dir, "rule", "delete", "--id", must["own-delete"], "--yes").OK(t)
+		mo.Lore(mc.Dir, "hotfix", "edit", "--id", ownHotfix, "--severity", "low").OK(t)
+		mo.Lore(mc.Dir, "sync").OK(t).Never(t, "held back", "not pushed")
+		m.Lore(wc.Dir, "sync").OK(t).Never(t, "held back")
+		m.Lore(wc.Dir, "rule", "show", "--id", must["own-edit"]).OK(t).Says(t, "reworded by mo", "must")
+		m.Lore(wc.Dir, "rule", "show", "--id", must["own-lower"]).OK(t).Says(t, "should")
+		m.Lore(wc.Dir, "hotfix", "show", "--id", ownHotfix).OK(t).Says(t, "low")
+		m.Lore(wc.Dir, "rule", "list").OK(t).Never(t, "role cell own-archive", "role cell own-delete")
+		// off @web, web is no longer his: refused, nothing written
+		admin("team", "member", "remove", "--handle", "@"+wubFolder, "--members", "@mo")
+		admin("sync")
+		mo.Lore(mc.Dir, "sync").OK(t)
+		refused("rule edit (after leaving @web)", "rule", "edit", "--id", must["own-edit"], "--body", "changed after leaving the team")
+		admin("team", "member", "add", "--handle", "@"+wubFolder, "--members", "@mo")
+		admin("sync")
+		mo.Lore(mc.Dir, "sync").OK(t)
 	})
 
 	s.Step("D-694/team-changes-are-admin-only", func() {
@@ -421,8 +458,10 @@ func wrcNoKeys(s string, keys ...string) string {
 	return s
 }
 
-// wrcMemID / wrcAllowID find a memory id and an allow entry id in output.
+// wrcMemID / wrcAllowID / wrcHotfixID find a memory id, an allow entry
+// id and a hotfix id in output.
 var (
-	wrcMemID   = regexp.MustCompile(`mem_[0-9a-z]+`)
-	wrcAllowID = regexp.MustCompile(`sal_[0-9a-z]+`)
+	wrcMemID    = regexp.MustCompile(`mem_[0-9a-z]+`)
+	wrcAllowID  = regexp.MustCompile(`sal_[0-9a-z]+`)
+	wrcHotfixID = regexp.MustCompile(`hfx_[0-9a-f]+`)
 )

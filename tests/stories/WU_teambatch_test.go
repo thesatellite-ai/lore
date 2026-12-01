@@ -12,8 +12,9 @@ package stories
 //
 //	dry run == apply   both refuse, nothing written, with the same list
 //	the list           every row he may not change and why (a must rule of
-//	                   the org folder, an existing must rule of web), never
-//	                   an add he may make, never "join @web"
+//	                   the org folder), never an add he may make, never
+//	                   "join @web"; his edit of web's existing must rule is
+//	                   his since devco:D-1039 (web is his team's folder)
 //	--skip-refused     applies the lines he may write, writes the refused
 //	                   lines to <file>.refused.jsonl for an admin, whose
 //	                   apply of that file works as printed
@@ -80,7 +81,7 @@ func TestStoryWUTeamBatch(t *testing.T) {
 	}
 	refusedFile := filepath.Join(mo.Home, "web-notes.refused.jsonl")
 	// what the refusal names: each row he may not change, with why
-	listed := []string{"E_REFUSED", "nothing was written", "line 4", webMust, "line 5", orgMust, "must rule", "--skip-refused"}
+	listed := []string{"E_REFUSED", "nothing was written", "line 5", orgMust, "must rule", "--skip-refused"}
 	// what it must never say: an add he may make, or join a team he is on
 	never := []string{"lore team member add", "lore team add", "add rul_", "to the company folder " + inWeb + " (a member adds"}
 
@@ -88,7 +89,7 @@ func TestStoryWUTeamBatch(t *testing.T) {
 		dry := mo.Lore(mc.Dir, "batch", "apply", "--file", file, "--dry-run").Refused(t, listed...).Never(t, never...)
 		real := mo.Lore(mc.Dir, "batch", "apply", "--file", file).Refused(t, listed...).Never(t, never...)
 		for _, r := range []string{dry.Out(), real.Out()} {
-			if strings.Contains(r, "line 1 ") || strings.Contains(r, "line 2 ") || strings.Contains(r, "line 3 ") || strings.Contains(r, "line 6 ") {
+			if strings.Contains(r, "line 1 ") || strings.Contains(r, "line 2 ") || strings.Contains(r, "line 3 ") || strings.Contains(r, "line 4 ") || strings.Contains(r, webMust) || strings.Contains(r, "line 6 ") {
 				t.Fatalf("devco:D-1038: the refusal names a line Mo may write:\n%s", r)
 			}
 		}
@@ -99,22 +100,23 @@ func TestStoryWUTeamBatch(t *testing.T) {
 	})
 
 	s.Step("D-1038/skip-refused-applies-his-lines", func() {
-		mo.Lore(mc.Dir, "batch", "apply", "--file", file, "--skip-refused", "--dry-run").OK(t).Says(t, "4 line(s)", "line 4", "line 5", "nothing written")
-		r := mo.Lore(mc.Dir, "batch", "apply", "--file", file, "--skip-refused").OK(t).Says(t, "applied 4 line(s)", "line 4", webMust, "line 5", orgMust, refusedFile)
+		mo.Lore(mc.Dir, "batch", "apply", "--file", file, "--skip-refused", "--dry-run").OK(t).Says(t, "5 line(s)", "line 5", "nothing written")
+		r := mo.Lore(mc.Dir, "batch", "apply", "--file", file, "--skip-refused").OK(t).Says(t, "applied 5 line(s)", "line 5", orgMust, refusedFile)
 		r.Never(t, never...)
+		r.Never(t, webMust)
 		mo.Lore(mc.Dir, "rule", "list", "--store", inWeb).OK(t).Says(t, "web forms validate on blur", "web pages load under two seconds", "prefer small, typed components")
 		mo.Lore(mc.Dir, "memory", "list", "--store", inWeb).OK(t).Says(t, "the web build caches node modules")
 		raw, err := os.ReadFile(refusedFile)
 		if err != nil {
 			t.Fatalf("devco:D-1038: no refused file: %v\n%s", err, r)
 		}
-		if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(got) != 2 || got[0] != lines[3] || got[1] != lines[4] {
-			t.Fatalf("devco:D-1038: refused file holds %q, want lines 4 and 5", got)
+		if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(got) != 1 || got[0] != lines[4] {
+			t.Fatalf("devco:D-1038: refused file holds %q, want line 5", got)
 		}
 		// the admin applies the refused lines as printed
 		mo.Lore(mc.Dir, "sync").OK(t)
 		m.Lore(wc.Dir, "sync").OK(t)
-		m.Lore(wc.Dir, "batch", "apply", "--file", refusedFile).OK(t).Says(t, "applied 2 line(s)")
+		m.Lore(wc.Dir, "batch", "apply", "--file", refusedFile).OK(t).Says(t, "applied 1 line(s)")
 		m.Lore(wc.Dir, "rule", "show", "--id", webMust).OK(t).Says(t, "ships behind a flag, always")
 		m.Lore(wc.Dir, "rule", "show", "--id", orgMust).OK(t).Says(t, "logs in UTC, always")
 	})
