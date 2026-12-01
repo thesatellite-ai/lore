@@ -808,6 +808,9 @@ func (b *liveBackend) Write(ctx context.Context, changes []store.Change) error {
 	if len(liveRows) == 0 {
 		return nil
 	}
+	if err = s.relock(ctx); err != nil { // a read run's session let the lock go after prepare
+		return err
+	}
 	res, err := s.ref.Write(ctx, live.WriteRequest{Folder: b.folder, Rows: liveRows, BinaryVersion: s.h.cfg.Version})
 	if err != nil {
 		if len(branch) > 0 {

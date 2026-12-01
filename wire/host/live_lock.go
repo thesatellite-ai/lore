@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/lockholder"
 	"github.com/thesatellite-ai/lore/adapters/locktrace"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
@@ -34,12 +35,28 @@ type liveLock struct {
 	unlock func() error
 }
 
-// release drops the lock and closes its file.
+// release drops the lock and closes its file. A lock taken through
+// acquireLiveLock empties its holder line first, so a line left in a free
+// lock file means its holder ended without releasing (lockholder.SayLeft).
 func (l *liveLock) release() error {
-	if l.path != "" { // a probe (lockprobe.go) never reported a take
+	var clearErr error
+	if l.path != "" { // a probe (lockprobe.go) or a queue ticket never reported a take
+		clearErr = lockholder.Clear(l.f)
 		locktrace.Lock(locktrace.Released, l.path)
 	}
-	return errors.Join(l.unlock(), l.f.Close())
+	return errors.Join(clearErr, l.unlock(), l.f.Close())
+}
+
+// took marks l, just taken at path, as this process's: the holder line a
+// holder that ended without releasing left is said (taken over), then this
+// process's own line is written for the commands that wait (devco:D-1043).
+func (l *liveLock) took(ctx context.Context, path string) {
+	l.path = path
+	now := time.Now()
+	left := lockholder.LeftBy(l.f)
+	_ = lockholder.Write(l.f, now) // best effort: the line only describes, the OS lock decides
+	lockholder.SayLeft(ctx, "the live lock", path, left, now)
+	locktrace.Lock(locktrace.Taken, path)
 }
 
 // acquireLiveLock takes the lock in stateDir, waiting up to liveLockTimeout.
@@ -56,8 +73,7 @@ func acquireLiveLock(ctx context.Context, stateDir string) (*liveLock, error) {
 	if q.empty() {
 		l, err := tryLiveLock(path)
 		if err == nil {
-			l.path = path
-			locktrace.Lock(locktrace.Taken, path)
+			l.took(ctx, path)
 			return l, nil
 		}
 		if !errors.Is(err, errLiveLockBusy) {
@@ -70,14 +86,19 @@ func acquireLiveLock(ctx context.Context, stateDir string) (*liveLock, error) {
 		return nil, errs.Wrap(errs.Internal, "live lock queue", err)
 	}
 	defer ticket.leave()
-	deadline := time.Now().Add(liveLockTimeout)
+	start := time.Now()
+	deadline := start.Add(liveLockTimeout)
+	// a wait past lockholder.NoticeAfter says who holds the lock and how
+	// many wait before this command, then how long it took (devco:D-1043)
+	w := lockholder.Begin(ctx, "the live lock", path, start)
+	w.Ahead = func() int { return q.ahead(ticket, time.Now()) }
 	for {
 		poll := liveLockPoll
 		if q.first(ticket, time.Now()) {
 			l, err := tryLiveLock(path)
 			if err == nil {
-				l.path = path
-				locktrace.Lock(locktrace.Taken, path)
+				l.took(ctx, path)
+				w.Got(time.Now())
 				return l, nil
 			}
 			if !errors.Is(err, errLiveLockBusy) {
@@ -88,9 +109,12 @@ func acquireLiveLock(ctx context.Context, stateDir string) (*liveLock, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err // a cancelled caller is told so, not "locked" (as rowfs acquireFile)
 		}
-		if time.Now().After(deadline) {
-			return nil, errs.New(errs.StoreLocked, "live lock: another lore process kept "+path+" for "+liveLockTimeout.String())
+		now := time.Now()
+		if now.After(deadline) {
+			return nil, errs.New(errs.StoreLocked, "live lock: "+lockholder.Held("the live lock", path, liveLockTimeout, now)).
+				WithHint("retry once that command ends")
 		}
+		w.Tick(now)
 		t := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():

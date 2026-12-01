@@ -107,6 +107,25 @@ func (q liveQueue) first(t *liveTicket, now time.Time) bool {
 	return true
 }
 
+// ahead counts the held tickets older than t: the commands that take the
+// live lock before t's (lockholder.Wait.Ahead).
+func (q liveQueue) ahead(t *liveTicket, now time.Time) int {
+	names, err := q.tickets()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, name := range names {
+		if name >= t.name {
+			break
+		}
+		if q.held(name, now) {
+			n++
+		}
+	}
+	return n
+}
+
 // held reports whether ticket n still has a waiter. A free lock on a ticket
 // past the grace means its process is gone: the ticket is removed.
 func (q liveQueue) held(n string, now time.Time) bool {

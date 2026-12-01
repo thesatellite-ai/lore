@@ -3,11 +3,11 @@ package rowfs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/lockholder"
 	"github.com/thesatellite-ai/lore/adapters/locktrace"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/store"
@@ -54,18 +54,10 @@ func (l *fileLock) release() error {
 	return errors.Join(unlockErr, l.file.Close())
 }
 
-// writeHolder records the holder's pid and time in the lock file, for
-// `lore doctor`; nothing decides on it.
-func writeHolder(f *os.File) error {
-	if err := f.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := f.Seek(0, 0); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintf(f, "%d %s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
-	return err
-}
+// writeHolder records the holder's pid, time and command in the lock file
+// (lockholder.Line), for `lore doctor` and for a command waiting on it;
+// nothing decides on it.
+func writeHolder(f *os.File) error { return lockholder.Write(f, time.Now()) }
 
 // acquireFile takes the OS lock at path, polling until wait has passed or
 // ctx ends. A timeout is store.ErrLocked (E_STORE_LOCKED).
@@ -73,12 +65,16 @@ func acquireFile(ctx context.Context, path string, wait time.Duration) (*fileLoc
 	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return nil, errs.FileIO("create the lock folder", filepath.Dir(path), err)
 	}
-	deadline := time.Now().Add(wait)
+	start := time.Now()
+	deadline := start.Add(wait)
+	// a wait past lockholder.NoticeAfter says who holds the lock (devco:D-1043)
+	w := lockholder.Begin(ctx, "the store lock", path, start)
 	for waited := false; ; waited = true {
 		l, err := tryLock(path)
 		if err == nil {
 			l.path = path
 			locktrace.Lock(locktrace.Taken, path)
+			w.Got(time.Now())
 			return l, nil
 		}
 		if errs.CodeOf(err) == errs.SymlinkDB {
@@ -97,9 +93,11 @@ func acquireFile(ctx context.Context, path string, wait time.Duration) (*fileLoc
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !time.Now().Before(deadline) {
-			return nil, lockedErr(wait)
+		now := time.Now()
+		if !now.Before(deadline) {
+			return nil, heldErr(path, wait, now)
 		}
+		w.Tick(now)
 		t := time.NewTimer(lockPoll)
 		select {
 		case <-ctx.Done():
@@ -137,6 +135,14 @@ func refuseLinkedLock(path string) error {
 	}
 	return errs.New(errs.SymlinkDB, "rowfs: refusing the store lock "+path+": it is a symbolic link").
 		WithHint("lore never writes its lock through a link; remove " + path + " (lore creates a plain one)")
+}
+
+// heldErr is the E_STORE_LOCKED error of a wait for the lock at path that
+// ran out: it names the holder (lockholder.Held), so the person sees which
+// command kept it.
+func heldErr(path string, wait time.Duration, now time.Time) error {
+	return errs.Wrap(errs.StoreLocked, "rowfs: "+lockholder.Held("the store lock", path, wait, now), store.ErrLocked).
+		WithHint("retry once it ends; `lore doctor` names the holder")
 }
 
 // lockedErr is the E_STORE_LOCKED error after waiting wait.
