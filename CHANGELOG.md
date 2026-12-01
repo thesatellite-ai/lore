@@ -476,6 +476,7 @@ lore 0.1.18: a new core under every command, and the first release whose source 
 
 ### Documentation
 
+- Contributing: fixes land on `dev` and `main` moves only at a release, so `task check:after-land` now runs the full gate on `origin/dev` (`LORE_AFTER_LAND_REF` tests another ref) and `task check:fast` counts the files changed since the merge base with `origin/dev` (`FAST_BASE` names another base); [DEVELOPMENT.md](docs/DEVELOPMENT.md#landing-checkfast-for-a-small-fix-the-full-gate-on-dev) and CONTRIBUTING.md say the same.
 - Learning path: [docs/README.md](docs/README.md) walks in thirteen steps from a first rule to a team with setups, invites, profiles, a client and CI, links every step's example script and its output, and its "Start from your goal" table covers the new guides and decision pages.
 - Decision guides in [docs/choosing](docs/choosing/README.md): which storage backend and cache ([backend](docs/choosing/backend.md)), which command for which job ([workflow-methods](docs/choosing/workflow-methods.md)), and which options for which kind of team ([by-team-shape](docs/choosing/by-team-shape.md)); the existing choosing pages corrected against 0.1.18.
 - Pages for the plain store layout: [Where lore keeps things](docs/operations/where-lore-keeps-things.md) (`lore where`, lore's home), [Stores as plain folders](docs/sync/store-clones.md), [Editing by hand](docs/sync/editing-by-hand.md) and [Edit a row in your editor](docs/knowledge/editing-rows.md), with the docs example section `files` run against the real binary.
