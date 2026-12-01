@@ -7,7 +7,8 @@ package repoguard
 // ~/.config/names-guard/terms.txt) and nothing derived from it (no hash, no
 // length, no count) is committed, since a hash of a short name is reversed in
 // seconds (D-982 removed the hash list D-981 had added). tests/lib/
-// names-guard.sh is the one check: whole words, case-insensitive, in tracked
+// names-guard.sh is the one check: whole words, case-insensitive (a term
+// spelled like a language keyword only where a name sits, D-1040), in tracked
 // text files and paths, in commit authors and messages, in added lines or on
 // stdin; it names the place, never the word, and without a list it prints one
 // line and passes. These tests run it on the real tree when a list exists and
@@ -300,5 +301,77 @@ func TestPrePushRefusesListedWord(t *testing.T) {
 	code, out, runs := r.push(r.git("rev-parse", "HEAD"), r.pathWithTask())
 	if code != 0 || runs != 1 || strings.Count(out, "names-guard: no list at ") != 1 {
 		t.Fatalf("without a list the hook says so once and goes on to the gate: %d runs=%d %s", code, runs, out)
+	}
+}
+
+// TestNamesGuardKeywordTerms (devco D-1040): a listed term spelled like a
+// shell, Python or Go keyword (made-up lists holding "esac" and "lambda"
+// here) does not hit the keyword used as code, so scripts and helpers that use
+// it pass; the same word written as a name still hits: capitalised or upper
+// case in prose, in an email address or handle, as a person's folder. A term
+// that is no keyword keeps the plain whole-word, case-insensitive rule. The
+// same rule holds in --files, --stdin, --messages and --added.
+func TestNamesGuardKeywordTerms(t *testing.T) {
+	t.Parallel()
+	env := []string{"NAMES_GUARD_FILE=" + writeNamesList(t, "Esac", "lambda", "zorblax")}
+	r := guardRepo(t, map[string]string{
+		"run.sh":    "case \"$x\" in\na) echo a ;;\nesac\nif true; then esac=1; fi\n",
+		"helper.py": "f = lambda x: x\nsorted(xs, key=lambda v: v)\n",
+		"hook.go":   "const hook = `case $1 in\n*) ;;\nesac`\n",
+		"notes.md":  "line one\nthanks Esac for the review\n",
+		"shout.md":  "LAMBDA wrote it\n",
+		"mail.txt":  "write to esac@example.com\nor lambda.dev@example.com\nor bob@lambda.example\n@esac said so\ncd /home/esac/src\n",
+		"plain.md":  "the zorblax repo\n",
+		"fine.md":   "esacs and lambda_x and xesac are other words\n",
+	})
+	out, code := runNamesGuard(t, r.dir, env, "", "--files")
+	if code != 1 {
+		t.Fatalf("--files: exit %d, want 1:\n%s", code, out)
+	}
+	want := []string{"notes.md:2:", "shout.md:1:", "mail.txt:1:", "mail.txt:2:", "mail.txt:3:", "mail.txt:4:", "mail.txt:5:", "plain.md:1:"}
+	for _, w := range want {
+		if !strings.Contains(out, w) {
+			t.Errorf("--files lacks %q:\n%s", w, out)
+		}
+	}
+	if got := strings.Count(out, "names-guard: "); got != len(want) {
+		t.Errorf("--files: %d hits, want %d (the keyword as code is no hit):\n%s", got, len(want), out)
+	}
+	for _, not := range []string{"run.sh", "helper.py", "hook.go", "fine.md"} {
+		if strings.Contains(out, not) {
+			t.Errorf("--files names %s, which uses the keyword as code only:\n%s", not, out)
+		}
+	}
+	if strings.Contains(strings.ToLower(out), "esac") || strings.Contains(strings.ToLower(out), "lambda") || mentionsTerm(out) {
+		t.Errorf("the report prints a listed word:\n%s", out)
+	}
+
+	in := "esac\nThe Esac repo\nf = lambda v: v\nping lambda@example.com\n"
+	out, code = runNamesGuard(t, t.TempDir(), env, in, "--stdin")
+	if code != 1 || !strings.Contains(out, "stdin line 2:") || !strings.Contains(out, "stdin line 4:") || strings.Count(out, "names-guard: ") != 2 {
+		t.Errorf("--stdin: exit %d, want 1 naming lines 2 and 4 only:\n%s", code, out)
+	}
+
+	c := guardRepo(t, map[string]string{"a.sh": "one\n"})
+	base := c.git("rev-parse", "HEAD")
+	c.write("a.sh", "case $1 in\n*) ;;\nesac\n")
+	c.git("commit", "-qam", "fix: close the case with esac, sort with a lambda")
+	code1 := c.git("rev-parse", "HEAD")
+	if out, code := runNamesGuard(t, c.dir, env, "", "--messages", base+"..HEAD"); code != 0 {
+		t.Errorf("--messages on keywords as code: exit %d:\n%s", code, out)
+	}
+	if out, code := runNamesGuard(t, c.dir, env, "", "--added", base+"..HEAD"); code != 0 {
+		t.Errorf("--added on keywords as code: exit %d:\n%s", code, out)
+	}
+	c.write("a.sh", "ask Esac\n")
+	c.git("-c", "user.email=lambda@example.com", "commit", "-qam", "fix: thanks to Lambda")
+	bad := c.git("rev-parse", "HEAD")
+	out, code = runNamesGuard(t, c.dir, env, "", "--messages", base+"..HEAD")
+	if code != 1 || !strings.Contains(out, bad) || strings.Contains(out, code1) {
+		t.Errorf("--messages: exit %d, want 1 naming %s only:\n%s", code, bad, out)
+	}
+	out, code = runNamesGuard(t, c.dir, env, "", "--added", base+"..HEAD")
+	if code != 1 || !strings.Contains(out, bad) || strings.Contains(out, code1) {
+		t.Errorf("--added: exit %d, want 1 naming %s only:\n%s", code, bad, out)
 	}
 }

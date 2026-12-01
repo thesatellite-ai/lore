@@ -12,7 +12,21 @@
 #
 # A hit is a whole-word, case-insensitive match: letters, digits and _ are
 # word characters, so "acme" hits "Acme," "acme-web" and "x@acme.io" but not
-# "acmes" or "acme_app". The report names where (file:line, a commit), never
+# "acmes" or "acme_app".
+#
+# Keyword terms (devco D-1040). A person's name can be spelled exactly like a
+# shell, Python or Go keyword, and then every script using the keyword would
+# hit. For a listed term that is one of the words in $keywords below, the
+# lowercase spelling counts as the keyword: it is a hit only where a name
+# would sit, namely a spelling that is not all lowercase (a name in prose:
+# capitalised or upper case), an email or handle (the term right before '@'
+# or a '.', '-', '+' joined part of the address before it, or a part of the
+# domain or handle after '@') and a person's folder (/home/<term>,
+# /Users/<term>). The lowercase word used as code (`<keyword> x`, `x <keyword>`)
+# is not a hit. Every other term keeps the whole-word rule above exactly; all
+# modes (--files, --messages, --added, --stdin) use the same rule.
+#
+# The report names where (file:line, a commit), never
 # the word. Terms in tests/lib/names-guard-allow.txt ($NAMES_GUARD_ALLOW
 # overrides it) are dropped from the list: generic words that may be on
 # someone's list but are fine here.
@@ -57,12 +71,59 @@ if [ -r "$allow" ]; then norm "$allow" >"$work/allow"; else : >"$work/allow"; fi
 comm -23 "$work/list" "$work/allow" >"$work/terms"
 [ -s "$work/terms" ] || exit 0
 
-# has_term: stdin holds a listed term; lines prints the numbers of the lines
-# that do. Neither prints the matched text. has_term reads all its input (no
-# -q): stopping early would kill the writer with SIGPIPE, and pipefail would
-# then report a hit as clean.
-has_term() { grep -i -w -F -f "$work/terms" >/dev/null; }
-lines() { grep -n -i -w -F -f "$work/terms" | cut -d: -f1; }
+# keywords: shell, Python and Go keywords that are also given names somewhere.
+# Kept short and generic: a term outside it keeps the plain whole-word rule.
+keywords=" case chan def do done elif else esac fi for from func function go import in lambda pass select then type until var while with yield "
+
+# kw_patterns prints the extended regular expressions under which the keyword
+# term $1 (lowercase ASCII letters only, as every keyword is) is a name: any
+# spelling holding an upper-case letter as a whole word, the lowercase word in
+# an email address or handle, and the lowercase word as a person's folder.
+kw_patterns() {
+	local k=$1 n=${#1} i j c up alt="" b='[^A-Za-z0-9_]'
+	for ((i = 0; i < n; i++)); do
+		up=""
+		for ((j = 0; j < n; j++)); do
+			c=${k:j:1}
+			if [ "$j" -lt "$i" ] || [ "$j" -gt "$i" ]; then
+				up+="[$c$(printf '%s' "$c" | tr '[:lower:]' '[:upper:]')]"
+			else
+				up+=$(printf '%s' "$c" | tr '[:lower:]' '[:upper:]')
+			fi
+		done
+		alt+="${alt:+|}$up"
+	done
+	printf '%s\n' \
+		"(^|$b)($alt)(\$|$b)" \
+		"(^|$b)$k([.+-][A-Za-z0-9._%+-]*)?@" \
+		"@([A-Za-z0-9-]+\.)*$k(\$|$b)" \
+		"[/\\](home|Users)[/\\]$k(\$|$b)"
+}
+
+# Split the terms: plain ones go to a fixed-string list, keyword ones to the
+# regular expressions above. Both files stay in the private temp folder.
+: >"$work/plain"
+: >"$work/kw"
+while IFS= read -r t; do
+	if [[ $t =~ ^[a-z]+$ ]] && [[ $keywords == *" $t "* ]]; then
+		kw_patterns "$t" >>"$work/kw"
+	else
+		printf '%s\n' "$t" >>"$work/plain"
+	fi
+done <"$work/terms"
+
+# lines prints the numbers of the lines of stdin that hold a listed term;
+# has_term says whether any does. Neither prints the matched text. Both read
+# all their input (no -q): stopping early would kill the writer with SIGPIPE,
+# and pipefail would then report a hit as clean.
+lines() {
+	cat >"$work/in"
+	{
+		if [ -s "$work/plain" ]; then grep -n -i -w -F -f "$work/plain" "$work/in" || true; fi
+		if [ -s "$work/kw" ]; then grep -n -E -f "$work/kw" "$work/in" || true; fi
+	} | cut -d: -f1 | sort -n -u
+}
+has_term() { [ -n "$(lines)" ]; }
 
 found=0
 case "$mode" in
@@ -70,6 +131,8 @@ case "$mode" in
 	top=$(git rev-parse --show-toplevel)
 	cd "$top"
 	# -I skips binary files (a NUL byte, as git decides), -l names the files.
+	# The whole-word search over every term finds a superset of the files that
+	# hit (a keyword term may be only code there); lines decides per line.
 	while IFS= read -r -d '' f; do
 		for n in $(lines <"$f"); do
 			echo "names-guard: $f:$n: a listed word; replace it with a made-up name (acme, alice, example.com)"
