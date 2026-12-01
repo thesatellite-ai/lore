@@ -165,6 +165,7 @@ pending   2 write(s) not confirmed by the remote
           accepted              → done; local main is never read or moved
           main moved meanwhile  → start again on the new origin/main
           main is protected     → ride along (next section)
+          a client repo         → push to branch lore/land for a pull request instead (below)
           no main on the remote → nothing to land yet (a brand-new repo): quiet, rows stay live
 
  when:  lore sync · lore land · your own git push of main (pre-push adds the landing
@@ -184,6 +185,14 @@ lore live: landed on main; this checkout is on feature, so those rows show here 
 ```
 
 Run `git merge origin/main` (or `git pull origin main`) on the branch and the rows show again. Nothing is lost: the rows are on `main`, and teammates on `main` see them at once.
+
+**In a client repo: through a pull request.** A repo the org names a client repo takes changes through pull requests, often only by convention (no branch protection refuses a push). There `lore sync` and `lore land` never push the landing onto `main`: the commit goes to the branch `lore/land`, built on `origin/main`'s tip, and the line says how to open the pull request where it is printed (`gh pr create --base main --head lore/land --fill` for a GitHub remote when `gh` is installed, the GitHub compare page without it, plain words for any other host):
+
+```text
+lore live: 2 row(s) went to branch lore/land, not main: this client repo takes changes through pull requests; open it with `gh pr create --base main --head lore/land --fill` (`git config lore.landdirect true` lets lore push to main directly)
+```
+
+A sync before the merge pushes nothing and says `wait for their pull request in branch lore/land`; a newer landing while the pull request is open replaces the branch (lore owns it). The rows stay live until `main` holds them, then leave live as above. A person running `lore sync` or `lore land` at a terminal (not an agent) is asked first and may answer `y` to push to `main` this once. `git config lore.landdirect true` (in the clone, or `--global` for every repo) lets lore push to the default branch directly, as in an own repo. An own repo lands on `main` as before.
 
 `lore land --dry-run` prints the plan for every row with its reason. `lore explain --id <id>` gives the decision for one row (`land: waits: main is protected; rides on your next push`).
 

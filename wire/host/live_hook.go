@@ -149,6 +149,11 @@ type LiveConfig struct {
 	// cmd/lore passes the org resolution's role. nil installs nothing and
 	// treats every repo as an own repo.
 	ClientRepo func(ctx context.Context) bool
+	// LandAsk asks the person at the terminal whether a client repo's
+	// landing may push straight to its default branch (live_landpr.go,
+	// devco:D-1046); without a yes it goes to LandPRBranch. cmd/lore passes
+	// a stdin prompt that answers false without a terminal; nil never asks.
+	LandAsk LandAskFunc
 }
 
 // Leak check actions (the refusal names them).
