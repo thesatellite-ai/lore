@@ -14,6 +14,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -208,16 +210,16 @@ func (o ops) leaksAllowRefusal(ctx context.Context, in LeaksAllowIn) (RowOut, er
 			skipped++
 			continue
 		}
-		path := ""
 		if p.File != "" {
-			fa, fok := o.env.(FileAllower)
-			if !fok {
-				return RowOut{}, errs.New(errs.Unsupported, "leaks allow --from-refusal: a refusal naming files needs a repo")
+			// H-310 (#231): the refusal keeps the file as the commit check
+			// names it, relative to the repo top, which is the key the check
+			// compares with; read from the working directory it named
+			// another file in a lore project in a subfolder of the repo.
+			rel, perr := refusalFile(p.File)
+			if perr != nil {
+				return RowOut{}, perr
 			}
-			if path, err = fa.RepoFilePath(ctx, p.File); err != nil {
-				return RowOut{}, err
-			}
-			p.File = path
+			p.File = rel
 		}
 		have, herr := o.hasTextAllow(ctx, src, p)
 		if herr != nil {
@@ -303,4 +305,16 @@ func (o ops) hasTextAllow(ctx context.Context, src store.Source, p leakcheck.Ref
 		}
 	}
 	return false, nil
+}
+
+// refusalFile is the repo-top relative slash path a kept refusal names, as
+// the allow stores it. A refusal file is written by lore, so an absolute or
+// escaping path means it was edited by hand: refused, never followed.
+func refusalFile(p string) (string, error) {
+	c := path.Clean(filepath.ToSlash(p))
+	if path.IsAbs(c) || filepath.IsAbs(p) || c == "." || c == ".." || strings.HasPrefix(c, "../") {
+		return "", errs.New(errs.InvalidInput, "leaks allow --from-refusal: the last refusal names "+quote(p)+", not a file in this repo").
+			WithHint("run the refused git commit or git push again, then lore leaks allow --from-refusal --reason \"<why it is public>\"")
+	}
+	return c, nil
 }
