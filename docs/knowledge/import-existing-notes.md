@@ -69,6 +69,22 @@ $ lore batch apply --file notes.jsonl --yes
 applied 5 line(s) in 2 store write(s) (stores: repo, acme/notes); batch bat_7c21…e04a (undo: lore batch undo --id bat_7c21…e04a)
 ```
 
+In an org's store the role rule judges every line before anything is written ([members › roles](../team/members.md)): a member writes rules and notes in the folder of a team they are on, but changing a company must rule (of the org folder or of their own team's folder) or a policy is an admin's. The file stays one change: if any line is one only an admin may make, `lore batch apply` refuses the whole file and writes nothing, and its `--dry-run` refuses it the same way, listing every such line with its rows and why. `--skip-refused` applies the other lines instead and writes the refused ones, as they were, to `<file>.refused.jsonl` next to the file, for an admin to apply with `lore batch apply --file <file>.refused.jsonl` (with `--dry-run` it lists them and writes nothing):
+
+```console
+$ lore batch apply --file web-notes.jsonl
+ERROR: [E_REFUSED] batch apply: 2 line(s) change what only an admin of the org may change, so nothing was written:
+  line 4 (rule edit): rul_5b1e…92ac is a must rule of the company folder acme/web; only an admin of the org changes it
+  line 5 (rule edit): rul_0c7d…4f18 is a must rule of the company folder acme/org; only an admin of the org changes it
+  hint: apply the other lines with: lore batch apply --file web-notes.jsonl --skip-refused (it writes these 2 line(s) to web-notes.refused.jsonl), then ask an admin of acme (Ada Admin) to run: lore batch apply --file web-notes.refused.jsonl
+$ lore batch apply --file web-notes.jsonl --skip-refused
+applied 3 line(s) in 1 store write(s) (stores: acme/web); batch bat_41d0…7b2e (undo: lore batch undo --id bat_41d0…7b2e)
+skipped 2 line(s) only an admin of the org may write:
+  line 4 (rule edit): rul_5b1e…92ac is a must rule of the company folder acme/web; only an admin of the org changes it
+  line 5 (rule edit): rul_0c7d…4f18 is a must rule of the company folder acme/org; only an admin of the org changes it
+written to web-notes.refused.jsonl; ask an admin of acme (Ada Admin) to run: lore batch apply --file web-notes.refused.jsonl
+```
+
 ## Draft notes from a technical doc: lore docs import
 
 A `TECHNICAL.md` or `README.md` already says how the code works and why some choices were made, but an agent only sees what lore holds. `lore docs import --from <file>` (repeat `--from` for several files) reads the doc and drafts one note per section: a memory whose first line is the heading path (`widget module › Overview`) followed by the section's paragraphs and lists, so a list stays with the sentence that introduces it and nested items stay under their item. A decision with status `proposed` is drafted where a section names its choice with labelled paragraphs (`Decision.` or `Chosen:`, with `Considered.`, `Why.` or `Rationale:` beside it), titled with the section's heading and holding every alternative and reason; a paragraph that states a choice and its reason ("we chose X over Y because …") is a proposed decision of its own. A section longer than about 2,000 characters is cut into parts at paragraph breaks (`… (part 2)`). Code blocks, tables, HTML, link-only lines (a table of contents, "See [X](x)."), boilerplate sections (contents, license, contributing, code of conduct, badges, acknowledgements) and sections with too few words are left out. No model is called, so the same doc always gives the same notes.

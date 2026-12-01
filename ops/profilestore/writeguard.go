@@ -30,6 +30,7 @@ package profilestore
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/engine"
@@ -163,21 +164,21 @@ type WriteGuard struct{ Env PlaceEnv }
 func (g WriteGuard) PlaceLabel(src store.Source) string { return labelOf(g.Env, src) }
 
 // GuardWrite refuses a member's change the role rule keeps for admins
-// (see the table above); nothing is written when it does.
+// (see the table above); nothing is written when it does. The refusal
+// names every row of the write the member may not change and why
+// (devco:D-1038): an add in the folder of a team they are on is never one
+// of them, even when another row of the same write is refused, and only
+// an add outside their teams' folders is told about a team.
 func (g WriteGuard) GuardWrite(ctx context.Context, target store.Source, writes []engine.GuardedWrite) error {
-	var kinds []string
-	var hit engine.GuardedWrite
+	var held []engine.GuardedWrite
 	for _, w := range writes {
 		k := Classify(w)
 		if k == ChangeFree || (k == ChangeTeam && joinsOwnInvite(ctx, w)) {
 			continue
 		}
-		if len(kinds) == 0 {
-			hit = w
-		}
-		kinds = append(kinds, k)
+		held = append(held, w)
 	}
-	if len(kinds) == 0 {
+	if len(held) == 0 {
 		return nil
 	}
 	src, lv := placeOf(ctx, g.Env, target)
@@ -203,28 +204,68 @@ func (g WriteGuard) GuardWrite(ctx context.Context, target store.Source, writes 
 	// place is the real <org>/<folder>: a linked repo attaches its folder
 	// under the bare org name, which names no folder (devco D-694).
 	place := store.Source(labelOf(g.Env, src))
-	onlyAdds := !slices.ContainsFunc(kinds, func(k string) bool { return k != ChangeAdd })
-	if onlyAdds {
-		teams, terr := callerTeams(ctx, r)
-		if terr != nil {
-			return terr
+	var refused []engine.GuardedWrite
+	var teams []string
+	teamsRead := false
+	for _, w := range held {
+		if Classify(w) == ChangeAdd {
+			if !teamsRead {
+				t, terr := callerTeams(ctx, r)
+				if terr != nil {
+					return terr
+				}
+				teams, teamsRead = t, true
+			}
+			if slices.Contains(teams, folderOf(place)) {
+				continue // an add in the folder of a team they are on
+			}
 		}
-		if slices.Contains(teams, folderOf(place)) {
-			return nil
-		}
+		refused = append(refused, w)
 	}
-	return refusal(ctx, r, a, place, PlaceTo(ctx, g.Env, src), kinds[0], hit)
+	if len(refused) == 0 {
+		return nil
+	}
+	return refusal(ctx, r, a, place, PlaceTo(ctx, g.Env, src), refused)
 }
 
-// refusal is the E_REFUSED of the guard: the command's wording (WithAsk)
-// when it gave one, else what the write does. to is the full place an
-// admin's line names (PlaceTo). A policy change no command named (a batch
-// undo or an import of a policy row) gets the exact `lore policy set|unset
-// … --to <org>/<folder> --yes` that makes it, and a member's add outside
-// their team's folder the admin's exact add with that --to plus the roster
-// command putting them on the folder's team (devco D-694); any other
-// change asks for the same command, which an admin runs as written.
-func refusal(ctx context.Context, r Roster, a Admins, src store.Source, to, kind string, w engine.GuardedWrite) error {
+// refusal is the E_REFUSED of the guard, its cause the refused rows
+// (engine.GuardRefused). One row: the command's wording (WithAsk) when it
+// gave one, else what the write does. to is the full place an admin's
+// line names (PlaceTo). A policy change no command named (a batch undo or
+// an import of a policy row) gets the exact `lore policy set|unset …
+// --to <org>/<folder> --yes` that makes it, and a member's add outside
+// their team's folder the admin's exact add with that --to plus the
+// roster command putting them on the folder's team (devco D-694); any
+// other change asks for the same command, which an admin runs as written.
+// Several rows: each is listed with why, and the admin is asked for the
+// same command.
+func refusal(ctx context.Context, r Roster, a Admins, src store.Source, to string, refused []engine.GuardedWrite) error {
+	cause := &engine.GuardRefused{Ask: a.Who()}
+	for _, w := range refused {
+		cause.Rows = append(cause.Rows, engine.RefusedRow{ID: w.After.ID.String(), Why: guardWhy(src, Classify(w), w)})
+	}
+	var e *errs.Error
+	if len(refused) == 1 {
+		e = refuseOne(ctx, r, a, src, to, Classify(refused[0]), refused[0])
+	} else {
+		var b strings.Builder
+		for _, row := range cause.Rows {
+			b.WriteString("\n  - " + row.Why)
+		}
+		line := "the same command"
+		if k, ok := askOf(ctx); ok {
+			line = k.line
+		}
+		e = errs.New(errs.Refused, "only an admin of the org can make "+strconv.Itoa(len(refused))+" of these changes to "+string(src)+
+			", and you are not one on the roster of "+r.Where()+"; nothing was written:"+b.String()).
+			WithHint("ask " + a.Who() + " to run: " + line)
+	}
+	e.Cause = cause
+	return e
+}
+
+// refuseOne is the refusal of one row (refusal).
+func refuseOne(ctx context.Context, r Roster, a Admins, src store.Source, to, kind string, w engine.GuardedWrite) *errs.Error {
 	does, line := guardDoes(src, kind, w), "the same command"
 	switch kind {
 	case ChangePolicy:
@@ -246,6 +287,37 @@ func refusal(ctx context.Context, r Roster, a Admins, src store.Source, to, kind
 		does += " (a member adds rules and notes only in the folder of a team they are on, or in their personal store)"
 	}
 	return refuseMember(r, a, does, line)
+}
+
+// guardWhy is one refused row as a refusal lists it: the row, what it is
+// or what the write does to it, and that only an admin of the org may.
+func guardWhy(src store.Source, kind string, w engine.GuardedWrite) string {
+	id := w.After.ID.String()
+	const admin = "; only an admin of the org "
+	switch kind {
+	case ChangePolicy:
+		return id + " is a policy of the company folder " + string(src) + admin + "changes it"
+	case ChangePinned:
+		return id + " is " + pinnedName(*w.Before) + " of the company folder " + string(src) + admin + "changes it"
+	case ChangeTeam:
+		return id + ": " + TeamDoes(fieldText(w.After, "handle"))
+	}
+	does := id + " would be added to the company folder " + string(src)
+	if w.Before != nil {
+		does = id + " would become " + pinnedName(w.After) + " of the company folder " + string(src)
+	}
+	if f := folderOf(src); f != "" && f != orgFolderName {
+		return does + ", and you are on no team whose folder it is (@" + f + ")"
+	}
+	return does + admin + "adds or raises rows there"
+}
+
+// pinnedName names a company pinned row's kind ("a must rule").
+func pinnedName(r row.Row) string {
+	if r.Table == schema.TableHotfixes {
+		return "a " + fieldText(r, fieldSeverity) + " hotfix"
+	}
+	return "a must rule"
 }
 
 // guardDoes says what a write did when no command named it.

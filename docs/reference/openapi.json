@@ -7991,6 +7991,10 @@
                     "type": "string",
                     "description": "a JSON-lines file: one write per line, {\"op\": \"memory add\", \"input\": {\u003cthe op's flags\u003e}}; blank and # lines are skipped"
                   },
+                  "skip_refused": {
+                    "type": "boolean",
+                    "description": "apply the lines you may write and write the lines only an admin of the org may write to \u003cfile\u003e.refused.jsonl, for an admin to apply"
+                  },
                   "yes": {
                     "type": "boolean",
                     "description": "repeat after E_NEEDS_CONFIRM once the person said yes"
@@ -8012,6 +8016,9 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "ask": {
+                      "type": "string"
+                    },
                     "batch": {
                       "type": "string"
                     },
@@ -8020,6 +8027,46 @@
                     },
                     "lines": {
                       "type": "integer"
+                    },
+                    "refused": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "line": {
+                            "type": "integer"
+                          },
+                          "op": {
+                            "type": "string"
+                          },
+                          "rows": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "why": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "why"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "line",
+                          "op",
+                          "rows"
+                        ]
+                      }
+                    },
+                    "refused_file": {
+                      "type": "string"
                     },
                     "stores": {
                       "type": "array",

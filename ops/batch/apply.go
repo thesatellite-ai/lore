@@ -21,6 +21,16 @@ package batch
 //	                          all under one bat_ id: `lore batch undo`
 //	--dry-run                 the same runs, then the stage is dropped
 //
+// The role rule (devco:D-1038): each line's rows are judged by the write
+// guard as the line is staged (engine.GuardStagedSince; a dry run's
+// check-only stage judges them at put), so a line a member may not write
+// (an edit of a company must rule, an add outside their teams' folders)
+// is found before any store write, and the dry run refuses exactly as the
+// apply does. The batch stays atomic: any such line refuses the whole
+// file, listing every one of them with why, and nothing is written.
+// --skip-refused applies the other lines instead and writes the refused
+// ones to <file>.refused.jsonl, for an admin to apply as it is.
+//
 // A line that writes a row an earlier line of the file already wrote
 // (two edits of one row) cannot join the stage (it cannot read its own
 // rows back): what is staged is written first, then that line starts the
@@ -80,6 +90,26 @@ var applyNotOps = []string{"meta.add", "meta.edit", "meta.value.add", "tag.add",
 type ApplyIn struct {
 	File   string `json:"file" arg:"0" desc:"a JSON-lines file: one write per line, {\"op\": \"memory add\", \"input\": {<the op's flags>}}; blank and # lines are skipped"`
 	DryRun bool   `json:"dry_run,omitempty" flag:"dry-run" desc:"run every line's checks and write nothing"`
+	// SkipRefused applies the lines the role rule lets the caller write
+	// and writes the rest to <file>.refused.jsonl (devco:D-1038).
+	SkipRefused bool `json:"skip_refused,omitempty" flag:"skip-refused" desc:"apply the lines you may write and write the lines only an admin of the org may write to <file>.refused.jsonl, for an admin to apply"`
+}
+
+// RefusedLine is a line of the file the role rule refuses the caller
+// (devco:D-1038): its rows, each with why.
+type RefusedLine struct {
+	// Line is the 1-based line number in the file.
+	Line int `json:"line"`
+	// Op is the line's operation ("rule.edit").
+	Op string `json:"op"`
+	// Rows are the line's refused rows.
+	Rows []RefusedRow `json:"rows"`
+}
+
+// RefusedRow is one refused row of a line.
+type RefusedRow struct {
+	ID  string `json:"id"`
+	Why string `json:"why"`
 }
 
 // ApplyOut is the output of batch.apply.
@@ -95,6 +125,12 @@ type ApplyOut struct {
 	// earlier line already wrote.
 	Writes int  `json:"writes"`
 	DryRun bool `json:"dry_run"`
+	// Refused are the lines --skip-refused left out (devco:D-1038).
+	Refused []RefusedLine `json:"refused,omitempty"`
+	// RefusedFile is where --skip-refused wrote them ("" on --dry-run).
+	RefusedFile string `json:"refused_file,omitempty"`
+	// Ask is who may write the refused lines ("an admin of acme (Ada)").
+	Ask string `json:"ask,omitempty"`
 }
 
 // Text implements op.Texter.
@@ -104,11 +140,60 @@ func (o ApplyOut) Text() string {
 		stores = "none"
 	}
 	if o.DryRun {
-		return "checked " + strconv.Itoa(o.Lines) + " line(s): every one would be written (stores: " + stores +
-			"); nothing written (--dry-run)\n"
+		would := "every one would be written"
+		if len(o.Refused) > 0 {
+			would = strconv.Itoa(o.Lines-len(o.Refused)) + " line(s) would be written"
+		}
+		return "checked " + strconv.Itoa(o.Lines) + " line(s): " + would + " (stores: " + stores +
+			"); nothing written (--dry-run)\n" + o.refusedText()
 	}
-	return "applied " + strconv.Itoa(o.Lines) + " line(s) in " + strconv.Itoa(o.Writes) + " store write(s) (stores: " + stores +
-		"); batch " + o.Batch + " (undo: lore batch undo --id " + o.Batch + ")\n"
+	return "applied " + strconv.Itoa(o.Lines-len(o.Refused)) + " line(s) in " + strconv.Itoa(o.Writes) + " store write(s) (stores: " + stores +
+		"); batch " + o.Batch + " (undo: lore batch undo --id " + o.Batch + ")\n" + o.refusedText()
+}
+
+// refusedText lists the lines --skip-refused left out and the line an
+// admin runs for them.
+func (o ApplyOut) refusedText() string {
+	if len(o.Refused) == 0 {
+		return ""
+	}
+	t := "skipped " + strconv.Itoa(len(o.Refused)) + " line(s) only an admin of the org may write:\n" + refusedList(o.Refused)
+	if o.RefusedFile == "" {
+		return t + "(without --dry-run they are written to <file>.refused.jsonl for an admin to apply)\n"
+	}
+	return t + "written to " + o.RefusedFile + "; ask " + askOrAdmin(o.Ask) + " to run: lore batch apply --file " + shellQuote(o.RefusedFile) + "\n"
+}
+
+// askOrAdmin is who may write refused lines: the guard's named admins,
+// else any admin of the org.
+func askOrAdmin(ask string) string {
+	if ask == "" {
+		return "an admin of the org"
+	}
+	return ask
+}
+
+// refusedList is one line per refused row: "  line 4 (rule.edit): rul_… is …".
+func refusedList(lines []RefusedLine) string {
+	var b strings.Builder
+	for _, l := range lines {
+		for _, r := range l.Rows {
+			b.WriteString("  line " + strconv.Itoa(l.Line) + " (" + l.Op + "): " + r.Why + "\n")
+		}
+	}
+	return b.String()
+}
+
+// shellQuote quotes p for a shell when it holds anything but plain path
+// characters.
+func shellQuote(p string) string {
+	if strings.IndexFunc(p, func(r rune) bool {
+		return !(r == '/' || r == '.' || r == '-' || r == '_' || r == '~' || r == ':' || r == '\\' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+	}) < 0 {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
 
 // LineRunner is the Env upgrade batch.apply runs its lines through
@@ -170,23 +255,69 @@ func (o ops) apply(ctx context.Context, in ApplyIn) (ApplyOut, error) {
 		out.Batch = id.String()
 	}
 	bctx = store.WithCommitTitle(bctx, "batch apply: "+strconv.Itoa(len(lines))+" ops from "+filepath.Base(in.File)+", batch "+id.String())
-	a := applier{run: r, ctx: bctx, dry: in.DryRun, out: &out, what: "batch apply", unit: "line"}
-	a.open()
-	for _, l := range lines {
-		if _, err = a.line(l); err != nil {
-			engine.Discard(a.stage)
-			return out, a.failed(l, err)
+	var skip []RefusedLine
+	ask := ""
+	if in.SkipRefused && !in.DryRun {
+		// devco:D-1038: a check-only run of every line first finds the
+		// lines the role rule refuses (a refused line's rows would be in
+		// the stage already), then the real run leaves them out
+		check := ApplyOut{Lines: len(lines), Stores: []string{}, DryRun: true}
+		c := applier{run: r, ctx: engine.WithCheckOnly(bctx), dry: true, out: &check, what: "batch apply --skip-refused", unit: "line"}
+		if err = c.all(lines, nil); err != nil {
+			return out, err
 		}
+		skip, ask = c.refused, c.ask
 	}
+	a := applier{run: r, ctx: bctx, dry: in.DryRun, out: &out, what: "batch apply", unit: "line"}
+	if err = a.all(lines, skip); err != nil {
+		return out, err
+	}
+	if len(a.refused) > 0 && !in.SkipRefused {
+		return out, a.refusedErr(in.File)
+	}
+	if len(skip) > 0 {
+		a.refused, a.ask = skip, ask
+	} else if len(a.refused) > 0 && !in.DryRun {
+		// a line refused in the real run that the check passed: the
+		// stage held its rows and was dropped, nothing was written
+		return out, a.refusedErr(in.File)
+	}
+	out.Refused, out.Ask = a.refused, a.ask
 	if in.DryRun {
-		a.note(engine.StagedStores(a.stage))
-		engine.Discard(a.stage)
 		return out, nil
 	}
 	if err = a.flush(); err != nil {
 		return out, a.failed(applyLine{}, err)
 	}
+	if len(skip) > 0 {
+		out.RefusedFile = refusedPath(in.File)
+		if err = writeRefused(out.RefusedFile, raw, skip); err != nil {
+			return out, errs.Prefix("batch apply: the "+strconv.Itoa(out.Lines-len(skip))+" other line(s) were written in batch "+out.Batch+", but the refused lines could not be written to "+out.RefusedFile, err)
+		}
+	}
 	return out, nil
+}
+
+// all runs lines (but the ones in skip) into the applier's stages. A line
+// the role rule refuses is noted (a.refused) and the run goes on, so every
+// such line is found; from the first one on no stage is written. A dry
+// run's last stage is dropped; a real run's is left open for flush.
+func (a *applier) all(lines []applyLine, skip []RefusedLine) error {
+	a.open()
+	for _, l := range lines {
+		if slices.ContainsFunc(skip, func(r RefusedLine) bool { return r.Line == l.n }) {
+			continue
+		}
+		if _, err := a.line(l); err != nil {
+			engine.Discard(a.stage)
+			return a.failed(l, err)
+		}
+	}
+	if a.dry || len(a.refused) > 0 {
+		a.note(engine.StagedStores(a.stage))
+		engine.Discard(a.stage)
+	}
+	return nil
 }
 
 // applier runs the lines of one apply.
@@ -201,6 +332,10 @@ type applier struct {
 	what, unit string
 	// done is how many lines were run into stages already written.
 	done, staged int
+	// refused are the lines the role rule refused (devco:D-1038); ask is
+	// who may write them.
+	refused []RefusedLine
+	ask     string
 }
 
 // open starts a fresh stage.
@@ -210,22 +345,78 @@ func (a *applier) open() { a.stage = engine.Staging(a.ctx) }
 // line that writes a row the stage already holds lands the stage first and
 // runs again in a new one.
 func (a *applier) line(l applyLine) (op.Result, error) {
+	mark := engine.MarkStage(a.stage)
 	res, err := a.run.RunLine(a.stage, l.entry, op.JSONDecoder{Body: l.body})
 	if errors.Is(err, store.ErrBatch) {
-		if a.dry {
+		if a.dry || len(a.refused) > 0 {
+			// a refused line keeps every stage from being written
 			a.note(engine.StagedStores(a.stage))
 			engine.Discard(a.stage)
 		} else if ferr := a.flush(); ferr != nil {
 			return res, ferr
 		}
 		a.open()
+		mark = engine.MarkStage(a.stage)
 		res, err = a.run.RunLine(a.stage, l.entry, op.JSONDecoder{Body: l.body})
+	}
+	if err == nil {
+		// devco:D-1038: the role rule judges this line's rows now, not
+		// the whole stage at its write
+		err = engine.GuardStagedSince(a.stage, mark)
+	}
+	var gr *engine.GuardRefused
+	if errors.As(err, &gr) && len(gr.Rows) > 0 {
+		rl := RefusedLine{Line: l.n, Op: l.name}
+		for _, r := range gr.Rows {
+			rl.Rows = append(rl.Rows, RefusedRow{ID: r.ID, Why: r.Why})
+		}
+		a.refused = append(a.refused, rl)
+		a.ask = gr.Ask
+		return res, nil
 	}
 	if err != nil {
 		return res, err
 	}
 	a.staged++
 	return res, nil
+}
+
+// refusedErr is the E_REFUSED of a file holding lines the role rule
+// refuses: every one of them with why, nothing written, and the two ways
+// on (devco:D-1038).
+func (a *applier) refusedErr(file string) error {
+	n := strconv.Itoa(len(a.refused))
+	what := a.what
+	if a.dry {
+		what += " (--dry-run)"
+	}
+	e := errs.New(errs.Refused, what+": "+n+" "+a.unit+"(s) change what only an admin of the org may change, so nothing was written:\n"+strings.TrimSuffix(refusedList(a.refused), "\n"))
+	if file == "" {
+		return e.WithHint("leave them out, or ask " + askOrAdmin(a.ask) + " to make them")
+	}
+	f := shellQuote(file)
+	return e.WithHint("apply the other lines with: lore batch apply --file " + f + " --skip-refused (it writes these " + n + " line(s) to " +
+		shellQuote(refusedPath(file)) + "), then ask " + askOrAdmin(a.ask) + " to run: lore batch apply --file " + shellQuote(refusedPath(file)))
+}
+
+// refusedPath is where --skip-refused writes the refused lines of file:
+// next to it, "notes.jsonl" -> "notes.refused.jsonl".
+func refusedPath(file string) string {
+	ext := filepath.Ext(file)
+	return strings.TrimSuffix(file, ext) + ".refused" + ext
+}
+
+// writeRefused writes the refused lines of raw (the file as read), each as
+// it was, to path.
+func writeRefused(path string, raw []byte, refused []RefusedLine) error {
+	var b bytes.Buffer
+	for i, t := range bytes.Split(raw, []byte("\n")) {
+		if slices.ContainsFunc(refused, func(r RefusedLine) bool { return r.Line == i+1 }) {
+			b.Write(bytes.TrimRight(t, "\r"))
+			b.WriteByte('\n')
+		}
+	}
+	return os.WriteFile(path, b.Bytes(), 0o600)
 }
 
 // flush writes the open stage, one store write per store.

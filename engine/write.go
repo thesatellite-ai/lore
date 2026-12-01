@@ -1202,6 +1202,17 @@ func (e *Engine) put(ctx context.Context, st Attached, r row.Row, expect hlc.HLC
 		if err := staleNow(ctx, st, sr, expect); err != nil {
 			return stored{}, err
 		}
+		// devco:D-1038: a check-only stage is discarded, never committed,
+		// so the role check its Commit would make runs here: a dry run is
+		// refused exactly where the write would be (the guard's verdict
+		// of a set of rows is the verdict of each row)
+		// (unstaged: the guard reads the store as Commit's would, before
+		// the stage's rows)
+		if CheckOnly(ctx) {
+			if err := e.guardWrites(unstaged(ctx), st, changes); err != nil {
+				return stored{}, err
+			}
+		}
 		kept, err := s.addWrite(e, st, changes, evs, CheckOnly(ctx) || stagedReadsAsked(ctx))
 		if err != nil {
 			return stored{}, err
