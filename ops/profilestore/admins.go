@@ -139,7 +139,7 @@ func RequireAdmin(ctx context.Context, r Roster, does, line string) error {
 // refuseMember is the one refusal of a member's admin-only change, for
 // every command check and the write guard alike: what only an admin does,
 // the roster, and the line an admin runs.
-func refuseMember(r Roster, a Admins, does, line string) error {
+func refuseMember(r Roster, a Admins, does, line string) *errs.Error {
 	return errs.New(errs.Refused, "only an admin of the org can "+does+", and you are not one on the roster of "+r.Where()+"; nothing was written").
 		WithHint("ask " + a.Who() + " to run: " + line)
 }

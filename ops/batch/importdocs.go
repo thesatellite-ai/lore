@@ -323,6 +323,10 @@ func (o ops) importDocs(ctx context.Context, in ImportDocsIn) (ImportDocsOut, er
 		}
 		ids[i] = resultID(res)
 	}
+	if len(a.refused) > 0 { // devco:D-1038: every note the role rule refuses, nothing written
+		engine.Discard(a.stage)
+		return out, a.refusedErr("")
+	}
 	if in.DryRun {
 		a.note(engine.StagedStores(a.stage))
 		engine.Discard(a.stage)
