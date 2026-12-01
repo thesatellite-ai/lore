@@ -7,8 +7,12 @@ package rule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/thesatellite-ai/lore/ops/internal/addkey"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,6 +29,7 @@ import (
 	"github.com/thesatellite-ai/lore/logic/trust"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/ops/internal/expand"
+	"github.com/thesatellite-ai/lore/ops/internal/fromfile"
 	"github.com/thesatellite-ai/lore/ops/internal/metalist"
 	"github.com/thesatellite-ai/lore/ops/internal/trashline"
 
@@ -129,7 +134,9 @@ func Ops(env kn.Env) []op.Entry {
 		}, o.search),
 		op.Define(op.Spec{
 			Name: OpApprove, Summary: "Approve a rule an agent wrote (a person only): its trust goes from 0.25 to 0.50 and LORE.md stops marking it agent-written",
-			Examples:   []op.Example{{Title: "approve an agent's rule", CLI: "lore rule approve --id rul_<id>", Want: "approved"}},
+			Examples: []op.Example{{Title: "approve an agent's rule", CLI: "lore rule approve --id rul_<id>", Want: "approved"},
+				{Title: "approve several at once (all or nothing)", CLI: "lore rule approve --id rul_<a>,rul_<b>", Want: "approved"},
+				{Title: "approve every id listed in a file, one per line", CLI: "lore rule approve --ids-from ids.txt", Want: "approved"}},
 			Permission: op.PermWrite, Access: op.AccessWrite, Errors: kn.WriteErrors,
 		}, o.approve),
 	}
@@ -567,8 +574,15 @@ func (o ops) edit(ctx context.Context, in EditIn) (WriteOut, error) {
 	}
 	if callerIsAgent(ctx) && in.changesMeaning() {
 		// devco:S-15: an agent that rewrites a rule (a person's too) puts it
-		// back in review; tags, source-ref and moves do not change what it says.
-		e.Trust = trust.Agent
+		// back in review; tags, source-ref and moves do not change what it
+		// says, and neither does an edit that only deletes text (#226).
+		keep, kerr := o.onlyRemoves(ctx, in)
+		if kerr != nil {
+			return WriteOut{}, kerr
+		}
+		if !keep {
+			e.Trust = trust.Agent
+		}
 	}
 	plan, err := knscope.ForEdit(ctx, o.env, noun, in.ID, in.Scope, in.Overrides, &e)
 	if err != nil {
@@ -741,6 +755,26 @@ func (in EditIn) changesMeaning() bool {
 		in.Summary != "" || in.Scope != "" || in.Overrides != ""
 }
 
+// onlyRemoves reports whether an agent's edit keeps the rule's approval
+// (#226 item 2, devco:D-1044): the new body and summary only delete text
+// of the current ones (trust.OnlyRemoves: no word added, reworded or
+// reordered, no negation, limit or severity word deleted) and every other
+// field that changes meaning is unchanged. A scope move or --overrides
+// always goes back to review.
+func (o ops) onlyRemoves(ctx context.Context, in EditIn) (bool, error) {
+	if in.Scope != "" || in.Overrides != "" {
+		return false, nil
+	}
+	it, err := kn.Show(ctx, o.env, noun, in.ID)
+	if err != nil {
+		return false, err
+	}
+	same := func(field, v string) bool { return v == "" || v == kn.Field(it.Row, field) }
+	shorter := func(field, v string) bool { return v == "" || trust.OnlyRemoves(kn.Field(it.Row, field), v) }
+	return shorter(kn.FieldBody, in.Body) && shorter(schema.FieldSummary, in.Summary) &&
+		same(fieldSeverity, in.Severity) && same(fieldActivation, in.Activation) && same(fieldGlobs, in.Globs) && same(fieldApplies, in.AppliesTo), nil
+}
+
 // scoreOf is the row's trust_score; a row without the field reads as
 // trust.Default (every rule written before devco:S-15 stays approved).
 func scoreOf(r row.Row) float64 {
@@ -750,54 +784,239 @@ func scoreOf(r row.Row) float64 {
 	return kn.Number(r, kn.FieldTrust)
 }
 
-// ApproveOut is the output of rule.approve.
-type ApproveOut struct {
-	ID    string `json:"id"`
+// ApproveIn is the input of rule.approve: one id, several as a comma
+// list, or a file of ids (#226 item 2: nine rules took nine calls).
+type ApproveIn struct {
+	ID      string `json:"id,omitempty" arg:"0" desc:"the rule id (rul_…); several as a comma-separated list (rul_a,rul_b)"`
+	IDsFrom string `json:"ids_from,omitempty" flag:"ids-from" desc:"a file with one rule id per line (blank lines and # comments skipped); approved with the --id ones"`
+	Project string `json:"project,omitempty" flag:"project" desc:"accepted for v0.1.17 scripts; the id already names its project"`
+}
+
+// ApproveOne is one rule's approval.
+type ApproveOne struct {
+	ID    string `json:"id,omitempty"`
 	Store string `json:"store,omitempty"`
 	// TrustBefore / TrustAfter are the rule's trust_score before and after.
-	TrustBefore float64 `json:"trust_before"`
-	TrustAfter  float64 `json:"trust_after"`
+	TrustBefore float64 `json:"trust_before,omitzero"`
+	TrustAfter  float64 `json:"trust_after,omitzero"`
 	// Already: the rule needed no approval; nothing was written.
 	Already bool `json:"already,omitempty"`
 }
 
-// Text is the approval line, or why nothing changed.
+// ApproveOut is the output of rule.approve: one id answers in the
+// top-level fields as before; several list each in Rules (top level empty).
+type ApproveOut struct {
+	ID    string `json:"id,omitempty"`
+	Store string `json:"store,omitempty"`
+	// TrustBefore / TrustAfter are the rule's trust_score before and after.
+	TrustBefore float64 `json:"trust_before,omitzero"`
+	TrustAfter  float64 `json:"trust_after,omitzero"`
+	// Already: the rule needed no approval; nothing was written.
+	Already bool `json:"already,omitempty"`
+	// Rules is one entry per rule when several ids were given.
+	Rules []ApproveOne `json:"rules,omitempty"`
+	// Approved counts the rules this call approved (several ids only).
+	Approved int `json:"approved,omitempty"`
+}
+
+// Text is the approval line, or why nothing changed; one line per rule
+// when several were given.
 func (o ApproveOut) Text() string {
+	if len(o.Rules) == 0 {
+		return ApproveOne{ID: o.ID, Store: o.Store, TrustBefore: o.TrustBefore, TrustAfter: o.TrustAfter, Already: o.Already}.text()
+	}
+	var b strings.Builder
+	for _, r := range o.Rules {
+		if r.Already {
+			fmt.Fprintf(&b, "✓ %s needs no approval (trust %.2f)\n", r.ID, r.TrustBefore)
+		} else {
+			fmt.Fprintf(&b, "✓ %s approved: trust %.2f → %.2f\n", r.ID, r.TrustBefore, r.TrustAfter)
+		}
+	}
+	if o.Approved == 0 {
+		fmt.Fprintf(&b, "none of the %d rules needed approval (only a rule an agent wrote or rewrote waits for one); nothing written\n", len(o.Rules))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "%d of %d rule(s) approved; LORE.md drops their review=%q marks at the next lore render (the commit hook runs it)\n", o.Approved, len(o.Rules), trust.ReviewLabel)
+	return b.String()
+}
+
+// text is one rule's line.
+func (o ApproveOne) text() string {
 	if o.Already {
 		return fmt.Sprintf("✓ %s needs no approval (trust %.2f; only a rule an agent wrote or rewrote waits for one)\n", o.ID, o.TrustBefore)
 	}
 	return fmt.Sprintf("✓ %s approved: trust %.2f → %.2f; LORE.md drops its review=%q mark at the next lore render (the commit hook runs it)\n", o.ID, o.TrustBefore, o.TrustAfter, trust.ReviewLabel)
 }
 
-// approve sets an agent-written rule's trust_score to trust.Default. Only
-// a person approves: an agent caller gets E_POLICY_DENIED that names who
-// runs it, so an agent can never vouch for its own (or another agent's)
-// rule.
-func (o ops) approve(ctx context.Context, in IDIn) (ApproveOut, error) {
+// approve sets each named agent-written rule's trust_score to
+// trust.Default. Only a person approves: an agent caller gets
+// E_POLICY_DENIED that names who runs it, so an agent can never vouch for
+// its own (or another agent's) rule. Several ids are all or nothing: every
+// id is resolved and every write checked first, and one refusal lists
+// each id that cannot be approved and why, with nothing written.
+func (o ops) approve(ctx context.Context, in ApproveIn) (ApproveOut, error) {
 	if c, ok := engine.CallerOf(ctx); ok && c.Agent != "" {
 		e := errs.New(errs.PolicyDenied, "rule approve: only a person approves a rule; this looks like the agent "+fmt.Sprintf("%q", c.Agent)).
-			WithHint("ask a person to run lore rule approve --id " + strings.TrimSpace(in.ID) + " in their own terminal")
+			WithHint("ask a person to run " + approveCommand(in) + " in their own terminal")
 		e.NeedsPerson = true
 		return ApproveOut{}, e
 	}
-	it, err := kn.Show(ctx, o.env, noun, in.ID)
+	ids, err := approveIDs(in)
 	if err != nil {
 		return ApproveOut{}, err
-	}
-	before := scoreOf(it.Row)
-	out := ApproveOut{ID: it.Row.ID.String(), Store: string(it.Source), TrustBefore: before, TrustAfter: before}
-	if trust.Approved(before) {
-		out.Already = true
-		return out, nil
 	}
 	v, err := value.Float(trust.Default)
 	if err != nil {
 		return ApproveOut{}, errs.Wrap(errs.Internal, "rule approve: trust score", err)
 	}
-	src, w, err := kn.Stamp(ctx, o.env, noun, in.ID, kn.FieldTrust, v)
-	if err != nil {
-		return ApproveOut{}, err
+	type pending struct {
+		at  string
+		it  kn.Item
+		out ApproveOne
 	}
-	out.ID, out.Store, out.TrustAfter = w.Row.ID.String(), string(src), trust.Default
+	var todo []pending
+	var problems []fromfile.Problem
+	var first error // a single id answers with its own error, as before
+	for _, id := range ids {
+		it, serr := kn.Show(ctx, o.env, noun, id.raw)
+		if serr != nil {
+			problems, first = append(problems, problemOf(id.at, serr)), cmpErr(first, serr)
+			continue
+		}
+		before := scoreOf(it.Row)
+		one := ApproveOne{ID: it.Row.ID.String(), Store: string(it.Source), TrustBefore: before, TrustAfter: before, Already: trust.Approved(before)}
+		if !one.Already {
+			// The write each approval makes, checked and discarded, so a
+			// store that refuses it refuses the whole call up front.
+			sctx := engine.Staging(engine.WithCheckOnly(ctx))
+			_, uerr := o.env.Update(sctx, engine.Ref{Store: it.Source, Table: noun.Table, ID: it.Row.ID}, map[string]value.Value{kn.FieldTrust: v})
+			engine.Discard(sctx)
+			if uerr != nil {
+				problems, first = append(problems, problemOf(id.at, uerr)), cmpErr(first, uerr)
+				continue
+			}
+		}
+		todo = append(todo, pending{at: id.at, it: it, out: one})
+	}
+	if len(ids) > 1 && len(problems) > 0 {
+		return ApproveOut{}, fromfile.Refuse("rule approve: "+strconv.Itoa(len(problems))+" of "+strconv.Itoa(len(ids))+" ids cannot be approved", "", problems, "").
+			WithHint("fix or drop those ids and run " + approveCommand(in) + " again; nothing was approved")
+	}
+	if first != nil {
+		return ApproveOut{}, first
+	}
+	// One staged write per store, committed together (a store's stage is
+	// all or none); the check above already ran every write.
+	byStore := map[store.Source]context.Context{}
+	var order []store.Source
+	for i, p := range todo {
+		if p.out.Already {
+			continue
+		}
+		sctx, ok := byStore[p.it.Source]
+		if !ok {
+			sctx = engine.Staging(store.WithCommitTitle(ctx, "rule approve: "+strconv.Itoa(len(todo))+" rule(s)"))
+			byStore[p.it.Source], order = sctx, append(order, p.it.Source)
+		}
+		w, uerr := o.env.Update(sctx, engine.Ref{Store: p.it.Source, Table: noun.Table, ID: p.it.Row.ID}, map[string]value.Value{kn.FieldTrust: v})
+		if uerr != nil {
+			for _, c := range byStore {
+				engine.Discard(c)
+			}
+			return ApproveOut{}, errs.Prefix("rule approve: "+p.at+" (nothing approved)", uerr)
+		}
+		todo[i].out.ID, todo[i].out.TrustAfter = w.Row.ID.String(), trust.Default
+	}
+	for n, src := range order {
+		if _, cerr := engine.Commit(byStore[src]); cerr != nil {
+			for _, rest := range order[n+1:] {
+				engine.Discard(byStore[rest])
+			}
+			done := " (nothing approved)"
+			if n > 0 {
+				done = " (the rules in the stores before it are approved; run the same command again for the rest)"
+			}
+			return ApproveOut{}, errs.Prefix("rule approve: store "+string(src)+done, cerr)
+		}
+	}
+	if len(todo) == 1 {
+		one := todo[0].out
+		return ApproveOut{ID: one.ID, Store: one.Store, TrustBefore: one.TrustBefore, TrustAfter: one.TrustAfter, Already: one.Already}, nil
+	}
+	out := ApproveOut{Rules: make([]ApproveOne, 0, len(todo))}
+	for _, p := range todo {
+		out.Rules = append(out.Rules, p.out)
+		if !p.out.Already {
+			out.Approved++
+		}
+	}
 	return out, nil
+}
+
+// approveID is one id of a rule.approve call and where it came from
+// ("rul_x" for --id, "line 3 of ids.txt" for --ids-from).
+type approveID struct{ raw, at string }
+
+// approveIDs is every id of in, --id's comma list first then the
+// --ids-from file's lines, without blanks, # comments or repeats.
+func approveIDs(in ApproveIn) ([]approveID, error) {
+	var ids []approveID
+	seen := map[string]bool{}
+	add := func(raw, at string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.HasPrefix(raw, "#") || seen[raw] {
+			return
+		}
+		seen[raw] = true
+		ids = append(ids, approveID{raw: raw, at: at})
+	}
+	for _, id := range strings.Split(in.ID, ",") {
+		add(id, strings.TrimSpace(id))
+	}
+	if in.IDsFrom != "" {
+		raw, err := os.ReadFile(filepath.Clean(in.IDsFrom)) // a path the person names (like task template --from-file)
+		if err != nil {
+			return nil, fromfile.Unreadable("rule approve --ids-from", in.IDsFrom, err).
+				WithHint("check the path, then run lore rule approve --ids-from <file> again (one rule id per line)")
+		}
+		for n, line := range strings.Split(string(raw), "\n") {
+			add(line, fromfile.Line(n+1)+" of "+filepath.Base(in.IDsFrom))
+		}
+	}
+	if len(ids) == 0 {
+		return nil, errs.New(errs.InvalidInput, "rule approve: give the rule id(s) to approve").
+			WithHint("lore rule approve --id rul_<id>, several as lore rule approve --id rul_<a>,rul_<b>, or lore rule approve --ids-from <file> (one id per line)")
+	}
+	return ids, nil
+}
+
+// approveCommand is the command that approves what in names, for hints.
+func approveCommand(in ApproveIn) string {
+	cmd := "lore rule approve"
+	if id := strings.TrimSpace(in.ID); id != "" {
+		cmd += " --id " + id
+	}
+	if in.IDsFrom != "" {
+		cmd += " --ids-from " + in.IDsFrom
+	}
+	return cmd
+}
+
+// cmpErr keeps the first error seen.
+func cmpErr(first, err error) error {
+	if first != nil {
+		return first
+	}
+	return err
+}
+
+// problemOf is one id's refusal as a line of the combined report.
+func problemOf(at string, err error) fromfile.Problem {
+	p := fromfile.Problem{At: at, Reason: err.Error()}
+	var e *errs.Error
+	if errors.As(err, &e) {
+		p.Reason, p.Code = e.Message, e.Code
+	}
+	return p
 }
