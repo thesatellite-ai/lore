@@ -539,7 +539,7 @@ lore task done --id tsk_30 --pr 412 --lesson "what you learned"
 
 ```
 E_NEEDS_CONFIRM        show the person error.question; rerun with --yes only after they agree (exit 26)
-needs_person: true     (E_POLICY_DENIED, E_REFUSED) stop; the person runs it in their own terminal
+needs_person: true     (E_POLICY_DENIED, E_REFUSED) stop; the person runs it in a terminal outside your tool
 E_INVALID_ID           malformed id; copy it from list --json, never guess (exit 20)
 E_STORE_LOCKED         another lore command holds the store lock; wait and retry
 E_CONTENDED            another writer won every attempt; retry after a short wait

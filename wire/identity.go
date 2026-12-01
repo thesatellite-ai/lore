@@ -124,6 +124,30 @@ func (a *App) CallerAgent(ctx context.Context) string {
 	return who.PolicyAgent() // a bot counts as an agent for every policy (H-259)
 }
 
+// CallerTool is the coding tool agent detection took this run for, by its
+// product name, and what it saw, in words (agentdetect.Result.Seen);
+// both "" for a person, a bot, an agent LORE_ACTOR or --actor names
+// (detected tool or not: the variable goes to any terminal), or a
+// person-only App. It resolves from the options like writerAgent, so it
+// answers for a refused command that opened no state.
+//
+// Why (devco D-1042, issue #226 item 3): a person-only refusal printed to
+// someone who typed the command into a coding tool's own shell names that
+// tool and its signal, so the person knows to run it in another terminal.
+func (a *App) CallerTool(ctx context.Context) (tool, seen string) {
+	if a.personOnly() {
+		return "", ""
+	}
+	who, err := resolveIdentity(ctx, a.opts)
+	if err != nil || who.PolicyAgent() == "" || who.Detection == nil || !who.Detection.IsAgent() {
+		return "", ""
+	}
+	if who.Step != identity.StepDetected && who.Step != identity.StepBound {
+		return "", "" // LORE_ACTOR or --actor made it an agent: another terminal is no way out
+	}
+	return agentdetect.ToolName(who.Detection.Tool), who.Detection.Seen()
+}
+
 // ---- machine profile (AGENT_IDENTITY_DESIGN 6.8, CFG11) ----
 
 // ThisMachine reads this machine's id (the ~/.lore/machine.json cache,
