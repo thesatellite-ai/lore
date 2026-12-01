@@ -44,6 +44,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/execfile"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/live"
+	"github.com/thesatellite-ai/lore/adapters/lockholder"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -230,6 +231,9 @@ func withRun(ctx context.Context, r *liveRun) context.Context {
 	// before and after it, so no write made beside the cache can leave a
 	// stale answer, including one added later that nobody audited.
 	ctx = gitref.WithWriteObserver(ctx, func(gitref.Invocation) { r.dropCaches() })
+	// every lock wait of the run (the live lock, a store lock) says whom it
+	// waits for once it passes a second (devco:D-1043)
+	ctx = lockholder.WithNotice(ctx, r.h.lockNotice)
 	return context.WithValue(ctx, liveRunKey{}, r)
 }
 
