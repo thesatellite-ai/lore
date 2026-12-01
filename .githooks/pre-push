@@ -8,8 +8,8 @@
 # whose commits all have a stamped tree goes through at once; anything else
 # runs the full gate first, and a push of code the gate did not see
 # (uncommitted changes while checking) is refused. The landing rule
-# (docs/DEVELOPMENT.md "Landing"): a small fix lands after check:fast, and the
-# full gate then runs on the landed main (task check:after-land). Install with
+# (docs/DEVELOPMENT.md "Landing"): a small fix lands on dev after check:fast,
+# and the full gate then runs on the landed dev (task check:after-land). Install with
 # `task hooks:install`. Emergency bypass, which skips every check:
 # git push --no-verify
 
