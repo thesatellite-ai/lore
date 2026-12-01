@@ -200,6 +200,18 @@ func noticeFrom(ctx context.Context) func(string) {
 	return f
 }
 
+// Say tells the person line through ctx's notice function and reports
+// whether there was one: a caller with a fact the person must hear (a lock
+// it removed, bug hunt H-311) prints it some other way when there was none.
+func Say(ctx context.Context, line string) bool {
+	say := noticeFrom(ctx)
+	if say == nil {
+		return false
+	}
+	say(line)
+	return true
+}
+
 // Wait follows one wait for a lock named what ("the live lock") at path:
 // Tick once per poll says, once NoticeAfter has passed, whom it waits for;
 // Got says how long it took when Tick said anything.
