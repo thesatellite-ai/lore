@@ -745,7 +745,7 @@ Every switch (a flag that takes no value, such as `--force`) also has an off for
 | `E_STALE` | 23 | `refused` | 409 | the row changed between read and write and could not be merged automatically |
 | `E_STATUS_CHANGE` | 23 | `refused` | 409 | a status change the rules do not allow; use lore actor offboard, lore actor rejoin or lore actor status <a> active |
 | `E_STORE_BACKEND` | 23 | `refused` | 409 | a store's filler and backend do not fit |
-| `E_STORE_LOCKED` | 23 | `refused` | 409 | the store lock stayed held past store.lock_timeout |
+| `E_STORE_LOCKED` | 23 | `refused` | 409 | the store lock stayed held past store.lock_timeout, or a git lock file in a clone is held or will not be removed |
 | `E_STORE_READ_ONLY` | 23 | `refused` | 409 | a write to a store attached read-only |
 | `E_STORE_SCHEME` | 20 | `bad_input` | 400 | a store url uses a scheme no backend is registered for |
 | `E_STORE_UNREACHABLE` | 15 | `coordination` | 503 | a store with no local copy could not be reached |
