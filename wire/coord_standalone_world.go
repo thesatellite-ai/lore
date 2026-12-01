@@ -839,7 +839,7 @@ func (w *coordWorld) requireHuman(ctx context.Context, what string) error {
 // refuseOverride is requireHuman's refusal, naming the fix.
 func (w *coordWorld) refuseOverride(what string) error {
 	e := errs.New(errs.Refused, what+" is a human override; the agent "+w.who.StableKey+" has no person behind it").
-		WithHint("its person runs it in their own terminal, or registers the agent with an owner: `lore agent start --label <l> --owner @<person>`")
+		WithHint("its person runs it in their own terminal" + errs.HintOr + "register the agent with an owner: `lore agent start --label <l> --owner @<person>`")
 	e.NeedsPerson = true
 	return e
 }

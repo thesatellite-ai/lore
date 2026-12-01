@@ -86,6 +86,10 @@ type config struct {
 	// nouns, when set, limits Mount to the operations under these first
 	// words (WithNouns, narrow.go; devco:D-826).
 	nouns []string
+	// toolSeen names the coding tool lore detected for this run
+	// (WithToolSeen; nil = none): a person-only refusal then says to run
+	// the command outside it (OutsideTool).
+	toolSeen func(context.Context) ToolSeen
 }
 
 // WithArgs injects the raw arguments the binary runs the tree with (the

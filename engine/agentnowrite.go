@@ -137,7 +137,7 @@ func (e *Engine) agentNoWrite(ctx context.Context, st Attached) error {
 	}
 	key := string(policy.KeyAgentsNoWrite)
 	e2 := errs.New(errs.PolicyDenied, key+" of "+place+" lists "+who+where+": no agent or bot may write there, and this looks like "+strconv.Quote(agent)+"; nothing was written").
-		WithHint("a person runs it in their own terminal; a person (in an org's company folder, an admin) changes the list with `lore policy unset --key " + key + " --to " + place + " --yes` or `lore policy set --key " + key + " --value <agents> --to " + place + " --yes`")
+		WithHint("a person runs it in their own terminal" + errs.HintOr + "a person (in an org's company folder, an admin) changes the list with `lore policy unset --key " + key + " --to " + place + " --yes` or `lore policy set --key " + key + " --value <agents> --to " + place + " --yes`")
 	e2.NeedsPerson = true
 	return e2
 }
