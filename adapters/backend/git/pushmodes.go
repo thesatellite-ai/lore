@@ -21,7 +21,9 @@ package git
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -29,6 +31,7 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/logic/branchlayer"
 	"github.com/thesatellite-ai/lore/logic/storepush"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/store"
@@ -183,7 +186,9 @@ func (b *Backend) OldestUnpushed(ctx context.Context) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	args := []string{"log", "--format=%ct", h}
+	// %at too: a batch commit a push squashed but could not send keeps its
+	// first write's author date (squashOnto)
+	args := []string{"log", "--format=%at %ct", h}
 	if remote != "" {
 		args = append(args, "^"+remote)
 	}
@@ -192,8 +197,8 @@ func (b *Backend) OldestUnpushed(ctx context.Context) (time.Time, error) {
 		return time.Time{}, errs.Wrap(errs.Internal, "git: read the waiting commits", err)
 	}
 	var oldest time.Time
-	for line := range strings.SplitSeq(trimmed(out), "\n") {
-		sec, perr := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
+	for field := range strings.FieldsSeq(trimmed(out)) {
+		sec, perr := strconv.ParseInt(field, 10, 64)
 		if perr != nil {
 			continue
 		}
@@ -240,18 +245,33 @@ func (b *Backend) countCommits(ctx context.Context, from, to string) (int, error
 	return strconv.Atoi(trimmed(out))
 }
 
-// Hand-edit commits in a batch (brief 2.1: committed as that person). The
-// pick-up's commits carry handEditTrailer (clone.go commitBatch, from
-// store.PersonAuthored); the batch squash keeps each as a commit of its
-// own with its author, committer, dates and message, and squashes only
-// lore's own commits between them:
+// What a push squashes (store growth item 4, owner 2026-11-25: one commit
+// per write made a busy store ~600 commits a day). The commits of
+// remote..h become one batch commit per run of commits by the same
+// author, in order; the commits the authority replay must judge one by
+// one keep a commit of their own with their author, committer, dates and
+// message (recommit):
 //
-//	remote ─ w1 ─ w2 ─ H ─ w3 ─ w4      (H: hand edit by the person)
-//	remote ─ batch(w1,w2) ─ H' ─ batch(w3,w4)
+//	remote ─ w1 ─ w2 ─ H ─ w3 ─ R ─ w4 ─ x5 ─ x6
+//	remote ─ batch(w1,w2) ─ H' ─ w3' ─ R' ─ w4' ─ batch(x5,x6)
 //
-// Each new commit takes its original's tree, so the result's tree is h's.
-// A local history with a merge in it is pushed as it is when it holds a
-// hand edit (a tree of a commit before the merge would undo the merge).
+//	H  a hand edit (brief 2.1: committed as that person; handEditTrailer
+//	   from clone.go commitBatch)
+//	R  a roster change or a file that is not a row (squashSolo): the
+//	   replay judges each later commit against the roster as the earlier
+//	   ones left it, so a run never spans one
+//	x  another author than w (an agent session authored as its person,
+//	   a second identity on the clone): the replay judges each commit by
+//	   its author, so authors are never mixed
+//
+// Each batch keeps its run's author and committer (never the identity of
+// the process that pushes), the first commit's author date and the last
+// one's committer date: the push hold (commitsAfter, committer time) sees
+// no write as older than it was. Each new commit takes its original's
+// tree, so the result's tree is h's. A local history with a merge in it
+// is squashed only when it is one run with no solo commit (a tree of a
+// commit before the merge would undo the merge); else it is pushed as it
+// is.
 
 // handEditKey is the trailer key that marks a person's own change.
 const handEditKey = "Lore-Hand-Edit"
@@ -261,14 +281,27 @@ const handEditTrailer = handEditKey + ": true"
 
 // localCommit is one commit of remote..h for the squash.
 type localCommit struct {
-	id   string
-	hand bool // a hand-edit commit (handEditTrailer)
+	id string
+	// parent is the first parent (a merge's other parents are not kept)
+	parent string
+	// merge: the commit has more than one parent
+	merge bool
+	// solo: a commit the squash keeps as a commit of its own (a hand edit,
+	// a roster change, a file that is not a row; squashSolo)
+	solo bool
+	// who is the author and committer (name and e-mail each): a run of
+	// commits with the same who becomes one batch
+	who string
+	// authorDate and committerDate are git's raw dates ("<unix> <tz>")
+	authorDate, committerDate string
+	// author and committer are the people of the commit
+	author, committer Signature
 }
 
-// squashOnto makes the commits of remote..h one commit on remote with h's
-// tree and a batch message, and moves the branch there (compare-and-swap
-// on h). One commit or none is left as it is. Hand-edit commits stay
-// commits of their own (see above).
+// squashOnto makes the commits of remote..h one commit per author run on
+// remote with h's tree and a batch message, and moves the branch there
+// (compare-and-swap on h). One commit or none is left as it is; so is a
+// run of one commit sitting where it was. See above for what stays.
 func (b *Backend) squashOnto(ctx context.Context, remote, h string) (string, error) {
 	n, err := b.countCommits(ctx, remote, h)
 	if err != nil || n <= 1 {
@@ -278,52 +311,69 @@ func (b *Backend) squashOnto(ctx context.Context, remote, h string) (string, err
 	if err != nil {
 		return h, err
 	}
-	hands := 0
-	for _, c := range local {
-		if c.hand {
-			hands++
-		}
-	}
-	if hands > 0 && (!linear || hands == len(local)) {
-		return h, nil // nothing lore may fold without losing a person's commit
-	}
-	env, err := b.commitEnv(ctx, Signature{})
+	// A branch layer names the store commit it was made on (its
+	// Lore-Layer-Store-Base trailer) and lands against it: a local commit a
+	// layer names, and every one before it, stays as it is; only the
+	// commits after the newest of them are folded.
+	bases, err := b.layerBases(ctx)
 	if err != nil {
 		return h, err
 	}
-	next, from := remote, remote // from: the parent of the run of lore commits
-	var run string               // the last lore commit of the current run
+	for i := len(local) - 1; i >= 0; i-- {
+		if bases[local[i].id] {
+			remote, local, linear = local[i].id, local[i+1:], linearFrom(local[i].id, local[i+1:])
+			break
+		}
+	}
+	if len(local) <= 1 {
+		return h, nil
+	}
+	if !linear && !squashableMerge(local) {
+		return h, nil // nothing lore may fold without losing a commit the replay judges alone
+	}
+	next := remote
+	var run []localCommit // the current run of one author's commits
 	flush := func() error {
-		if run == "" {
+		if len(run) == 0 {
 			return nil
 		}
-		msg, err := b.batchMessage(ctx, from, run)
+		defer func() { run = nil }()
+		last := run[len(run)-1]
+		if len(run) == 1 {
+			var err error
+			next, err = b.keepCommit(ctx, last, next)
+			return err
+		}
+		msg, err := b.batchMessage(ctx, run[0].id+"^", last.id)
 		if err != nil {
 			return err
 		}
-		if next, err = b.commitTree(ctx, run+"^{tree}", []string{next}, b.cfg.withTrailers(msg), env); err != nil {
-			return err
-		}
-		run = ""
-		return nil
+		env := slices.Concat(authorEnv(run[0].author), committerEnv(last.committer),
+			[]string{"GIT_AUTHOR_DATE=" + run[0].authorDate, "GIT_COMMITTER_DATE=" + last.committerDate})
+		next, err = b.commitTree(ctx, last.id+"^{tree}", []string{next}, b.cfg.withTrailers(ctx, msg), env)
+		return err
 	}
 	for _, c := range local {
-		if !c.hand {
-			if run == "" {
-				from = c.id + "^"
-			}
-			run = c.id
+		if !c.solo && (len(run) == 0 || run[0].who == c.who) {
+			run = append(run, c)
 			continue
 		}
 		if err := flush(); err != nil {
 			return h, err
 		}
-		if next, err = b.recommit(ctx, chainCommit{id: c.id, tree: c.id + "^{tree}"}, next); err != nil {
-			return h, err
+		if c.solo {
+			if next, err = b.keepCommit(ctx, c, next); err != nil {
+				return h, err
+			}
+			continue
 		}
+		run = []localCommit{c}
 	}
 	if err := flush(); err != nil {
 		return h, err
+	}
+	if next == h {
+		return h, nil
 	}
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", "-m", "lore: batch", "HEAD", next, h}}); err != nil {
 		return h, errs.Wrap(errs.Internal, "git: move the branch to the batch commit", err)
@@ -331,12 +381,89 @@ func (b *Backend) squashOnto(ctx context.Context, remote, h string) (string, err
 	return next, nil
 }
 
-// localCommits lists remote..h oldest first, each marked when it is a
-// hand-edit commit; linear is false when one of them is a merge or the
-// first one does not sit on remote.
+// layerBases is the set of store commits the clone's own branch layers
+// (live and trashed) name as their base (TrailerStoreBase).
+func (b *Backend) layerBases(ctx context.Context) (map[string]bool, error) {
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"for-each-ref",
+		"--format=%(trailers:key=" + TrailerStoreBase + ",valueonly,separator=%x2C)", branchlayer.RefPrefix, branchlayer.TrashPrefix}})
+	if err != nil {
+		return nil, errs.Wrap(errs.Internal, "git: read the branch layers' bases", err)
+	}
+	bases := map[string]bool{}
+	for _, f := range strings.FieldsFunc(string(out), func(r rune) bool { return r == '\n' || r == ',' }) {
+		if f = strings.TrimSpace(f); f != "" {
+			bases[f] = true
+		}
+	}
+	return bases, nil
+}
+
+// linearFrom reports whether local is a line of single-parent commits on
+// base.
+func linearFrom(base string, local []localCommit) bool {
+	prev := base
+	for _, c := range local {
+		if c.merge || c.parent != prev {
+			return false
+		}
+		prev = c.id
+	}
+	return true
+}
+
+// squashableMerge reports whether a local history with a merge in it may
+// be squashed at all: one author's commits and no solo commit, so the one
+// batch takes h's tree and drops no commit the replay must judge alone.
+func squashableMerge(local []localCommit) bool {
+	for _, c := range local {
+		if c.solo || c.who != local[0].who {
+			return false
+		}
+	}
+	return true
+}
+
+// keepCommit puts c on next unchanged: c itself when it already sits there
+// (its original parent was not rewritten), else c made again on next with
+// its own tree, people, dates and message.
+func (b *Backend) keepCommit(ctx context.Context, c localCommit, next string) (string, error) {
+	if c.parent == next {
+		return c.id, nil
+	}
+	m, err := b.metaOf(ctx, c.id)
+	if err != nil {
+		return "", err
+	}
+	return b.commitTree(ctx, c.id+"^{tree}", []string{next}, m.msg, m.env)
+}
+
+// squashSolo reports whether a commit with these changes keeps a commit
+// of its own in a squash: a row of a table the authority replay keeps
+// (the roster, project and team membership, team contacts), the org file
+// (each change is judged against the admins at its parent) or the store
+// marker (settings, epoch). A starter file or the signpost a first write
+// adds is not. A new actor row is roster too: a refused roster change
+// holds back every row of its commit, so folded with the author's other
+// writes it would hold those back as well (TestSquashKeepsTheHeldSet).
+func squashSolo(paths []string) bool {
+	for _, p := range paths {
+		if p == rowfs.MarkerFile || rowfs.IsOrgFileName(path.Base(p)) {
+			return true
+		}
+		if t := tableOfPath(p); isRowFile(p) && (kept(t) || teamInfoTables[t]) {
+			return true
+		}
+	}
+	return false
+}
+
+// localCommits lists remote..h oldest first, each with its people, dates
+// and whether it stays a commit of its own (squashSolo, hand edits);
+// linear is false when one of them is a merge or the first one does not
+// sit on remote. A merge lists no paths (git log shows none for it).
 func (b *Backend) localCommits(ctx context.Context, remote, h string) ([]localCommit, bool, error) {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "--reverse", "--topo-order",
-		"--format=%H%x00%P%x00%(trailers:key=" + handEditKey + ",valueonly,separator=%x2C)%x1e", h, "^" + remote}})
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "--reverse", "--topo-order", "--no-renames", "--name-only", "-z", "--date=raw",
+		"--format=%x1e%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%(trailers:key=" + handEditKey + ",valueonly,separator=%x2C)%x1f", h, "^" + remote}})
 	if err != nil {
 		return nil, false, errs.Wrap(errs.Internal, "git: list the commits of the batch", err)
 	}
@@ -347,8 +474,9 @@ func (b *Backend) localCommits(ctx context.Context, remote, h string) ([]localCo
 	var list []localCommit
 	linear, prev := true, trimmed(base)
 	for rec := range strings.SplitSeq(string(out), "\x1e") {
-		f := strings.SplitN(strings.TrimLeft(rec, "\n"), "\x00", 3)
-		if len(f) != 3 || f[0] == "" {
+		head, files, _ := strings.Cut(rec, "\x1f")
+		f := strings.Split(head, "\x00")
+		if len(f) != localCommitFields || f[0] == "" {
 			continue
 		}
 		parents := strings.Fields(f[1])
@@ -356,9 +484,31 @@ func (b *Backend) localCommits(ctx context.Context, remote, h string) ([]localCo
 			linear = false
 		}
 		prev = f[0]
-		list = append(list, localCommit{id: f[0], hand: strings.TrimSpace(f[2]) != ""})
+		var paths []string
+		for p := range strings.SplitSeq(files, "\x00") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		author, committer := Signature{Name: f[2], Email: f[3]}, Signature{Name: f[5], Email: f[6]}
+		list = append(list, localCommit{
+			id: f[0], parent: first(parents), merge: len(parents) > 1, solo: strings.TrimSpace(f[8]) != "" || squashSolo(paths),
+			who:    strings.Join([]string{f[2], f[3], f[5], f[6]}, "\x00"),
+			author: author, committer: committer, authorDate: f[4], committerDate: f[7],
+		})
 	}
 	return list, linear, nil
+}
+
+// localCommitFields is the field count of localCommits' log format.
+const localCommitFields = 9
+
+// first is the first of list ("" when empty).
+func first(list []string) string {
+	if len(list) == 0 {
+		return ""
+	}
+	return list[0]
 }
 
 // batchMessage names the rows a batch carries: the subject counts them
@@ -531,12 +681,16 @@ func (b *Backend) recoverMerge(ctx context.Context) error {
 	return b.abortMerge(ctx)
 }
 
-// adoptEpoch handles a remote whose history was compacted since this
-// clone last merged it (storepush.Refetch): the branch moves onto the
-// remote tip, and local work the remote does not hold is replayed on top
-// as one commit (rows both sides changed go through the Merger). The old
-// tip is kept in a backup ref. adopted is false when there was nothing to
-// adopt; refused rows leave the branch where it was.
+// adoptEpoch handles a remote whose history was compacted (or a
+// compaction undone) since this clone last merged it (storepush.Refetch):
+// the clone first re-does that rewrite from its own history
+// (verifyEpoch: the rewriter an admin, the snapshot the trusted view, every
+// kept commit unchanged); a rewrite it cannot reproduce is refused and the
+// clone stays on its own history. Verified, the branch moves onto the
+// remote tip, the clone's layers are re-made on the new ids, and local
+// work the remote does not hold is replayed on top as one commit (rows
+// both sides changed go through the Merger). The old tip is kept in a
+// backup ref. adopted is false when there was nothing to adopt.
 func (b *Backend) adoptEpoch(ctx context.Context, remote string) (adopted bool, refused []store.Refusal, err error) {
 	h, err := b.head(ctx)
 	if err != nil || h == "" || remote == "" {
@@ -549,44 +703,58 @@ func (b *Backend) adoptEpoch(ctx context.Context, remote string) (adopted bool, 
 	if !storepush.Refetch(b.epochAt(ctx, h), re) {
 		return false, nil, nil
 	}
-	base, err := b.replayBase(ctx, remote, h)
+	proof, why, err := b.verifyEpoch(ctx, remote, h, 0)
 	if err != nil {
 		return false, nil, err
+	}
+	if why != "" {
+		return false, refusalOf(adoptRefusal(b.RemoteURL(), why)), nil
 	}
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", backupRefNS + "epoch-" + strconv.Itoa(re) + "-" + h[:12], h}}); err != nil {
 		return false, nil, errs.Wrap(errs.Internal, "git: keep a backup of the local history", err)
 	}
-	if base == h {
+	layers, err := b.openLayerRefs(ctx, true)
+	if err != nil {
+		return false, nil, err
+	}
+	if _, err := b.rebaseLayers(ctx, layers, proof.idMap, proof.oldTip); err != nil {
+		return false, nil, err
+	}
+	// this clone's own signals and live refs move the same way (their
+	// fetched copies come from the remote, which the compactor moved)
+	if err := b.moveOwnLoreRefs(ctx, remote, proof); err != nil {
+		return false, nil, err
+	}
+	// the clone's replay at the old tip, read now (from the saved replay)
+	// before anything on the new history replaces the saved one: it is
+	// carried over the old ─▶ new map once the clone stands on the new
+	// history, so rows from before the cut keep their verdicts and credit
+	// (spec 9)
+	oldReplay, _ := b.replayAt(ctx, proof.oldTip)
+	snap := ""
+	if roots, rerr := b.lines(ctx, "find the snapshot", "rev-list", "--max-parents=0", remote); rerr == nil && len(roots) == 1 {
+		snap = roots[0]
+	}
+	carry := func() { b.carryReplay(ctx, oldReplay, proof.oldTip, snap, proof.idMap) }
+	if anc, aerr := b.isAncestor(ctx, h, proof.oldTip); aerr != nil {
+		return false, nil, aerr
+	} else if anc {
 		// Nothing local beyond what the remote holds: take the remote.
-		return true, nil, b.resetTo(ctx, remote)
-	}
-	return b.replayOnto(ctx, remote, h, base)
-}
-
-// replayBase finds the newest local commit whose tree the remote's
-// rewritten history holds (a compaction keeps every later tree as it
-// was): what this clone had in common with the remote. "" when none is
-// found (a clone further behind than the compaction cutoff).
-func (b *Backend) replayBase(ctx context.Context, remote, h string) (string, error) {
-	rt, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "--first-parent", "--format=%T", remote}})
-	if err != nil {
-		return "", errs.Wrap(errs.Internal, "git: read the remote history", err)
-	}
-	trees := map[string]bool{}
-	for t := range strings.SplitSeq(trimmed(rt), "\n") {
-		trees[t] = true
-	}
-	lt, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "--topo-order", "--format=%H %T", h}})
-	if err != nil {
-		return "", errs.Wrap(errs.Internal, "git: read the local history", err)
-	}
-	for line := range strings.SplitSeq(trimmed(lt), "\n") {
-		c, t, ok := strings.Cut(line, " ")
-		if ok && trees[t] {
-			return c, nil
+		if err := b.resetTo(ctx, remote); err != nil {
+			return true, nil, err
 		}
+		carry()
+		return true, nil, nil
 	}
-	return "", nil
+	base, err := b.lines(ctx, "find the replay base", "merge-base", h, proof.oldTip)
+	if err != nil || len(base) != 1 {
+		return false, nil, errors.Join(errs.New(errs.Internal, "git: no common commit with the compacted history"), err)
+	}
+	ok, refused, err := b.replayOnto(ctx, remote, h, base[0])
+	if err == nil && ok {
+		carry()
+	}
+	return ok, refused, err
 }
 
 // replayOnto merges local work (base..h) into the remote tip without
@@ -645,7 +813,7 @@ func (b *Backend) replayOnto(ctx context.Context, remote, h, base string) (bool,
 	}
 	target := remote
 	if tree != rtree {
-		target, err = b.commitTree(ctx, tree, []string{remote}, b.cfg.withTrailers(replaySubject+strconv.Itoa(b.epochAt(ctx, remote))), env)
+		target, err = b.commitTree(ctx, tree, []string{remote}, b.cfg.withTrailers(ctx, replaySubject+strconv.Itoa(b.epochAt(ctx, remote))), env)
 		if err != nil {
 			return false, nil, joinKeep(err, b.abortThenReset(ctx, h))
 		}
@@ -697,6 +865,17 @@ type CompactResult struct {
 	Rows int
 	// Backup is the local ref holding the old tip.
 	Backup string
+	// Archive is the ref (in the store's remote, or archive_url) holding
+	// the old tip for every clone.
+	Archive string
+	// Held is how many held changes the snapshot carries as their last
+	// accepted version.
+	Held int
+	// Layers is how many layers (open and trashed) were re-made on the
+	// new history; LayerNote says why pushing them failed, or how many
+	// still reach the old history ("" = all moved and pushed, or none).
+	Layers    int
+	LayerNote string
 }
 
 // chainCommit is one commit of the first-parent history.
@@ -788,25 +967,66 @@ func (b *Backend) compactLocked(ctx context.Context, req CompactRequest) (Compac
 		res.Rows += n // every folder's rows: the compaction rewrites the whole clone
 	}
 	cut := slices.IndexFunc(chain, func(c chainCommit) bool { return c.at.Before(req.Cutoff) })
+	if cut >= 0 && cut < len(chain)-1 {
+		if cut, err = b.closedCut(ctx, chain, cut, h); err != nil {
+			return CompactResult{}, err
+		}
+	}
 	if cut < 0 || cut == len(chain)-1 {
 		res.Nothing = true // nothing old, or only the root is old
 		return res, nil
 	}
 	res.Squashed, res.Kept = len(chain)-cut, cut
 	res.ToEpoch = res.FromEpoch + 1
+	res.Archive = archiveRef(res.FromEpoch)
 	if req.DryRun {
 		return res, nil
+	}
+	env, tipReplay, err := b.compactorCheck(ctx, h)
+	if err != nil {
+		return CompactResult{}, err
 	}
 	m, err := b.markerAt(ctx, h)
 	if err != nil {
 		return CompactResult{}, err
 	}
-	tip, err := b.rewrite(ctx, chain, cut, req.Cutoff)
+	c := chain[cut]
+	// the files held at the cut, from the replay at h (the cut is on h's
+	// first-parent line): no second replay of the history
+	held, err := b.heldAtCut(ctx, tipReplay, c.id)
 	if err != nil {
 		return CompactResult{}, err
 	}
+	newTip, idMap, err := b.rewriteFrom(ctx, c.id, h, held, b.snapshotMeta(ctx, env, c, res.Squashed, req.Cutoff, res.ToEpoch))
+	if err != nil {
+		return CompactResult{}, err
+	}
+	cp := Checkpoint{V: checkpointVersion, Kind: CheckpointCompact, FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, OldTip: h,
+		Archive: res.Archive, ArchiveURL: m.ArchiveURL, Cut: c.id, CutTree: c.tree, Cutoff: req.Cutoff.UTC().Format(time.DateOnly)}
+	for _, p := range slices.Sorted(maps.Keys(held)) {
+		cp.Held = append(cp.Held, CheckpointHeld{Path: p, Raw: held[p].raw, Trusted: held[p].trusted})
+	}
+	res.Held = len(held)
 	m.Epoch = res.ToEpoch
-	tip, err = b.epochCommit(ctx, tip, m)
+	tip, err := b.epochCommitV2(ctx, newTip, m, cp)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	res, err = b.publishRewrite(ctx, res, h, remote, tip, idMap[c.id], idMap)
+	if err == nil {
+		// the replay goes on over the old ─▶ new map: rows from before the
+		// cut keep their verdicts and credit (spec 9)
+		b.carryReplay(ctx, tipReplay, h, idMap[c.id], idMap)
+	}
+	return res, err
+}
+
+// publishRewrite archives the old tip h, force-pushes tip over remote,
+// re-makes the layers on the new ids and moves the clone there: the end of
+// a compaction and of an undo. Nothing moves when the archive or the
+// force-push is refused.
+func (b *Backend) publishRewrite(ctx context.Context, res CompactResult, h, remote, tip, snap string, idMap map[string]string) (CompactResult, error) {
+	m, err := b.markerAt(ctx, h)
 	if err != nil {
 		return CompactResult{}, err
 	}
@@ -815,11 +1035,74 @@ func (b *Backend) compactLocked(ctx context.Context, req CompactRequest) (Compac
 		return CompactResult{}, errs.Wrap(errs.Internal, "git: keep a backup of the old history", err)
 	}
 	pruneRefs(ctx, b.git, b.work, compactBackupPrefix, CompactBackupsKept) // bounded (backupprune.go)
+	if err := b.pushArchive(ctx, m.ArchiveURL, res.Archive, h); err != nil {
+		return CompactResult{}, err
+	}
+	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", res.Archive, h}}); err != nil {
+		return CompactResult{}, errs.Wrap(errs.Internal, "git: record the archive", err)
+	}
+	// every lore ref the remote holds, so none that reaches the old
+	// history is missed (the org link code fetches them all anyway)
+	_, _ = b.git.run(ctx, call{dir: b.work, args: []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", RemoteName, "+refs/lore/*:" + loreTrackingNS + "*"}})
+	layers, err := b.openLayerRefs(ctx, true)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	others, err := b.otherLoreRefs(ctx)
+	if err != nil {
+		return CompactResult{}, err
+	}
 	if err := b.forcePush(ctx, tip, remote); err != nil {
 		return CompactResult{}, err
 	}
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", trackingRefNS + b.branch, tip}}); err != nil {
 		return CompactResult{}, errs.Wrap(errs.Internal, "git: record the pushed tip", err)
+	}
+	moved, err := b.rebaseLayers(ctx, layers, idMap, h)
+	stuck := map[string]string{}
+	if err == nil {
+		names := map[string]bool{}
+		for ref := range moved {
+			names[layerName(ref)] = true
+		}
+		res.Layers = len(names)
+		for ref, t := range layers {
+			if _, ok := moved[ref]; ok || names[layerName(ref)] {
+				continue
+			}
+			if mb, _ := b.lines(ctx, "compare a layer", "merge-base", t, h); len(mb) > 0 {
+				stuck[ref] = t // a trashed layer older than the cut: into the archive
+			}
+		}
+		for ref, t := range others {
+			n, ok, merr := b.moveOffHistory(ctx, t, h, snap, idMap)
+			if merr != nil {
+				err = merr
+				break
+			}
+			if ok {
+				if _, uerr := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, n, t}}); uerr != nil {
+					err = errs.Wrap(errs.Internal, "git: move "+ref+" onto the compacted history", uerr)
+					break
+				}
+				moved[ref] = n
+			}
+		}
+	}
+	if err == nil {
+		was := maps.Clone(layers)
+		maps.Copy(was, others)
+		err = b.pushMovedRefs(ctx, moved, stuck, was, res.FromEpoch)
+		if err == nil && len(stuck) > 0 {
+			stuckNames := map[string]bool{}
+			for ref := range stuck {
+				stuckNames[layerName(ref)] = true
+			}
+			res.LayerNote = strconv.Itoa(len(stuckNames)) + " trashed layer(s) older than the cut moved to " + archivedRefPrefix + strconv.Itoa(res.FromEpoch) + "/"
+		}
+	}
+	if err != nil {
+		res.LayerNote = "not pushed (" + err.Error() + "): each one's next lore sync pushes it"
 	}
 	return res, b.resetTo(ctx, tip)
 }
@@ -868,75 +1151,24 @@ func (b *Backend) markerAt(ctx context.Context, commit string) (rowfs.Marker, er
 	return m, nil
 }
 
-// rewrite makes chain[cut] (and everything before it) one parentless
-// snapshot with its tree and date, then rewrites each newer commit onto it
-// keeping its tree, author, committer, dates and message.
-func (b *Backend) rewrite(ctx context.Context, chain []chainCommit, cut int, cutoff time.Time) (string, error) {
-	old := chain[cut]
-	env, err := b.commitEnv(ctx, Signature{})
-	if err != nil {
-		return "", err
-	}
-	date := "@" + strconv.FormatInt(old.at.Unix(), 10) + " +0000"
-	env = append(env, "GIT_AUTHOR_DATE="+date, "GIT_COMMITTER_DATE="+date)
-	msg := snapshotSubject + cutoff.UTC().Format(time.DateOnly) + "\n\n" + strconv.Itoa(len(chain)-cut) + " commits squashed; every row is kept"
-	prev, err := b.commitTree(ctx, old.tree, nil, b.cfg.withTrailers(msg), env)
-	if err != nil {
-		return "", err
-	}
-	for i := cut - 1; i >= 0; i-- {
-		if prev, err = b.recommit(ctx, chain[i], prev); err != nil {
-			return "", err
+// layerName is a layer or trash ref without its namespace: one name for a
+// layer's own ref and its fetched copy.
+func layerName(ref string) string {
+	for _, p := range []string{LayerTrackingPrefix, branchlayer.RefPrefix} {
+		if rest, ok := strings.CutPrefix(ref, p); ok {
+			return "layer/" + rest
 		}
 	}
-	return prev, nil
+	for _, p := range []string{LayerTrashTrackingPrefix, branchlayer.TrashPrefix} {
+		if rest, ok := strings.CutPrefix(ref, p); ok {
+			return "trash/" + rest
+		}
+	}
+	return ref
 }
 
-// commitMetaFields is the field count of recommit's log format.
+// commitMetaFields is the field count of metaOf's log format.
 const commitMetaFields = 7
-
-// recommit makes c again on parent with c's own tree, people, dates and
-// message.
-func (b *Backend) recommit(ctx context.Context, c chainCommit, parent string) (string, error) {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "-1", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B", c.id}})
-	if err != nil {
-		return "", errs.Wrap(errs.Internal, "git: read a commit", err)
-	}
-	f := strings.SplitN(string(out), "\x00", commitMetaFields)
-	if len(f) != commitMetaFields {
-		return "", errs.New(errs.Internal, "git: a commit did not read back")
-	}
-	env := []string{
-		envAuthorName + "=" + f[0], envAuthorEmail + "=" + f[1], "GIT_AUTHOR_DATE=" + f[2],
-		envCommitterName + "=" + f[3], envCommitterEmail + "=" + f[4], "GIT_COMMITTER_DATE=" + f[5],
-	}
-	return b.commitTree(ctx, c.tree, []string{parent}, strings.TrimRight(f[6], "\n"), env)
-}
-
-// epochCommit adds one commit on tip whose lore-store.yaml is m.
-func (b *Backend) epochCommit(ctx context.Context, tip string, m rowfs.Marker) (string, error) {
-	raw, err := m.Encode()
-	if err != nil {
-		return "", err
-	}
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"hash-object", "-w", "--stdin"}, stdin: raw})
-	if err != nil {
-		return "", errs.Wrap(errs.Internal, "git: write the marker", err)
-	}
-	t, err := b.treeOf(ctx, tip)
-	if err != nil {
-		return "", err
-	}
-	tree, err := b.withFile(ctx, t, rowfs.MarkerFile, trimmed(out))
-	if err != nil {
-		return "", err
-	}
-	env, err := b.commitEnv(ctx, Signature{})
-	if err != nil {
-		return "", err
-	}
-	return b.commitTree(ctx, tree, []string{tip}, b.cfg.withTrailers(compactSubject+strconv.Itoa(m.Epoch)+")"), env)
-}
 
 // leaseLost is git's refusal of a --force-with-lease whose expected value
 // no longer matches the remote.

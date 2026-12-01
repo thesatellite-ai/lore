@@ -35,6 +35,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/onboard"
+	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/storepush"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/store"
@@ -66,8 +67,7 @@ func personalPushRaw(home string) (storepush.Raw, error) {
 	if err != nil || cfg == nil {
 		return storepush.Raw{}, err
 	}
-	p := cfg.Personal
-	return storepush.Raw{Push: p.Push, PushEvery: p.PushEvery, Compact: p.Compact, CompactAfter: p.CompactAfter}, nil
+	return cfg.Personal.PushRaw(), nil
 }
 
 // orgOfClone names the configured org one of whose stores the clone at
@@ -81,23 +81,27 @@ func orgOfClone(home, dir string) string {
 	}
 	dir = filepath.Clean(dir)
 	origin, oerr := gitbackend.RemoteOfRaw(gitbackend.OriginAt(dir))
-	for _, o := range cfg.Orgs {
-		for _, s := range o.Stores {
-			r, rerr := gitbackend.RemoteOfRaw(s.URL)
-			if rerr != nil {
-				continue
-			}
-			if oerr == nil && (origin.Norm == r.Norm || gitbackend.SameRepoViaAlias(origin, r)) { // D-627: an alias origin
-				return o.Name
-			}
-			for _, b := range []string{"", s.Branch} {
-				if d, _, derr := gitbackend.CloneDirFor(home, r, b); derr == nil && filepath.Clean(d) == dir {
-					return o.Name
-				}
+	// the org whose store this is when two entries list it (storeOwnerOrg,
+	// devco:D-696)
+	o := storeOwnerOrg(cfg.Orgs, func(sc orgconf.Store) bool {
+		r, rerr := gitbackend.RemoteOfRaw(sc.URL)
+		if rerr != nil {
+			return false
+		}
+		if oerr == nil && (origin.Norm == r.Norm || gitbackend.SameRepoViaAlias(origin, r)) { // D-627: an alias origin
+			return true
+		}
+		for _, b := range []string{"", sc.Branch} {
+			if d, _, derr := gitbackend.CloneDirFor(home, r, b); derr == nil && filepath.Clean(d) == dir {
+				return true
 			}
 		}
+		return false
+	})
+	if o == nil {
+		return ""
 	}
-	return ""
+	return o.Name
 }
 
 // orgOfURL names the configured org that lists the store url; "".
@@ -110,22 +114,21 @@ func orgOfURL(home, raw string) string {
 	if same == nil {
 		return ""
 	}
-	for _, o := range cfg.Orgs {
-		for _, s := range o.Stores {
-			// One store identity (sameStoreAs: host/path, an ssh alias
-			// resolved or routed by insteadOf): a clone whose origin is
-			// git@<alias>:org/repo or the https url is still the org's
-			// store (D-493, D-627).
-			if same(s.URL) {
-				return o.Name
-			}
-		}
+	// One store identity (sameStoreAs: host/path, an ssh alias resolved or
+	// routed by insteadOf): a clone whose origin is git@<alias>:org/repo or
+	// the https url is still the org's store (D-493, D-627). A store two
+	// entries list is the org whose org folder it holds (storeOwnerOrg,
+	// devco:D-696), as every other "whose store is this" answer says.
+	if o := storeOwnerOrg(cfg.Orgs, func(sc orgconf.Store) bool { return same(sc.URL) }); o != nil {
+		return o.Name
 	}
 	return ""
 }
 
-// isOrgAdmin reports whether this machine holds an admin setup of org.
-func isOrgAdmin(home, org string) bool {
+// hasOrgAdminSetup reports whether this machine holds an admin setup of
+// org: a setup question (which setup runs the org's team step), never
+// whether the person may run an org admin op (orgRosterAdmin, H-109).
+func hasOrgAdminSetup(home, org string) bool {
 	if org == "" {
 		return false
 	}
@@ -234,9 +237,10 @@ func errFolderStorePush(verb, name string) error {
 		WithHint("push modes and compaction apply to git stores; `lore store set-url --name " + name + " --url <git url>` moves it to one")
 }
 
-// errNotAdmin refuses an org store's shared setting to a non-admin.
-func errNotAdmin(verb, name, org string) *errs.Error {
-	return errs.New(errs.Refused, verb+": store "+name+" belongs to org "+org+" and only an admin of "+org+" may change its shared settings; this machine has no admin setup of "+org).
+// errNotAdmin refuses an org store's shared setting to a person who holds
+// no admin role on the roster of org (orgRosterAdmin).
+func errNotAdmin(home, verb, name, org string) *errs.Error {
+	return errs.New(errs.Refused, verb+": store "+name+" belongs to org "+org+" and only an admin of "+org+" may change its shared settings; "+notOrgAdminWhy(home, org)).
 		WithHint("ask the org admin to run `lore store set --store " + name + " --settings …`; a member cannot override the org's setting locally")
 }
 

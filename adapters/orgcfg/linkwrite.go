@@ -26,6 +26,8 @@ import (
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
+	"github.com/thesatellite-ai/lore/logic/formatgate"
+	"github.com/thesatellite-ai/lore/logic/gitfault"
 	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/orgresolve"
 	"github.com/thesatellite-ai/lore/logic/repourl"
@@ -56,6 +58,10 @@ const (
 var (
 	// ErrStoreOffline: the store could not be fetched and no copy exists.
 	ErrStoreOffline = errors.New("orgcfg: store is offline")
+	// ErrStoreNoAccess: the forge refused this login a store a link must
+	// read (no access, or the store is gone; devco D-726): asking an
+	// admin fixes it, waiting for the network never does.
+	ErrStoreNoAccess = errors.New("orgcfg: no access to the store")
 	// ErrNoStoreBranch: the store has no such branch (never created here).
 	ErrNoStoreBranch = errors.New("orgcfg: store branch does not exist")
 	// ErrStoreEmpty: the store repo has no branch at all (a brand-new
@@ -92,8 +98,9 @@ type LinkWrite struct {
 	// NewMarker encodes a new lore-store.yaml for a store whose branch has
 	// lore files but no marker yet (its first lore write predates it): the
 	// link commit adds it, as `lore store init` would have. nil refuses
-	// such a store (ErrNotAStore).
-	NewMarker func() ([]byte, error)
+	// such a store (ErrNotAStore). store is the normalised url of the
+	// store the link writes to, so the marker can name its org (devco:D-721).
+	NewMarker func(store string) ([]byte, error)
 }
 
 // LinkWriteResult says what happened.
@@ -123,16 +130,17 @@ func (g *GitLinks) WriteLink(ctx context.Context, w LinkWrite) (LinkWriteResult,
 		return LinkWriteResult{}, err
 	}
 	res := LinkWriteResult{StoreURL: target, NoPush: !g.autopush(o.Live) || g.held(g.cloneDirOf(target))}
-	cr, err := commitStore(ctx, storeCommit{Dir: g.cloneDirOf(target), Store: target, Branch: w.Plan.Branch, NoPush: res.NoPush, Route: g.Route, NewMarker: w.NewMarker,
+	cr, err := commitStore(ctx, storeCommit{Dir: g.cloneDirOf(target), Store: target, Branch: w.Plan.Branch, NoPush: res.NoPush, Route: g.Route, NewMarker: w.markerFor(target),
 		FirstCommit: w.NewMarker != nil,
 		Message:     fmt.Sprintf(linkMessage, w.Plan.ProjectID), Signature: w.Signature,
 		Change: func(ctx context.Context, repo *gitref.Repo, tip string) (map[string][]byte, error) {
-			put, created, changed, cerr := linkChange(ctx, repo, tip, target, w)
+			put, created, changed, cerr := linkChange(ctx, repo, tip, target, w, o.MinLoreVersion)
 			res.CreatedFolder = res.CreatedFolder || created
 			res.Changed = res.Changed || changed
 			return put, cerr
 		}})
 	res.Pushed, res.Offline = cr.Pushed, cr.Offline
+	res.NoPush = res.NoPush || cr.Held // committed on top of waiting work; lore sync sends it
 	return res, err
 }
 
@@ -143,7 +151,10 @@ type storeCommit struct {
 	Dir, Store, Branch string
 	// NoPush commits in the clone only (autopush off).
 	NoPush bool
-	// Message and Signature make the commit.
+	// Message and Signature make the commit. A Signature without a name
+	// or email (an org with no identity) is resolved at commit time by
+	// commitSignature: the clone's git identity, as the git backend's
+	// commits in that store (FLAG4).
 	Message   string
 	Signature gitref.Signature
 	// Change returns the files to put at tip; an empty map on the first
@@ -172,6 +183,13 @@ type storeCommitResult struct {
 	// Pushed: the commit reached the remote; Offline: committed locally
 	// only because the remote could not be reached.
 	Pushed, Offline bool
+	// Held: the push lost a race while the clone's branch held commits of
+	// its own the remote lacks (a manual-mode store setting or row waiting
+	// for lore sync). The commit stays on top of them in the clone, not
+	// pushed: rebuilding it on the remote's tip would throw them away
+	// (devco:D-1010); lore sync merges the branch with the remote and
+	// sends both.
+	Held bool
 }
 
 // commitStore commits c into the clone under its write lock and pushes it
@@ -189,6 +207,17 @@ func commitStore(ctx context.Context, c storeCommit) (storeCommitResult, error) 
 		return res, err
 	}
 	defer unlock()
+	// devco:D-782: the clone gets the identity this commit is signed with
+	// (the org identity), by the git backend's rule: a clone this layer
+	// made (a link, lore-org.yaml, an added store's marker or floor) took
+	// the person's global git user, so a hand commit there carried their
+	// personal email. A person's own repo-local user.email stays.
+	if sig := (gitbackend.Signature{Name: c.Signature.Name, Email: c.Signature.Email}); !sig.IsZero() {
+		if _, _, ierr := gitbackend.EnsureCloneIdentity(ctx, dir, gitbackend.CloneIdentity{Signature: sig}); ierr != nil {
+			return res, ierr
+		}
+	}
+	waiting := false // the branch held commits of its own before this run (Held)
 	for attempt := 0; attempt <= linkPushRetries; attempt++ {
 		offline := false
 		if attempt > 0 {
@@ -227,6 +256,9 @@ func commitStore(ctx context.Context, c storeCommit) (storeCommitResult, error) 
 		if !hasOld {
 			old = ""
 		}
+		if attempt == 0 && hasOld {
+			waiting = ownCommits(ctx, repo, branch, old)
+		}
 		hasMarker := false
 		if !first {
 			_, found, merr := repo.ReadFile(ctx, tip, storeMarkerFile)
@@ -263,7 +295,7 @@ func commitStore(ctx context.Context, c storeCommit) (storeCommitResult, error) 
 		oid := tip
 		if len(put) > 0 {
 			cm, cerr := repo.MakeCommit(ctx, gitref.CommitRequest{Base: tip, Changes: gitref.Changes{Put: put},
-				Message: c.Message, Signature: c.Signature})
+				Message: c.Message, Signature: commitSignature(ctx, repo, c.Signature)})
 			if cerr != nil {
 				return res, fmt.Errorf("orgcfg: commit on %s: %w", branch, cerr)
 			}
@@ -304,6 +336,13 @@ func commitStore(ctx context.Context, c storeCommit) (storeCommitResult, error) 
 		}
 		switch outcome, summary := classifyPush(out); outcome {
 		case pushLostRace:
+			if waiting {
+				// rebuilding on the remote's tip would drop the branch's
+				// own waiting commits: keep this commit on top of them
+				// for lore sync, which merges (devco:D-1010)
+				res.Held = true
+				return res, nil
+			}
 			continue // fetch and rebuild on the remote's new tip
 		case pushRefused:
 			return res, fmt.Errorf("%w: %s %s: %s", ErrStoreRefused, target, branch, summary)
@@ -317,8 +356,12 @@ func commitStore(ctx context.Context, c storeCommit) (storeCommitResult, error) 
 
 // linkChange is the file to put for the link at tip: the folder's
 // _meta.json with the link set-unioned in (created when the folder has
-// none). An empty map means the link is already there.
-func linkChange(ctx context.Context, repo *gitref.Repo, tip, store string, w LinkWrite) (put map[string][]byte, created, changed bool, err error) {
+// none). An empty map means the link is already there. floor is the
+// org's declared min_lore_version ("" none): a folder the link writes
+// declares at least that, so a repo linked after the org declared its
+// floor is read-only for an older lore as every older folder is
+// (devco:D-735).
+func linkChange(ctx context.Context, repo *gitref.Repo, tip, store string, w LinkWrite, floor string) (put map[string][]byte, created, changed bool, err error) {
 	path, err := metaPathAt(ctx, repo, tip, w.Plan.Folder)
 	if err != nil {
 		return nil, false, false, err
@@ -361,6 +404,17 @@ func linkChange(ctx context.Context, repo *gitref.Repo, tip, store string, w Lin
 		return nil, false, false, err
 	}
 	doc[metaLinksKey] = lb
+	if formatgate.ValidVersion(floor) {
+		var cur string
+		bad := false
+		if raw, ok := doc[rowfs.MetaKeyMinLore]; ok {
+			bad = json.Unmarshal(raw, &cur) != nil // kept: every lore fails closed on it already
+		}
+		if !bad && formatgate.VersionBelow(cur, floor) {
+			fj, _ := json.Marshal(formatgate.MaxVersion(cur, floor)) // a string never fails to encode
+			doc[rowfs.MetaKeyMinLore] = fj
+		}
+	}
 	out, err := json.MarshalIndent(doc, "", "  ") // map keys encode sorted: one byte form on every machine
 	if err != nil {
 		return nil, false, false, err
@@ -426,7 +480,25 @@ func (g *GitLinks) pickLinkStore(ctx context.Context, plan orgresolve.LinkPlan) 
 		if berr := ensureClone(ctx, dir, sc.URL, own); berr != nil {
 			return "", berr
 		}
-		if ferr := fetchLocked(ctx, g.Route, dir, g.now()); ferr != nil && lastFetch(dir).IsZero() {
+		// D-726: a store this login may not read is skipped like the
+		// link reader skips it (it cannot hold a folder this person
+		// links to); only the store --store names refuses, with the cause
+		refused := gitbackend.NoAccessSkips(dir) // D-741: a clone with a copy is fetched again
+		var ferr error
+		if !refused {
+			ferr = fetchLocked(ctx, g.Route, dir, g.now())
+			var k gitfault.Kind
+			if k, refused = noAccessFault(ferr); refused {
+				markNoAccess(dir, k, g.now())
+			}
+		}
+		if refused {
+			if n == plan.StoreURL {
+				return "", fmt.Errorf("%w: %s (%s's store; your git login cannot read it, or it is gone)", ErrStoreNoAccess, n, o.Name)
+			}
+			continue
+		}
+		if ferr != nil && lastFetch(dir).IsZero() {
 			return "", fmt.Errorf("%w: %s (cannot tell which store holds %s/)", ErrStoreOffline, n, plan.Folder)
 		}
 		if holder != "" {
@@ -514,6 +586,23 @@ func trackingRef(branch string) string { return "refs/remotes/" + remoteName + "
 func aheadOfRemote(ctx context.Context, repo *gitref.Repo, branch, tip string) bool {
 	t, ok, err := repo.ResolveRef(ctx, trackingRef(branch))
 	return err == nil && (!ok || t != tip)
+}
+
+// ownCommits reports whether the local branch at tip holds a commit the
+// remote-tracking ref does not (work waiting for a push): tip is not an
+// ancestor of the tracking ref, or there is no tracking ref yet. A branch
+// merely behind the remote holds none. An ancestry check that fails counts
+// as own work, so a retry never drops what it could not check.
+func ownCommits(ctx context.Context, repo *gitref.Repo, branch, tip string) bool {
+	t, ok, err := repo.ResolveRef(ctx, trackingRef(branch))
+	if err != nil || !ok {
+		return true
+	}
+	if t == tip {
+		return false
+	}
+	in, err := repo.IsAncestor(ctx, tip, t)
+	return err != nil || !in
 }
 
 // moveRef points ref at oid from wherever it is now.
@@ -613,4 +702,32 @@ func guardFromRemote(ctx context.Context, r Router, dir, branch, h string) error
 		return nil
 	}
 	return gitbackend.GuardPushGone(ctx, dir, branch, h, noHeads)
+}
+
+// commitSignature is the signer of an org-file commit in the clone repo:
+// sig when it names a name and an email (the org identity, D-714); else
+// the clone's own git identity, the same FLAG4 rule the git backend's
+// writes and merges in that store follow (devco D-714: an org with no
+// identity signed org link and org config commits "lore <lore@localhost>"
+// while every row commit there carried the person's git identity); else
+// the backend's last resort (gitbackend.DefaultAuthor). sig's When is kept.
+func commitSignature(ctx context.Context, repo *gitref.Repo, sig gitref.Signature) gitref.Signature {
+	if sig.Name != "" && sig.Email != "" {
+		return sig
+	}
+	when := sig.When
+	if id, ok := repo.GitIdentity(ctx); ok {
+		id.When = when
+		return id
+	}
+	return gitref.Signature{Name: gitbackend.DefaultAuthor.Name, Email: gitbackend.DefaultAuthor.Email, When: when}
+}
+
+// markerFor is w.NewMarker for the store at target, as storeCommit wants
+// it (nil when w has none: such a store is refused).
+func (w LinkWrite) markerFor(target string) func() ([]byte, error) {
+	if w.NewMarker == nil {
+		return nil
+	}
+	return func() ([]byte, error) { return w.NewMarker(target) }
 }

@@ -83,6 +83,9 @@ type config struct {
 	// actorNamer names actor ids in human output (WithActorNamer; nil =
 	// ids as stored).
 	actorNamer func(context.Context) func(string) string
+	// nouns, when set, limits Mount to the operations under these first
+	// words (WithNouns, narrow.go; devco:D-826).
+	nouns []string
 }
 
 // WithArgs injects the raw arguments the binary runs the tree with (the
@@ -162,7 +165,12 @@ func Build(reg *op.Registry, runner op.Runner, opts ...Option) *cobra.Command {
 // a pure group (no Run) is reused.
 func Mount(root *cobra.Command, reg *op.Registry, runner op.Runner, opts ...Option) error {
 	cfg := newConfig(opts)
-	entries := reg.Entries()
+	var entries []op.Entry
+	for _, e := range reg.Entries() {
+		if cfg.mounts(e) {
+			entries = append(entries, e)
+		}
+	}
 	for _, e := range entries {
 		if err := checkMount(root, e); err != nil {
 			return err
@@ -235,6 +243,29 @@ func ours(c *cobra.Command) bool { return c.Annotations[annotationOwner] == anno
 // Generated reports whether c is a command Mount built from an operation
 // (or a group of them), as opposed to one the host added beside them.
 func Generated(c *cobra.Command) bool { return ours(c) }
+
+// annotationNamed marks a host command whose values are named flags and
+// whose positional is only a quiet alias (`lore edit --id <id>`; `lore edit
+// <id>` still runs). Generated commands are named by construction; a host
+// command opts in with MarkNamed so the printed-command and docs guards hold
+// it to --flag value too (H-11: "lore edit " + id was printed with the id by
+// position and no guard saw it, because host commands keep their own args).
+const annotationNamed = "lore.surface.cli.named"
+
+// MarkNamed marks a host command as named (see annotationNamed).
+func MarkNamed(c *cobra.Command) {
+	if c.Annotations == nil {
+		c.Annotations = map[string]string{}
+	}
+	c.Annotations[annotationNamed] = annotationValue
+}
+
+// Named reports whether c gives every value by flag: a generated command,
+// or a host command marked with MarkNamed. A positional there is a quiet
+// alias nothing lore prints may teach.
+func Named(c *cobra.Command) bool {
+	return ours(c) || c.Annotations[annotationNamed] == annotationValue
+}
 
 // group returns the noun command name under parent, creating it.
 func group(parent *cobra.Command, name string, cfg config) *cobra.Command {
@@ -720,6 +751,15 @@ func changed(cmd *cobra.Command, name string, aliases []string) bool {
 //
 // Exit 20 and the --json rule are usageError's.
 func (cfg config) flagError(cmd *cobra.Command, err error, fields []op.FieldInfo) error {
+	// devco:D-702: on the root or a group, a word typed before the flag
+	// names no command (it would be the leaf otherwise), so that word is
+	// the real mistake: `lore delete --id mem_…` said "unknown flag: --id"
+	// while plain `lore delete` named the commands called delete.
+	if isGroup(cmd) {
+		if args := cmd.Flags().Args(); len(args) > 0 {
+			return unknownWord(cmd, cfg, args[0])
+		}
+	}
 	hint := cmd.CommandPath() + " --help lists its flags"
 	if h := flagHint(cmd.CommandPath(), unknownFlag(err), fields); h != "" {
 		hint = h
@@ -728,6 +768,12 @@ func (cfg config) flagError(cmd *cobra.Command, err error, fields []op.FieldInfo
 		return printUsage(cmd, cfg, e)
 	}
 	return printUsage(cmd, cfg, errs.Wrap(UsageCode, err.Error(), err).WithHint(hint))
+}
+
+// isGroup reports whether cmd is the root or a generated noun group: a
+// command that only runs to refuse a word naming none of its commands.
+func isGroup(cmd *cobra.Command) bool {
+	return !cmd.HasParent() || (ours(cmd) && cmd.HasSubCommands())
 }
 
 // badFlagValueRe matches pflag's message for a value its own parser

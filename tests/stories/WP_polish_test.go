@@ -41,11 +41,16 @@ func TestStoryWPPolish(t *testing.T) {
 
 	s.Step("D-599/for-file-skips-generic-stems", func() {
 		branch := wuMemID.FindString(m.Lore(wc.Dir, "memory", "add", "--body", "the release branch main is protected and needs two reviews").OK(t).Out())
-		invoice := wuMemID.FindString(m.Lore(wc.Dir, "memory", "add", "--body", "invoice totals are rounded per line, never per invoice").OK(t).Out())
+		invoice := wuMemID.FindString(m.Lore(wc.Dir, "memory", "add", "--body", "billing rounds invoice totals per line, never per invoice").OK(t).Out())
+		font := wuMemID.FindString(m.Lore(wc.Dir, "memory", "add", "--body", "customers asked for a bigger font on the invoice header").OK(t).Out())
 		m.Lore(wc.Dir, "context", "--for-file", "main.go").OK(t).Never(t, branch, "words main")
 		m.Lore(wc.Dir, "context", "--for-file", "cmd/main.go").OK(t).Never(t, branch, "words main")
-		// a meaningful word of the path still finds its note
-		m.Lore(wc.Dir, "context", "--for-file", "billing/invoice.go").OK(t).Says(t, invoice, "words billing invoice")
+		// the meaningful words of the path still find their note; one of
+		// two is not enough (devco D-815, D-830)
+		m.Lore(wc.Dir, "context", "--for-file", "billing/invoice.go").OK(t).Says(t, invoice, "words billing invoice").Never(t, font)
+		// a monorepo's container folder is no topic word (devco D-830)
+		app1 := wuMemID.FindString(m.Lore(wc.Dir, "memory", "add", "--body", "app1 runs locally on port 7400").OK(t).Out())
+		m.Lore(wc.Dir, "context", "--for-file", "apps/app1/main.go").OK(t).Says(t, app1, "words app1").Never(t, "words apps")
 	})
 
 	s.Step("D-600/one-label-for-the-folder", func() {
@@ -70,13 +75,16 @@ func TestStoryWPPolish(t *testing.T) {
 
 	s.Step("D-603/policy-set-question-names-place-values-reach-command", func() {
 		key := "context.budget.internal"
-		// a linked repo holds no rows: the default --to repo is refused
-		// before anything is asked, never a question whose --yes fails
+		// a linked repo holds no rows: with no --to the policy goes to the
+		// linked store folder (the repo's home store since 7bebc9bdc, as
+		// every settings write), so the question names that folder and its
+		// --yes command runs as printed, never a refused write to the repo
+		cmd := "lore policy set --key " + key + " --value 22000 --yes"
 		m.Lore(wc.Dir, "policy", "set", "--key", key, "--value", "22000").
-			Refused(t, "E_STORE_READ_ONLY", "--to "+wOrg).Never(t, "E_NEEDS_CONFIRM")
-		cmd := "lore policy set --key " + key + " --value 22000 --to " + wOrg + " --yes"
+			Refused(t, "E_NEEDS_CONFIRM", "in store "+inWeb+":", "(default) -> 22000", "every repo linked to "+inWeb, cmd).Never(t, "E_STORE_READ_ONLY")
+		// --to the same folder asks the same question with --to in the command
 		m.Lore(wc.Dir, "policy", "set", "--key", key, "--value", "22000", "--to", wOrg).
-			Refused(t, "E_NEEDS_CONFIRM", "in store "+inWeb+":", "(default) -> 22000", "every repo linked to "+inWeb, cmd)
+			Refused(t, "E_NEEDS_CONFIRM", "in store "+inWeb+":", "--to "+wOrg+" --yes")
 		m.Lore(wc.Dir, strings.Fields(strings.TrimPrefix(cmd, "lore "))...).OK(t).Says(t, key+" = 22000")
 	})
 

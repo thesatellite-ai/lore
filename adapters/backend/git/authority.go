@@ -59,9 +59,19 @@ package git
 // the stated writer, with that roster as it is now.
 //
 // Cost: one `git log` of the whole history and one `git cat-file
-// --batch` of every row version, per clone, per new HEAD, cached in
-// memory for the process. A store with a long history pays it on the
-// first read of each command after a sync.
+// --batch` of every row version, once per clone; the result is kept in
+// memory for the process and on disk in the clone's git folder
+// (authoritydisk.go), keyed by HEAD, the org roster's HEAD and the lore
+// binary. A later process at the same HEAD reads it back; a HEAD whose
+// first-parent line holds the saved HEAD (a write, a fast-forward pull,
+// the merge a sync makes) replays only the new commits, in the order a
+// full replay would (replayRangeAfter); a rewrite, a HEAD that reaches the
+// saved one only through a merge's other side, or a new org roster
+// replays it all (devco:D-797: a 5,000-row folder paid 0.3 s on every
+// command; devco:D-999: every sync merge paid a full replay). The replay
+// also records each change to the org file (lore-org.yaml), so the org
+// file check reads them from here (OrgFileChanges), never with a walk of
+// its own.
 //
 // While the roster has no admin yet (a personal store, or an org's first
 // commits) every change is accepted. Git authorship can be forged by
@@ -72,9 +82,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -83,6 +93,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/logic/teamprofile"
@@ -147,6 +159,9 @@ type rosterDoc struct {
 	CreatedByID string `json:"created_by_actor_id"`
 	HLC         string `json:"_hlc"`
 	ProjectID   string `json:"project_id"`
+	// Severity is a rule's or a hotfix's severity: the role rule (devco
+	// D-851) keeps a company must rule or critical/high hotfix an admin's
+	Severity string `json:"severity"`
 	// project and team membership (devco D-328): a membership's roles and
 	// stint, a team's handle and actors, an invite's projects and teams
 	Roles    strList         `json:"roles"`
@@ -159,7 +174,7 @@ type rosterDoc struct {
 	// content is the row's content key (contentKey), not a file field:
 	// the stamp carry is accepted only for content the stated writer
 	// committed (devco D-329)
-	content string
+	content contentSum
 }
 
 // strList is a list of text in a row file: a JSON array, or (v0.1.17
@@ -189,35 +204,163 @@ func (l strList) has(v string) bool { return v != "" && slices.Contains(l, v) }
 // without changing the row ("_v"): content keys leave it out.
 const contentFormatKey = "_v"
 
+// contentSum is a content key: the first contentSumLen bytes of the
+// digest (the zero sum: none). Why (bug hunt H-279, devco:D-1017): the
+// replay keeps one per accepted row version, and as 64 hex characters it
+// was a quarter of a 1M-commit replay's memory; 128 bits still tell any
+// two contents apart, by chance or by design.
+type contentSum [contentSumLen]byte
+
+// contentSumLen is how many bytes of the digest a contentSum keeps.
+const contentSumLen = 16
+
 // contentKey is a digest of a row file's content: its keys sorted, each
 // value compacted, the format version left out. Two files with the same
 // row content (a revert, a partial push, a conflict settled with the
 // other side's version, re-encoded by another lore) have the same key.
-func contentKey(raw []byte) string {
-	var obj map[string]json.RawMessage
-	if json.Unmarshal(bytes.TrimSpace(raw), &obj) != nil {
-		return ""
+//
+// It reads the file in place: it validates it, splits its top-level
+// members and hashes them sorted, with no map and no copy of a value
+// (the digest of decoding the file into a map of its members, unchanged:
+// TestContentKeyMatchesMapDecode, FuzzContentKey). Why (bug hunt H-285,
+// devco:D-1023): the replay keys every version of every row file, and
+// the map decode was 36 s CPU and ~4 GB allocated on a 1.26M-row store.
+// Not JSON, or JSON that is not an object (null: no members), has the
+// zero sum, as before.
+func contentKey(raw []byte) contentSum {
+	raw = bytes.TrimSpace(raw)
+	if !json.Valid(raw) {
+		return contentSum{}
 	}
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		if k != contentFormatKey {
-			keys = append(keys, k)
-		}
+	var ms []member
+	switch raw[0] {
+	case 'n': // null decodes to no members
+	case '{':
+		ms = members(raw)
+	default:
+		return contentSum{}
 	}
-	sort.Strings(keys)
+	// sorted by key; of a key given twice the last one counts
+	slices.SortStableFunc(ms, func(a, b member) int { return strings.Compare(a.key, b.key) })
 	h := sha256.New()
-	var buf bytes.Buffer
-	for _, k := range keys {
-		buf.Reset()
-		if json.Compact(&buf, obj[k]) != nil {
-			buf.Write(obj[k])
+	var buf []byte
+	for i, m := range ms {
+		if m.key == contentFormatKey || (i+1 < len(ms) && ms[i+1].key == m.key) {
+			continue
 		}
-		h.Write([]byte(strconv.Quote(k)))
-		h.Write([]byte{0})
-		h.Write(buf.Bytes())
-		h.Write([]byte{0})
+		buf = strconv.AppendQuote(buf[:0], m.key)
+		buf = append(buf, 0)
+		buf = appendCompact(buf, m.val)
+		buf = append(buf, 0)
+		h.Write(buf)
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var sum contentSum
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+// member is one top-level member of a row file: its key decoded, its
+// value as written.
+type member struct {
+	key string
+	val []byte
+}
+
+// members splits a valid JSON object into its members, in file order.
+func members(obj []byte) []member {
+	var out []member
+	i := skipSpace(obj, 1)
+	for i < len(obj) && obj[i] == '"' {
+		kEnd := skipString(obj, i)
+		key := decodeKey(obj[i:kEnd])
+		i = skipSpace(obj, kEnd)
+		i = skipSpace(obj, i+1) // the colon
+		vEnd := skipValue(obj, i)
+		out = append(out, member{key: key, val: obj[i:vEnd]})
+		i = skipSpace(obj, vEnd)
+		if i < len(obj) && obj[i] == ',' {
+			i = skipSpace(obj, i+1)
+		}
+	}
+	return out
+}
+
+// decodeKey decodes a JSON string token as encoding/json does: as written
+// when it has no escape and is valid UTF-8, else through the decoder
+// (escapes, and U+FFFD for each byte that is not UTF-8).
+func decodeKey(tok []byte) string {
+	in := tok[1 : len(tok)-1]
+	if bytes.IndexByte(in, '\\') < 0 && utf8.Valid(in) {
+		return string(in)
+	}
+	var k string
+	if json.Unmarshal(tok, &k) != nil {
+		return string(in) // unreachable: tok is a valid JSON string
+	}
+	return k
+}
+
+// skipSpace returns the index of the first byte at or after i that is not
+// JSON whitespace.
+func skipSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// skipString returns the index just past the JSON string starting at i.
+func skipString(b []byte, i int) int {
+	for i++; i < len(b); i++ {
+		switch b[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
+		}
+	}
+	return len(b)
+}
+
+// skipValue returns the index just past the valid JSON value starting at
+// i.
+func skipValue(b []byte, i int) int {
+	switch b[i] {
+	case '"':
+		return skipString(b, i)
+	case '{', '[':
+		depth := 0
+		for ; i < len(b); i++ {
+			switch b[i] {
+			case '"':
+				i = skipString(b, i) - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				if depth--; depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return len(b)
+	}
+	for i < len(b) && !strings.ContainsRune(",}] \t\n\r", rune(b[i])) {
+		i++
+	}
+	return i
+}
+
+// appendCompact appends v (valid JSON) with its insignificant whitespace
+// left out, as json.Compact writes it.
+func appendCompact(dst, v []byte) []byte {
+	if !bytes.ContainsAny(v, " \t\n\r") {
+		return append(dst, v...)
+	}
+	buf := bytes.NewBuffer(dst)
+	if json.Compact(buf, v) != nil {
+		buf.Write(v) // unreachable: v is valid JSON
+	}
+	return buf.Bytes()
 }
 
 // deleted reports a tombstone.
@@ -248,6 +391,12 @@ var wallTables = map[string]bool{schema.TableProjectMembers: true, schema.TableP
 // a pending invite of theirs names (lore team join).
 var membershipTables = map[string]bool{schema.TableProjectMembers: true, schema.TableTeams: true}
 
+// teamInfoTables are rows about a team that say nothing about who is on
+// it (its chat channel, …, team contact add): still an admin's change, as
+// the local write guard keeps it (profilestore.Classify), so a member's
+// hand-made commit cannot point the team's channel elsewhere either.
+var teamInfoTables = map[string]bool{schema.TableTeamContacts: true}
+
 // gated reports whether table's rows are authority-gated (C35): a
 // stated writer that is not the commit's author holds such a row back,
 // where any other row is read with the author credited.
@@ -259,40 +408,80 @@ func kept(table string) bool { return rosterTables[table] || wallTables[table] }
 // rosterState is the roster as the accepted commits left it.
 type rosterState struct {
 	docs map[string]rosterDoc // path ─▶ row (kept tables only)
-	// stamps maps each row file to the _hlc stamps of its accepted
-	// versions: the actors whose commits wrote them and the content each
-	// version had
-	stamps map[string]map[string][]stampRec
+	// stamps maps each row file to its accepted versions, oldest first:
+	// each one's _hlc stamp, the actor whose commit wrote it and its
+	// content (a list, not a map by stamp: a file has few versions, and a
+	// map per file was most of a long history's replay, H-279)
+	stamps map[string][]stampRec
 	// orgless is set for a store with no org folder checked against its
 	// org's roster (SetRosterSource): no admin-only roster rules apply
 	orgless bool
+	// tables is docs' live rows by table, in path order (byTable); nil
+	// when docs changed since (setDoc, dropDoc). Why (bug hunt H-279,
+	// devco:D-1017): the checks of every commit ask byTable several
+	// times, and each listed every kept row anew
+	tables map[string][]rosterDoc
+}
+
+// setDoc keeps d as the row at p.
+func (s *rosterState) setDoc(p string, d rosterDoc) {
+	s.docs[p] = d
+	s.tables = nil
+}
+
+// dropDoc forgets the row at p.
+func (s *rosterState) dropDoc(p string) {
+	if _, ok := s.docs[p]; ok {
+		delete(s.docs, p)
+		s.tables = nil
+	}
 }
 
 // newRosterState is an empty state.
 func newRosterState() *rosterState {
-	return &rosterState{docs: map[string]rosterDoc{}, stamps: map[string]map[string][]stampRec{}}
+	return &rosterState{docs: map[string]rosterDoc{}, stamps: map[string][]stampRec{}}
 }
 
-// stampRec is one accepted version of a row file with a given stamp: who
-// committed it and its content key.
-type stampRec struct{ actor, content string }
+// stampRec is one accepted version of a row file: its stamp, who
+// committed it and its content key. The fields are exported for the
+// saved replay, which holds the lists as they are (savedAuthority).
+type stampRec struct {
+	HLC     contentSum // the digest of the _hlc stamp (stampSum)
+	Actor   string
+	Content contentSum
+}
+
+// stampSum is the digest a stampRec keeps of an _hlc stamp: the stamp
+// itself is ~60 bytes, one per accepted row version (bug hunt H-279,
+// devco:D-1017), and the replay only ever compares it.
+func stampSum(hlc string) contentSum {
+	h := sha256.Sum256([]byte(hlc))
+	var sum contentSum
+	copy(sum[:], h[:])
+	return sum
+}
 
 // stamp records that actor's accepted commit wrote p with stamp hlc and
 // content key content.
-func (s *rosterState) stamp(p, hlc, actor, content string) {
+func (s *rosterState) stamp(p, hlc, actor string, content contentSum) {
 	if hlc == "" {
 		return
 	}
-	if s.stamps[p] == nil {
-		s.stamps[p] = map[string][]stampRec{}
-	}
-	s.stamps[p][hlc] = append(s.stamps[p][hlc], stampRec{actor: actor, content: content})
+	s.stamps[p] = append(s.stamps[p], stampRec{HLC: stampSum(hlc), Actor: actor, Content: content})
 }
 
 // stampKnown reports whether an accepted version of p carries hlc.
 func (s *rosterState) stampKnown(p, hlc string) bool {
-	_, ok := s.stamps[p][hlc]
-	return ok && hlc != ""
+	if hlc == "" {
+		return false
+	}
+	sum := stampSum(hlc)
+	for _, r := range s.stamps[p] {
+		if r.HLC == sum {
+			return true
+		}
+	}
+	return false
 }
 
 // stampBy reports whether an accepted version of p with stamp hlc and
@@ -300,9 +489,10 @@ func (s *rosterState) stampKnown(p, hlc string) bool {
 // the agent claimed. The content must match, not only the stamp: an old
 // stamp of the stated writer on changed content is a forgery (devco
 // D-329).
-func (s *rosterState) stampBy(p, hlc, claimed, content string) bool {
-	for _, r := range s.stamps[p][hlc] {
-		if r.actor != "" && content != "" && r.content == content && (r.actor == claimed || s.owns(r.actor, claimed)) {
+func (s *rosterState) stampBy(p, hlc, claimed string, content contentSum) bool {
+	sum := stampSum(hlc)
+	for _, r := range s.stamps[p] {
+		if r.HLC == sum && r.Actor != "" && content != (contentSum{}) && r.Content == content && (r.Actor == claimed || s.owns(r.Actor, claimed)) {
 			return true
 		}
 	}
@@ -382,15 +572,19 @@ func (s *rosterState) folderHoldsProjectOf(folder, actor string) bool {
 	return false
 }
 
-// byTable lists the live rows of table.
+// byTable lists the live rows of table, in path order. The list is
+// shared: a caller reads it, never changes it.
 func (s *rosterState) byTable(table string) []rosterDoc {
-	var out []rosterDoc
-	for p, d := range s.docs {
-		if tableOfPath(p) == table && !d.deleted() {
-			out = append(out, d)
+	if s.tables == nil {
+		s.tables = map[string][]rosterDoc{}
+		for _, p := range slices.Sorted(maps.Keys(s.docs)) {
+			if d := s.docs[p]; !d.deleted() {
+				t := tableOfPath(p)
+				s.tables[t] = append(s.tables[t], d)
+			}
 		}
 	}
-	return out
+	return slices.Clip(s.tables[table])
 }
 
 // hasAdmin reports whether any open stint is an admin's.
@@ -489,11 +683,16 @@ type fileChange struct {
 // replayCommit is one non-merge commit of the replay.
 type replayCommit struct {
 	id      string
+	parents []string // its parents' commit ids (replayRangeAfter)
 	author  string
 	changes []fileChange
 	// merge marks a merge commit: changes are then only the files whose
 	// merged version neither parent had (git log -c)
 	merge bool
+	// snapshot marks the history's one root when it is a compaction's
+	// snapshot (TrailerSnapshot): every file accepted with the writer it
+	// states, as the trusted view it was made from (compactv2.go)
+	snapshot bool
 }
 
 // authority is the replay's result at one HEAD.
@@ -511,6 +710,52 @@ type authority struct {
 	// (AdminAt): one source of "admin at a commit" for the roster check
 	// here and the org file check of adapters/orgcfg
 	admins map[string]*adminSet
+	// accepted (path ─▶ last accepted blob, "" = absent) and snap (the
+	// admins after head) are where the replay stopped: a replay of the
+	// commits after head goes on from them (replayOver)
+	accepted map[string]string
+	snap     *adminSet
+	// orgFile is every change to an org file (lore-org.yaml) in the
+	// replay's order, merges included: the org file check of
+	// adapters/orgcfg judges them from here (OrgFileChanges) instead of
+	// walking the whole history with its own git log on every open
+	// (devco:D-999, store growth item 5)
+	orgFile []orgFileChange
+	// holds is every time a file became held or stopped being held, in
+	// the replay's order: the held files at any commit of head's
+	// first-parent line are these events without the commits after it
+	// (heldAtCut), so a compaction or an adopting clone never replays
+	// the history again to the cut (devco:D-1004, store growth SG-6)
+	holds []holdEvent
+	// view marks a head view (loadHeadView): only head, orgHead, orgFile
+	// and the admin sets savedView keeps are set, so it answers
+	// OrgFileChanges and AdminAt at those commits and is never carried on,
+	// saved or kept in authorityCache
+	view bool
+}
+
+// holdEvent is one change of a file's hold: held (with the trusted
+// version it reads instead) or released, by commit.
+type holdEvent struct {
+	commit, path string
+	held         bool
+	trusted      string
+}
+
+// orgFileName is the base name of an org's config file (lore-org.yaml;
+// adapters/orgcfg.OrgFile): the replay records every change to a file of
+// that name, wherever it is kept (an org folder, the store root, the old
+// .lore/ place).
+const orgFileName = "lore-org.yaml"
+
+// orgFileChange is one change to an org file the replay saw.
+type orgFileChange struct {
+	commit string
+	parent string // the commit's first parent ("" for a root commit)
+	author string // the commit's git author email
+	path   string
+	blob   string // the file's version after the commit (zero = removed)
+	merge  bool   // a merge whose version neither parent had (git log -c)
 }
 
 // credit is one row version read with its commit's author credited as
@@ -562,24 +807,171 @@ func AdminAt(ctx context.Context, dir, rev, email string) (admin, decided bool) 
 	if dir == "" || rev == "" || email == "" {
 		return false, false
 	}
-	bin, err := lookGit(DefaultBinary)
-	if err != nil {
+	if _, v := cloneHeadView(ctx, dir); v != nil {
+		if _, known := v.admins[rev]; known {
+			return v.adminAt(rev, email)
+		}
+	}
+	_, a := cloneAuthority(ctx, dir)
+	if a == nil {
 		return false, false
 	}
-	b := &Backend{git: runner{bin: bin}, work: dir, mode: modeClone}
-	h, err := b.head(ctx)
-	if err != nil || h == "" {
-		return false, false
-	}
-	a, err := b.authorityOf(ctx, h)
-	if err != nil || a == nil {
-		return false, false
-	}
+	return a.adminAt(rev, email)
+}
+
+// adminAt is AdminAt read from the replay a.
+func (a *authority) adminAt(rev, email string) (admin, decided bool) {
 	set, ok := a.admins[rev]
-	if !ok || !set.anyAdmin {
+	if !ok || set == nil || !set.anyAdmin {
 		return false, false
 	}
 	return set.emails[strings.ToLower(strings.TrimSpace(email))], true
+}
+
+// cloneAuthority is the roster replay of the store clone at dir at its
+// HEAD (nil when git or the replay fails): the one this process holds or
+// the one kept on disk, carried on over the new commits (authorityOf),
+// with the backend that read it.
+func cloneAuthority(ctx context.Context, dir string) (*Backend, *authority) {
+	// it reads the replay the clone's opens keep (savedAuthorityFile: the
+	// git folder of a lore-owned clone, the lore home cache for a person's
+	// own clone in the stores folder), else the one a lore-owned clone keeps
+	// in its git folder, and never writes one: a replay it carries on stays
+	// in memory (devco:D-1004, D-1012)
+	b, h := cloneReader(ctx, dir)
+	if b == nil {
+		return nil, nil
+	}
+	a, err := b.authorityOf(ctx, h)
+	if err != nil || a == nil {
+		return nil, nil
+	}
+	return b, a
+}
+
+// cloneReader is a read-only backend of the store clone at dir and its
+// HEAD (nil when git or HEAD cannot be read): it reads the replay the
+// clone's opens keep and never writes one (cloneAuthority).
+func cloneReader(ctx context.Context, dir string) (*Backend, string) {
+	bin, err := lookGit(DefaultBinary)
+	if err != nil {
+		return nil, ""
+	}
+	read := savedAuthorityFile(dir)
+	if read == "" {
+		read = authorityFileFor(dir, "", false)
+	}
+	b := &Backend{git: runner{bin: bin}, work: dir, mode: modeClone, authorityReadAt: read}
+	h, err := b.head(ctx)
+	if err != nil || h == "" {
+		return nil, ""
+	}
+	return b, h
+}
+
+// cloneHeadView is what OrgFileChanges and AdminAt need of the replay of
+// the store clone at dir at its HEAD: the replay this process holds there,
+// else the head view saved with it (loadHeadView), else the whole replay
+// (cloneAuthority). Why (bug hunt H-277, devco:D-1015): lore doctor's org
+// file check decoded the whole saved replay, which grows with every row
+// version of the history (~115 MB at 100k commits), to read the org
+// file's few changes.
+func cloneHeadView(ctx context.Context, dir string) (*Backend, *authority) {
+	b, h := cloneReader(ctx, dir)
+	if b == nil {
+		return nil, nil
+	}
+	orgHead := b.rosterHead(ctx)
+	authorityCache.Lock()
+	a := authorityCache.byWork[b.work]
+	authorityCache.Unlock()
+	if a != nil && a.head == h && a.orgHead == orgHead {
+		return b, a
+	}
+	headViews.Lock()
+	v := headViews.byWork[b.work]
+	headViews.Unlock()
+	if v == nil || v.head != h || v.orgHead != orgHead {
+		v = b.loadHeadView(h, orgHead)
+	}
+	if v != nil {
+		headViews.Lock()
+		headViews.byWork[b.work] = v
+		headViews.Unlock()
+		return b, v
+	}
+	a, err := b.authorityOf(ctx, h)
+	if err != nil || a == nil {
+		return nil, nil
+	}
+	return b, a
+}
+
+// headViews keeps each clone's loaded head view (loadHeadView) for the
+// process: the org file check asks for it once per org entry and store.
+var headViews = struct {
+	sync.Mutex
+	byWork map[string]*authority
+}{byWork: map[string]*authority{}}
+
+// OrgFileChange is one change to an org file (lore-org.yaml) in a store
+// clone's history, in the order the roster replay decides commits, with
+// whether its author was an admin at the commit's first parent by the
+// trusted roster. Why exported: the org file check (adapters/orgcfg)
+// judges each change from these instead of a `git log` of the whole
+// history on every open, and a merge that brings a version neither
+// parent had is judged like any other commit (devco:D-999).
+type OrgFileChange struct {
+	// Commit is the full commit id; Parent its first parent ("" for a
+	// root commit).
+	Commit, Parent string
+	// Email is the commit's git author email (lower case).
+	Email string
+	// Path is the file, slash separated from the store's top.
+	Path string
+	// Blob is the file's version after the commit; Removed is true when
+	// the commit removed the file.
+	Blob    string
+	Removed bool
+	// Merge marks a merge commit (its version is neither parent's).
+	Merge bool
+	// Admin is whether Email is an admin of the org at Parent; Decided
+	// is false when the roster names no admin there (the caller's own
+	// rule applies, as with AdminAt).
+	Admin, Decided bool
+}
+
+// OrgFileChanges lists every change to an org file in the history of the
+// store clone at dir up to tip, oldest first in the replay's order. ok
+// is false when tip is not the clone's HEAD or the replay fails: the
+// caller reads the history itself then.
+func OrgFileChanges(ctx context.Context, dir, tip string) (changes []OrgFileChange, ok bool) {
+	if dir == "" || tip == "" {
+		return nil, false
+	}
+	b, a := cloneHeadView(ctx, dir)
+	if a == nil {
+		return nil, false
+	}
+	if tip != a.head && !commitIDPattern.MatchString(tip) {
+		// a ref (HEAD, a branch): the commit it names
+		if id, err := b.resolve(ctx, dir, tip); err == nil {
+			tip = id
+		}
+	}
+	if tip != a.head {
+		return nil, false
+	}
+	out := make([]OrgFileChange, 0, len(a.orgFile))
+	for _, c := range a.orgFile {
+		admin, decided := false, false
+		if c.parent != "" {
+			admin, decided = a.adminAt(c.parent, c.author)
+		}
+		out = append(out, OrgFileChange{Commit: c.commit, Parent: c.parent, Email: c.author, Path: c.path, Blob: c.blob, Removed: zeroBlob(c.blob),
+			Merge: c.merge, Admin: admin, Decided: decided})
+	}
+	return out, true
 }
 
 // authorityCache keeps the last replay per clone (folders of one clone share it).
@@ -598,16 +990,28 @@ func (b *Backend) authorityOf(ctx context.Context, head string) (*authority, err
 	authorityCache.Lock()
 	a := authorityCache.byWork[b.work]
 	authorityCache.Unlock()
-	if a != nil && a.head == head && a.orgHead == b.rosterHead(ctx) {
+	orgHead := b.rosterHead(ctx)
+	if a != nil && a.head == head && a.orgHead == orgHead {
 		return a, nil
 	}
-	commits, err := b.replayCommits(ctx, head)
+	a, err := b.replayOverHeld(ctx, a, head, orgHead)
 	if err != nil {
 		return nil, err
 	}
-	a, err = b.replay(ctx, head, commits)
-	if err != nil {
-		return nil, err
+	if a == nil {
+		a, err = b.replayFromDisk(ctx, head, orgHead)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a == nil {
+		if a, err = b.fullReplay(ctx, head); err != nil {
+			return nil, err
+		}
+		b.saveAuthority(a)
+	}
+	if b.holdViewsOnly(a) {
+		return a, nil
 	}
 	authorityCache.Lock()
 	authorityCache.byWork[b.work] = a
@@ -615,75 +1019,241 @@ func (b *Backend) authorityOf(ctx context.Context, head string) (*authority, err
 	return a, nil
 }
 
+// authorityHoldFiles is the most row files a replay may cover and still
+// be kept whole in the process (authorityCache). A var: a test keeps a
+// small one.
+var authorityHoldFiles = 1 << 18
+
+// holdViewsOnly keeps only a's row view and head view in the process,
+// read back from what saveAuthority just wrote, when a covers more than
+// authorityHoldFiles row files; false (a is kept whole, as before) for a
+// smaller replay or when the views were not saved. Why (bug hunt H-280,
+// devco:D-1018): a compacted store's replay holds every row file of the
+// store, ~375 MB at 1.26M files, and the process kept it for its whole
+// life although its reads (heldBlob, creditRow) and the org file check
+// need only the views; a later replay in the process reads the saved one
+// back from disk.
+func (b *Backend) holdViewsOnly(a *authority) bool {
+	if a == nil || len(a.accepted) <= authorityHoldFiles {
+		return false
+	}
+	rows, view := b.loadRowView(a.head, a.orgHead), b.loadHeadView(a.head, a.orgHead)
+	if rows == nil || view == nil {
+		return false
+	}
+	authorityCache.Lock()
+	delete(authorityCache.byWork, b.work)
+	authorityCache.Unlock()
+	rowViews.Lock()
+	rowViews.byWork[b.work] = rows
+	rowViews.Unlock()
+	headViews.Lock()
+	headViews.byWork[b.work] = view
+	headViews.Unlock()
+	return true
+}
+
+// rowAuthorityOf is what a row read at head needs of the replay
+// (heldBlob, creditRow): the replay this process already holds, else the
+// row view saved with it (loadRowView, devco:D-826: no decode of the whole
+// roster replay for one row), else the replay itself (authorityOf).
+func (b *Backend) rowAuthorityOf(ctx context.Context, head string) (*authority, error) {
+	if b.mode != modeClone || head == "" {
+		return nil, nil
+	}
+	authorityCache.Lock()
+	a := authorityCache.byWork[b.work]
+	authorityCache.Unlock()
+	orgHead := b.rosterHead(ctx)
+	if a != nil && a.head == head && a.orgHead == orgHead {
+		return a, nil
+	}
+	rowViews.Lock()
+	v := rowViews.byWork[b.work]
+	rowViews.Unlock()
+	if v != nil && v.head == head && v.orgHead == orgHead {
+		return v, nil
+	}
+	if v = b.loadRowView(head, orgHead); v != nil {
+		rowViews.Lock()
+		rowViews.byWork[b.work] = v
+		rowViews.Unlock()
+		return v, nil
+	}
+	return b.authorityOf(ctx, head)
+}
+
+// rowViews keeps each clone's loaded row view (loadRowView) for the
+// process: every folder of a clone and every row read asks for it.
+var rowViews = struct {
+	sync.Mutex
+	byWork map[string]*authority
+}{byWork: map[string]*authority{}}
+
+// replayOverHeld carries held (the replay this process already holds for
+// the clone) on to head when head only added plain commits on top of it
+// and the org head is the same: a copy of held replays those commits, and
+// is saved like any replay; nil when held cannot be carried on. Why
+// (devco:D-848): a long-lived process (the read server) holds the replay
+// across commands, and after each sync replayFromDisk decoded the whole
+// saved replay again (~13 ms of each served read after a sync) to rebuild
+// what it held already. The copy keeps held as it was for any caller still
+// reading it.
+func (b *Backend) replayOverHeld(ctx context.Context, held *authority, head, orgHead string) (*authority, error) {
+	if held == nil || held.orgHead != orgHead || held.head == "" {
+		return nil, nil
+	}
+	commits, ok := b.replayRangeAfter(ctx, held.head, head)
+	if !ok {
+		return nil, nil
+	}
+	a := held.clone()
+	if err := b.replayOver(ctx, a, commits); err != nil {
+		return nil, err
+	}
+	a.head = head
+	b.saveAuthority(a)
+	return a, nil
+}
+
+// clone copies a deep enough for replayOver to carry the copy on without
+// changing a: every map replayOver writes is copied (the stamps of each
+// file too, whose lists it appends to). The values themselves (row docs,
+// admin sets, holds) are never changed in place, so they are shared.
+func (a *authority) clone() *authority {
+	st := &rosterState{docs: maps.Clone(a.state.docs), stamps: make(map[string][]stampRec, len(a.state.stamps)), orgless: a.state.orgless}
+	for p, recs := range a.state.stamps {
+		st.stamps[p] = slices.Clip(recs) // an append copies instead of writing past a's end
+	}
+	return &authority{head: a.head, orgHead: a.orgHead, state: st, held: maps.Clone(a.held), trusted: maps.Clone(a.trusted), refused: maps.Clone(a.refused),
+		credited: maps.Clone(a.credited), admins: maps.Clone(a.admins), accepted: maps.Clone(a.accepted), snap: a.snap, orgFile: slices.Clip(a.orgFile),
+		holds: slices.Clip(a.holds)}
+}
+
+// replayFromDisk is the replay at head from the one kept on disk
+// (loadAuthority): as is when it was made at head, or carried on over the
+// commits after it when the saved head is on head's first-parent line
+// (replayRangeAfter: plain commits and merges alike); nil when neither (a
+// full replay is due).
+func (b *Backend) replayFromDisk(ctx context.Context, head, orgHead string) (*authority, error) {
+	// the replay saved last, then the one saved at the remote tip: after a
+	// push squashed the waiting commits only the second lies on HEAD's
+	// history (authorityBaseSuffix)
+	saved := b.authorityReadPath()
+	for _, p := range []string{saved, saved + authorityBaseSuffix} {
+		if saved == "" {
+			break
+		}
+		a := b.loadAuthorityAt(p)
+		if a == nil || a.orgHead != orgHead {
+			continue
+		}
+		if a.head == head {
+			if p != saved {
+				b.saveAuthority(a) // the replay saved last is behind or unreadable: this one replaces it
+			}
+			return a, nil
+		}
+		commits, ok := b.replayRangeAfter(ctx, a.head, head)
+		if !ok {
+			continue
+		}
+		if err := b.replayOver(ctx, a, commits); err != nil {
+			return nil, err
+		}
+		a.head = head
+		b.saveAuthority(a)
+		return a, nil
+	}
+	return nil, nil
+}
+
+// replayRangeAfter lists the commits from (exclusive) to to in the order a
+// full replay of to decides them, when replaying them after from's replay
+// is the same as replaying to's whole history: from is on to's
+// first-parent line (each commit's first parent, from to back, reaches
+// from). Then git's reverse topological order of to's history is from's
+// whole history first, then from..to in the order `git log --reverse
+// --topo-order from..to` gives (git lists a merge's other side before
+// its first parent's line, so in reverse the first-parent line, which
+// holds from, comes first), and the replay of from goes on over exactly
+// those commits. That covers a write, a fast-forward and the merge a
+// sync makes (its first parent is the clone's own HEAD): before
+// devco:D-999 every merge replayed the whole history and read every row
+// version again. ok is false otherwise (from only reached through a
+// merge's other parent, a rewrite, from not under to, a git failure): a
+// full replay is due, never a guess.
+func (b *Backend) replayRangeAfter(ctx context.Context, from, to string) ([]replayCommit, bool) {
+	if commits, ok := ownCommitsAfter(b.work, from, to); ok {
+		return commits, true // this process made them and listed each (noteCommitted)
+	}
+	if from == "" || to == "" || from == to {
+		return nil, false
+	}
+	commits, err := b.replayCommits(ctx, from+".."+to)
+	if err != nil || len(commits) == 0 || commits[len(commits)-1].id != to {
+		return nil, false
+	}
+	return commits, onFirstParentLine(commits, from, to)
+}
+
+// onFirstParentLine reports whether following first parents from to
+// through commits (from..to) reaches from. A rewritten history, or from
+// reached only through a merge's other side, leaves the listed commits
+// first: false.
+func onFirstParentLine(commits []replayCommit, from, to string) bool {
+	byID := make(map[string]*replayCommit, len(commits))
+	for i := range commits {
+		byID[commits[i].id] = &commits[i]
+	}
+	for id := to; id != from; {
+		c, ok := byID[id]
+		if !ok || len(c.parents) == 0 {
+			return false
+		}
+		delete(byID, id) // each commit once: a broken listing cannot loop
+		id = c.parents[0]
+	}
+	return true
+}
+
 // commitMark starts each commit's record in replayCommits' log output.
 const commitMark = "\x01"
 
-// replayCommits lists head's non-merge commits oldest first with the
-// files each changed (blob ids on both sides).
-func (b *Backend) replayCommits(ctx context.Context, head string) ([]replayCommit, error) {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "--reverse", "--topo-order", "-c", "--no-renames",
-		"--raw", "--no-abbrev", "-z", "--format=" + "%x01%H%x00%ae%x00", head, "--"}})
+// replayCommits lists the commits of revs (head, a from..to range, or
+// "-1 HEAD": the last commit alone) oldest first with their parents and
+// the files each changed (blob ids on both sides).
+func (b *Backend) replayCommits(ctx context.Context, revs ...string) ([]replayCommit, error) {
+	args := append(append([]string(nil), replayLogArgs...), revs...)
+	out, err := b.git.run(ctx, call{dir: b.work, args: append(args, "--")})
 	if err != nil {
 		return nil, errs.Wrap(errs.Internal, "git: read the store's history for the roster check", err)
 	}
 	var commits []replayCommit
 	for _, rec := range strings.Split(string(out), commitMark) {
-		if rec == "" {
-			continue
+		if c, ok := parseReplayRecord(rec); ok {
+			commits = append(commits, c)
 		}
-		parts := strings.SplitN(rec, "\x00", 3)
-		if len(parts) < 3 {
-			continue
-		}
-		c := replayCommit{id: parts[0], author: strings.ToLower(parts[1])}
-		fields := strings.Split(strings.TrimLeft(parts[2], "\x00\n"), "\x00")
-		for i := 0; i+1 < len(fields); i += 2 {
-			// ":<modes…> <blobs…> <status>": one colon per parent, then
-			// parents+1 modes and parents+1 blobs (the last is the result)
-			raw := strings.TrimSpace(fields[i])
-			n := len(raw) - len(strings.TrimLeft(raw, ":"))
-			meta := strings.Fields(strings.TrimLeft(raw, ":"))
-			if n < 1 || len(meta) < 2*n+3 {
-				continue
-			}
-			c.merge = c.merge || n > 1
-			c.changes = append(c.changes, fileChange{path: fields[i+1], oldBlob: meta[n+1], newBlob: meta[2*n+1]})
-		}
-		commits = append(commits, c)
 	}
 	return commits, nil
 }
 
 // replay walks commits and decides each one.
 func (b *Backend) replay(ctx context.Context, head string, commits []replayCommit) (*authority, error) {
-	// read every roster blob once, up front
-	var names []string
-	seen := map[string]bool{}
-	for _, c := range commits {
-		for _, f := range c.changes {
-			if isRowFile(f.path) && !zeroBlob(f.newBlob) && !seen[f.newBlob] {
-				seen[f.newBlob] = true
-				names = append(names, f.newBlob)
-			}
-		}
-	}
-	raws, err := b.readBlobs(ctx, names)
+	a, err := b.newReplay(ctx, head)
 	if err != nil {
 		return nil, err
 	}
-	parsed := make(map[string]rosterDoc, len(raws))
-	for sha, raw := range raws {
-		var d rosterDoc
-		if json.Unmarshal(bytes.TrimSpace(raw), &d) == nil {
-			d.content = contentKey(raw)
-			parsed[sha] = d
-		}
+	b.markSnapshotRoot(ctx, commits)
+	if err := b.replayOver(ctx, a, commits); err != nil {
+		return nil, err
 	}
-	raws = nil // only the fields the check reads stay in memory
-	docOf := func(sha string) (rosterDoc, bool) {
-		d, ok := parsed[sha]
-		return d, ok
-	}
+	return a, nil
+}
+
+// newReplay is a replay at head before its first commit: an empty roster,
+// or for a store with no org folder its org's roster as it is now.
+func (b *Backend) newReplay(ctx context.Context, head string) (*authority, error) {
 	st := newRosterState()
 	orgHead := ""
 	if src := b.rosterSource(); src != nil {
@@ -696,24 +1266,116 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 			st, orgHead = base.forOrgless(), h
 		}
 	}
-	a := &authority{head: head, orgHead: orgHead, state: st, admins: map[string]*adminSet{}, held: map[string]HeldChange{}, trusted: map[string]string{}, refused: map[string]bool{}, credited: map[string]credit{}}
-	accepted := map[string]string{} // path ─▶ last accepted blob ("" = absent)
-	snap := st.adminSnapshot()
+	return &authority{head: head, orgHead: orgHead, state: st, admins: map[string]*adminSet{}, held: map[string]HeldChange{}, trusted: map[string]string{}, refused: map[string]bool{}, credited: map[string]credit{},
+		accepted: map[string]string{}, snap: st.adminSnapshot()}, nil
+}
+
+// markSnapshotRoot marks the root of a full replay's commits as a
+// compaction snapshot when it is the history's only root and its message
+// carries TrailerSnapshot. Why: a compaction's snapshot holds every row
+// with the writer it states; judged as one commit by the compactor, a
+// client store would credit the compactor with every row (C35). A fresh
+// clone trusts its root commit anyway (it is where the history starts);
+// with two roots (an unrelated history merged in) none is trusted beyond
+// the usual rules.
+func (b *Backend) markSnapshotRoot(ctx context.Context, commits []replayCommit) {
+	root := -1
+	for i, c := range commits {
+		if len(c.parents) == 0 {
+			if root >= 0 {
+				return
+			}
+			root = i
+		}
+	}
+	if root < 0 {
+		return
+	}
+	m, err := b.metaOf(ctx, commits[root].id)
+	if err == nil && trailerValue(m.msg, TrailerSnapshot) != "" {
+		commits[root].snapshot = true
+	}
+}
+
+// replayedCommits counts the commits replayOver decided in this process:
+// the tests' proof that a read at a known HEAD replays nothing and one
+// after a plain commit replays that commit only (devco:D-797).
+var replayedCommits atomic.Int64
+
+// replayOver decides commits, the commits right after where a's replay
+// stopped, and carries a's state on over them, replayChunkCommits at a
+// time: a long range (a first sync's fetch of many commits) never holds
+// every row version it read at once (bug hunt H-279, devco:D-1017).
+func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replayCommit) error {
+	if len(commits) > replayChunkCommits {
+		paceReplayGC()
+	}
+	for len(commits) > 0 {
+		n := min(len(commits), replayChunkCommits)
+		if err := b.replayChunk(ctx, a, commits[:n]); err != nil {
+			return err
+		}
+		commits = commits[n:]
+	}
+	return nil
+}
+
+// replayChunk is replayOver for one chunk. The roster's own rows (the
+// tables a commit's checks read across its files, crossFile) are read
+// once for the whole chunk, up front; every other row version is read a
+// window of replayWindowFiles files at a time, in the order the replay
+// decides them (replayWindow), and dropped when the window is decided.
+// Why (bug hunt H-280, devco:D-1018): a compacted store's snapshot is one
+// commit holding every row file, and reading the whole chunk's versions
+// at once held all 1.26M of them decoded (~1.7 GB) for one commit.
+func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []replayCommit) error {
+	replayedCommits.Add(int64(len(commits)))
+	var names []string
+	seen := map[string]bool{}
 	for _, c := range commits {
+		for _, f := range c.changes {
+			if isRowFile(f.path) && crossFile(tableOfPath(f.path)) && !zeroBlob(f.newBlob) && f.newBlob != "" && !seen[f.newBlob] {
+				seen[f.newBlob] = true
+				names = append(names, f.newBlob)
+			}
+		}
+	}
+	fixed, err := b.replayDocs(ctx, names)
+	if err != nil {
+		return err
+	}
+	notePeak(len(names))
+	w := &replayWindow{b: b, commits: commits, accepted: a.accepted, fixed: fixed}
+	docOf := w.docOf
+	st, accepted, snap := a.state, a.accepted, a.snap
+	for ci, c := range commits {
 		rosterMoved := false
 		reason := ""
-		if !c.merge && !st.orgless {
+		if !c.merge && !st.orgless && !c.snapshot {
 			reason = st.refusal(c, docOf)
 		}
 		actor := st.authorActor(c, docOf)
-		for _, f := range c.changes {
+		for fi, f := range c.changes {
+			if path.Base(f.path) == orgFileName {
+				parent := ""
+				if len(c.parents) > 0 {
+					parent = c.parents[0]
+				}
+				a.orgFile = append(a.orgFile, orgFileChange{commit: c.id, parent: parent, author: c.author, path: f.path, blob: f.newBlob, merge: c.merge})
+			}
 			if !isRowFile(f.path) {
 				continue
 			}
+			if err := w.reach(ctx, ci, fi); err != nil {
+				return err
+			}
 			reason := reason
 			credited := false
-			if reason == "" {
+			if reason == "" && !c.snapshot {
 				reason, credited = st.fileRefusal(c, actor, f, docOf)
+			}
+			if reason == "" && !c.snapshot {
+				reason = st.roleRefusal(c, actor, f, accepted[f.path], b.orgFolderName(), docOf)
 			}
 			if reason != "" {
 				a.refused[c.id] = true
@@ -721,8 +1383,7 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 			if reason != "" && f.newBlob == accepted[f.path] {
 				// back to the accepted content (a revert of a held change):
 				// nothing to hold
-				delete(a.held, f.path)
-				delete(a.trusted, f.path)
+				a.release(c.id, f.path)
 				continue
 			}
 			if reason != "" {
@@ -732,18 +1393,18 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 						prev = f.oldBlob
 					}
 					a.trusted[f.path] = prev
+					a.holds = append(a.holds, holdEvent{commit: c.id, path: f.path, held: true, trusted: prev})
 				}
 				a.held[f.path] = HeldChange{Path: f.path, Table: tableOfPath(f.path), ID: strings.TrimSuffix(path.Base(f.path), ".json"),
 					Commit: c.id, Author: c.author, Reason: reason}
 				continue
 			}
-			delete(a.held, f.path)
-			delete(a.trusted, f.path)
+			a.release(c.id, f.path)
 			delete(a.credited, f.path) // a held change keeps serving the accepted version, credit and all
 			rosterMoved = rosterMoved || rosterTables[tableOfPath(f.path)]
 			if zeroBlob(f.newBlob) {
 				accepted[f.path] = ""
-				delete(st.docs, f.path)
+				st.dropDoc(f.path)
 				continue
 			}
 			accepted[f.path] = f.newBlob
@@ -751,9 +1412,13 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 				if credited {
 					a.credited[f.path] = credit{actor: actor, claimed: d.UpdatedBy, hlc: d.HLC, created: zeroBlob(f.oldBlob), commit: c.id}
 				}
-				st.stamp(f.path, d.HLC, actor, d.content)
+				stamper := actor
+				if c.snapshot && d.UpdatedBy != "" {
+					stamper = d.UpdatedBy // the snapshot vouches for the writer each row states
+				}
+				st.stamp(f.path, d.HLC, stamper, d.content)
 				if t := tableOfPath(f.path); kept(t) && (!st.orgless || t == schema.TableProjects) {
-					st.docs[f.path] = d
+					st.setDoc(f.path, d)
 				}
 			}
 		}
@@ -762,7 +1427,19 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 		}
 		a.admins[c.id] = snap
 	}
-	return a, nil
+	a.snap = snap
+	return nil
+}
+
+// release ends p's hold by commit (nothing when p was not held).
+func (a *authority) release(commit, p string) {
+	if _, ok := a.held[p]; !ok {
+		delete(a.trusted, p)
+		return
+	}
+	delete(a.held, p)
+	delete(a.trusted, p)
+	a.holds = append(a.holds, holdEvent{commit: commit, path: p})
 }
 
 // refusal is why commit c has no authority over what it changes ("" =
@@ -784,7 +1461,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 	}
 	for _, f := range c.changes {
 		table := tableOfPath(f.path)
-		if (!rosterTables[table] && !membershipTables[table]) || !isRowFile(f.path) {
+		if (!rosterTables[table] && !membershipTables[table] && !teamInfoTables[table]) || !isRowFile(f.path) {
 			continue
 		}
 		old, hadOld := s.docs[f.path]
@@ -833,6 +1510,8 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 			if why := s.membershipRefusal(c.author, actor, table, old, hadOld, next, hasNext); why != "" {
 				return why
 			}
+		case schema.TableTeamContacts:
+			return "changes a team's contacts and " + c.author + " is not an admin (only an admin changes the teams)"
 		}
 	}
 	return ""
@@ -847,7 +1526,9 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 func (s *rosterState) addsPerson(c replayCommit, actor string, docOf func(string) (rosterDoc, bool)) string {
 	who, admin := "", false
 	for _, f := range c.changes {
-		if !isRowFile(f.path) || zeroBlob(f.newBlob) {
+		// only a new actor or stint adds a person: no other version is
+		// read (the replay reads those a window at a time, replayWindow)
+		if t := tableOfPath(f.path); !isRowFile(f.path) || zeroBlob(f.newBlob) || (t != schema.TableActors && t != schema.TableActorPeriods) {
 			continue
 		}
 		if _, hadOld := s.docs[f.path]; hadOld {
@@ -881,23 +1562,26 @@ func (s *rosterState) addsPerson(c replayCommit, actor string, docOf func(string
 }
 
 // membershipRefusal judges a non-admin's change of one project_members
-// or teams row (devco D-328): a lead of the row's project may make it;
-// otherwise only a person taking up their own pending invite (their own
-// membership of a project the invite names, with roles it or the stint
-// already gave; or adding only themselves to a team it names). Anything
-// else, a person's own row included, is held back: a hand-made
-// membership row would otherwise open another project's folders to a
-// contractor.
+// or teams row (devco D-328): a lead of the row's project may change who
+// is on that project; a team row is an admin's change only (devco D-694:
+// who is on a team decides in which company folder they add rules and
+// notes, the same rule the local write guard keeps, so a lead's team
+// change refused on their machine is not taken from a hand-made commit
+// at sync). Past that only a person taking up their own pending invite
+// is read (their own membership of a project the invite names, with
+// roles it or the stint already gave; or adding only themselves to a
+// team it names). Anything else, a person's own row included, is held
+// back: a hand-made membership row would otherwise open another
+// project's folders to a contractor.
 func (s *rosterState) membershipRefusal(author, actor, table string, old rosterDoc, hadOld bool, next rosterDoc, hasNext bool) string {
-	what := "who is on a project"
+	why := "changes who is on a project and " + author + " is neither an admin nor a lead of that project"
 	if table == schema.TableTeams {
-		what = "who is on a team"
+		why = "changes who is on a team and " + author + " is not an admin (only an admin changes the teams)"
 	}
-	why := "changes " + what + " and " + author + " is neither an admin nor a lead of that project"
 	if actor == "" {
 		return why
 	}
-	if (hadOld || hasNext) && (!hadOld || s.leads(actor, old.ProjectID)) && (!hasNext || s.leads(actor, next.ProjectID)) {
+	if table == schema.TableProjectMembers && (hadOld || hasNext) && (!hadOld || s.leads(actor, old.ProjectID)) && (!hasNext || s.leads(actor, next.ProjectID)) {
 		return ""
 	}
 	inv, ok := s.pendingInvite(author)
@@ -1022,6 +1706,136 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 	return "written by " + c.author + ", a contractor in this org, outside their projects' folders", false
 }
 
+// pinnable reports whether table's rows can be company pinned (a must
+// rule, a critical/high hotfix: profilestore.CompanyPinned).
+func pinnable(table string) bool {
+	return table == schema.TableRules || table == schema.TableHotfixes
+}
+
+// pinned reports whether d, a row file of table, is company pinned: a
+// live must rule or critical/high hotfix every repo reading its place
+// gets in full (profilestore.CompanyPinned; an L3 adapter cannot import
+// ops).
+func (d rosterDoc) pinned(table string) bool {
+	if d.deleted() {
+		return false
+	}
+	switch table {
+	case schema.TableRules:
+		return d.Severity == schema.RuleSeverityMust
+	case schema.TableHotfixes:
+		return d.Severity == schema.HotfixSeverityCritical || d.Severity == schema.HotfixSeverityHigh
+	}
+	return false
+}
+
+// roleRefusal is the role rule of the write guard (ops/profilestore
+// writeguard.go) applied to a commit made without lore (devco D-851): in
+// a store that holds the org folder every folder is company ground, so a
+// commit whose author is not an admin (or not on the roster at all) may
+// not change a policy, and may change, remove, add or raise to pinned a
+// company pinned row only in the folder of a team the author is on at
+// that commit (devco D-1039: the team owns its folder's must rules and
+// critical/high hotfixes; orgFolder and the store's root stay an
+// admin's). Without it a member's plain `git commit` of a must rule, with
+// any created_by it liked, reached every teammate's context as a company
+// must. The author is judged, never the writer the row states: a forged
+// created_by cannot make a row an admin's. acceptedBlob is the version
+// the replay accepted last ("" none); a version whose stamp and content
+// an admin committed before (a conflict settled with --take other, a
+// revert) and a rewrite that leaves the content as it was (a format
+// migration) pass. "" = allowed.
+func (s *rosterState) roleRefusal(c replayCommit, actor string, f fileChange, acceptedBlob, orgFolder string, docOf func(string) (rosterDoc, bool)) string {
+	if s.orgless || !s.hasAdmin() || (actor != "" && s.isAdmin(actor)) {
+		return ""
+	}
+	table := tableOfPath(f.path)
+	if table != schema.TablePolicies && !pinnable(table) {
+		return ""
+	}
+	next, hasNext := docOf(f.newBlob)
+	if zeroBlob(f.newBlob) {
+		hasNext = false
+	}
+	if hasNext && next.UpdatedBy != "" && s.isAdmin(next.UpdatedBy) && s.stampBy(f.path, next.HLC, next.UpdatedBy, next.content) {
+		return "" // an admin's accepted version, carried as it was
+	}
+	who := c.author + " is not an admin"
+	if actor == "" {
+		who = c.author + " is not on the roster"
+	}
+	if table == schema.TablePolicies {
+		return "changes a company policy without lore and " + who
+	}
+	// the author's own team folder: membership as the replay has the
+	// roster at this commit, so a leaver's later edit and a newcomer's
+	// earlier one are both held (devco D-1039)
+	folder, _, placed := rowPlace(f.path)
+	teamOwned := placed && teamFolder(folder, orgFolder)
+	if teamOwned && actor != "" && s.onTeamOf(actor, folder) {
+		return "" // a member changes the rules of their own team's folder
+	}
+	if teamOwned {
+		who += " nor on the team @" + folder + " that owns the folder " + folder
+	}
+	var prevs []rosterDoc
+	for _, sha := range []string{f.oldBlob, acceptedBlob} {
+		if d, ok := docOf(sha); ok && !zeroBlob(sha) {
+			prevs = append(prevs, d)
+		}
+	}
+	for _, p := range prevs {
+		if !p.pinned(table) {
+			continue
+		}
+		if hasNext && next.content == p.content {
+			return "" // the same row, rewritten (a format migration)
+		}
+		return "changes " + pinnedName(table) + " of the company and " + who
+	}
+	if !hasNext || !next.pinned(table) {
+		return ""
+	}
+	return "adds " + pinnedName(table) + " to the company folder, outside a folder of a team the author is on, and " + who
+}
+
+// teamFolder reports whether folder can be a team's own folder (the one
+// named like the team's handle, @web -> web): never the org folder
+// (orgFolder, "org" when the store names none) nor the store's root,
+// which stay an admin's whatever teams exist (devco D-1039).
+func teamFolder(folder, orgFolder string) bool {
+	if orgFolder == "" {
+		orgFolder = rowfs.FolderOrg
+	}
+	return folder != "" && folder != rowfs.FolderRoot && folder != rowfs.StoreDataDir && folder != orgFolder
+}
+
+// orgFolderName is the org folder this clone's store names (lore-store.yaml
+// org_folder), "" when it names none.
+func (b *Backend) orgFolderName() string { return b.marker.OrgFolder }
+
+// pinnedName names a pinned row of table in a hold's reason.
+func pinnedName(table string) string {
+	if table == schema.TableHotfixes {
+		return "a critical/high hotfix"
+	}
+	return "a must rule"
+}
+
+// onTeamOf reports whether actor is on an active team whose handle is
+// folder (a member's add right, profilestore callerTeams).
+func (s *rosterState) onTeamOf(actor, folder string) bool {
+	for _, d := range s.byTable(schema.TableTeams) {
+		if strings.TrimPrefix(d.Handle, "@") != folder || d.LeftAt != "" || string(d.Active) == "false" {
+			continue
+		}
+		if d.Members.has(actor) {
+			return true
+		}
+	}
+	return false
+}
+
 // forOrgless is a copy of s's roster for checking a store with no org
 // folder: roster rows only, no stamps, orgless set.
 func (s *rosterState) forOrgless() *rosterState {
@@ -1048,9 +1862,10 @@ func (b *Backend) SetRosterSource(org *Backend) {
 	b.rosterMu.Lock()
 	defer b.rosterMu.Unlock()
 	if org == nil || org == b || org.mode != modeClone || org.marker.OrgFolder == "" || b.marker.OrgFolder != "" {
-		b.rosterFrom = nil
+		b.rosterFrom, b.rosterAt = nil, nil
 		return
 	}
+	b.rosterAt = org.head
 	b.rosterFrom = func(ctx context.Context) (*rosterState, string, error) {
 		h, err := org.head(ctx)
 		if err != nil || h == "" {
@@ -1073,12 +1888,19 @@ func (b *Backend) rosterSource() rosterFunc {
 
 // rosterHead is the roster source's HEAD ("" without one), so a cached
 // replay is redone when the org's roster moved.
+//
+// It reads the org clone's HEAD only. Why (bug hunt H-277, devco:D-1015):
+// it asked the roster source, which replays (or decodes the saved replay
+// of) the org store's whole history, so every read of a client store
+// whose replay was already known paid for the org's whole history.
 func (b *Backend) rosterHead(ctx context.Context) string {
-	src := b.rosterSource()
-	if src == nil {
+	b.rosterMu.Lock()
+	at := b.rosterAt
+	b.rosterMu.Unlock()
+	if at == nil {
 		return ""
 	}
-	_, h, _ := src(ctx)
+	h, _ := at(ctx)
 	return h
 }
 
@@ -1166,7 +1988,9 @@ func (b *Backend) Held(ctx context.Context) ([]HeldChange, error) {
 	if err != nil {
 		return nil, err
 	}
-	a, err := b.authorityOf(ctx, h)
+	// the held files are in the row view saved with the replay: no decode
+	// of the whole replay (bug hunt H-277, devco:D-1015)
+	a, err := b.rowAuthorityOf(ctx, h)
 	if err != nil || a == nil {
 		return nil, err
 	}
@@ -1268,7 +2092,11 @@ func (b *Backend) CommitsBy(ctx context.Context, emails []string) ([]AuthoredCom
 		return nil, errs.Wrap(errs.Internal, "git: read the store's history", err)
 	}
 	held := map[string]bool{}
-	if a, aerr := b.authorityOf(ctx, h); aerr == nil && a != nil {
+	a, aerr := b.authorityOf(ctx, h)
+	if aerr != nil {
+		return nil, aerr // a held commit is never listed as accepted (devco:D-997)
+	}
+	if a != nil {
 		held = a.refused
 	}
 	var list []AuthoredCommit
@@ -1289,8 +2117,9 @@ func (b *Backend) CommitsBy(ctx context.Context, emails []string) ([]AuthoredCom
 	return list, nil
 }
 
-// heldSeenFile is where a folder's last re-served hold set is kept (in
-// the clone's git dir), so heldRecheck re-serves only when it changes.
+// heldSeenFile is where a folder's last re-served hold set is kept (next
+// to the replay file, heldSeenPath), so heldRecheck re-serves only when it
+// changes.
 const heldSeenFile = "lore-held-seen-"
 
 // heldRecheck lists, for an incremental read, the held and credited
@@ -1301,10 +2130,15 @@ const heldSeenFile = "lore-held-seen-"
 // the row in the cache. Why: a cache filled before the check existed, or before a later
 // roster change made a hold, still has the held version; it must never
 // stay readable. Runs only when the folder's hold set changed since the
-// last time it ran (one small file per folder in the git dir).
-func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, changed []string) (map[string]string, []store.Row) {
+// last time it ran (one small file per folder in the git dir). The caller
+// runs done once it has read every returned name: a read that fails (a
+// blob this clone lacks, offline) leaves the hold set unrecorded, so the
+// next read serves the holds again instead of keeping the held version
+// (fail closed, devco:D-997).
+func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, changed []string) (names map[string]string, tombs []store.Row, done func(), err error) {
+	done = func() {}
 	if a == nil {
-		return nil, nil
+		return nil, nil, done, nil
 	}
 	covered := make(map[string]bool, len(changed))
 	for _, p := range changed {
@@ -1323,16 +2157,14 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 	}
 	sort.Strings(keys)
 	sig := strings.Join(keys, "\n")
-	gd := b.gitDirOf(ctx, b.work)
-	if gd == "" {
-		return nil, nil
+	seen := b.heldSeenPath(strings.NewReplacer("/", "_", ".", "_root").Replace(b.folder.Name()))
+	if seen == "" {
+		return nil, nil, done, nil
 	}
-	seen := filepath.Join(gd, heldSeenFile+strings.NewReplacer("/", "_", ".", "_root").Replace(b.folder.Name()))
-	if old, err := os.ReadFile(seen); (err == nil && string(old) == sig) || (err != nil && sig == "") {
-		return nil, nil
+	if old, rerr := os.ReadFile(seen); (rerr == nil && string(old) == sig) || (rerr != nil && sig == "") {
+		return nil, nil, done, nil
 	}
-	names := map[string]string{}
-	var tombs []store.Row
+	names = map[string]string{}
 	for p := range a.held {
 		rel, ok := b.folder.FileRel(p)
 		if !ok || covered[p] {
@@ -1342,9 +2174,9 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 			names[blob] = p
 			continue
 		}
-		docs, err := b.readBlobs(ctx, []string{head + ":" + p})
-		if err != nil {
-			continue
+		docs, rerr := b.readBlobs(ctx, []string{head + ":" + p})
+		if rerr != nil {
+			return nil, nil, done, rerr
 		}
 		r, err := rowfs.DecodeRowFile(rel, docs[head+":"+p])
 		if err != nil {
@@ -1364,8 +2196,12 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 			names[head+":"+p] = p // a cache that took the stated writer gets the committer
 		}
 	}
-	_ = os.WriteFile(seen, []byte(sig), 0o600) // best effort: the worst case is serving the holds again
-	return names, tombs
+	done = func() {
+		if os.MkdirAll(filepath.Dir(seen), authorityDirMode) == nil {
+			_ = os.WriteFile(seen, []byte(sig), 0o600) // best effort: the worst case is serving the holds again
+		}
+	}
+	return names, tombs, done, nil
 }
 
 // fieldCreatedByActorID is the content tables' creator field (schema

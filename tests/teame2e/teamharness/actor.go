@@ -115,6 +115,14 @@ func (a *Actor) Advance(d time.Duration) {
 // every session sharing this HOME fails as with no network.
 func (a *Actor) Offline() { a.writeGitconfig(true) }
 
+// OfflineRoute is where Offline sends the fake GitHub: a host that never
+// resolves (.invalid, RFC 6761), so git fails with "Could not resolve
+// host" as with the wifi off, like the journeys' Machine.Offline. A
+// missing folder (the route before) makes git say "does not appear to be
+// a git repository", which lore reads, rightly, as a store that is gone
+// and skips it (D-726), so it no longer stood for an outage.
+const OfflineRoute = "https://github.com.invalid/"
+
 // Online restores the network.
 func (a *Actor) Online() { a.writeGitconfig(false) }
 
@@ -140,7 +148,7 @@ func (a *Actor) writeGitconfig(offline bool) {
 	a.w.T.Helper()
 	target := a.w.hosts + "/" + fakeHost + "/"
 	if offline {
-		target = filepath.Join(a.w.Root, "no-network") + "/"
+		target = OfflineRoute
 	}
 	body := fmt.Sprintf(`[user]
 	email = %s
@@ -215,6 +223,15 @@ func (a *Actor) RemoveStoreClones(t testing.TB) {
 }
 
 // env returns the full environment for one command.
+// Environ is the environment each lore run of this actor gets, and Bin
+// the lore binary: a test that runs lore inside a shell pipeline (`lore
+// … | head -c 5`, to see how lore ends on a closed pipe) runs it with
+// these.
+func (a *Actor) Environ() []string { return a.environ(nil) }
+
+// Bin is the lore binary under test.
+func (a *Actor) Bin() string { return a.w.Bin }
+
 func (a *Actor) environ(extra []string) []string {
 	env := a.w.baseEnv(a.Home, a.Name)
 	keys := make([]string, 0, len(a.env))

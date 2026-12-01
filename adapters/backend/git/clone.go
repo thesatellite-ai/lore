@@ -12,11 +12,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/logic/gitenv"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/fspath"
+	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -181,6 +183,9 @@ func OpenClone(ctx context.Context, remote, dir, folder string, o store.OpenOpti
 	if err = releaseKeep(err, lock); err != nil {
 		return nil, err
 	}
+	// chosen once the clone exists (a first open just made it): a person's
+	// own clone keeps its replay in the lore home (devco:D-812)
+	b.keepAuthorityAt(authorityFileFor(dir, o.Home, cfg.own))
 	if b.root, err = rowfs.Open(dir, append(lockOpts, rowfs.WithClock(cfg.now))...); err != nil {
 		return nil, err
 	}
@@ -188,6 +193,7 @@ func OpenClone(ctx context.Context, remote, dir, folder string, o store.OpenOpti
 		return nil, err
 	}
 	b.folder.SetMetaSource(b.sharedFile)
+	b.folder.SetFloorSource(cfg.floorFor(remote))
 	if err := b.checkMarker(ctx); err != nil {
 		return nil, err
 	}
@@ -230,6 +236,7 @@ const rowfsLockMode = 0o600
 // folder left the read-only lock file inside it as it was.
 func openCloneReadOnly(ctx context.Context, cfg config, bin, remote, dir, folder string, o store.OpenOptions, lockOpts []rowfs.Option, denied error) (*Backend, error) {
 	b := &Backend{cfg: cfg, git: runner{bin: bin, owned: true}, mode: modeClone, readOnly: true, unwritable: true, work: dir}
+	b.keepAuthorityAt(authorityFileFor(dir, o.Home, true)) // lore may not write this clone (devco:D-812)
 	b.git.remote = remote
 	b.readOnlyErr = unwritableErr(dir, o.Home, denied)
 	b.handPending, b.identityRemote = true, remote // set up by the first write lore may make
@@ -395,6 +402,21 @@ func (b *Backend) initClone(ctx context.Context, remote string) error {
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"remote", "add", "--", RemoteName, remote}}); err != nil {
 		return errs.Wrap(errs.Internal, "git: add the store remote", err)
 	}
+	if b.cloneFilterFor(ctx) == CloneFilterBlobless {
+		// store.clone_filter (devco:D-1001): the first fetch (openFetch)
+		// brings every commit and tree, and only the blobs it checks out
+		if err := b.setPromisor(ctx); err != nil {
+			return err
+		}
+	}
+	// devco:D-996: git's own auto gc stays off in the clone (lore's pass,
+	// maintain.go, packs it), and a new clone's first pass is a day away
+	setGitAutoOff(ctx, b.git, b.work)
+	now := time.Now
+	if b.cfg.now != nil { // a sharedBackend (PrepareClone) carries no clock
+		now = b.cfg.now
+	}
+	MarkMaintained(b.work, now())
 	return nil
 }
 
@@ -431,14 +453,21 @@ func (b *Backend) ensureRemote(ctx context.Context, remote string) error {
 		}
 		return nil
 	}
-	if cur := trimmed(out); sameStore(cur, remote) && (b.cfg.own || b.cfg.keepSpelling) {
+	if sameStore(trimmed(out), remote) && (b.cfg.own || b.cfg.keepSpelling) {
 		return nil // the same store spelled another way: the clone's own spelling stays
 	} else if b.cfg.own {
 		return errs.New(errs.InvalidInput, "git: your clone "+b.work+" now points origin at another repository than the store").
 			WithHint("point it back (`git -C " + b.work + " remote set-url origin <store url>`), or go back to lore's own clone: lore store use --default <store>")
 	}
+	cur := trimmed(out)
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"remote", "set-url", "--", RemoteName, remote}}); err != nil {
 		return errs.Wrap(errs.Internal, "git: update the store remote", err)
+	}
+	if !sameStore(cur, remote) {
+		// D-699: another repository, as set-url's carry (RepointOrigin):
+		// what the clone knew of the old one must not be read as this one
+		// reset, so an empty new repository is filled by the next sync
+		return markRepointed(b.work, remote)
 	}
 	return nil
 }
@@ -470,6 +499,11 @@ func (b *Backend) checkout(ctx context.Context) error {
 	if fetchErr != nil && local == "" && tracking == "" {
 		if accessRefused(fetchErr) {
 			return errs.Wrap(errs.StoreUnreachable, msgAccessRefused, fetchErr).WithHint(HintAccessRefused)
+		}
+		if NoAccessRecorded(b.work) {
+			// D-726: the org link reader already saw the forge refuse
+			// this login; the fetch's own text may not say so
+			return errs.Wrap(errs.StoreUnreachable, msgAccessRefused, errors.Join(ErrNoAccessRecorded, fetchErr)).WithHint(HintAccessRefused)
 		}
 		return errs.Wrap(errs.StoreUnreachable, "git: the store has no local copy yet and cannot be reached", fetchErr).
 			WithHint("go online once; afterwards the local copy is used")
@@ -562,6 +596,9 @@ func AccessRefused(err error) bool { return accessRefused(err) }
 // accessRefused reports a failed fetch whose remote refused this machine's
 // credentials (accessRefusedText), as opposed to a remote that never answered.
 func accessRefused(err error) bool {
+	if errors.Is(err, ErrNoAccessRecorded) {
+		return true
+	}
 	msg := stderrOf(err)
 	return slices.ContainsFunc(accessRefusedText, func(t string) bool { return strings.Contains(msg, t) })
 }
@@ -575,7 +612,20 @@ func (b *Backend) fetch(ctx context.Context, dir string) error {
 	if b.openFetchFresh(ctx) {
 		return nil // the open's own fetch just brought every head (openFetch)
 	}
-	return b.runFetch(ctx, dir, "fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "--", RemoteName, headsRefspec, layerRefspec, layerTrashRefspec)
+	return b.runFetch(ctx, dir, storeFetchArgs()...)
+}
+
+// storeFetchArgs is fetch's command line, shared with the early fetch of a
+// read (StartPrefetch), so both bring the same refs.
+func storeFetchArgs() []string {
+	return []string{"fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "--", RemoteName, headsRefspec, layerRefspec, layerTrashRefspec}
+}
+
+// fetchSucceeded is what fetch does after git succeeded, also for a fetch the run made earlier
+// (prefetched): the stamp and the remote tip runFetch writes after git.
+func (b *Backend) fetchSucceeded(ctx context.Context, dir string) {
+	b.stampFetch(ctx, dir)   // RES 3.6: the remote answered (fresh.go)
+	b.noteRemoteTip(ctx, "") // remotereset.go: what the remote held, kept past a later prune
 }
 
 // runFetch runs one git fetch (args are the whole command line) and maps
@@ -593,8 +643,7 @@ func (b *Backend) runFetch(ctx context.Context, dir string, args ...string) erro
 	}
 	_, err := b.git.run(ctx, call{dir: dir, args: args})
 	if err == nil {
-		b.stampFetch(ctx, dir)   // RES 3.6: the remote answered (fresh.go)
-		b.noteRemoteTip(ctx, "") // remotereset.go: what the remote held, kept past a later prune
+		b.fetchSucceeded(ctx, dir)
 		return nil
 	}
 	if _, ran := exitCode(err); !ran {
@@ -702,13 +751,23 @@ func (b *Backend) openFetch(ctx context.Context, dir string) (head string, err e
 		return DefaultBranch, ferr // refused earlier in this scope: no second connection
 	}
 	remote := "remote." + RemoteName + "."
-	err = b.runFetch(ctx, dir, "-c", remote+"followRemoteHEAD=always", "-c", remote+"fetch="+headsRefspec, "-c", remote+"fetch="+liveRefspec, "-c", remote+"fetch="+layerRefspec, "-c", remote+"fetch="+layerTrashRefspec,
-		"fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", RemoteName)
+	args := []string{"-c", remote + "followRemoteHEAD=always", "-c", remote + "fetch=" + headsRefspec, "-c", remote + "fetch=" + liveRefspec, "-c", remote + "fetch=" + layerRefspec, "-c", remote + "fetch=" + layerTrashRefspec,
+		"fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head"}
+	blobless := partialCloneAt(dir)
+	if blobless {
+		args = append(args, filterArg) // a blobless clone's first fetch (devco:D-1001)
+	}
+	err = b.runFetch(ctx, dir, append(args, RemoteName)...)
 	if err != nil {
 		if isOffline(err) {
 			scope.noteFailedFetch(dir, err) // git ran and the remote did not serve it (not a cancelled ctx)
 		}
 		return DefaultBranch, err
+	}
+	if blobless {
+		if err := b.noteFilterHonoured(ctx); err != nil {
+			return DefaultBranch, err
+		}
 	}
 	b.openScope.Store(scope)
 	b.openLive = true
@@ -856,7 +915,7 @@ func (b *Backend) commitBatch(ctx context.Context, batch Batch, changes []store.
 			// its own, so its author survives push mode batch (squashOnto)
 			trailers = append(trailers, handEditTrailer)
 		}
-		_, err = b.git.run(ctx, call{dir: b.work, args: []string{"commit", "--quiet", "--no-verify", "--allow-empty", "-m", b.cfg.withTrailers(msg, trailers...)}, env: env})
+		_, err = b.git.run(ctx, call{dir: b.work, args: []string{"commit", "--quiet", "--no-verify", "--allow-empty", "-m", b.cfg.withTrailers(ctx, msg, trailers...)}, env: env})
 	}
 	if err == nil {
 		b.noteCommitted(ctx)
@@ -872,15 +931,27 @@ func (b *Backend) commitBatch(ctx context.Context, batch Batch, changes []store.
 // (store.NoteCommitted, devco D-691): a row rewritten unchanged is not in
 // it, a folder's new _meta.json is. A failed listing reports nothing (the
 // commit stands; only the write lines fall back to the rows written).
+//
+// The listing is the roster replay's own (replayCommits of HEAD alone, one
+// git process as the diff-tree before it was), and the commit is kept for
+// the replay (noteOwnCommit): the read after the write, such as the
+// write's render refresh, carries the replay over it in-process instead of
+// asking git for the same commit again (devco:D-945, bug hunt H-203).
 func (b *Backend) noteCommitted(ctx context.Context) {
 	if !store.WantsCommitted(ctx) {
 		return
 	}
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", "HEAD"}})
-	if err != nil {
+	commits, err := b.replayCommits(ctx, "--root", "-1", "HEAD") // --root: a first commit lists its files whatever log.showRoot says
+	if err != nil || len(commits) != 1 {
 		return
 	}
-	store.NoteCommitted(ctx, b.work, splitZ(out))
+	c := commits[0]
+	noteOwnCommit(b.work, c)
+	paths := make([]string, 0, len(c.changes))
+	for _, ch := range c.changes {
+		paths = append(paths, ch.path)
+	}
+	store.NoteCommitted(ctx, b.work, paths)
 }
 
 // commitIDPattern is a full sha-1 or sha-256 commit id: the only cursor
@@ -911,11 +982,27 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		return nil, "", err
 	}
 	if from == "" {
-		if rows, ok := b.cachedFull(h); ok {
+		if rows, ok := b.cachedFull(h, store.SharedDocs(ctx)); ok {
+			touchKept(b)
 			return rows, store.Cursor(h), nil
 		}
 	}
-	paths, err := b.changedPaths(ctx, from, h, b.folder.Pathspecs())
+	// A full read under a table hint (store.WithTables) reads only those
+	// tables' files, like rowfs does in repo mode: the identity lookup every
+	// command makes listed a store's actors by reading every blob at HEAD,
+	// about 4 s per call once a folder held 5,000 rows (devco D-790). A
+	// hinted read is partial, so it returns the empty cursor and is not
+	// kept as the full read.
+	pathspecs, hinted := b.folder.Pathspecs(), false
+	tables := store.TablesOf(ctx)
+	if from == "" && len(tables) > 0 {
+		if rows, ok := b.cachedTables(h, tables, store.SharedDocs(ctx)); ok {
+			touchKept(b)
+			return rows, "", nil
+		}
+		pathspecs, hinted = b.folder.TablePathspecs(tables), true
+	}
+	paths, err := b.changedPaths(ctx, from, h, pathspecs)
 	if err != nil {
 		return nil, "", err
 	}
@@ -923,8 +1010,16 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 	rels := make(map[string]string, len(paths))
 	roots := make(map[string]string, len(paths)) // name ─▶ root-relative path (creditRow)
 	// R-5/R-6/R-18: a change no one with authority made is read as its
-	// last accepted version, or not at all (authority.go)
-	auth, _ := b.authorityOf(ctx, h)
+	// last accepted version, or not at all (authority.go); the holds,
+	// trusted blobs and credits are all this read uses, so the saved row
+	// view serves it (devco:D-826: no decode of the whole replay when the
+	// cache is current)
+	auth, err := b.rowAuthorityOf(ctx, h)
+	if err != nil {
+		// fail closed (devco:D-997): without the replay a held change
+		// would be read as accepted
+		return nil, "", err
+	}
 	for _, p := range paths {
 		if rel, ok := b.folder.FileRel(p); ok {
 			name := h + ":" + p
@@ -938,12 +1033,36 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 			rels[name], roots[name] = rel, p
 		}
 	}
+	if from == "" && auth != nil {
+		// a held removal (a member's `git rm` of a row only an admin may
+		// change, devco D-851): ls-tree no longer lists the file, so a full
+		// read serves its last accepted version from the hold itself
+		listed := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			listed[p] = true
+		}
+		for p := range auth.held {
+			blob := auth.trusted[p]
+			if blob == "" || listed[p] || (hinted && !slices.Contains(tables, row.Table(tableOfPath(p)))) {
+				continue
+			}
+			if rel, ok := b.folder.FileRel(p); ok {
+				names = append(names, blob)
+				rels[blob], roots[blob] = rel, p
+			}
+		}
+	}
 	// round-6 follow-up: a row held back after the cache already took it
 	// (rows cached before this check existed, or a hold a later roster
 	// change made) is served again as its accepted version, or hidden
 	var hidden []store.Row
+	heldDone := func() {}
 	if from != "" {
-		more, tombs := b.heldRecheck(ctx, auth, h, paths)
+		more, tombs, done, herr := b.heldRecheck(ctx, auth, h, paths)
+		if herr != nil {
+			return nil, "", herr
+		}
+		heldDone = done
 		for name, p := range more {
 			if rel, ok := b.folder.FileRel(p); ok {
 				names = append(names, name)
@@ -956,6 +1075,7 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 	if err != nil {
 		return nil, "", err
 	}
+	heldDone()
 	rows := make([]store.Row, 0, len(blobs)+len(hidden))
 	rows = append(rows, hidden...)
 	for _, name := range names {
@@ -969,36 +1089,90 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		}
 		rows = append(rows, auth.creditRow(roots[name], r)) // C35: the committer named as the writer
 	}
-	if from == "" {
-		b.keepFull(h, rows)
+	if hinted {
+		b.keepTables(h, tables, rows, store.SharedDocs(ctx))
+		return rows, "", nil
+	}
+	if from == "" && !store.PassingRead(ctx) { // a passing read is not kept (store.WithPassingRead, H-284)
+		b.keepFull(h, rows, store.SharedDocs(ctx))
 	}
 	return rows, store.Cursor(h), nil
 }
 
+// tablesKey names a table set whatever its order.
+func tablesKey(tables []row.Table) string {
+	names := make([]string, len(tables))
+	for i, t := range tables {
+		names[i] = string(t)
+	}
+	slices.Sort(names)
+	return strings.Join(slices.Compact(names), "\x00")
+}
+
+// cachedTables is a copy of a read narrowed to tables at commit h, if one
+// was kept there (Backend.tableRows); shared hands out the kept documents
+// (store.WithSharedDocs).
+func (b *Backend) cachedTables(h string, tables []row.Table, shared bool) ([]store.Row, bool) {
+	b.fullMu.Lock()
+	defer b.fullMu.Unlock()
+	if b.tableHead == "" || b.tableHead != h {
+		return nil, false
+	}
+	rows, ok := b.tableRows[tablesKey(tables)]
+	if !ok {
+		return nil, false
+	}
+	return copyRows(rows, shared), true
+}
+
+// keepTables records rows as the read narrowed to tables at commit h; a
+// new commit starts the set again. shared keeps rows' own documents
+// (the reader promised never to write them, store.WithSharedDocs).
+func (b *Backend) keepTables(h string, tables []row.Table, rows []store.Row, shared bool) {
+	b.fullMu.Lock()
+	if b.tableHead != h || b.tableRows == nil {
+		b.tableHead, b.tableRows = h, map[string][]store.Row{}
+	}
+	b.tableRows[tablesKey(tables)] = copyRows(rows, shared)
+	n := b.keptBytes()
+	b.fullMu.Unlock()
+	noteKept(b, n) // one budget for every backend's kept reads (keptreads.go)
+}
+
 // cachedFull is a copy of the full read at commit h, if the last one was
 // read there (Backend.full). Copies, documents too: a caller may change
-// what Read returns (storetest: a backend never hands out its own buffer).
-func (b *Backend) cachedFull(h string) ([]store.Row, bool) {
+// what Read returns (storetest: a backend never hands out its own buffer),
+// unless shared: the reader promised never to write them
+// (store.WithSharedDocs).
+func (b *Backend) cachedFull(h string, shared bool) ([]store.Row, bool) {
 	b.fullMu.Lock()
 	defer b.fullMu.Unlock()
 	if b.fullHead == "" || b.fullHead != h {
 		return nil, false
 	}
-	return copyRows(b.fullRows), true
+	return copyRows(b.fullRows, shared), true
 }
 
-// keepFull records rows as the full read at commit h.
-func (b *Backend) keepFull(h string, rows []store.Row) {
+// keepFull records rows as the full read at commit h; shared keeps rows'
+// own documents (keepTables).
+func (b *Backend) keepFull(h string, rows []store.Row, shared bool) {
 	b.fullMu.Lock()
-	defer b.fullMu.Unlock()
-	b.fullHead, b.fullRows = h, copyRows(rows)
+	b.fullHead, b.fullRows = h, copyRows(rows, shared)
+	n := b.keptBytes()
+	b.fullMu.Unlock()
+	noteKept(b, n) // one budget for every backend's kept reads (keptreads.go)
 }
 
-// copyRows copies rows and their documents.
-func copyRows(rows []store.Row) []store.Row {
+// copyRows copies rows and, unless shared, their documents: shared rows
+// hold the same document bytes, which no one writes (store.WithSharedDocs).
+// Why (bug hunt H-277, devco:D-1015): a copy of every document for each
+// reader of a 100k-commit store was ~120 MB of lore doctor's memory.
+func copyRows(rows []store.Row, shared bool) []store.Row {
 	out := make([]store.Row, len(rows))
 	for i, r := range rows {
-		r.Doc = append([]byte(nil), r.Doc...)
+		if !shared {
+			r.Doc = append([]byte(nil), r.Doc...)
+		}
 		out[i] = r
 	}
 	return out
@@ -1089,6 +1263,15 @@ func branchOf(u *url.URL) (string, *url.URL, error) {
 	rest := *u
 	rest.RawQuery = q.Encode()
 	return vals[0], &rest, nil
+}
+
+// floorFor is the rowfs.FloorSource of a clone of remote (nil without
+// WithFolderFloor).
+func (c config) floorFor(remote string) rowfs.FloorSource {
+	if c.folderFloor == nil {
+		return nil
+	}
+	return func(ctx context.Context) string { return c.folderFloor(ctx, remote) }
 }
 
 // sharedFile is the folder's rowfs.MetaSource in clone mode: before a

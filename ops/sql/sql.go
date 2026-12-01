@@ -40,6 +40,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/value"
 	"github.com/thesatellite-ai/lore/op"
+	"github.com/thesatellite-ai/lore/store"
 )
 
 // Operation names (`lore sql run`, REST POST /v1/sql/run).
@@ -80,6 +81,10 @@ type Request struct {
 	// IncludeDeleted adds the rows in the trash of the attached stores to
 	// every table view (DELETION 2.9, FA-META-2).
 	IncludeDeleted bool
+	// RepoOnly is `--store repo` (devco D-799): the lens holds the repo's
+	// own cache alone. Any other --store is routed before the op runs
+	// (RunIn.RoutedStore), so the lens then holds that store alone.
+	RepoOnly bool
 }
 
 // Env is what sql.run needs; *wire.App implements it.
@@ -109,19 +114,32 @@ func Formats() []string { return []string{FormatTable, FormatCSV, FormatJSON} }
 
 // RunIn is the input of sql.run.
 type RunIn struct {
-	Query         string        `json:"query" arg:"0" rest:"true" desc:"one SELECT, WITH or VALUES statement (quote it; several words are joined)"`
-	ShowSensitive bool          `json:"show_sensitive,omitempty" flag:"show-sensitive" desc:"print sensitive values (asks first)"`
-	Format        string        `json:"format,omitempty" flag:"format" desc:"table (default), csv or json (an array of row objects)"`
-	Timeout       time.Duration `json:"timeout,omitempty" flag:"timeout" desc:"stop the statement after this long (default 10s); past it E_SQL_TIMEOUT"`
-	Internal      bool          `json:"internal,omitempty" flag:"internal" desc:"in a client repo, also read the internal stores (their rows are internal: never copy them into the repo)"`
+	Query         string `json:"query" arg:"0" rest:"true" desc:"one SELECT, WITH or VALUES statement (quote it; several words are joined)"`
+	ShowSensitive bool   `json:"show_sensitive,omitempty" flag:"show-sensitive" desc:"print sensitive values (asks first)"`
+	Format        string `json:"format,omitempty" flag:"format" desc:"table (default), csv or json (an array of row objects)"`
+	// Wide is devco D-758 (owner P-8): the table cuts a long cell so one
+	// body cannot push every other column off screen, which left a reader
+	// of notes a second query per row; --wide prints every value whole.
+	Wide     bool          `json:"wide,omitempty" flag:"wide" desc:"print every table cell whole (by default a cell over 60 characters is cut; --json and --format csv|json are always whole)"`
+	Timeout  time.Duration `json:"timeout,omitempty" flag:"timeout" desc:"stop the statement after this long (default 10s); past it E_SQL_TIMEOUT"`
+	Internal bool          `json:"internal,omitempty" flag:"internal" desc:"in a client repo, also read the internal stores (their rows are internal: never copy them into the repo)"`
 	// IncludeDeleted: DELETION 2.9 (FA-META-2).
 	IncludeDeleted bool `json:"include_deleted,omitempty" flag:"include-deleted" desc:"also read the rows in the trash (tables and their _all views; time_spent counts deleted tasks)"`
 	// Store names the stores the lens reads (devco D-473), as every other
 	// read's --store: `<org>` is every folder of the org's stores, each a
 	// source <store>/<folder>; `<org>/<folder>` is that folder. wire routes
 	// it before the op runs (runOutsideRepo), from any folder.
-	Store string `json:"store,omitempty" flag:"store" alias:"to" desc:"read this store instead of the repo's: <org> (every folder, each a source <store>/<folder>) or <store>/<folder>; works from any folder"`
+	Store string `json:"store,omitempty" flag:"store" alias:"to" desc:"read this store alone: <org> (every folder, each a source <store>/<folder>), <store>/<folder>, a store's name, or repo (the repo's own rows); works from any folder"`
 }
+
+// RoutedStore implements the op package's StoreRouter (devco D-799): the
+// query runs on the store --store names alone (wire routedStoreRead), as
+// op.StoreFlag's reads do. Without it, in a repo set up with lore, a store
+// attached through .lore/stores.yaml (neither an org nor `me`) was not
+// routed: the lens kept the repo first, so `SELECT name FROM res_person`
+// read the repo's rows, every `_all` view held the repo's rows too, and a
+// name no store answers to ran on the repo instead of being refused.
+func (in RunIn) RoutedStore() string { return in.Store }
 
 // RunOut is the output of sql.run (--json and REST): column names, rows
 // of typed cells, and the row count.
@@ -140,6 +158,8 @@ type RunOut struct {
 	Internal []string `json:"internal,omitempty"`
 	// Format is RunIn.Format for Text; not part of the --json shape.
 	Format string `json:"-"`
+	// Wide is RunIn.Wide for Text (no cell is cut); not in --json.
+	Wide bool `json:"-"`
 }
 
 // Row is one result row, its cells in Columns order.
@@ -240,7 +260,8 @@ func run(ctx context.Context, env Env, in RunIn) (RunOut, error) {
 	if timeout == 0 {
 		timeout = DefaultTimeout
 	}
-	res, err := env.SQL(ctx, Request{Query: q, ShowSensitive: in.ShowSensitive, Timeout: timeout, Internal: in.Internal, IncludeDeleted: in.IncludeDeleted})
+	res, err := env.SQL(ctx, Request{Query: q, ShowSensitive: in.ShowSensitive, Timeout: timeout, Internal: in.Internal, IncludeDeleted: in.IncludeDeleted,
+		RepoOnly: in.Store == string(store.SourceRepo)})
 	if err != nil {
 		return RunOut{}, err
 	}
@@ -259,7 +280,7 @@ func run(ctx context.Context, env Env, in RunIn) (RunOut, error) {
 	if cols == nil {
 		cols = []string{}
 	}
-	return RunOut{Columns: cols, Rows: rows, Count: len(rows), Internal: res.Internal, Format: format}, nil
+	return RunOut{Columns: cols, Rows: rows, Count: len(rows), Internal: res.Internal, Format: format, Wide: in.Wide}, nil
 }
 
 // internalNote is the line under the table of a query that read internal stores
@@ -311,10 +332,13 @@ func (o RunOut) tableText() string {
 	}
 	cells := make([][]string, 0, len(o.Rows)+1)
 	cells = append(cells, o.Columns)
+	cut := false
 	for _, r := range o.Rows {
 		line := make([]string, len(r.Cells))
 		for i, c := range r.Cells {
-			line[i] = cellText(c)
+			var wasCut bool
+			line[i], wasCut = cellText(c, o.Wide)
+			cut = cut || wasCut
 		}
 		cells = append(cells, line)
 	}
@@ -340,8 +364,16 @@ func (o RunOut) tableText() string {
 		b.WriteString("\n")
 	}
 	b.WriteString(rowCount(len(o.Rows)) + "\n")
+	if cut {
+		// D-758: say a value was cut and how to see it whole, so the
+		// reader does not take the cut text for the value
+		b.WriteString("note: cells over " + strconv.Itoa(maxCellRunes) + cutNote + "\n")
+	}
 	return b.String()
 }
+
+// cutNote ends the line under a table with a cut cell.
+const cutNote = " characters are cut (…); add --wide to print every value whole, or --json"
 
 // rowCount is "(1 row)" / "(N rows)".
 func rowCount(n int) string {
@@ -352,10 +384,10 @@ func rowCount(n int) string {
 }
 
 // cellText is one cell's human form: NULL, or the value's text on one
-// line, capped at maxCellRunes characters.
-func cellText(c Cell) string {
+// line, capped at maxCellRunes characters unless wide; cut reports a cap.
+func cellText(c Cell, wide bool) (text string, cut bool) {
 	if c.Kind == string(value.KindNull) {
-		return nullText
+		return nullText, false
 	}
 	s := strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -363,10 +395,10 @@ func cellText(c Cell) string {
 		}
 		return r
 	}, c.Value)
-	if utf8.RuneCountInString(s) > maxCellRunes {
-		s = string([]rune(s)[:cutKeepRunes]) + ellipsis
+	if !wide && utf8.RuneCountInString(s) > maxCellRunes {
+		return string([]rune(s)[:cutKeepRunes]) + ellipsis, true
 	}
-	return s
+	return s, false
 }
 
 // csvText is RFC 4180 csv: a header of the column names, then one record

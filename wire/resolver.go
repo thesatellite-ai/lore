@@ -7,12 +7,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/engine"
+	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/refs"
+	"github.com/thesatellite-ai/lore/logic/resquar"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/model/value"
+	opssettings "github.com/thesatellite-ai/lore/ops/settings"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -22,7 +26,8 @@ import (
 //
 //	cache Apply ─▶ expandField ─▶ refs.Expander ─▶ resolver.Resolve
 //	                                                 │ var: nearest of repo, folder, store (store order)
-//	                                                 │ res: name[/field] (+ ?kind=) in the reader's view
+//	                                                 │ res: <resource>[/field] (+ ?kind=) in the reader's view;
+//	                                                 │      <resource> = name, <kind>/<name>, <place>:<kind>/<name>, res_ id
 //	                                                 │ row: id[/field] through engine.Get
 //	                                                 ▼ reads the row files (the truth), never a cache:
 //	                                                   the cache is mid-transaction when it asks
@@ -58,6 +63,11 @@ type refSnapshot struct {
 type located struct {
 	src store.Source
 	r   row.Row
+	// sibling marks a row read from a folder of a personal store the
+	// command did not attach (siblingRows, devco D-793): every such folder
+	// is one level below the attached ones, so two of them naming one
+	// resource are ambiguous as two rows of one store are.
+	sibling bool
 }
 
 // Resolve implements refs.Resolver.
@@ -115,8 +125,81 @@ func (rv *resolver) snapshot() (*refSnapshot, error) {
 			}
 		}
 	}
+	if !eng.IsClient(store.SourceRepo) {
+		rv.siblingRows(ctx, srcs, s)
+	}
 	rv.snap = s
 	return s, nil
+}
+
+// siblingReader is the optional backend upgrade (git and folder backends)
+// that reads one table of every other data folder of the store.
+type siblingReader interface {
+	ReadSiblingTable(ctx context.Context, table row.Table) ([]rowfs.FolderRows, error)
+}
+
+// siblingRows adds to s the resources, kinds and kind fields of the folders
+// of the personal store that srcs does not attach (devco D-793, owner
+// P-12). Why: `lore memory add --to me/journal` opens me/journal only, so a
+// journal note naming a person kept in me/work (${res:person/alice})
+// resolved nothing and got no row_refs line; every folder of the personal
+// store is the same person's, so a reference reaches all of them, the
+// attached folders first. An org store is not widened: its folders are
+// other projects' (the direction rule decides what one may read).
+// A sibling folder that cannot be read is left out, not an error: the
+// write in the attached folder must not fail over a file elsewhere.
+func (rv *resolver) siblingRows(ctx context.Context, srcs []store.Source, s *refSnapshot) {
+	attached := map[store.Source]bool{}
+	for _, src := range srcs {
+		attached[src] = true
+	}
+	done := map[store.Source]bool{} // a store whose siblings are in s (two attached folders share them)
+	for _, src := range srcs {
+		base, ok := personalBase(src)
+		if !ok || done[base] {
+			continue
+		}
+		rd, ok := concrete(rv.st.byName[src]).(siblingReader)
+		if !ok {
+			continue
+		}
+		done[base] = true
+		for _, t := range []struct {
+			table row.Table
+			into  *[]located
+		}{{schema.TableResources, &s.resources}, {schema.TableKinds, &s.kinds}, {schema.TableKindFields, &s.kindFields}} {
+			folders, err := rd.ReadSiblingTable(ctx, t.table)
+			if err != nil {
+				continue
+			}
+			for _, fr := range folders {
+				name := base
+				if fr.Folder != rowfs.FolderRoot {
+					name = store.Source(string(base) + targetSep + fr.Folder)
+				}
+				if attached[name] {
+					continue // its rows are in s already
+				}
+				for _, sr := range fr.Rows {
+					if sr.Deleted {
+						continue
+					}
+					r, err := sr.Decode()
+					if err != nil {
+						continue
+					}
+					*t.into = append(*t.into, located{src: name, r: r, sibling: true})
+				}
+			}
+		}
+	}
+}
+
+// personalBase is the personal store's name when src is it or one of its
+// folders (me, me/<folder>).
+func personalBase(src store.Source) (store.Source, bool) {
+	base, _, _ := strings.Cut(string(src), targetSep)
+	return store.Source(base), base == attach.ReservedMe
 }
 
 // visible reports whether src is a store the resolver may read.
@@ -151,57 +234,114 @@ func (rv *resolver) resolveVar(ref refs.Ref) (refs.Resolved, error) {
 	return refs.Resolved{Text: v, ID: hit.r.ID}, nil
 }
 
-// resolveRes: name/field[/sub], option kind (9). A sensitive field stays
-// as the reference; a secret_ref field becomes a secret reference.
+// resolveRes: <resource>[/field[/sub]], option kind (9). <resource> is
+// any name a resource lookup takes (RES 3.4, opssettings.ResourceNamed): the
+// bare name, <kind>/<name>, <place>:<kind>/<name> or the res_ id, so a
+// note can say ${res:server/web_prod} as `lore resource show --id
+// server/web_prod` does (devco D-764: that form never resolved, so the
+// note had no row_refs line and resource graph --up never found it). A
+// sensitive field stays as the reference; a secret_ref field becomes a
+// secret reference.
 func (rv *resolver) resolveRes(ref refs.Ref) (refs.Resolved, error) {
 	s, err := rv.snapshot()
 	if err != nil {
 		return refs.Resolved{}, err
 	}
-	name, field, _ := strings.Cut(ref.Target, "/")
 	kindName, byKind := ref.Option(refs.OptKind)
-	var hits []located
-	for _, l := range s.resources {
-		if fieldText(l.r, fieldName) != name || fieldText(l.r, fieldResArchived) != "" {
-			continue
-		}
-		if byKind && kindNameOf(s, fieldText(l.r, fieldResKind)) != kindName {
-			continue
-		}
-		hits = append(hits, l)
-	}
-	if len(hits) == 0 {
+	res, path, ok := s.findRes(ref.Target, kindName, byKind)
+	if !ok {
 		return refs.Resolved{}, refs.ErrUnresolved
 	}
-	// nearest store first; two kinds with the same name in one store is
-	// ambiguous, so it stays a reference (the person adds ?kind=).
-	if len(hits) > 1 && hits[0].src == hits[1].src && !byKind {
+	if path == "" {
+		return refs.Resolved{Text: fieldText(res.r, fieldName), ID: res.r.ID}, nil
+	}
+	v, ok := s.resField(res, path)
+	if !ok {
 		return refs.Resolved{}, refs.ErrUnresolved
 	}
-	res := hits[0]
-	if field == "" {
-		return refs.Resolved{Text: name, ID: res.r.ID}, nil
+	return refs.Resolved{Text: v, ID: res.r.ID}, nil
+}
+
+// findRes reads target as <resource>[/<field path>]. Names may hold `/`
+// (a <kind>/<name> form, or a text name), so every split at a `/` is
+// tried, the shortest resource part first: a bare name followed by a
+// field reads as it always did, and a longer reading is tried only when
+// the shorter one names no resource or no such field. The first
+// resource part that matches decides: nearest store first; two matches
+// in one store without ?kind= are ambiguous and the reference stays as
+// written (lore does not guess, BUGFIX-11).
+func (s *refSnapshot) findRes(target, kindName string, byKind bool) (located, string, bool) {
+	kn := func(id string) string {
+		if n := kindNameOf(s, id); n != "" {
+			return n
+		}
+		return id
 	}
-	head, sub, _ := strings.Cut(field, "/")
-	entries := resEntries(res.r)
-	for fid, e := range entries {
+	for i := 0; i <= len(target); i++ {
+		if i < len(target) && target[i] != '/' {
+			continue
+		}
+		key, path := target[:i], ""
+		if i < len(target) {
+			path = target[i+1:]
+		}
+		if key == "" {
+			continue
+		}
+		// by name first, by an alias only when no name matched (devco D-817)
+		var hits []located
+		for _, named := range []func(store.Source, row.Row, string, func(string) string) bool{opssettings.ResourceNamed, opssettings.ResourceAliased} {
+			for _, l := range s.resources {
+				if fieldText(l.r, fieldResArchived) != "" || !named(l.src, l.r, key, kn) {
+					continue
+				}
+				if byKind && kindNameOf(s, fieldText(l.r, fieldResKind)) != kindName {
+					continue
+				}
+				hits = append(hits, l)
+			}
+			if len(hits) > 0 {
+				break
+			}
+		}
+		switch {
+		case len(hits) == 0:
+			continue
+		case len(hits) > 1 && (hits[0].src == hits[1].src || hits[0].sibling && hits[1].sibling) && !byKind:
+			return located{}, "", false
+		}
+		if path == "" {
+			return hits[0], "", true
+		}
+		if _, ok := s.resField(hits[0], path); ok {
+			return hits[0], path, true
+		}
+	}
+	return located{}, "", false
+}
+
+// resField is the value of field path <field>[/<sub>…] of res, as the
+// reference fills it in; false when the field is missing or sensitive.
+func (s *refSnapshot) resField(res located, path string) (string, bool) {
+	head, sub, _ := strings.Cut(path, "/")
+	for fid, e := range resEntries(res.r) {
 		if e.Name != head {
 			continue
 		}
 		def := kindFieldOf(s, fid)
 		if def != nil && refBool(def.r, fieldSensitive) {
-			return refs.Resolved{}, refs.ErrUnresolved
+			return "", false
 		}
-		v, ok := subValue(e.V, sub)
+		v, ok := subValue(shownValue(e, def), sub)
 		if !ok {
-			return refs.Resolved{}, refs.ErrUnresolved
+			return "", false
 		}
 		if def != nil && fieldText(def.r, fieldVarType) == varTypeSecretRef {
 			v = "${secret:" + v + "}"
 		}
-		return refs.Resolved{Text: v, ID: res.r.ID}, nil
+		return v, true
 	}
-	return refs.Resolved{}, refs.ErrUnresolved
+	return "", false
 }
 
 // resolveRow: id → "title (id)"; id/field → that field (9). A deleted row
@@ -217,6 +357,13 @@ func (rv *resolver) resolveRow(ref refs.Ref) (refs.Resolved, error) {
 		return refs.Resolved{}, refs.ErrUnresolved
 	}
 	src, r, err := eng.Get(context.Background(), engine.Ref{ID: id})
+	if (errs.Has(err, errs.NotFound) || (err == nil && r.Deleted)) && !eng.IsClient(store.SourceRepo) {
+		// not in an attached folder, or only its tombstone is (a row
+		// moved to another folder): look in the personal store's others
+		if s2, r2, err2 := rv.siblingRow(context.Background(), id); !errs.Has(err2, errs.NotFound) {
+			src, r, err = s2, r2, err2
+		}
+	}
 	switch {
 	case errs.Has(err, errs.NotFound), errs.Has(err, errs.AmbiguousID):
 		return refs.Resolved{}, refs.ErrUnresolved
@@ -234,6 +381,74 @@ func (rv *resolver) resolveRow(ref refs.Ref) (refs.Resolved, error) {
 		return refs.Resolved{Text: refScalar(v), ID: id}, nil
 	}
 	return refs.Resolved{Text: rowTitle(r) + " (" + id.String() + ")", ID: id}, nil
+}
+
+// siblingGetter is the optional backend upgrade (git and folder backends)
+// that reads one row of every other data folder of the store.
+type siblingGetter interface {
+	GetSiblingRow(ctx context.Context, table row.Table, id ids.AnyID) ([]rowfs.FolderRow, error)
+}
+
+// siblingRow is ${row:<id>} in a folder of the personal store the command
+// did not attach (bug hunt H-283, devco:D-1021), as siblingRows widens
+// resources (D-793): `lore memory add --to me/archive` opens me/archive
+// only, so a note there citing a me/work note filled in nothing while a
+// cache built with every folder attached filled it in, and search found
+// the citing note by the cited note's words only after a rebuild. Every
+// folder of the personal store is the same person's; an org store is not
+// widened. A copy in two such folders is ambiguous, as two attached
+// copies are. Nothing found is errs.NotFound; a folder that cannot be
+// read is left out, as siblingRows leaves it.
+func (rv *resolver) siblingRow(ctx context.Context, id ids.AnyID) (store.Source, row.Row, error) {
+	eng := rv.st.eng
+	notFound := errs.New(errs.NotFound, "no folder of the personal store holds "+id.String())
+	def, ok := eng.Registry().ByPrefix(id.Prefix())
+	if !ok {
+		return "", row.Row{}, notFound
+	}
+	var hits []located
+	done := map[store.Source]bool{}
+	attached := map[store.Source]bool{}
+	srcs := eng.ReadStores()
+	for _, src := range srcs {
+		attached[src] = true
+	}
+	for _, src := range srcs {
+		base, ok := personalBase(src)
+		if !ok || done[base] {
+			continue
+		}
+		g, ok := concrete(rv.st.byName[src]).(siblingGetter)
+		if !ok {
+			continue
+		}
+		done[base] = true
+		got, err := g.GetSiblingRow(ctx, def.Name, id)
+		if err != nil {
+			continue
+		}
+		for _, fr := range got {
+			name := base
+			if fr.Folder != rowfs.FolderRoot {
+				name = store.Source(string(base) + targetSep + fr.Folder)
+			}
+			if attached[name] || fr.Row.Deleted {
+				continue // an attached folder's copy is engine.Get's answer
+			}
+			r, err := fr.Row.Decode()
+			if err != nil {
+				continue
+			}
+			hits = append(hits, located{src: name, r: r, sibling: true})
+		}
+	}
+	switch len(hits) {
+	case 0:
+		return "", row.Row{}, notFound
+	case 1:
+		return hits[0].src, eng.MaskRow(ctx, hits[0].src, hits[0].r), nil
+	}
+	return "", row.Row{}, errs.New(errs.AmbiguousID, id.String()+" is in more than one folder of the personal store")
 }
 
 // sensitiveRowField: fields never filled in from a row reference.
@@ -261,6 +476,7 @@ const (
 	fieldResKind     = "kind"
 	fieldResArchived = "archived_at"
 	fieldResFields   = "fields"
+	fieldValueIDs    = "value_ids" // kind_fields: the allowed values' ids (OQ-AV)
 	fieldKindID      = "kind_id"
 	varTypeSecretRef = "secret_ref"
 )
@@ -292,10 +508,40 @@ func refRawScalar(raw json.RawMessage) string {
 }
 
 // resEntry is one entry of a resource's fields object (STORE_SERVER_SPEC
-// 4.4: {"fld_…": {"name": "ip", "v": …}}).
+// 4.4: {"fld_…": {"name": "ip", "v": …}}); a closed value holds its val_
+// id in v and its name in v_name (OQ-AV).
 type resEntry struct {
-	Name string          `json:"name"`
-	V    json.RawMessage `json:"v"`
+	Name  string          `json:"name"`
+	V     json.RawMessage `json:"v"`
+	VName json.RawMessage `json:"v_name"`
+}
+
+// shownValue is entry e's value as a reference fills it in: a closed
+// value's val_ id(s) become the current name(s) by field def's value ids,
+// else the v_name label (resquar.Shown, as resource list prints it). Why
+// (devco D-949, public issue #157): ${res:widget_api.status} filled in
+// the val_ id where resource list prints active.
+func shownValue(e resEntry, def *located) json.RawMessage {
+	var f resquar.Field
+	if def != nil {
+		if raw, ok := valueIDsJSON(def.r.Fields[fieldValueIDs]); ok {
+			f.ValueIDs = resquar.ValueIDsOf(raw)
+		}
+	}
+	var vName []byte
+	if len(e.VName) > 0 && string(e.VName) != "null" {
+		vName = e.VName
+	}
+	return resquar.Shown(f, e.V, vName)
+}
+
+// valueIDsJSON is a kind_fields.value_ids cell as JSON: decoded as a list
+// or kept as text holding the array.
+func valueIDsJSON(v value.Value) ([]byte, bool) {
+	if t, ok := v.(value.Text); ok {
+		return []byte(t.String()), true
+	}
+	return value.JSONForm(v)
 }
 
 func resEntries(r row.Row) map[string]resEntry {
@@ -363,6 +609,7 @@ func (c reexpandCache) Apply(ctx context.Context, source store.Source, rows []st
 	}
 	var changed []string
 	var needles []string
+	var named []row.Row // resources applied: their <kind>/<name> needles
 	for _, sr := range rows {
 		switch sr.Table {
 		case schema.TableVars, schema.TableResources, schema.TableKinds, schema.TableKindFields:
@@ -384,7 +631,18 @@ func (c reexpandCache) Apply(ctx context.Context, source store.Source, rows []st
 			}
 		case schema.TableResources:
 			if n := fieldText(r, fieldName); n != "" {
+				// ${res:<name>…} and, after the snapshot is fresh, the
+				// <kind>/<name> forms (resNeedles, devco D-764); each alias
+				// the same way (devco D-817)
 				needles = append(needles, "${res:"+n)
+				for _, a := range aliasForms(r) {
+					needles = append(needles, "${res:"+a)
+				}
+				named = append(named, r)
+			}
+		case schema.TableKinds:
+			if n := fieldText(r, fieldName); n != "" {
+				needles = append(needles, kindNeedles(n)...)
 			}
 		}
 	}
@@ -393,10 +651,85 @@ func (c reexpandCache) Apply(ctx context.Context, source store.Source, rows []st
 	}) {
 		c.rv.invalidate()
 	}
+	if len(named) > 0 {
+		s, err := c.rv.snapshot()
+		if err != nil && !errs.Has(err, errs.NotFound) {
+			return err
+		}
+		for _, r := range named {
+			needles = append(needles, resNeedles(s, r)...)
+		}
+	}
 	if len(changed) == 0 {
 		return nil
 	}
-	return c.reexpand(ctx, changed, needles)
+	if err := c.reexpand(ctx, changed, needles); err != nil {
+		return err
+	}
+	_, personal := personalBase(source)
+	switch {
+	case !personal:
+	case slices.ContainsFunc(rows, func(sr store.Row) bool {
+		return sr.Table == schema.TableResources || sr.Table == schema.TableKinds || sr.Table == schema.TableKindFields
+	}):
+		// the other folders of the personal store read these rows too
+		// (siblingRows): their caches expand again on their next open
+		return c.caches.bumpRefsEpoch(ctx, source)
+	case c.caches.siblingsCite(ctx, source, changed):
+		// a note in another folder cites a row just applied (siblingRow,
+		// rowcites.go, devco:D-1021): that folder's cache fills it in
+		// again on its next open
+		return c.caches.bumpRefsEpoch(ctx, source)
+	}
+	return nil
+}
+
+// resNeedles are the text a reference to resources row r by its typed
+// name starts with: <kind>/<name> (the kind's name, or its id while the
+// snapshot does not know it), which ${res:<kind>/<name>…} and
+// ${res:<place>:<kind>/<name>…} both hold. A note written before the
+// resource then fills in, and gets its row_refs line, when the resource
+// arrives (devco D-764).
+func resNeedles(s *refSnapshot, r row.Row) []string {
+	n, kid := fieldText(r, fieldName), fieldText(r, fieldResKind)
+	if n == "" || kid == "" {
+		return nil
+	}
+	out := []string{kid + "/" + n}
+	kn := ""
+	if s != nil {
+		if kn = kindNameOf(s, kid); kn != "" {
+			out = append(out, kn+"/"+n)
+		}
+	}
+	for _, a := range aliasForms(r) { // <kind>/<alias> (devco D-817)
+		out = append(out, kid+"/"+a)
+		if kn != "" {
+			out = append(out, kn+"/"+a)
+		}
+	}
+	return out
+}
+
+// aliasForms are the texts a reference to resources row r by an alias
+// may hold: each alias as written and in lower case (an alias matches in
+// any case, the needle search does not; devco D-817).
+func aliasForms(r row.Row) []string {
+	var out []string
+	for _, a := range value.ItemStrings(r.Fields[schema.FieldResourceAliases]) {
+		out = append(out, a)
+		if l := strings.ToLower(a); l != a {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// kindNeedles are the starts of the typed-name references to the
+// resources of a kind named n (added or renamed): ${res:<n>/… and
+// ${res:<place>:<n>/… (devco D-764).
+func kindNeedles(n string) []string {
+	return []string{"${res:" + n + "/", ":" + n + "/"}
 }
 
 // reexpand runs Reexpand for each id and ReexpandMatching for needles in

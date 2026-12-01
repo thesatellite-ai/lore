@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -22,7 +21,6 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/fileuri"
-	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/logic/storepush"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -400,40 +398,27 @@ func storeIdentityFunc(opts Options) storeSigner { return storeSigner{opts: opts
 
 // fallback answers the lore identity (`lore whoami`: display name + the
 // identity key's e-mail) as a commit signature: always the PERSON's, the
-// owner of a detected agent rather than "<person> via <tool>
+// owner of a detected agent, never "<person> via <tool>
 // <agent.auto/…@lore.invalid>" (owner bug 12: that went into a store
-// clone's .git/config and doctor then demanded it); the agent goes into
-// the Lore-Agent trailer (agentTrailers). FLAG4: it is used only
-// when git has no user.name/user.email for the clone, an existing git
-// identity always wins, and git config is never changed (it is passed as
+// clone's .git/config; devco:D-983: and into commits on public remotes).
+// The agent is named in no commit (author, committer or message); it stays
+// in the rows' own provenance. FLAG4: it is used only when git has no
+// user.name/user.email for the clone, an existing git identity always
+// wins, and git config is never changed (it is passed as
 // GIT_AUTHOR_*/GIT_COMMITTER_* on that one call). It resolves lazily, so a
-// machine where git knows the person never pays for the resolution; a
-// failed resolution leaves git.DefaultAuthor rather than failing the write.
+// machine where git knows the person never pays for the resolution; an
+// identity with no address or a failed resolution leaves git.DefaultAuthor
+// rather than failing the write.
 func (s storeSigner) fallback(ctx context.Context) git.Signature {
 	who, err := resolveIdentity(ctx, s.opts)
 	if err != nil {
 		return git.Signature{}
 	}
 	name, email := who.Person().CommitSignature()
-	return git.Signature{Name: name, Email: email}
-}
-
-// agentTrailers is the Lore-Agent trailer of lore's own commits when an
-// agent writes for its person (none for the person, the CI actor, or an
-// unresolvable identity). Resolved once, at the first commit.
-func (s storeSigner) agentTrailers() func() []string {
-	var once sync.Once
-	var out []string
-	return func() []string {
-		once.Do(func() {
-			who, err := resolveIdentity(context.Background(), s.opts)
-			if err != nil || who.Agent == "" {
-				return
-			}
-			out = []string{gitcommit.AgentTrailer(who.Label, who.Agent)}
-		})
-		return out
+	if gitcommit.IsAgentSignature(name, email) {
+		return git.Signature{}
 	}
+	return git.Signature{Name: name, Email: email}
 }
 
 // LoreSignature is the lore identity as a commit signature, the same
@@ -480,14 +465,15 @@ func (s storeSigner) owner(ctx context.Context, raw string) (git.Signature, bool
 
 // envFor is the identity environment of a commit lore makes in the store
 // worktree dir, the backend's rule (adapters/backend/git identity.go): in
-// an org store the org identity, unless dir's git identity uses the same
-// email (git signs, as for a hand edit); else git.IdentityEnv's FLAG4.
+// an org store the org identity, whatever dir's git user says (D-714: adopt
+// let a git user.name with the org email sign while org link signed as the
+// org identity); else git.IdentityEnv's FLAG4.
 func (s storeSigner) envFor(ctx context.Context, dir string) ([]string, error) {
 	origin := ""
 	if out, err := (gitRun{dir: dir, args: []string{"config", "--get", "remote.origin.url"}}).output(ctx); err == nil {
 		origin = strings.TrimSpace(string(out))
 		if sig, ok := s.owner(ctx, origin); ok {
-			if env, ok := git.SignerEnvFor(ctx, dir, sig); ok {
+			if env, ok := git.SignerEnv(sig); ok {
 				return env, nil
 			}
 		}
@@ -590,6 +576,8 @@ func storeOpeners(reg *schema.Registry, origins map[string]string, opts Options)
 	})
 	// a failed clone/fetch/push names the access rule it went through
 	route = git.Join(route, git.WithAccessNote(accessNoteFor(opts.Home)))
+	// devco:D-735: a folder a clone creates declares its org's floor
+	route = git.Join(route, folderFloorOption(opts.Home), markerOrgOption(opts.Home))
 	// Store commits are dated by the app clock (the wall clock; LORE_NOW in
 	// a test build), so the age a compaction cuts at follows the same time
 	// as every row stamp (store push modes, 2026-11-09).
@@ -597,7 +585,12 @@ func storeOpeners(reg *schema.Registry, origins map[string]string, opts Options)
 	if opts.Wall != nil {
 		clock = git.WithClock(opts.Wall)
 	}
-	return newOpeners(reg, origins, git.Join(git.WithIdentity(who.fallback), git.WithCloneIdentity(who.cloneIdentity), cloneIdentitySay(opts.Notice), trailers, git.WithTrailerFunc(who.agentTrailers()), route, clock, handGitOption(opts.Notice)), who.owner, who.identityFor, opts.Notice)
+	// store.clone_filter (devco:D-1001): a new clone is blobless when set
+	filter, err := readCloneFilter(opts.Home)
+	if err != nil {
+		return nil, err
+	}
+	return newOpeners(reg, origins, git.Join(git.WithIdentity(who.fallback), git.WithCloneIdentity(who.cloneIdentity), cloneIdentitySay(opts.Notice), trailers, route, clock, handGitOption(opts.Notice), git.WithCloneFilter(filter)), who.owner, who.identityFor, opts.Notice)
 }
 
 // openStore opens the store at a canonical url with this App's backends.
@@ -612,7 +605,11 @@ func (a *App) openStore(ctx context.Context, canon, raw string) (store.Backend, 
 	if err != nil {
 		return nil, err
 	}
-	return o.Open(ctx, canon, a.opts.openOptions())
+	b, err := o.Open(ctx, canon, a.opts.openOptions())
+	if err != nil {
+		return nil, orgNoAccessError(a.opts.Home, raw, err) // D-726: name the org, not "go online"
+	}
+	return b, nil
 }
 
 // AddStore implements opsstores.Manager.
@@ -831,8 +828,8 @@ func (a *App) otherOrgStores(got []opsstores.Entry, taken map[string]bool, liste
 			}
 			taken[name] = true
 			e := opsstores.Entry{Name: name, URL: sc.URL, Branch: sc.Branch, Source: opsstores.SourceOrg}
-			if sc.AdminsOnly() {
-				e.Audience = string(orgconf.AudienceAdmins) // D-442: an admin sees which store members never read
+			if sc.Restricted() {
+				e.Audience = string(sc.Audience) // D-442, D-727: an admin (or team member) sees which store other members never read
 			}
 			out = append(out, e)
 		}
@@ -1145,7 +1142,7 @@ func (a *App) withStoreDir(ctx context.Context, src attach.Store, subject string
 	// store without it made every later command refuse the store).
 	newMarker := gb.Marker().Version == 0
 	if newMarker {
-		m, merr := rowfs.NewMarker(a.opts.Wall())
+		m, merr := newStoreMarker(ctx, a.opts.Home, src.URL, a.opts.Wall)
 		if merr != nil {
 			return merr
 		}
@@ -1294,7 +1291,7 @@ func (a *App) AddFolder(ctx context.Context, in opsstores.FolderAddIn) (opsstore
 	// org link refuses it (team matrix F13).
 	if f, other := a.otherOrgStoreFolder(ctx, src, in.Folder); other {
 		return opsstores.FolderAddOut{}, errs.New(errs.InvalidInput, "store folder add: folder "+in.Folder+" is already in "+f.Org+"'s store "+f.Label+"; folder names are unique across an org's stores").
-			WithHint("write to that folder with --to " + f.Label + "/" + in.Folder + ", or pick another name: lore store folder add --store " + in.Store + " --folder <other name>")
+			WithHint("write to that folder with --to " + f.Label + "/" + in.Folder + "; to move it into " + in.Store + " keeping its name: lore move --from " + f.Label + "/" + in.Folder + " --to " + in.Store + "/" + in.Folder + " --dry-run; or pick another name: lore store folder add --store " + in.Store + " --folder <other name>")
 	}
 	// team and an org store's url are shown as the store they resolved to
 	out := opsstores.FolderAddOut{Store: a.storeLabel(in.Store, src), Folder: in.Folder}
@@ -1307,6 +1304,8 @@ func (a *App) AddFolder(ctx context.Context, in opsstores.FolderAddIn) (opsstore
 		if oerr != nil {
 			return nil, oerr
 		}
+		// devco:D-735: the new folder declares its org's floor
+		f.SetFloorSource(func(context.Context) string { return orgFloorForStore(a.opts.Home, src.URL) })
 		lock, oerr := root.Lock(ctx)
 		if oerr != nil {
 			return nil, oerr

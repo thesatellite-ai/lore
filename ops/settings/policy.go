@@ -152,9 +152,19 @@ func (o ops) policyShow(ctx context.Context, in PolicyShowIn) (PolicyOut, error)
 		}
 		entries = append(entries, mp...)
 	}
-	set, err := policy.Resolve(entries)
+	// devco:D-701: a read that covers several folders (a setup read from
+	// a plain folder) has no single folder level; each folder resolves on
+	// its own, and a key a folder sets prints once per such folder.
+	base, byFolder, folders := splitByFolder(entries, where, o.readFolders())
+	set, err := policy.Resolve(base)
 	if err != nil {
 		return PolicyOut{}, err
+	}
+	perFolder := make([]policy.Set, len(folders))
+	for i, f := range folders {
+		if perFolder[i], err = policy.Resolve(append(slices.Clone(base), byFolder[f]...)); err != nil {
+			return PolicyOut{}, err
+		}
 	}
 	out := PolicyOut{Data: []PolicyRule{}}
 	for _, d := range policy.Keys() {
@@ -162,18 +172,73 @@ func (o ops) policyShow(ctx context.Context, in PolicyShowIn) (PolicyOut, error)
 			continue
 		}
 		eff, _ := set.Get(d.Key)
-		r := PolicyRule{Key: string(d.Key), Value: display(eff.Value), Source: sourceDefault, Doc: d.Doc}
-		switch {
-		case eff.Level == policy.LevelMachine:
-			r.Level, r.Source = string(eff.Level), "machine ("+lorehome.Shown()+"/config.yaml policies)"
-		case !eff.IsDefault:
-			r.Level, r.Row, r.Store = string(eff.Level), eff.Source.String(), string(where[eff.Source])
-			r.Source = fmt.Sprintf("%s %s (%s)", eff.Level, o.place(where[eff.Source]), short(eff.Source))
+		var own []PolicyRule
+		for i := range folders {
+			fe, _ := perFolder[i].Get(d.Key)
+			if fe.Source != eff.Source || display(fe.Value) != display(eff.Value) {
+				own = append(own, o.policyRule(d, fe, where))
+			}
 		}
-		out.Data = append(out.Data, r)
+		r := o.policyRule(d, eff, where)
+		if len(own) > 0 && len(own) < len(folders) {
+			r.Source += otherFoldersNote
+		}
+		if len(folders) == 0 || len(own) < len(folders) {
+			out.Data = append(out.Data, r)
+		}
+		out.Data = append(out.Data, own...)
 	}
 	out.Count = len(out.Data)
 	return out, nil
+}
+
+// otherFoldersNote follows the source of a key's value in policy show when
+// some read folders set their own value: the value holds in the others.
+const otherFoldersNote = ", in every other folder"
+
+// policyRule is the policy show line of key d's effective value eff.
+func (o ops) policyRule(d policy.KeyDef, eff policy.Effective, where map[ids.AnyID]store.Source) PolicyRule {
+	r := PolicyRule{Key: string(d.Key), Value: display(eff.Value), Source: sourceDefault, Doc: d.Doc}
+	switch {
+	case eff.Level == policy.LevelMachine:
+		r.Level, r.Source = string(eff.Level), "machine ("+lorehome.Shown()+"/config.yaml policies)"
+	case !eff.IsDefault:
+		r.Level, r.Row, r.Store = string(eff.Level), eff.Source.String(), string(where[eff.Source])
+		r.Source = fmt.Sprintf("%s %s (%s)", eff.Level, o.place(where[eff.Source]), short(eff.Source))
+	}
+	return r
+}
+
+// readFolders are the read stores whose rows count at the folder level.
+func (o ops) readFolders() []store.Source {
+	var out []store.Source
+	for _, src := range engine.ReadStoresOf(o.env) {
+		if storeLevel(o.env, src) == policy.LevelFolder {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+// splitByFolder separates the folder-level entries by their folder when
+// the read covers two folders or more: base holds every other entry (the
+// machine's included), byFolder each folder's own rows, folders the read
+// folders in order. With one folder or none, base is entries unchanged
+// and folders is nil (that folder is the single folder level).
+func splitByFolder(entries []policy.Entry, where map[ids.AnyID]store.Source, read []store.Source) ([]policy.Entry, map[store.Source][]policy.Entry, []store.Source) {
+	if len(read) < 2 {
+		return entries, nil, nil
+	}
+	base := make([]policy.Entry, 0, len(entries))
+	byFolder := map[store.Source][]policy.Entry{}
+	for _, e := range entries {
+		if src, ok := where[e.Source]; ok && e.Level == policy.LevelFolder && slices.Contains(read, src) {
+			byFolder[src] = append(byFolder[src], e)
+			continue
+		}
+		base = append(base, e)
+	}
+	return base, byFolder, read
 }
 
 // policyValue parses CLI text for key d.
@@ -246,14 +311,23 @@ const policyAdminDoes = "change a policy of a company folder (it applies to ever
 
 // requirePolicyAdmin is the role check of a policy write of key to target:
 // company ground takes it from an admin of the org only
-// (profilestore.RequireAdminAt), except the keys policy.MemberWritable
-// names (a teammate's own branch choice, which lore branch share|isolate
-// write for members; devco D-681). line is the command the admin runs.
-func (o ops) requirePolicyAdmin(ctx context.Context, target store.Source, key policy.Key, line string) error {
-	if policy.MemberWritable(key) {
-		return nil
-	}
+// (profilestore.RequireAdminAt), every key: the owner's role rule (devco
+// D-694) took branch share/isolate back from members, so no key is
+// exempt. line is the command the admin runs.
+func (o ops) requirePolicyAdmin(ctx context.Context, target store.Source, _ policy.Key, line string) error {
 	return profilestore.RequireAdminAt(ctx, o.env, target, policyAdminDoes, line)
+}
+
+// adminTo is the --to of the line a refused member hands an admin: the
+// full place (profilestore.PlaceTo, devco D-697), so the admin's run from
+// any folder changes exactly the folder the member meant; the person's
+// own spelling for the repo of a code repo, which is never company ground.
+func (o ops) adminTo(ctx context.Context, target store.Source, to string) string {
+	full := profilestore.PlaceTo(ctx, o.env, target)
+	if full == "" || store.Source(full) == store.SourceRepo {
+		return to
+	}
+	return full
 }
 
 func (o ops) policySet(ctx context.Context, in PolicySetIn) (RowOut, error) {
@@ -261,11 +335,14 @@ func (o ops) policySet(ctx context.Context, in PolicySetIn) (RowOut, error) {
 	if !ok {
 		return RowOut{}, errs.New(errs.InvalidInput, "unknown policy key "+quote(in.Key)).WithHint("lore policy show lists the keys")
 	}
-	target := targetOf(in.To)
+	target, herr := o.home(ctx, in.To)
+	if herr != nil {
+		return RowOut{}, herr
+	}
 	if string(target) == storeMe {
 		return RowOut{}, errs.New(errs.InvalidInput, "--to me: a personal store holds no team rules").WithHint("--to repo, --to <store> or --to <store>/<folder>")
 	}
-	if err := o.requirePolicyAdmin(ctx, target, d.Key, policyCommand("set", in.Key, in.Value, in.To)); err != nil {
+	if err := o.requirePolicyAdmin(ctx, target, d.Key, policyCommand("set", in.Key, in.Value, o.adminTo(ctx, target, in.To))); err != nil {
 		return RowOut{}, err
 	}
 	if d.Key == policy.KeyContextTargets {
@@ -426,8 +503,11 @@ func (o ops) policyUnset(ctx context.Context, in PolicyUnsetIn) (RowOut, error) 
 	if _, ok := policy.Lookup(policy.Key(in.Key)); !ok {
 		return RowOut{}, errs.New(errs.InvalidInput, "unknown policy key "+quote(in.Key)).WithHint("lore policy show lists the keys")
 	}
-	target := targetOf(in.To)
-	if err := o.requirePolicyAdmin(ctx, target, policy.Key(in.Key), policyCommand("unset", in.Key, "", in.To)); err != nil {
+	target, herr := o.home(ctx, in.To)
+	if herr != nil {
+		return RowOut{}, herr
+	}
+	if err := o.requirePolicyAdmin(ctx, target, policy.Key(in.Key), policyCommand("unset", in.Key, "", o.adminTo(ctx, target, in.To))); err != nil {
 		return RowOut{}, err
 	}
 	rows, err := liveRows(ctx, o.env, []store.Source{target}, schema.TablePolicies)

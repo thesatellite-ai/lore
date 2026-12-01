@@ -26,6 +26,7 @@ lore initialized
 · context targets: codex (AGENTS.md) (no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>)
 ✓ ~/work/website/AGENTS.md (pointer → .lore/LORE.md)
 · saved as context.targets; change with: lore policy set --key context.targets --value <profiles> --yes
+· the session and pre-edit context hooks of codex are not installed (they put the rules and hotfixes of a file in front of the agent before it edits it); install them with: lore setup --agent-hooks --yes
   next: lore render            to write .lore/LORE.md for those tools
 alice (work/website)$ git status --short
 ?? .gitattributes
@@ -46,8 +47,8 @@ rul_162df51b7f78b785c97c26b41ea89666 [must/always] Run the tests before you push
 
 ### render
 alice (work/website)$ lore render
-✓ .lore/LORE.md (3052 bytes, budget 16000 codex; 1 full + 0 line rules, 0 + 0 hotfixes, 1 topic)
-✓ .lore/LORE.full.md (344 bytes, every pinned entry in full; not imported)
+✓ .lore/LORE.md (3217 bytes, budget 16000 codex; 1 full + 0 line rules, 0 + 0 hotfixes, 1 topic)
+✓ .lore/LORE.full.md (432 bytes, every pinned entry in full; not imported)
 = ~/work/website/AGENTS.md (pointer present)
 alice (work/website)$ cat AGENTS.md
 <!-- lore:pointer:start -->
@@ -93,7 +94,7 @@ Notes:
   - org_source: if this repo is your org's, join the org on this machine: lore setup join --invite <your org's store url> (the line your admin's `lore member add` printed; on a machine that already joined, `lore setup list` shows the store)
 
 Context (information, nothing to fix):
-  - context: .lore/LORE.md 3052 of 16000 bytes (19%, profile codex); warn at 80%
+  - context: .lore/LORE.md 3217 of 16000 bytes (20%, profile codex); warn at 80%
 
 ### sql
 alice (work/website)$ lore sql --query "SELECT 'rules' AS kind, count(*) AS n FROM rules UNION ALL SELECT 'memories', count(*) FROM memories"

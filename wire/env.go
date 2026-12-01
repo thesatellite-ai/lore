@@ -3,6 +3,7 @@ package wire
 import (
 	"context"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/engine/attach"
+	"github.com/thesatellite-ai/lore/logic/fileuri"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
@@ -53,7 +55,7 @@ func (a *App) createFrame(ctx context.Context, target store.Source, table row.Ta
 	if err != nil {
 		return nil, "", err
 	}
-	if target == "" && a.opts.DefaultTarget != nil {
+	if target == "" && (a.opts.DefaultTarget != nil || a.convertedModeBRepo(ctx)) {
 		to, derr := a.routedDefault(ctx, q)
 		if derr != nil {
 			return nil, "", derr
@@ -99,16 +101,33 @@ func (a *App) Create(ctx context.Context, target store.Source, table row.Table, 
 	// G-ENGINE-2: the actor rows and the row land as one batch, so a refused
 	// create writes nothing (not even the caller's actor row)
 	return a.withActorRows(ctx, st, func(ctx context.Context) (engine.Written, error) {
-		if aerr := a.ensureActor(ctx, st, target); aerr != nil {
-			return engine.Written{}, aerr
-		}
-		if aerr := a.ensureNamedActors(ctx, st, target, table, fields); aerr != nil {
-			return engine.Written{}, aerr
+		if perr := a.createRowsFirst(ctx, st, target, table, fields); perr != nil {
+			return engine.Written{}, perr
 		}
 		w, err := st.eng.Create(ctx, target, table, fields)
 		a.wroteTo(target, err)
 		return w, err
 	})
+}
+
+// createRowsFirst stages, in the open batch of a create (Create and
+// CreateWithID alike), the rows the new row needs before it: the caller's
+// actor row, the actors the row names, and the folder project row of a
+// `--to <store>/<folder>` write (folderProjectFirst). Both create paths
+// run this one step so neither can miss a row the other stages
+// (devco:D-746: task add's default list is made with CreateWithID, which
+// skipped folderProjectFirst, so once D-740 stopped targetFolderProject
+// from committing the folder's project row on the side, the list's
+// project_id named a row no store held and `task add --to <org>/<folder>`
+// failed E_NOT_FOUND).
+func (a *App) createRowsFirst(ctx context.Context, st *state, target store.Source, table row.Table, fields map[string]value.Value) error {
+	if err := a.ensureActor(ctx, st, target); err != nil {
+		return err
+	}
+	if err := a.ensureNamedActors(ctx, st, target, table, fields); err != nil {
+		return err
+	}
+	return a.folderProjectFirst(ctx, st, target, fields)
 }
 
 // Update implements opsmemory.Env.
@@ -250,6 +269,35 @@ func (a *App) List(ctx context.Context, source store.Source, table row.Table) ([
 	return eng.List(ctx, source, table)
 }
 
+// RowNames names the row files of the store source without reading a row
+// (engine RowNames); ok false when they cannot be named here, and the
+// caller lists the rows (lint's copied_id, devco:D-1014).
+func (a *App) RowNames(ctx context.Context, source store.Source) ([]store.RowName, bool, error) {
+	eng, err := a.Engine(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if source == store.SourceRepo && a.noRepoStoreHere(ctx, eng) {
+		return nil, false, nil // List answers no rows there (D-631): list them
+	}
+	return eng.RowNames(ctx, source)
+}
+
+// ListIDs is List of the rows of table in source whose id is in want
+// (engine ListIDs: only those rows are read).
+func (a *App) ListIDs(ctx context.Context, source store.Source, table row.Table, want []ids.AnyID) ([]row.Row, error) {
+	eng, err := a.Engine(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if source == store.SourceRepo && a.noRepoStoreHere(ctx, eng) {
+		if access, known := engine.AccessOf(ctx); known && access == op.AccessRead {
+			return nil, nil // as List (D-631)
+		}
+	}
+	return eng.ListIDs(ctx, source, table, want)
+}
+
 // noRepoStoreHere reports a store-only open (runOnDefaultStore: a read
 // under a setup from a plain folder) where no attached store answers for
 // the repo store: there is no "this repo" to read rows or a project of.
@@ -335,6 +383,16 @@ func (a *App) Search(ctx context.Context, table row.Table, match string, limit i
 	return st.caches.search(ctx, table, match, limit, shadowedStores(st.eng))
 }
 
+// SearchBare is Search with no snippets: a topic word's own search in
+// `lore search` only counts which rows hold the word (devco:D-808).
+func (a *App) SearchBare(ctx context.Context, table row.Table, match string, limit int) ([]opsmemory.Hit, error) {
+	st, err := a.state(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.caches.searchWith(ctx, table, match, limit, shadowedStores(st.eng), true)
+}
+
 // SearchColumns implements opsmemory.ColumnSearcher: Search with the
 // match restricted to the named full-text fields (the sqlite cache's FTS5
 // column filter).
@@ -352,6 +410,9 @@ func (a *App) Project(ctx context.Context) (ids.ID[ids.Project], error) {
 	}
 	if st, serr := a.state(ctx); serr == nil && st.here != "" {
 		return a.folderProject(ctx, st, st.here) // inside a store folder: its project (storehere.go)
+	}
+	if pid, ok, ferr := a.targetFolderProject(ctx); ferr != nil || ok {
+		return pid, ferr // D-718: --to <store>/<folder> names the project too
 	}
 	if a.noRepoStoreHere(ctx, eng) {
 		// devco D-631: a read under a setup from a plain folder opens the
@@ -372,6 +433,9 @@ func (a *App) Project(ctx context.Context) (ids.ID[ids.Project], error) {
 	case 0:
 		if st, serr := a.state(ctx); serr == nil && st.linkedByRemote != "" {
 			return a.linkedFolderProject(ctx, st)
+		}
+		if pid, ok, lerr := a.linkedRepoProject(ctx, eng); ok {
+			return pid, lerr // D-736: a linked repo's project is its folder's (linkidentity.go)
 		}
 		if pid, ok := a.projectInAStore(ctx, eng); ok {
 			return pid, nil // owner item 36: a converted Mode B repo's project is in its "shared" store
@@ -447,7 +511,97 @@ func (a *App) projectInAStore(ctx context.Context, eng *engine.Engine) (ids.ID[i
 			return pid, true
 		}
 	}
+	// devco D-855: a converted repo whose rows a person moved into a folder
+	// of the converted store and attached: that folder's project
+	if len(want) > 0 {
+		if src, ok := convertedModeBFolder(top); ok {
+			if st, serr := a.state(ctx); serr == nil && st.byName[src] != nil {
+				if pid, perr := a.folderProject(ctx, st, src); perr == nil && !pid.IsZero() {
+					return pid, true
+				}
+			}
+		}
+	}
 	return ids.ID[ids.Project]{}, false
+}
+
+// convertedModeBRepo reports whether the repo this command runs in was
+// converted from the retired shared-database mode (it keeps the pointer
+// as .lore/lore.yaml.migrated); a cheap file test, before any store opens.
+func (a *App) convertedModeBRepo(ctx context.Context) bool {
+	if inStore(a.opts.RepoDir) {
+		return false
+	}
+	top, err := a.knownRepoTop(ctx)
+	if err != nil {
+		return false
+	}
+	_, ok := convertedModeBProjectID(top)
+	return ok
+}
+
+// convertedModeBHome is the attached store a converted shared-database
+// repo's project lives in (devco D-855): the store holding the project
+// row its kept pointer names, when the repo store holds no project of its
+// own (a repo that ran lore init since keeps writing to itself). ok is
+// false for every other repo. A write with no --to lands there
+// (routedDefault), as Project() finds the project there
+// (projectInAStore).
+func (a *App) convertedModeBHome(ctx context.Context) (store.Source, bool) {
+	if !a.convertedModeBRepo(ctx) {
+		return "", false
+	}
+	top, err := a.knownRepoTop(ctx)
+	if err != nil {
+		return "", false
+	}
+	text, _ := convertedModeBProjectID(top)
+	pid, err := ids.Parse[ids.Project](text)
+	if err != nil {
+		return "", false
+	}
+	eng, err := a.Engine(ctx)
+	if err != nil {
+		return "", false
+	}
+	own, err := eng.List(ctx, store.SourceRepo, schema.TableProjects)
+	if err != nil {
+		return "", false
+	}
+	for _, r := range own {
+		if !r.Deleted {
+			return "", false
+		}
+	}
+	src, r, err := eng.Get(ctx, engine.Ref{Table: schema.TableProjects, ID: pid.Any()})
+	if err == nil && !r.Deleted && src != store.SourceRepo && src != "" {
+		return src, true
+	}
+	return convertedModeBFolder(top)
+}
+
+// convertedModeBFolder is the one stores.yaml entry of a converted repo
+// that attaches a folder of the converted store (<db dir>/stores/<name>):
+// the folder a person linked by hand after an older conversion left the
+// rows in the store's root (store folder add, then move --to
+// shared/<folder>), whose project is the folder's own, not the kept
+// pointer's. ok is false when there is none or more than one.
+func convertedModeBFolder(top string) (store.Source, bool) {
+	cfg, err := readStoresFile(top)
+	if err != nil {
+		return "", false
+	}
+	var found []store.Source
+	for _, s := range cfg.Stores {
+		dir := fileuri.LocalPath(s.URL)
+		if s.Folder != "" && dir != "" && filepath.Base(filepath.Dir(dir)) == modeBStoresDir {
+			found = append(found, s.Name)
+		}
+	}
+	if len(found) != 1 {
+		return "", false
+	}
+	return found[0], true
 }
 
 // guard asks Options.GuardRepoWrite about a create in the repo store.
@@ -504,6 +658,11 @@ func (a *App) RepoID(ctx context.Context, mountOrID string) (ids.ID[ids.Repo], e
 		if r.ID.String() == mountOrID || textField(r, repoMountField) == mountOrID {
 			return ids.As[ids.Repo](r.ID)
 		}
+	}
+	// devco D-736: a cleaned linked repo has no repos row; its own id
+	// (and its mount name) still name it, the identity being the link.
+	if id, ok := a.linkedOwnRepo(ctx, mountOrID); ok {
+		return id, nil
 	}
 	// devco D-491: in a store folder `--repo org` names a folder (a
 	// project of the store), which --project resolves; say so instead of
@@ -747,28 +906,9 @@ func (a *App) ensureActorFor(ctx context.Context, st *state, ref engine.Ref) err
 // the old copy is tombstoned), after the O6 format check, with the actor
 // row written into the destination first.
 func (a *App) Move(ctx context.Context, ref engine.Ref, to store.Source) (engine.Written, error) {
-	st, err := a.writeState(ctx)
-	if err != nil {
-		return engine.Written{}, err
-	}
-	to = st.eng.StoreName(to)
-	if uerr := a.unreachableGuard(ctx, st, explicitTarget(to)); uerr != nil {
-		return engine.Written{}, uerr
-	}
-	if ferr := a.checkTarget(to); ferr != nil {
-		return engine.Written{}, ferr
-	}
-	// batch leftover-3: the actor row is staged with the copy (the engine
-	// writes both before the source tombstone), so a refused move writes
-	// nothing, not even the caller's first actor row in to.
-	return a.withActorRows(ctx, st, func(ctx context.Context) (engine.Written, error) {
-		if aerr := a.ensureActor(ctx, st, to); aerr != nil {
-			return engine.Written{}, aerr
-		}
-		w, err := st.eng.Move(ctx, ref, to)
-		a.wroteTo(to, err)
-		return w, err
-	})
+	// batch leftover-3 (actor row staged with the copy) and devco D-731
+	// (a linked repo keeps nothing of a row that left it): MoveWith does both
+	return a.MoveWith(ctx, ref, to, engine.MoveOptions{})
 }
 
 // CreateWithID is engine.CreateWithID behind the same write path as every
@@ -787,11 +927,8 @@ func (a *App) CreateWithID(ctx context.Context, target store.Source, table row.T
 		return engine.Written{}, err
 	}
 	return a.withActorRows(ctx, st, func(ctx context.Context) (engine.Written, error) { // G-ENGINE-2
-		if aerr := a.ensureActor(ctx, st, target); aerr != nil {
-			return engine.Written{}, aerr
-		}
-		if aerr := a.ensureNamedActors(ctx, st, target, table, fields); aerr != nil {
-			return engine.Written{}, aerr
+		if perr := a.createRowsFirst(ctx, st, target, table, fields); perr != nil {
+			return engine.Written{}, perr
 		}
 		w, err := st.eng.CreateWithID(ctx, target, table, id, fields)
 		a.wroteTo(target, err)

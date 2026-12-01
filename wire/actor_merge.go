@@ -186,31 +186,59 @@ func (a *App) MergeActor(ctx context.Context, in opsinfra.ActorMergeIn) (opsinfr
 	for _, e := range edits {
 		perTable[string(e.ref.Table)]++
 		perStore[e.ref.Store]++
+		if e.del {
+			out.Folded++
+		}
 	}
 	out.Rows = len(edits)
 	for _, tb := range slices.Sorted(maps.Keys(perTable)) {
 		out.Tables = append(out.Tables, opsinfra.ActorMergeTable{Table: tb, Rows: perTable[tb]})
 	}
 	out.Written = mergeStoreCounts(perStore, labels)
-	if in.DryRun {
-		return out, nil
-	}
 	// every row of a store in ONE store commit and one push (owner report
 	// 2026-11-12: one commit and push per row took 10 s a row); a row that
 	// cannot be edited is listed with its reason, the rest are written
 	title := actorMergeVerb + " " + from.String() + " into " + into.String()
-	b := a.bulk(ctx, title, func(r engine.Ref) string {
-		return "`lore show --id " + r.ID.String() + "` shows the row; edit what the reason names, then rerun"
-	})
-	edited := map[store.Source]int{}
-	for _, e := range edits {
-		if b.update(e.ref, e.patch) {
-			edited[e.ref.Store]++
+	rerun := "lore actor merge --from " + from.String() + " --into " + into.String() + " --yes"
+	write := func(ctx context.Context) (*bulkWrite, map[store.Source]int, int, error) {
+		b := a.bulk(ctx, title, func(r engine.Ref) string {
+			return "`lore show --id " + r.ID.String() + "` shows the row; edit what the reason names, then rerun"
+		})
+		edited := map[store.Source]int{}
+		for _, e := range edits {
+			if e.stage(b) {
+				edited[e.ref.Store]++
+			}
 		}
+		// devco:D-993: <from> is marked merged only when every row
+		// naming it was staged: a merge that left a row keeps <from>
+		// as it was, so nothing reads half-merged and the rerun finishes
+		marked := 0
+		if len(b.failed) == 0 {
+			marked = a.markMerged(ctx, st, b, fromCopies, into)
+			marked += a.rosterTombstone(ctx, st, b, fromCopies, into)
+		}
+		return b, edited, marked, b.commit()
 	}
-	marked := a.markMerged(ctx, st, b, fromCopies, into)
-	marked += a.rosterTombstone(ctx, st, b, fromCopies, into)
-	cerr := b.commit()
+	if in.DryRun {
+		if !engine.CheckOnly(ctx) {
+			return out, nil // the count the op's question names before a real merge
+		}
+		// devco:D-932: a --dry-run (Run made ctx check-only) runs the
+		// real edits check-only: every check, nothing written, so a row
+		// the write would leave fails the dry run with the write's code
+		// (E_REFUSED naming the row and its fix) instead of a count that
+		// promises the whole merge
+		b, _, _, cerr := write(engine.WithConfirmed(ctx))
+		if ferr := b.failedDryErr(actorMergeVerb+" "+from.String()+" "+into.String()+" --dry-run", rerun); ferr != nil {
+			return opsinfra.ActorMergeOut{}, ferr
+		}
+		if cerr != nil {
+			return opsinfra.ActorMergeOut{}, errs.Prefix(actorMergeVerb+" --dry-run: would fail (nothing written)", cerr)
+		}
+		return out, nil
+	}
+	b, edited, marked, cerr := write(ctx)
 	out.Rows = 0
 	for src, n := range edited {
 		edited[src] = min(n, b.written[src]) // a store whose commit failed wrote none
@@ -218,7 +246,7 @@ func (a *App) MergeActor(ctx context.Context, in opsinfra.ActorMergeIn) (opsinfr
 	}
 	out.Marked = min(marked, b.total()-out.Rows)
 	out.Written = mergeStoreCounts(edited, labels)
-	if ferr := b.failedErr(actorMergeVerb+" "+from.String()+" "+into.String(), "lore actor merge --from "+from.String()+" --into "+into.String()+" --yes"); ferr != nil {
+	if ferr := b.failedErr(actorMergeVerb+" "+from.String()+" "+into.String(), rerun); ferr != nil {
 		return out, ferr
 	}
 	return out, cerr
@@ -276,7 +304,11 @@ func (a *App) mergeActorInOrgStores(ctx context.Context, in opsinfra.ActorMergeI
 		if err != nil {
 			continue // an org store this machine cannot open: the next one
 		}
-		st, err := x.state(ctx)
+		// the lookup reads each org store without the direct path's
+		// policy check, so another org's agents.person_only neither
+		// refuses nor hides as "not this store" (D-877); the store
+		// holding both actors is checked below
+		st, err := x.state(withoutDirectCall(ctx))
 		if err != nil {
 			_ = x.Close() // not this store
 			continue
@@ -285,6 +317,10 @@ func (a *App) mergeActorInOrgStores(ctx context.Context, in opsinfra.ActorMergeI
 		if err != nil || len(f) == 0 || len(t) == 0 {
 			_ = x.Close() // not this store
 			continue
+		}
+		if err = directPolicy(ctx, st); err != nil {
+			_ = x.Close()
+			return opsinfra.ActorMergeOut{}, true, err
 		}
 		in.To = ""
 		out, merr := x.MergeActor(ctx, in)
@@ -340,10 +376,22 @@ func actorCopies(ctx context.Context, st *state, from, into ids.AnyID) ([]actorC
 	return f, t, nil
 }
 
-// actorEdit is one row a merge edits.
+// actorEdit is one row a merge edits: patch written, or (del) the row
+// deleted because it was folded into foldedInto, a live row that already
+// held its new natural key (devco:D-993, actor_merge_fold.go).
 type actorEdit struct {
-	ref   engine.Ref
-	patch map[string]value.Value
+	ref        engine.Ref
+	patch      map[string]value.Value
+	del        bool
+	foldedInto ids.AnyID
+}
+
+// stage writes e into b; false when the row could not be written.
+func (e actorEdit) stage(b *bulkWrite) bool {
+	if e.del {
+		return b.delete(e.ref)
+	}
+	return b.update(e.ref, e.patch)
 }
 
 // actorRefEdits lists the edits that make every live row of st's
@@ -377,6 +425,7 @@ func actorRefEdits(ctx context.Context, st *state, m map[string]ids.AnyID, skip 
 			if err != nil {
 				return nil, nil, err
 			}
+			var tableEdits []actorEdit
 			for _, r := range rows {
 				if r.Deleted || (def.Name == schema.TableActors && skip[r.ID]) {
 					continue
@@ -391,8 +440,12 @@ func actorRefEdits(ctx context.Context, st *state, m map[string]ids.AnyID, skip 
 					}
 					continue
 				}
-				out = append(out, actorEdit{ref: engine.Ref{Store: src, Table: def.Name, ID: r.ID}, patch: p})
+				tableEdits = append(tableEdits, actorEdit{ref: engine.Ref{Store: src, Table: def.Name, ID: r.ID}, patch: p})
 			}
+			// devco:D-993: an edit landing on a key the kept actor's row
+			// holds (a stint starting the same day, the same contact)
+			// folds into that row instead of failing E_NAME_TAKEN
+			out = append(out, foldActorEdits(def, rows, tableEdits)...)
 		}
 	}
 	slices.SortFunc(out, func(x, y actorEdit) int {
@@ -797,7 +850,7 @@ func (a *App) migrateActorKeys(ctx context.Context, dryRun bool) ([]string, int,
 		verb = "mapped"
 		b := a.bulk(ctx, "migrate "+StepActors, nil) // one store commit for the step's rows
 		for _, e := range edits {
-			b.update(e.ref, e.patch)
+			e.stage(b)
 		}
 		for _, r := range live {
 			if to, ok := m[r.ID.String()]; ok {

@@ -27,8 +27,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine/attach"
+	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/model/ids"
 	opsinfra "github.com/thesatellite-ai/lore/ops/infra"
 	opsstores "github.com/thesatellite-ai/lore/ops/stores"
@@ -50,7 +52,8 @@ type orgFolder struct {
 	Branch string
 	// Dir is the store's local checkout the folder was read from.
 	Dir string
-	// Rows counts the folder's row files (display only).
+	// Rows counts the folder's row files (display only; 0 unless the scan
+	// ran under withFolderCounts).
 	Rows int
 }
 
@@ -61,6 +64,10 @@ type orgFolderScan struct {
 	Folders  []orgFolder
 	Unread   map[string]error
 	Searched []string
+	// NoAccess lists the stores skipped because the forge refused this
+	// login at the last fetch (devco D-726): never opened again until
+	// `lore sync` retries, and named in one quiet note, not as an error.
+	NoAccess []string
 }
 
 // orgFolders walks every store of the org entries this command sees. No
@@ -96,12 +103,20 @@ func (a *App) foldersOf(ctx context.Context, entries []opsstores.Entry) orgFolde
 		seen[k] = true
 		label := a.shortLabel(e.URL) // the org's name for the org folder's store
 		scan.Searched = append(scan.Searched, label)
+		if refusedClone(a.opts.Home, e.URL, e.Branch) {
+			scan.NoAccess = append(scan.NoAccess, label) // D-726: no fetch, no error
+			continue
+		}
 		dir, derr := a.storeDir(ctx, attach.Store{Name: store.Source(label), URL: e.URL, Branch: e.Branch})
 		if derr != nil {
+			if git.AccessRefused(derr) {
+				scan.NoAccess = append(scan.NoAccess, label)
+				continue
+			}
 			scan.Unread[label] = derr
 			continue
 		}
-		rows, ferr := storeFolders(ctx, dir)
+		rows, ferr := storeFolders(ctx, dir, folderOf(ctx))
 		if ferr != nil {
 			scan.Unread[label] = ferr
 			continue
@@ -159,17 +174,33 @@ func (a *App) orgFolderStores() map[string]string {
 }
 
 // storeOrgs maps the store key of every store of every configured org to
-// the org's name: which org a store belongs to, whatever its role.
+// the org's name: which org a store belongs to, whatever its role. A store
+// two org entries list (the ops org's store, also kept as an admins store
+// in the company's entry) belongs to the entry holding its org folder
+// there (the first such), else to the last entry listing it
+// (storeOwnerOrg is the same rule for one store).
+//
+// Why one map (devco:D-696): a row found by id is named by this org
+// (orgFolderStore) and its setup was picked by another rule (the first
+// entry listing the store), so `task claim --id` of an ops row from the
+// home folder ran under the company's setup and refused "no store named
+// <ops org>". Every "which org holds this store" answer reads this map.
 func (a *App) storeOrgs() map[string]string {
 	out := map[string]string{}
 	cfg, _, err := orgcfg.LoadConfig(a.opts.Home)
 	if err != nil || cfg == nil {
 		return out
 	}
+	holdsOrgFolder := map[string]bool{}
 	for _, o := range cfg.Orgs {
 		for _, sc := range o.Stores {
-			if k, ok := storeKey(sc.URL); ok {
-				out[k] = o.Name
+			k, ok := storeKey(sc.URL)
+			if !ok || holdsOrgFolder[k] {
+				continue
+			}
+			out[k] = o.Name
+			if sc.OrgFolder != "" {
+				holdsOrgFolder[k] = true
 			}
 		}
 	}
@@ -200,7 +231,24 @@ func (s orgFolderScan) missDetail() string {
 	for _, label := range slices.Sorted(maps.Keys(s.Unread)) {
 		b.WriteString("; could not read " + label + ": " + s.Unread[label].Error())
 	}
+	for _, label := range s.NoAccess {
+		b.WriteString("; skipped " + label + " (no access)")
+	}
 	return b.String()
+}
+
+// refusedClone reports whether the clone of the store at url (branch ""
+// = its default clone) is skipped as one this login cannot reach: a
+// refused fetch recorded and no copy of the store here
+// (git.NoAccessSkips, devco D-741: a record alone made every read by id
+// skip a store this machine reads and writes).
+func refusedClone(home, url, branch string) bool {
+	norm, err := repourl.NormalizeStore(url)
+	if err != nil {
+		return false
+	}
+	dir, _, err := git.CloneDirFor(home, git.Remote{Norm: norm}, branch)
+	return err == nil && git.NoAccessSkips(dir)
 }
 
 var _ opsinfra.OrgFolderLister = (*App)(nil)
@@ -210,7 +258,7 @@ var _ opsinfra.OrgFolderLister = (*App)(nil)
 // store it lives in. A store that cannot be read is left out; project list
 // names it in a note.
 func (a *App) OrgFolderProjects(ctx context.Context) ([]opsinfra.FolderProject, []string, error) {
-	scan := a.orgFolders(ctx)
+	scan := a.orgFolders(withFolderCounts(ctx))
 	out := make([]opsinfra.FolderProject, 0, len(scan.Folders))
 	for _, f := range scan.Folders {
 		out = append(out, opsinfra.FolderProject{ID: f.ID.String(), Name: f.Folder, Rows: f.Rows,
@@ -220,5 +268,27 @@ func (a *App) OrgFolderProjects(ctx context.Context) ([]opsinfra.FolderProject, 
 	for _, label := range slices.Sorted(maps.Keys(scan.Unread)) {
 		notes = append(notes, "could not read the folders of "+label+": "+scan.Unread[label].Error()+" (run `lore sync`, then list again)")
 	}
+	for _, label := range scan.NoAccess {
+		notes = append(notes, label+": no access, skipped (ask an admin of the org for read access to it, then run `lore sync`)")
+	}
 	return out, notes, nil
+}
+
+// folderCountsKey marks a ctx whose folder scans count each folder's rows.
+type folderCountsKey struct{}
+
+// withFolderCounts is ctx whose folder scans (orgFolders, foldersOf,
+// cloneFolderScan) count each folder's rows: only a listing shows the
+// count, and counting reads every row file name of the folder
+// (devco:D-797).
+func withFolderCounts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, folderCountsKey{}, true)
+}
+
+// folderOf is the storeFolders detail a scan under ctx reads.
+func folderOf(ctx context.Context) folderDetail {
+	if on, _ := ctx.Value(folderCountsKey{}).(bool); on {
+		return folderCounts
+	}
+	return folderIDs
 }

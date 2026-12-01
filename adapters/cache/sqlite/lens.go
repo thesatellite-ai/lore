@@ -55,12 +55,27 @@ const MaxLensSources = 10
 // "<table>_all" views then keeps only the rows applied under that name,
 // so a query over both names sees each row once per name, not once per
 // name per name.
+//
+// Key is the `_source` value the source's rows are kept under in a Shared
+// file, when that is not Name: a store folder's file keys its rows by the
+// folder's identity, the same whatever name each checkout attaches it
+// under (devco D-933, public issue #142), so the file holds each row once.
+// "" means Name.
 type LensSource struct {
 	Name     string
 	Path     string
+	Key      string
 	Combined bool
 	Deleted  bool
 	Shared   bool
+}
+
+// key is the `_source` value s's own rows are kept under (Key, or Name).
+func (s LensSource) key() string {
+	if s.Key != "" {
+		return s.Key
+	}
+	return s.Name
 }
 
 // ownSource reports whether the file's rows carry their own source name
@@ -83,6 +98,17 @@ type LensOptions struct {
 	// lens_trash.go): the cache keeps no trashed row, so the caller reads
 	// them from the stores and hands them in. nil gives an empty view.
 	Trash []TrashRow
+	// Query is the statement the lens is opened for; LoadTrash reads it.
+	Query string
+	// LoadTrash, when set, reads the rows of the trash table (adding to
+	// Trash), called once during setup and only when Query can read that
+	// table: it names it, or names a lens view whose SQL reads it directly
+	// or through another view (time_spent's task_deleted_at). The set is
+	// derived from the lens's own view definitions (trashReaders), never a
+	// word list, so a view built on the trash later is covered by itself.
+	// Listing the trash reads every row file of every store, so a query
+	// that cannot see it skips that read (devco D-790, D-805).
+	LoadTrash func(context.Context) ([]TrashRow, error)
 	// TimeClientKey is the metadata key (a name, or its mky_ id) the
 	// time_spent view reads as the client column: the policy
 	// time.client_key (TQ8, FB-TASK-4). "" means TimeClientKey ("client").
@@ -99,6 +125,20 @@ type LensOptions struct {
 	// queries written before). A source missing here is labelled by its
 	// name.
 	Places map[string]string
+	// Only, when set, names the one source whose rows the views read
+	// (devco D-799: `lore sql --store repo`). The other sources stay
+	// attached only for what they define: the kinds a res_<kind> arm of
+	// Only's resources needs (lens_kindarms.go) and the sensitive fields
+	// the mask hides; no view reads their rows. "" reads every source.
+	Only string
+	// Tables, when set, names the only tables the lens exposes: their
+	// "<table>" and "<table>_all" views, none of the derived views
+	// (res__*, trash, time_spent, task_rollup) unless named, and no
+	// res_<kind> view unless one is named. A caller whose statements read
+	// a fixed set of tables (lore ask) skips reading and viewing the rest
+	// (devco D-813); masking is the same as a full lens's. nil exposes
+	// every table.
+	Tables []string
 }
 
 // LensHit is where ResolveID found an id.
@@ -135,12 +175,37 @@ type Lens struct {
 	closed bool
 	expand Expander
 	trash  []TrashRow
+	// query and loadTrash are LensOptions.Query and LoadTrash.
+	query     string
+	loadTrash func(context.Context) ([]TrashRow, error)
 	// clientKey is LensOptions.TimeClientKey (timespans.go).
 	clientKey string
 	// now is LensOptions.Now: where an open time span ends (zero = time.Now).
 	now time.Time
 	// places is LensOptions.Places (the `place` column, D-568).
 	places map[string]string
+	// only is LensOptions.Only (lens_only.go, D-799).
+	only string
+	// tables is LensOptions.Tables (lens_tables.go, D-813).
+	tables []string
+	// poolKey is the lens's key in the process's idle lenses ("" = never
+	// pooled) and files what each attached file was right after its
+	// ATTACH (lenspool.go, D-833: the read server only).
+	poolKey string
+	files   []pooledFile
+	// base is the tables a pooled lens found in its files before the kind
+	// arms, and shape names the views it built from them (lensShape); a
+	// file whose rows moved keeps the lens while both still match
+	// (lenspool.go sameShape, D-848).
+	base  map[string][]srcTable
+	shape string
+	// kept holds QueryKept answers of a pooled lens, by statement; it lives
+	// and dies with the lens, which any change to an attached file rebuilds.
+	kept map[string]Result
+	// keptBytes is the estimated heap the answers in kept take
+	// (resultBytes); KeptBytes sums it over the idle lenses so the read
+	// server sizes its memory limits to what it keeps (devco:D-887).
+	keptBytes int64
 }
 
 // attachedName is the schema name of the i-th source. Store names are
@@ -190,6 +255,15 @@ func OpenLensWith(ctx context.Context, sources []LensSource, o LensOptions) (*Le
 	if err := checkSources(sources); err != nil {
 		return nil, err
 	}
+	key := ""
+	if lensReuseOn() { // D-833: the read server keeps a narrowed lens open between commands
+		if k, ok := poolKey(sources, o); ok {
+			if l := takePooled(ctx, k, o); l != nil {
+				return l, nil
+			}
+			key = k
+		}
+	}
 	db, err := sql.Open(driverName, "file::memory:")
 	if err != nil {
 		return nil, dbErr("open lens", err)
@@ -199,7 +273,7 @@ func OpenLensWith(ctx context.Context, sources []LensSource, o LensOptions) (*Le
 	if err != nil {
 		return nil, errors.Join(dbErr("open lens", err), db.Close())
 	}
-	l := &Lens{db: db, conn: conn, sources: slices.Clone(sources), masked: o.MaskSensitive, expand: o.Expand, trash: o.Trash, clientKey: o.TimeClientKey, now: o.Now, places: o.Places}
+	l := &Lens{db: db, conn: conn, sources: slices.Clone(sources), masked: o.MaskSensitive, expand: o.Expand, trash: o.Trash, query: o.Query, loadTrash: o.LoadTrash, clientKey: o.TimeClientKey, now: o.Now, places: o.Places, only: o.Only, tables: slices.Clone(o.Tables), poolKey: key}
 	if err := l.setup(ctx); err != nil {
 		return nil, errors.Join(err, l.Close())
 	}
@@ -271,6 +345,14 @@ func (l *Lens) setup(ctx context.Context) error {
 		return errs.New(errs.Unsupported, "sqlite lens: attach limit is "+strconv.Itoa(limit))
 	}
 	tables := map[string][]srcTable{}
+	// devco D-825: one prepared column query for every table of every
+	// source; QueryContext parsed the same text again per table (a lens
+	// over five folders asked it 55 times for 11 tables, 300+ for lore sql).
+	colStmt, err := l.conn.PrepareContext(ctx, columnsSQL)
+	if err != nil {
+		return dbErr("prepare column list", err)
+	}
+	defer func() { _ = colStmt.Close() }()
 	for i, s := range l.sources {
 		abs, err := filepath.Abs(s.Path)
 		if err != nil {
@@ -285,25 +367,34 @@ func (l *Lens) setup(ctx context.Context) error {
 		if _, err = l.conn.ExecContext(ctx, ss.attach, uri); err != nil {
 			return errs.Wrap(errs.DBNotFound, "sqlite lens: attach "+quoteText(s.Name), err)
 		}
+		l.recordFile(ctx, i, abs) // lenspool.go: only for a lens the read server may reuse
 		names, err := l.publicTables(ctx, i)
 		if err != nil {
 			return errs.Prefix("sqlite lens: source "+quoteText(s.Name), err)
 		}
 		for _, n := range names {
-			cols, err := l.columns(ctx, i, n)
+			if !l.wants(n) {
+				continue // D-813: a narrowed lens reads only the tables it exposes
+			}
+			cols, err := lensColumns(ctx, colStmt, i, n)
 			if err != nil {
 				return err
 			}
 			tables[n] = append(tables[n], srcTable{src: i, cols: cols})
 		}
 	}
-	var m mask
+	if l.poolKey != "" {
+		l.base = cloneTables(tables) // lenspool.go: what a later sameShape starts from
+	}
+	m, err := l.rowShape(ctx, tables)
+	if err != nil {
+		return err
+	}
 	if l.masked {
-		var maskErr error
-		if m, maskErr = l.sensitive(ctx, tables); maskErr != nil {
-			return maskErr
-		}
 		l.hidden = l.hiddenNames()
+	}
+	if l.poolKey != "" {
+		l.shape = lensShape(tables, m)
 	}
 	names := make([]string, 0, len(tables))
 	for n := range tables {
@@ -314,6 +405,9 @@ func (l *Lens) setup(ctx context.Context) error {
 		if err := l.createViews(ctx, n, tables[n], m); err != nil {
 			return err
 		}
+	}
+	if l.narrowed() {
+		return l.lock(ctx) // D-813: the derived views read tables it does not expose
 	}
 	// RES 3.10: res__kinds, res__all, res__edges, res__dangling over the
 	// `_all` views (resviews below).
@@ -339,6 +433,40 @@ func (l *Lens) setup(ctx context.Context) error {
 	if err := l.createTaskRollup(ctx, tables); err != nil {
 		return err
 	}
+	// D-805: every view exists now, so the trash is filled when the query
+	// can read it through any of them, before the lens locks.
+	if err := l.loadTrashFor(ctx); err != nil {
+		return err
+	}
+	return l.lock(ctx)
+}
+
+// rowShape completes tables (each table's sources, read from the files'
+// schemas) with what the files' rows decide: the kind arms (D-758: a
+// res_<kind> view also reads the sources whose own cache lacks the kind,
+// lens_kindarms.go) and the mask; then keeps the tables the lens exposes.
+// setup builds the views from the result, and a pooled lens runs it again
+// to learn whether rows written since change any view (sameShape).
+func (l *Lens) rowShape(ctx context.Context, tables map[string][]srcTable) (mask, error) {
+	if l.wantsKindArms() {
+		if err := l.addKindArms(ctx, tables); err != nil {
+			return mask{}, err
+		}
+	}
+	var m mask
+	if l.masked {
+		var err error
+		if m, err = l.sensitive(ctx, tables); err != nil {
+			return mask{}, err
+		}
+	}
+	l.keepOnly(tables)
+	l.keepNamed(tables)
+	return m, nil
+}
+
+// lock makes the lens read-only once its views exist.
+func (l *Lens) lock(ctx context.Context) error {
 	if _, err := l.conn.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
 		return dbErr("lock lens", err)
 	}
@@ -350,6 +478,18 @@ func (l *Lens) setup(ctx context.Context) error {
 type srcTable struct {
 	src  int
 	cols []string
+	// from is the SQL the rows come from when they are not the source's
+	// own copy of the table: a kind arm over its resources (D-758); ""
+	// reads "s_<src>".<table>.
+	from string
+}
+
+// fromSQL is what st's rows are read from for table tq (quoted).
+func (st srcTable) fromSQL(tq string) string {
+	if st.from != "" {
+		return st.from + ` AS ` + tq
+	}
+	return `"` + attachedName(st.src) + `".` + tq
 }
 
 // LensPlaceColumn is the column after `source` in every "<table>_all"
@@ -393,7 +533,8 @@ func (l *Lens) placeExpr(s LensSource, src string) string {
 }
 
 // createViews creates "<n>_all" over every source that has table n (by
-// column name, NULL where a source lacks a column) and, on a masked lens,
+// column name, NULL where a source lacks a column) and, on a masked lens
+// or when that source is a Shared file (only its own name's rows, D-757),
 // the plain TEMP VIEW "<n>" over the first source that has it: TEMP shadows
 // the attached files for an unqualified name, so `SELECT ip FROM
 // res_server` reads the masked copy exactly where SQLite would otherwise
@@ -435,9 +576,9 @@ func (l *Lens) createViews(ctx context.Context, n string, srcs []srcTable, m mas
 		if withPlace {
 			head += label + ` AS "` + LensPlaceColumn + `", `
 		}
-		part := head + sel + ` FROM "` + attachedName(st.src) + `".` + tq
+		part := head + sel + ` FROM ` + st.fromSQL(tq)
 		if l.sources[st.src].Shared && !l.sources[st.src].ownSource() && slices.Contains(st.cols, colSource) {
-			part += ` WHERE "` + colSource + `" = ` + literal(l.sources[st.src].Name)
+			part += ` WHERE "` + colSource + `" = ` + literal(l.sources[st.src].key())
 		}
 		parts = append(parts, part)
 	}
@@ -461,8 +602,15 @@ func (l *Lens) createViews(ctx context.Context, n string, srcs []srcTable, m mas
 			del = &srcs[i]
 		}
 	}
-	if !l.masked && del == nil {
-		return nil
+	// devco D-757 (owner P-7): a Shared file holds each row once per name
+	// that ever filled it (a repo's stores.yaml name, `--store me/<folder>`,
+	// the store clone's own name), and the plain name read the attached
+	// table whole, so `SELECT * FROM memories` listed every row twice or
+	// more while memories_all, filtered by _source, listed it once. The
+	// plain view keeps the nearest source's own name's rows, as its _all part does.
+	own := l.sources[first.src].Shared && !l.sources[first.src].ownSource() && slices.Contains(first.cols, colSource)
+	if !l.masked && del == nil && !own && first.from == "" {
+		return nil // the attached file's own table is the nearest copy
 	}
 	plainCols := first.cols
 	if del != nil {
@@ -477,7 +625,10 @@ func (l *Lens) createViews(ctx context.Context, n string, srcs []srcTable, m mas
 	if err != nil {
 		return err
 	}
-	body := "SELECT " + sel + ` FROM "` + attachedName(first.src) + `".` + tq
+	body := "SELECT " + sel + ` FROM ` + first.fromSQL(tq)
+	if own {
+		body += ` WHERE "` + colSource + `" = ` + literal(l.sources[first.src].key())
+	}
 	if del != nil {
 		dsel, dErr := m.columns(n, plainCols, del.cols)
 		if dErr != nil {
@@ -529,9 +680,14 @@ func (l *Lens) publicTables(ctx context.Context, i int) ([]string, error) {
 	return out, nil
 }
 
-// columns lists the columns of table in source i.
-func (l *Lens) columns(ctx context.Context, i int, table string) ([]string, error) {
-	rs, err := l.conn.QueryContext(ctx, "SELECT name FROM pragma_table_info(?, ?) ORDER BY cid", table, attachedName(i))
+// columnsSQL lists one table's columns in order; it takes the table and
+// the attached schema name.
+const columnsSQL = "SELECT name FROM pragma_table_info(?, ?) ORDER BY cid"
+
+// lensColumns lists the columns of table in source i through stmt, the
+// prepared columnsSQL of the lens connection.
+func lensColumns(ctx context.Context, stmt *sql.Stmt, i int, table string) ([]string, error) {
+	rs, err := stmt.QueryContext(ctx, table, attachedName(i))
 	if err != nil {
 		return nil, dbErr("read columns of "+table, err)
 	}
@@ -731,14 +887,25 @@ const lensQueryHint = `check the statement; list the tables with lore sql --quer
 // primaryCodeMask keeps the primary result code of an extended one.
 const primaryCodeMask = 0xff
 
-// Close releases the connection; idempotent.
+// Close releases the connection; idempotent. In the read server a pooled
+// lens goes back to the idle lenses instead (lenspool.go, D-833).
 func (l *Lens) Close() error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
 		return nil
 	}
 	l.closed = true
+	l.expand, l.loadTrash = nil, nil // nothing of this command outlives it in a pooled lens
+	l.mu.Unlock()
+	if l.release() {
+		return nil
+	}
+	return l.closeConn()
+}
+
+// closeConn closes the connection and its pool for real.
+func (l *Lens) closeConn() error {
 	return errors.Join(l.conn.Close(), l.db.Close())
 }
 

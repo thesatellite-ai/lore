@@ -15,6 +15,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
+	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -24,47 +25,126 @@ type MatchFunc func(ctx context.Context, match string, limit int) ([]Hit, error)
 
 // Match runs w's search through match and, for a natural query, each
 // topic word's own search: it returns the hits (the any-word hits in
-// bm25 order, then rows only a word's search found) and how many words
-// each row holds by the index. Plain words FTS5 refuses are retried once
-// with every word quoted (searchrank.Words.Retry); a query written in
-// FTS5 syntax that FTS5 refuses, or a second refusal, is returned as is
-// (E_INVALID_INPUT with the reason, D-475).
-// Shared by `lore search` (wire) and SearchFields.
-func Match(ctx context.Context, match MatchFunc, w searchrank.Words, limit int) ([]Hit, map[ids.AnyID]int, error) {
+// bm25 order, then rows only a word's search found), how many words each
+// row holds by the index, and the words the hits were found with (the
+// caller ranks them with these). A query written in FTS5 syntax that
+// FTS5 refuses is searched again as its plain words when it holds a
+// topic word (searchrank.Words.Plain: `alice (person)`, `orbit)`, P-14);
+// plain words FTS5 refuses are retried once with every word quoted
+// (searchrank.Words.Retry). Syntax with no topic word (`"`, `(`, `AND`),
+// or a refusal after both, is returned as is (E_INVALID_INPUT with the
+// reason, D-475). Shared by `lore search` (wire) and SearchFields.
+func Match(ctx context.Context, match MatchFunc, w searchrank.Words, limit int) ([]Hit, map[ids.AnyID]int, searchrank.Words, error) {
+	return MatchCounting(ctx, match, nil, w, limit)
+}
+
+// MatchCounting is Match with bare, a MatchFunc that returns the same
+// hits without snippets (nil: none), for each topic word's own search.
+// Why (devco:D-808): those searches only count which rows hold a word,
+// yet each built a snippet for up to limit rows. When the any-word
+// search was not cut at limit, every row a word finds is already a hit,
+// so the word's search runs bare; should it find a row that is not (a
+// word's search the any-word one does not cover), it runs again with
+// snippets, so the hits and counts are Match's exactly.
+func MatchCounting(ctx context.Context, match, bare MatchFunc, w searchrank.Words, limit int) ([]Hit, map[ids.AnyID]int, searchrank.Words, error) {
+	hits, words, w, err := MatchWords(ctx, match, bare, w, limit)
+	if err != nil {
+		return nil, nil, w, err
+	}
+	matched := make(map[ids.AnyID]int, len(words.Held))
+	for id, held := range words.Held {
+		for _, h := range held {
+			if h {
+				matched[id]++
+			}
+		}
+	}
+	return hits, matched, w, nil
+}
+
+// WordHits is which of a natural query's topic words each row holds by
+// its words' own searches (MatchWords): Held[id][k] for Terms[k], and DF[k]
+// how many rows word k's search found (at most the search's limit), the
+// counts searchrank.Share weighs a word's rarity by (devco:D-1007).
+type WordHits struct {
+	Held map[ids.AnyID][]bool
+	DF   []int
+}
+
+// MatchWords is MatchCounting keeping which words each row holds and how
+// many rows each word's search found (WordHits), not only a count per
+// row: lore search weighs a stale fact's and a card's words by their
+// rarity (devco:D-1007). Empty WordHits for a query that is not Natural.
+func MatchWords(ctx context.Context, match, bare MatchFunc, w searchrank.Words, limit int) ([]Hit, WordHits, searchrank.Words, error) {
+	var words WordHits
 	hits, err := match(ctx, w.FTS, limit)
+	if errs.Has(err, errs.InvalidInput) {
+		if plain, ok := w.Plain(); ok {
+			w = plain
+			hits, err = match(ctx, w.FTS, limit)
+		}
+	}
 	if errs.Has(err, errs.InvalidInput) && w.Retry() {
 		if quoted := searchrank.Quoted(w.FTS); quoted != "" && quoted != w.FTS {
 			hits, err = match(ctx, quoted, limit)
 		}
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, words, w, err
 	}
-	matched := map[ids.AnyID]int{}
+	words.Held = map[ids.AnyID][]bool{}
 	if !w.Natural {
-		return hits, matched, nil
+		return hits, words, w, nil
 	}
+	words.DF = make([]int, len(w.Terms))
 	found := make(map[ids.AnyID]bool, len(hits))
 	for _, h := range hits {
 		found[h.ID] = true
 	}
-	for _, term := range w.Terms {
-		th, terr := match(ctx, w.TermFTS(term), limit)
+	if len(hits) >= limit {
+		bare = nil // the any-word search was cut: a word can find rows past it
+	}
+	for k, term := range w.Terms {
+		th, terr := termHits(ctx, match, bare, w.TermFTS(term), limit, found)
 		if errs.Has(terr, errs.InvalidInput) {
 			continue // a word FTS5 cannot read on its own counts nowhere
 		}
 		if terr != nil {
-			return nil, nil, terr
+			return nil, WordHits{}, w, terr
 		}
+		words.DF[k] = len(th)
 		for _, h := range th {
-			matched[h.ID]++
+			held := words.Held[h.ID]
+			if held == nil {
+				held = make([]bool, len(w.Terms))
+				words.Held[h.ID] = held
+			}
+			held[k] = true
 			if !found[h.ID] {
 				found[h.ID] = true
 				hits = append(hits, h)
 			}
 		}
 	}
-	return hits, matched, nil
+	return hits, words, w, nil
+}
+
+// termHits is one topic word's search: bare when it is set and finds no
+// row outside found, else match (see MatchCounting).
+func termHits(ctx context.Context, match, bare MatchFunc, q string, limit int, found map[ids.AnyID]bool) ([]Hit, error) {
+	if bare == nil {
+		return match(ctx, q, limit)
+	}
+	th, err := bare(ctx, q, limit)
+	if err != nil {
+		return th, err
+	}
+	for _, h := range th {
+		if !found[h.ID] {
+			return match(ctx, q, limit)
+		}
+	}
+	return th, nil
 }
 
 // Held is how many of w's words a row holds: its count from Match, or
@@ -127,7 +207,7 @@ func rankHits(ctx context.Context, env RankEnv, table row.Table, w searchrank.Wo
 		if title == "" {
 			title = field(r, labelName)
 		}
-		items[i] = searchrank.Item{Label: searchrank.Label(title, field(r, fieldBody)), Matched: Held(w, matched[h.ID], text.String())}
+		items[i] = searchrank.Item{Label: searchrank.Label(title, field(r, fieldBody)), Matched: Held(w, matched[h.ID], text.String()), At: schema.RowDate(r)}
 	}
 	ranked := w.Order(items, limit)
 	out := make([]Hit, len(ranked))

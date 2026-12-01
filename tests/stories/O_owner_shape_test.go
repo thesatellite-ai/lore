@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -337,6 +338,88 @@ func TestStoryOOwnerShape(t *testing.T) {
 		noPush(before, "task next reads from every placement")
 	})
 
+	// devco:D-718 (owner migrating real repos, brief item 12): in the own
+	// repo linked to one folder (web -> acme/web), `task add` and `memory
+	// add --to acme/api` stamped the calling repo's project (acme/web's) on
+	// the row written into acme/api, so api's own reads missed it. Each row
+	// file in the store clone carries api's project, never web's.
+	s.Step("admin/write-to-another-folder-stamps-its-project", func() {
+		top := oStoreClone(ada, oOwner, "lore-team")
+		api, webDir := wFindDir(t, top, "api"), wFindDir(t, top, oFolder)
+		for noun, args := range map[string][]string{
+			"task":   {"--title", "d718 web writes an api task"},
+			"memory": {"--body", "d718 web writes an api memory"},
+		} {
+			r := ada.LoreIn(wc, append([]string{noun, "add", "--json", "--to", oOrg + "/api", "--yes"}, args...)...).OK(t)
+			id := wwJSONID(r.Stdout)
+			want, webPrj := wfpFolderProject(t, api), wfpFolderProject(t, webDir)
+			got, found := wfpRowProject(t, api, id)
+			oCheck(t, "D-718/"+noun, id != "" && found && got == want && got != webPrj, "%s add --to %s/api from the repo linked to %s/%s: row %q (in api: %v) carries project_id %q, want api's %q (web's is %q):\n%s", noun, oOrg, oOrg, oFolder, id, found, got, want, webPrj, r)
+		}
+		ada.LoreIn(wc, "task", "list", "--to", oOrg+"/api").OK(t).Says(t, "d718 web writes an api task")
+	})
+
+	// devco:D-695, D-696, D-704 (owner use pass 5 weak 1, 2, 10): commands
+	// from the home folder on a machine with two org setups (acme and the
+	// second org kite, both admin).
+	//   D-695: an agent's write from home `--to <org>/<folder>` credited the
+	//   row to the setup's agent while the commit's Lore-Agent trailer named
+	//   the home folder's fallback agent (another key). devco:D-983: no
+	//   commit names an agent any more; both commits are signed alike, by
+	//   the person, with no Lore-Agent trailer.
+	//   D-696: `task next --setup <second org's setup>` printed "(or lore
+	//   task claim --id … --push)" and that line, run as printed from home,
+	//   failed "no store named kite is set up for this folder … the stores
+	//   --to takes here" (and task release --id the same).
+	//   D-704: member add from home refused with two org setups; with a
+	//   default org setup it runs on that setup and says so.
+	s.Step("admin/home-two-setups", func() {
+		agentEnv := []string{"LORE_HUMAN=", "LORE_NO_DETECT=0", "CLAUDE_CODE_CHILD_SESSION=1", "CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=o-d695"}
+		home := (&teamharness.Clone{A: ada.Actor, Dir: ada.Home}).With(agentEnv...)
+		top := oStoreClone(ada, oOwner, "lore-team")
+		trailer := func() string { // author, committer and any Lore-Agent trailer of the newest commit
+			sig := s.Git(top, "log", "-1", "--format=%an <%ae> | %cn <%ce>")
+			for _, l := range strings.Split(s.Git(top, "log", "-1", "--format=%B"), "\n") {
+				if strings.HasPrefix(l, "Lore-Agent:") {
+					sig += " " + l
+				}
+			}
+			return strings.TrimSpace(sig)
+		}
+		pc.With(agentEnv...).Lore("memory", "add", "--body", "agent note from the org repo", "--to", oOrg+"/"+oFolder, "--yes").OK(t)
+		inRepo := trailer()
+		r := home.Lore("memory", "add", "--body", "agent note from home", "--to", oOrg+"/"+oFolder, "--yes")
+		fromHome := trailer()
+		oCheck(t, "D-695/trailer", r.Code == 0 && inRepo != "" && fromHome == inRepo, "an agent's write from home is signed otherwise than the same write in the org's repo (repo %q, home %q):\n%s", inRepo, fromHome, r)
+		oCheck(t, "D-983/no-agent-in-commit", !strings.Contains(inRepo, "Lore-Agent:") && !strings.Contains(inRepo, " via ") && !strings.Contains(inRepo, "@lore.invalid"), "an agent's write names the agent in its commit, want the person only: %q", inRepo)
+
+		before := refs()
+		r = ada.Lore(ada.Home, "member", "add", "--email", "pat.home@acme.example", "--name", "Pat Home", "--yes")
+		oCheck(t, "D-704/two-setups-refusal", r.Code != 0 && strings.Contains(r.Out(), "--setup "+oSetup) && strings.Contains(r.Out(), "--default"), "member add from home with two admin org setups and no default: want the refusal naming the full command with --setup and the default, got:\n%s", r)
+		ada.Lore(ada.Home, "setup", "edit", "--name", oSetup, "--default", "--yes").OK(t)
+		r = ada.Lore(ada.Home, "member", "add", "--email", "pat.home@acme.example", "--name", "Pat Home", "--yes")
+		oCheck(t, "D-704/default-setup", r.Code == 0 && strings.Contains(r.Out(), "setup "+oSetup), "member add from home with default setup %s: want it added there and the setup named, got:\n%s", oSetup, r)
+		noPush(before, "member add from home")
+		// with the company setup the default (the home folder resolves it),
+		// the second org's task by id from home
+		ada.Lore(kc.Dir, "task", "add", "--json", "--title", "kite queue task", "--to", oKite+"/org", "--yes").OK(t)
+		ada.LoreIn(kc, "sync").OK(t)
+		r = ada.Lore(ada.Home, "task", "next", "--setup", oKSetup)
+		m := oClaimHint.FindStringSubmatch(r.Out())
+		oCheck(t, "D-696/hint", r.Code == 0 && m != nil, "task next --setup %s from home prints no claim line:\n%s", oKSetup, r)
+		if m != nil {
+			args := strings.Fields(m[1])
+			c := ada.Lore(ada.Home, args...)
+			oCheck(t, "D-696/claim-as-printed", c.Code == 0, "the printed %q run from home failed:\n%s", "lore "+m[1], c)
+			oCheck(t, "D-696/no-unasked-flag", !strings.Contains(c.Out(), "--to"), "the claim from home talks about --to, which was never typed:\n%s", c)
+			id := args[slices.Index(args, "--id")+1]
+			c = ada.Lore(ada.Home, "task", "release", "--id", id)
+			oCheck(t, "D-696/release", c.Code == 0, "task release --id %s from home failed:\n%s", id, c)
+		}
+
+		ada.Lore(ada.Home, "setup", "edit", "--name", oSetup, "--no-default", "--yes").OK(t)
+	})
+
 	s.Step("admin/store-moves-org", func() {
 		team2 = s.MoveRemote(t, team, oNewOwner, false)
 		ops2 = s.MoveRemote(t, ops, oNewOwner, false)
@@ -421,6 +504,11 @@ func TestStoryOOwnerShape(t *testing.T) {
 		_, err := os.Stat(oStoreClone(mo, oNewOwner, "lore-ops"))
 		_, err2 := os.Stat(oStoreClone(mo, oOwner, "lore-ops"))
 		oCheck(t, "member-no-admin-store", err != nil && err2 != nil, "a member's machine cloned the admins-only store")
+		// devco D-694: a member adds notes only in the folder of a team
+		// they are on; Mo is on @web, whose folder is web
+		ada.LoreIn(pc, "team", "add", "--handle", "@"+oFolder, "--members", oMemOrg.Email, "--yes").OK(t)
+		ada.LoreIn(pc, "sync").OK(t)
+		mo.LoreIn(mwc, "sync").OK(t)
 	})
 
 	s.Step("member/reads-writes-sync", func() {
@@ -428,7 +516,15 @@ func TestStoryOOwnerShape(t *testing.T) {
 		mo.LoreIn(mwc, "task", "list").OK(t)
 		mo.Lore(mo.Home, "memory", "list", "--store", oOrg).OK(t)
 		noPush(before, "member reads")
+		// devco D-694: the folder of a team Mo is not on is not his to write
+		ada.LoreIn(pc, "store", "folder", "add", "team", "api").OK(t)
+		ada.LoreIn(pc, "team", "add", "--handle", "@api", "--members", oAdminOrg.Email, "--yes").OK(t)
+		ada.LoreIn(pc, "sync").OK(t)
+		mo.LoreIn(mwc, "sync").OK(t)
+		mo.LoreIn(mwc, "memory", "add", "--body", "member note for api", "--to", oOrg+"/api", "--yes").Refused(t, "E_REFUSED", "only an admin of the org", "folder of a team they are on", oAdminOrg.Name, "nothing was written")
 		mo.LoreIn(mwc, "memory", "add", "--body", "member note", "--to", oOrg+"/"+oFolder, "--yes").OK(t)
+		// the linked folder's bare alias names the same team folder
+		mo.LoreIn(mwc, "rule", "add", "--severity", "must", "--body", "member must rule for web", "--to", oOrg, "--yes").OK(t)
 		mo.LoreIn(mwc, "sync").OK(t)
 		clone := oStoreClone(mo, oNewOwner, "lore-team")
 		if _, err := os.Stat(clone); err == nil {
@@ -438,6 +534,30 @@ func TestStoryOOwnerShape(t *testing.T) {
 		for _, a := range team2.Authors("main") {
 			oCheck(t, "member-author", !strings.Contains(a, oMemPersonal.Email), "a commit on the org store is authored with the member's personal identity: %q", a)
 		}
+	})
+
+	// devco:D-694 (owner use pass 5 wrong 1 and 2): on the owner-shaped
+	// machine a member may not rewrite a company must rule (the org/
+	// folder's included) nor change a company folder's branch policy with
+	// branch share in a linked repo: refused with the ask-an-admin hint,
+	// and the member's store clone gets no commit.
+	s.Step("member/cannot-change-company-must-rule-or-branch-policy", func() {
+		org := wubRuleID.FindString(ada.LoreIn(pc, "rule", "add", "--to", oOrg+"/org", "--severity", "must", "--body", "coding agents never push unless a person asked", "--yes").OK(t).Out())
+		ada.LoreIn(pc, "sync").OK(t)
+		mo.LoreIn(mwc, "sync").OK(t)
+		clones, _ := filepath.Glob(filepath.Join(mo.Home, ".lore", "stores", "*", "lore-team"))
+		if len(clones) != 1 {
+			t.Fatalf("want one company store clone on the member's machine, got %v", clones)
+		}
+		clone := clones[0]
+		head := func() string { return strings.TrimSpace(s.Git(clone, "rev-parse", "HEAD")) }
+		before := head()
+		mo.LoreIn(mwc, "rule", "edit", "--id", org, "--body", "changed by member").Refused(t, "E_REFUSED", "only an admin of the org", oAdminOrg.Name, "nothing was written")
+		mo.LoreIn(mwc, "branch", "share", "--branch", "feat/member-share", "--yes").Refused(t, "E_REFUSED", "only an admin of the org", oAdminOrg.Name, "nothing was written")
+		oCheck(t, "D-694/member-nothing-committed", head() == before, "a member's refused write committed to the store clone (%s -> %s)", before, head())
+		mo.LoreIn(mwc, "sync").OK(t)
+		ada.LoreIn(pc, "sync").OK(t)
+		ada.LoreIn(pc, "rule", "show", "--id", org).OK(t).Says(t, "coding agents never push unless a person asked").Never(t, "changed by member")
 	})
 
 	// devco:D-683, D-692: the member's machine has one org setup, so a
@@ -504,4 +624,111 @@ func TestStoryOOwnerShape(t *testing.T) {
 		r := ada.LoreIn(pc, "store", "set-url", "--name", "lore-vault", "--url", vault2.SSHURL(), "--yes")
 		oCheck(t, "seturl-empty-store", r.Code == 0 || !strings.Contains(r.Out(), "--name "+oOrg+" "), "set-url --name lore-vault refuses and tells the person to set-url the org's team store (--name %s) to the vault's url:\n%s", oOrg, r)
 	})
+
+	// devco:D-698, D-699 (owner use pass 5 weak 4 and 5): the admin moves
+	// the org's store to a NEW repo while the old one still exists, then
+	// runs `lore sync --setup <s>` from home. The move commit went only to
+	// the new address, so the member (whose clone uses the old one) pulled
+	// the old repo and stayed there, though set-url promised "every
+	// teammate's lore follows it"; and the sync said "sent 0" under a push
+	// line of "(1 commit)".
+	s.Step("admin/store-moves-to-a-new-repo-member-follows", func() {
+		fresh := s.Remote("github.com/" + oNewOwner + "/lore-team-next")
+		wqGit(t, team2.Dir, "push", "-q", "--mirror", fresh.Dir) // the history copied over; the old repo stays
+		r := ada.Lore(ada.Home, "store", "set-url", "--name", oOrg, "--url", fresh.SSHURL(), "--yes").OK(t)
+		oCheck(t, "D-699/seturl-says-who-follows", strings.Contains(r.Out(), "also sends the move to the old address "+team2.SSHURL()) && !strings.Contains(r.Out(), "every teammate's lore follows it after their next sync"),
+			"set-url to a new repo while the old one exists: want the line saying the old address gets the move too, got:\n%s", r)
+		r = ada.Lore(ada.Home, "sync", "--setup", oSetup).OK(t)
+		oCheck(t, "D-699/old-address-gets-the-move", regexp.MustCompile(`forwarded \d+ commits? to the old address `+regexp.QuoteMeta(team2.SSHURL())).MatchString(r.Stderr) && wqGit(t, team2.Dir, "rev-parse", "main") == wqGit(t, fresh.Dir, "rev-parse", "main"),
+			"lore sync --setup %s after set-url: want the move pushed to the old address too, got:\n%s", oSetup, r)
+		oCheck(t, "D-698/sent-counts-commits", !strings.Contains(r.Stdout, "pushed (sent 0") && (!strings.Contains(r.Stdout, "with no note rows") || strings.Contains(r.Stdout, " local commit with no note rows") || strings.Contains(r.Stdout, " local commits with no note rows")),
+			"lore sync --setup %s: a push line said sent 0 or the no-note-rows note named no commits:\n%s", oSetup, r)
+		mo.LoreIn(mwc, "sync").OK(t)
+		cfg, err := os.ReadFile(mo.LorePath("config.yaml"))
+		oCheck(t, "D-699/member-follows", err == nil && strings.Contains(string(cfg), fresh.SSHURL()), "the member's config does not follow the move to %s (%v):\n%s", fresh.SSHURL(), err, cfg)
+		mo.LoreIn(mwc, "sync").OK(t)
+		mclone := oStoreClone(mo, oNewOwner, "lore-team-next")
+		oCheck(t, "D-699/member-clone-at-the-new-repo", wqGit(t, mclone, "rev-parse", "HEAD") == wqGit(t, fresh.Dir, "rev-parse", "main"),
+			"the member's lore does not read the new repo after following: clone %s", mclone)
+	})
+
+	// devco:D-712 (owner bulk moves item 9): the admin moves an org
+	// folder's notes to another folder from the home folder with --setup
+	// (two org setups on this machine): the dry run writes nothing and its
+	// printed next step runs as printed from home; the move makes one
+	// commit per folder it touches, keeps every id, and a teammate's sync
+	// sees the notes in the new folder. A member's bulk move into the
+	// company folder is refused with the exact bulk line an admin runs,
+	// and the admin runs it as printed. Before: `lore move --from` was an
+	// unknown flag (one `lore move --id` per row, two commits each).
+	s.Step("admin/bulk-move-org-folder-from-home", func() {
+		from, to := oOrg+"/legacy", oOrg+"/archive"
+		ada.LoreIn(pc, "store", "folder", "add", "team", "legacy").OK(t)
+		ada.LoreIn(pc, "store", "folder", "add", "team", "archive").OK(t)
+		// archive is in use already: its first write made its project row
+		// (its own commit), so the move's step counts the move alone
+		ada.LoreIn(pc, "memory", "add", "--body", "the archive folder's first note", "--to", to, "--yes").OK(t)
+		var moved []string
+		for _, body := range []string{"legacy deploys used the old cdn", "legacy builds ran on node 18", "legacy logs lived in the old bucket"} {
+			moved = append(moved, oAddedID(t, ada.LoreIn(pc, "memory", "add", "--json", "--body", body, "--to", from, "--yes").OK(t)))
+		}
+		ada.LoreIn(pc, "sync").OK(t)
+		clone := oStoreClone(ada, oNewOwner, "lore-team-next")
+		head := func() string { return wqGit(t, clone, "rev-parse", "HEAD") }
+		before, h0 := refs(), head()
+		r := ada.Lore(ada.Home, "move", "--from", from, "--to", to, "--setup", oSetup, "--dry-run")
+		oCheck(t, "D-712/dry-run", r.Code == 0 && strings.Contains(r.Out(), "would move 3 row(s) from "+from+" to "+to+" (nothing written, --dry-run)"), "move --from %s --to %s --setup %s --dry-run from home: want the list of 3 rows, got:\n%s", from, to, oSetup, r)
+		oCheck(t, "D-712/dry-run-writes-nothing", head() == h0 && s.Git(clone, "status", "--porcelain") == "", "the bulk move's dry run changed the store clone (%s -> %s)", h0, head())
+		noPush(before, "the bulk move's dry run")
+		m := oMoveNext.FindStringSubmatch(r.Out())
+		if m == nil {
+			t.Fatalf("[O D-712/next] the dry run prints no next step:\n%s", r)
+		}
+		r = ada.Lore(ada.Home, wubFields(t, m[1])...)
+		oCheck(t, "D-712/next-as-printed", r.Code == 0 && strings.Contains(r.Out(), "moved 3 row(s) from "+from+" to "+to), "the dry run's next step %q run from home as printed: want the move, got:\n%s", m[1], r)
+		got := wctCount(t, clone, h0+"..HEAD")
+		oCheck(t, "D-712/one-commit-per-folder", got == 2, "the bulk move of 3 rows between two folders of one store made %d commits, want 2 (one at --to, one at --from)", got)
+		ada.Lore(ada.Home, "sync", "--setup", oSetup).OK(t)
+		mo.LoreIn(mwc, "sync").OK(t)
+		in := mo.Lore(mo.Home, "memory", "list", "--store", to, "--json").OK(t).Out()
+		left := mo.Lore(mo.Home, "memory", "list", "--store", from, "--json").OK(t).Out()
+		for _, id := range moved {
+			oCheck(t, "D-712/teammate-sees-same-id", id != "" && strings.Contains(in, id) && !strings.Contains(left, id), "after a sync the member does not see %s in %s (or still in %s):\nin %s: %s\nin %s: %s", id, to, from, to, in, from, left)
+		}
+
+		// the member's bulk move of his own team folder's notes into the
+		// company folder: refused, nothing written, the admin's exact line
+		mo.LoreIn(mwc, "memory", "add", "--body", "bulk cell one for the company", "--to", oOrg+"/"+oFolder, "--yes").OK(t)
+		mo.LoreIn(mwc, "memory", "add", "--body", "bulk cell two for the company", "--to", oOrg+"/"+oFolder, "--yes").OK(t)
+		mclone := oStoreClone(mo, oNewOwner, "lore-team-next")
+		mh := wqGit(t, mclone, "rev-parse", "HEAD")
+		r = mo.LoreIn(mwc, "move", "--from", oOrg+"/"+oFolder, "--to", oOrg+"/org", "--where", "body~=bulk cell", "--yes")
+		r.Refused(t, "E_REFUSED", "only an admin of the org", oAdminOrg.Name, "nothing was written")
+		oCheck(t, "D-712/member-nothing-committed", wqGit(t, mclone, "rev-parse", "HEAD") == mh, "the member's refused bulk move committed to his store clone")
+		line := wogPrintedLine(t, r.Out())
+		want := "lore move --from " + oOrg + "/" + oFolder + " --to " + oOrg + "/org --where 'body~=bulk cell' --yes"
+		oCheck(t, "D-712/member-admin-line", line == want, "the member's refused bulk move names the admin line %q, want %q:\n%s", line, want, r)
+		mo.LoreIn(mwc, "sync").OK(t)
+		ada.LoreIn(wc, "sync").OK(t)
+		ada.LoreIn(wc, wubFields(t, line)...).OK(t).Says(t, "moved 2 row(s) from "+oOrg+"/"+oFolder+" to "+oOrg+"/org")
+	})
 }
+
+// oMoveNext is a bulk move dry run's printed next step.
+var oMoveNext = regexp.MustCompile(`next: (lore move --from [^\n]+)`)
+
+// oAddedID is the id an add printed with --json.
+func oAddedID(t testing.TB, r teamharness.Result) string {
+	t.Helper()
+	var got struct {
+		ID   string `json:"id"`
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(r.Stdout), &got)
+	return got.ID + got.Data.ID
+}
+
+// oClaimHint is task next's "(or lore task claim --id … --push …)" line.
+var oClaimHint = regexp.MustCompile(`\(or lore (task claim --id \S+[^)]*)\)`)

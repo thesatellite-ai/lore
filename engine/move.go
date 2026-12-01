@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"time"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,6 +88,16 @@ type MoveOptions struct {
 	// its whole subtree; every child keeps its id and parent_id. Without
 	// it a task moves alone (its children stay where they are).
 	WithChildren bool
+	// SecretRerun is the command a bulk move's secret refusal prints to
+	// repeat (devco D-717): MoveMany screens every row before any write
+	// and names every row holding a finding with the reruns that answer
+	// it. "" prints the flags alone. One-row moves ignore it.
+	SecretRerun string
+	// Plan makes MoveMany a preview (devco D-761, `lore move --from …
+	// --dry-run`): every row goes through the one-row move and the role
+	// guard judges every batch, so the preview refuses whatever the real
+	// run refuses, then nothing is written. One-row moves ignore it.
+	Plan bool
 }
 
 // WarnMetaDropped names a metadata value --drop-internal removed (MQ11).
@@ -169,6 +181,9 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 		return Written{}, errs.New(errs.Unsupported, ""+cur.ID.String()+" was in store "+string(to)+" before and left it; a row never returns to a place it left").
 			WithHint("keep it in " + string(src))
 	}
+	if err = refuseOlderTarget(src, to, cur, there); err != nil {
+		return Written{}, err
+	}
 	var moved row.Row
 	var dropped []Warning
 	fresh := there.ID.IsZero() // false on a rerun that only removes the old copy
@@ -183,6 +198,7 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 		// F-MOVE-1: a container only the source holds is left behind,
 		// never carried as a dangling id the next hop cannot resolve.
 		var left []Warning
+		var carriedTags []string // tag fields keeping ids no attached store holds (D-891)
 		if typed, left, err = e.leaveContainers(ctx, src, to, def, typed); err != nil {
 			return Written{}, err
 		}
@@ -218,11 +234,25 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 				}
 			}
 		} else {
+			// devco D-761: a row moving into a store folder belongs to that
+			// folder's own project, as a row written there does (D-718).
+			// Before, a move between two folders of one store kept the old
+			// folder's project_id, which the next move out of the new folder
+			// could not resolve (E_NOT_FOUND on project_id).
+			if typed, err = e.placeFolderProject(ctx, to, def, typed); err != nil {
+				return Written{}, err
+			}
 			// F-MOVE-1: the row belongs to the place it moved to when that
 			// place has one project; otherwise its project stays as it was.
 			if typed, err = e.rehomeProject(ctx, to, def, typed, false); err != nil {
 				return Written{}, err
 			}
+			// devco D-891: the row's tags become to's tags of the same names.
+			var tagged []Warning
+			if typed, tagged, carriedTags, err = e.placeTags(ctx, to, def, typed); err != nil {
+				return Written{}, err
+			}
+			dropped = append(dropped, tagged...)
 			if n, secs := movedTime(typed); n > 0 {
 				// TIME 11.5 (FA-LTASK-4): the entries travel with the row; the
 				// line tells the old project its history went too.
@@ -236,6 +266,7 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 			if names, err = e.carriedEdges(ctx, def, typed, names); err != nil {
 				return Written{}, err
 			}
+			names = slices.DeleteFunc(names, func(n string) bool { return slices.Contains(carriedTags, n) })
 		}
 		if err = e.checkRefs(ctx, to, def, typed, names); err != nil {
 			return Written{}, err
@@ -262,14 +293,21 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 		} else if moved.Origin, err = withMove(cur.Origin, moved.HLC, actor.String(), e.placeOf(src), e.placeOf(to)); err != nil {
 			return Written{}, err
 		}
+		// D-717: a --not-a-secret answer records its allow entries beside
+		// the copy, as a create does (the move wrote none: the hook and
+		// lore lint then flagged the kept value in the new store).
+		var allows []row.Row
+		if allows, err = e.allowRows(cl, sc.accepted, cur.ID, actor, moved.HLC); err != nil {
+			return Written{}, err
+		}
 		var got stored
-		if got, err = e.put(ctx, dst, moved, hlc.HLC{}); err != nil {
+		if got, err = e.put(ctx, dst, moved, hlc.HLC{}, allows...); err != nil {
 			return Written{}, err
 		}
 		ev := Event{Op: cl.op, Action: ActionCreate, Store: to, Table: cur.Table, ID: cur.ID, HLC: moved.HLC, Actor: actor,
 			SecretsAccepted: sc.accepted, SecretsRedacted: sc.redacted}
 		var aw []Warning
-		if aw, err = e.finishW(ctx, to, []store.Row{got.doc}, ev); err != nil {
+		if aw, err = e.finishW(ctx, to, got.docs(), append(got.allowEvents(cl.op, to), ev)...); err != nil {
 			return Written{}, err
 		}
 		dropped = append(dropped, aw...) // W_AUDIT_DEFERRED of the copy (later 542)
@@ -282,7 +320,10 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 	// is removed: a refusal above discarded them with the stage, so a
 	// refused move leaves no actor row in to; and the copy is in to before
 	// its source tombstone is staged (a stage writes one store).
-	if pre := absorbStaged(ctx, to); len(pre.changes) > 0 {
+	// devco D-712: in a bulk move (MoveMany) the copy stays in the stage,
+	// written with every other row's copy as one batch at to.
+	bulk := tombStageOf(ctx)
+	if pre := absorbUnlessBulk(ctx, to, bulk); len(pre.changes) > 0 {
 		bc, bev := pre.withDirect(nil, nil)
 		if err = e.writeChanges(ctx, dst, bc, bev); err != nil {
 			return Written{}, err
@@ -303,6 +344,11 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 	// Written directly even in a stage (its own commit carries the
 	// trailer; a stage writes one store and the copy is in to already).
 	mctx := store.WithCommitTrailers(unstaged(ctx), MovedToTrailer+": "+e.placeOf(to))
+	fctx := unstaged(ctx)
+	if bulk != nil { // D-712: held with the batch's other tombstones (MoveMany writes them, trailer included)
+		mctx = context.WithValue(ctx, stageKey{}, bulk)
+		fctx = mctx
+	}
 	got, err := e.put(mctx, srcSt, tomb, cur.HLC)
 	if err != nil {
 		return Written{Row: moved}, errs.Prefix(""+cur.ID.String()+" is now in "+string(to)+" but its old copy in "+string(src)+" could not be removed", err).
@@ -310,7 +356,7 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 	}
 	ev := Event{Op: cl.op, Action: ActionDelete, Store: src, Table: cur.Table, ID: cur.ID, HLC: h, Actor: actor}
 	w := Written{Row: moved, Warnings: dropped}
-	aw, err := e.finishW(unstaged(ctx), src, []store.Row{got.doc}, ev)
+	aw, err := e.finishW(fctx, src, []store.Row{got.doc}, ev)
 	w.Warnings = append(w.Warnings, aw...)
 	if err != nil {
 		return w, err
@@ -321,6 +367,15 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 		}
 	}
 	return w, e.moveChildren(ctx, to, kids, opt, &w) // B7: parents first, ids kept
+}
+
+// absorbUnlessBulk is absorbStaged outside a bulk move; inside one
+// (bulk set) the stage keeps its rows for MoveMany's one write.
+func absorbUnlessBulk(ctx context.Context, to store.Source, bulk *stage) stagedStore {
+	if bulk != nil {
+		return stagedStore{}
+	}
+	return absorbStaged(ctx, to)
 }
 
 // internalMeta returns r's metadata without its internal keys' values, for
@@ -365,6 +420,37 @@ func (e *Engine) internalMeta(ctx context.Context, r row.Row, drop bool) (map[id
 	return out, ws, nil
 }
 
+// refuseOlderTarget refuses a move whose target already holds a live copy
+// of the row that is OLDER than the source's copy (nil when there is no
+// live copy there, or it is as new or newer).
+//
+// Why (devco:D-934, bug hunt H-195): a move into a store that already
+// holds the row keeps that copy and only tombstones the source (the
+// interrupted-move rule: a rerun after the copy was written). After `lore
+// store adopt` copied a repo's rows into a store folder, an edit reached
+// the repo copy only; `lore row move --id X --to <folder>` then kept the
+// folder's old text and tombstoned the edited copy: the edit was lost
+// without a word. A move's own copy is always newer than its source (the
+// copy's HLC is ticked past it), so an interrupted move still finishes;
+// only a target copy the source has outgrown is refused, naming the move
+// that keeps the newer copy (the one every list read shows).
+func refuseOlderTarget(src, to store.Source, cur row.Row, there store.Row) error {
+	if there.ID.IsZero() || there.Deleted {
+		return nil
+	}
+	old, err := there.Decode()
+	if err != nil {
+		return err
+	}
+	if cur.HLC.Compare(old.HLC) <= 0 {
+		return nil
+	}
+	id := cur.ID.String()
+	when := func(r row.Row) string { return r.HLC.Wall.UTC().Format(time.RFC3339) }
+	return errs.New(errs.Refused, id+" is in "+string(to)+" already, and the copy in "+string(src)+" is newer ("+when(cur)+", the one in "+string(to)+" "+when(old)+"): the move would keep the older copy in "+string(to)+" and lose the newer text; nothing moved").
+		WithHint("keep the newer copy: lore row move --from " + string(to) + " --where id=" + id + " --to " + string(src) + " --yes (a tombstone replaces the older copy in " + string(to) + "; list, search and ask already show the newer one; lore show --id " + id + " --store " + string(to) + " shows the older text first)")
+}
+
 // locateExcept finds ref's row in ref.Store, or in every attached store
 // but skip (exactly one may hold it).
 func (e *Engine) locateExcept(ctx context.Context, ref Ref, skip store.Source) (store.Source, row.Row, error) {
@@ -398,7 +484,7 @@ func (e *Engine) locateExcept(ctx context.Context, ref Ref, skip store.Source) (
 	if len(found) == 0 {
 		return "", row.Row{}, errs.Wrap(errs.NotFound, "no row "+ref.ID.String()+" outside "+string(skip), store.ErrNotFound)
 	}
-	h, err := pickCopy(ref.ID, found) // a live copy wins over tombstones
+	h, err := e.pickCopy(ref.ID, found) // a live copy wins over tombstones
 	if err != nil {
 		return "", row.Row{}, err
 	}

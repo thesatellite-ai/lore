@@ -70,7 +70,7 @@ func (a *App) lensFolders(ctx context.Context) []attach.Store {
 		if (s.Folder != "" && s.Folder != rowfs.FolderRoot) || s.Name == attach.ReservedMe || s.URL == "" {
 			continue
 		}
-		dir, derr := a.storeDir(ctx, s)
+		dir, derr := a.lensStoreDir(ctx, s)
 		if derr != nil {
 			continue // a store not cloned here has no folders to read
 		}
@@ -91,6 +91,25 @@ func (a *App) lensFolders(ctx context.Context) []attach.Store {
 	return out
 }
 
+// lensStoreDir is s's local folder: the open state's backend of s when
+// this open attached it (its clone folder), else storeDir. Why (bug hunt
+// H-214): storeDir opens the store again only to ask its folder, and a
+// warm lore ask asks it twice per whole-attached store (the scope and the
+// lens), ~10 ms of every call on a repo with three such stores.
+func (a *App) lensStoreDir(ctx context.Context, s attach.Store) (string, error) {
+	a.mu.Lock()
+	st := a.st
+	a.mu.Unlock()
+	if st != nil && st.eng != nil {
+		if loc, err := attachLocation(s, s.Folder); err == nil && loc != "" && st.eng.LocationOf(s.Name) == loc {
+			if d, ok := concrete(st.byName[s.Name]).(storeDirOf); ok && d.Dir() != "" {
+				return d.Dir(), nil // the same store at the same place: its own folder
+			}
+		}
+	}
+	return a.storeDir(ctx, s)
+}
+
 // orgEntryAttach reports whether s is the org entry's attach of this repo
 // (orgresolve's first store: the bare org name), not the org's company
 // store (<org>/<org_folder>). An owned repo with no link attaches the
@@ -104,25 +123,33 @@ func orgEntryAttach(s attach.Store) bool {
 // withExtra runs fn with extra attached (unrecorded) and puts the App's
 // attachments back afterwards, so a long-lived App (`lore api`) reads the
 // usual stores again after the one query.
+//
+// The state open before the call is set aside, never closed: fn runs on a
+// state of its own (opened with extra by the first read in fn) and only
+// that one is closed, then the earlier state comes back as it was. A
+// caller in the middle of a write holds the earlier state's engine, and
+// the leak guard of a client repo runs withExtra from inside that write
+// (Create → createFrame → guard → LeakCheckDocs): closing the earlier
+// state there closed the repo's git backend under the write, so `lore
+// rule add --to repo` in such a repo failed E_INTERNAL "git: closed"
+// (H-176, devco:D-918).
 func (a *App) withExtra(extra []attach.Store, fn func() error) error {
 	if len(extra) == 0 {
 		return fn()
 	}
 	a.mu.Lock()
 	before := slices.Clone(a.extra)
+	held, heldOpened, heldErr := a.st, a.opened, a.err
+	a.st, a.opened, a.err = nil, false, nil
+	a.extra = append(a.extra, extra...)
 	a.mu.Unlock()
-	for _, x := range extra {
-		a.attachExtra(x)
-	}
 	err := fn()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.extra = before
 	if a.st != nil {
-		_ = a.st.close() // reopened by the next command with the usual stores
-		a.st, a.opened, a.err = nil, false, nil
-	} else if a.opened {
-		a.opened, a.err = false, nil
+		_ = a.st.close() // fn's own state: the held one comes back below
 	}
+	a.st, a.opened, a.err = held, heldOpened, heldErr
 	return err
 }

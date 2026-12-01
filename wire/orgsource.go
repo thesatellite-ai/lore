@@ -42,8 +42,11 @@ import (
 const (
 	orgKeyStores = "stores"
 	orgKeyOwn    = "own"
-	orgKeyRepos  = "repos"
-	orgKeySource = "source"
+	// orgKeyMinLore is the org entry's copy of lore-org.yaml's
+	// min_lore_version (devco:D-735).
+	orgKeyMinLore = "min_lore_version"
+	orgKeyRepos   = "repos"
+	orgKeySource  = "source"
 )
 
 // orgRefreshLockWait bounds the automatic refresh's wait for the config
@@ -82,19 +85,23 @@ func orgsOfStores(cfg *orgconf.Config, urls map[store.Source]string) map[string]
 // machine (the org folder's store, else the first): ok is false when the
 // store has no local copy or no lore-org.yaml.
 func orgSuggestionLocal(ctx context.Context, home string, cfg *orgconf.Config, o *orgconf.Org) (orgcfg.Suggestion, bool) {
+	sg, err := orgSuggestionLocalErr(ctx, home, cfg, o)
+	return sg, err == nil && sg.Version != ""
+}
+
+// orgSuggestionLocalErr is orgSuggestionLocal with the reason a file was
+// not read: the doctor names a lore-org.yaml of a newer format (E_OLD_LORE,
+// devco:D-873) instead of skipping the org without a word.
+func orgSuggestionLocalErr(ctx context.Context, home string, cfg *orgconf.Config, o *orgconf.Org) (orgcfg.Suggestion, error) {
 	sc := o.OrgFolderStore()
 	if sc == nil {
 		if len(o.Stores) == 0 {
-			return orgcfg.Suggestion{}, false
+			return orgcfg.Suggestion{}, nil
 		}
 		sc = &o.Stores[0]
 	}
 	g := &orgcfg.GitLinks{Held: orgStoreHeld, Home: home, Config: cfg}
-	sg, err := g.LocalSuggestion(ctx, sc.URL, sc.Branch)
-	if err != nil || sg.Version == "" {
-		return orgcfg.Suggestion{}, false
-	}
-	return sg, true
+	return g.LocalSuggestion(ctx, sc.URL, sc.Branch)
 }
 
 // refreshOrgSources is the automatic refresh (see the file comment). Best
@@ -107,7 +114,41 @@ func refreshOrgSources(ctx context.Context, home string, urls map[store.Source]s
 	if err != nil || cfg == nil {
 		return
 	}
-	only := orgsOfStores(cfg, urls)
+	refreshOrgEntries(ctx, home, cfg, orgsOfStores(cfg, urls))
+}
+
+// refreshSyncedOrgSources refreshes only the org entries that list one of
+// the stores a sync touched (urls): a repo sync's fetch may bring an
+// admin's lore-org.yaml move, and the teammate follows in that sync (devco
+// D-699). Unlike refreshOrgSources it never falls back to every entry, so
+// a sync in org A's repo, or of personal stores only, never reads org B's
+// clone (D-278).
+func refreshSyncedOrgSources(ctx context.Context, home string, urls map[store.Source]string) {
+	if home == "" || len(urls) == 0 {
+		return
+	}
+	cfg, _, err := orgcfg.LoadConfig(home)
+	if err != nil || cfg == nil {
+		return
+	}
+	if only := orgsSynced(cfg, urls); len(only) > 0 {
+		refreshOrgEntries(ctx, home, cfg, only)
+	}
+}
+
+// orgsSynced is the org entries a sync of the stores urls refreshes: those
+// listing one of them, and none (never every entry, unlike the open's
+// refresh) when no url is an org's store (devco D-278, D-699).
+func orgsSynced(cfg *orgconf.Config, urls map[store.Source]string) map[string]bool {
+	if len(urls) == 0 {
+		return nil
+	}
+	return orgsOfStores(cfg, urls)
+}
+
+// refreshOrgEntries copies lore-org.yaml into the org entries of cfg that
+// only names (every entry when only is nil); see refreshOrgSources.
+func refreshOrgEntries(ctx context.Context, home string, cfg *orgconf.Config, only map[string]bool) {
 	for i := range cfg.Orgs {
 		o := &cfg.Orgs[i]
 		if only != nil && !only[o.Name] {
@@ -120,12 +161,13 @@ func refreshOrgSources(ctx context.Context, home string, urls map[store.Source]s
 		mine, _ := sg.SharedFor(ctx, orgPersonKey(cfg, o))
 		switch orgconf.StateOf(o, sg.StoreID, sg.Version) {
 		case orgconf.SourceCurrent:
-			if !adminsOnlyDiffer(orgconf.SharedOf(o), mine) {
+			if !restrictedDiffer(orgconf.SharedOf(o), mine) {
 				continue
 			}
-			// D-442: the file is unchanged but the person's role is not
-			// (made an admin: the admins' store comes in; no longer one:
-			// it goes), so the entry is copied again.
+			// D-442, D-727: the file is unchanged but the person's role
+			// or teams are not (made an admin or added to a team: the
+			// store comes in; no longer: it goes, its clone left on
+			// disk), so the entry is copied again.
 		case orgconf.SourceStale:
 		case orgconf.SourceUnstamped, orgconf.SourceOtherStore:
 			if !orgconf.SharedOf(o).Equal(mine) {
@@ -133,7 +175,11 @@ func refreshOrgSources(ctx context.Context, home string, urls map[store.Source]s
 			}
 		}
 		sh, _ := keepMovedStores(home, orgconf.SharedOf(o), mine)
-		_ = writeOrgSource(home, orgRefreshLockWait, o.Name, sh, sg.Source()) // best effort, see above
+		if writeOrgSource(home, orgRefreshLockWait, o.Name, sh, sg.Source()) == nil { // best effort, see above
+			// D-727: a team (or admins) store this copy stops listing
+			// for the person is said once, by the next lore sync
+			recordDroppedStores(home, droppedRestricted(o.Name, orgconf.SharedOf(o), mine, sg.Shared()))
+		}
 	}
 }
 
@@ -152,14 +198,15 @@ func mineOf(ctx context.Context, cfg *orgconf.Config, o *orgconf.Org, sg orgcfg.
 	return sg.SharedFor(ctx, orgPersonKey(cfg, o))
 }
 
-// adminsOnlyDiffer reports whether the entry's copy have and the person's
-// copy of the current file want list different admins-only stores: the
-// person's role changed since the copy (D-442).
-func adminsOnlyDiffer(have, want orgconf.Shared) bool {
+// restrictedDiffer reports whether the entry's copy have and the person's
+// copy of the current file want list different admins-only or team
+// stores: the person's role or teams changed since the copy (D-442,
+// D-727).
+func restrictedDiffer(have, want orgconf.Shared) bool {
 	names := func(sh orgconf.Shared) []string {
 		var out []string
 		for _, s := range sh.Stores {
-			if s.AdminsOnly() {
+			if s.Restricted() {
 				out = append(out, s.URL)
 			}
 		}
@@ -244,12 +291,17 @@ func setOrgSourceNode(root *yaml.Node, name string, sh orgconf.Shared, src orgco
 	if err := setOrgKey(entry, orgKeyDefaults, sh.Defaults, len(sh.Defaults.ClientRepos) == 0); err != nil {
 		return err
 	}
+	// devco:D-735: the org's floor, which folders and live refs this
+	// machine creates for the org get
+	if err := setOrgKey(entry, orgKeyMinLore, sh.MinLoreVersion, sh.MinLoreVersion == ""); err != nil {
+		return err
+	}
 	return setOrgKey(entry, orgKeySource, src, false)
 }
 
 // orgKeyValue is a value setOrgSourceNode writes.
 type orgKeyValue interface {
-	[]orgconf.Store | []string | orgconf.OrgDefaults | orgconf.OrgSource
+	[]orgconf.Store | []string | orgconf.OrgDefaults | orgconf.OrgSource | string
 }
 
 // setOrgKey sets key of entry to v (removed when empty).
@@ -284,17 +336,35 @@ func (a *App) DoctorOrgSources(ctx context.Context) ([]DoctorFinding, error) {
 		return nil, nil
 	}
 	var out []DoctorFinding
+	for _, n := range orgcfg.NoAccessStores(a.opts.Home, cfg, nil) {
+		// D-726: a store this login cannot reach is skipped by every read;
+		// information with what to ask, nothing for lore to fix
+		out = append(out, DoctorFinding{Check: DoctorCheckOrgSource, Level: DoctorNote, Message: orgcfg.NoAccessNote(n)})
+	}
 	for i := range cfg.Orgs {
 		o := &cfg.Orgs[i]
-		sg, ok := orgSuggestionLocal(ctx, a.opts.Home, cfg, o)
-		if !ok {
+		sg, serr := orgSuggestionLocalErr(ctx, a.opts.Home, cfg, o)
+		if errs.Has(serr, errs.OldLore) {
+			// D-873: a newer lore_org is read by no command; the entry
+			// keeps what it last copied until this lore is upgraded
+			var le *errs.Error
+			_ = errors.As(serr, &le) // errs.Has found it
+			out = append(out, DoctorFinding{Check: DoctorCheckOrgSource, Level: DoctorWarning, Fix: unknownAudienceFix,
+				Message: "org " + o.Name + ": " + le.Message + "; the org entry keeps what it last copied"})
 			continue
 		}
-		if _, skipped := mineOf(ctx, cfg, o, sg); len(skipped) > 0 {
+		if serr != nil || sg.Version == "" {
+			continue
+		}
+		_, skipped := mineOf(ctx, cfg, o, sg)
+		if known := knownSkippedStores(skipped); len(known) > 0 {
 			// D-442: say why a store of the org is not on this machine, as
 			// information: nothing to fix
-			out = append(out, DoctorFinding{Check: DoctorCheckOrgSource, Level: DoctorNote, Message: strings.TrimPrefix(skippedStoresNote(o.Name, skipped), " · ")})
+			out = append(out, DoctorFinding{Check: DoctorCheckOrgSource, Level: DoctorNote, Message: strings.TrimPrefix(skippedStoresNote(o.Name, known), " · ")})
 		}
+		// D-734: a store of an audience this lore does not know is a
+		// warning with the upgrade, never left out without a word
+		out = append(out, unknownAudienceFindings(o.Name, a.BinaryVersion(), skipped)...)
 		msg := ""
 		switch orgconf.StateOf(o, sg.StoreID, sg.Version) {
 		case orgconf.SourceCurrent:

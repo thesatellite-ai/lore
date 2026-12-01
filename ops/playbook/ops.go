@@ -7,9 +7,10 @@ package playbook
 import (
 	"cmp"
 	"context"
+	"strings"
+
 	"github.com/thesatellite-ai/lore/ops/internal/auditrec"
 	"github.com/thesatellite-ai/lore/ops/internal/creator"
-	"strings"
 
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -164,12 +165,12 @@ func (o ops) add(ctx context.Context, in AddIn) (content.WriteOut, error) {
 // (OV30-2, applied by Narrow).
 func (o ops) list(ctx context.Context, in ListIn) (ListOut, error) {
 	ctx = in.Deleted(ctx, o.c.Table) // DELETION 3.2: --include-deleted / --deleted-only
-	project, err := o.c.ProjectFilter(ctx, in.Project)
+	project, err := o.c.ProjectScopeOf(ctx, in.Project)
 	if err != nil {
 		return ListOut{}, err
 	}
-	rows, err := o.c.List(ctx, in.Store, func(r row.Row) bool {
-		return project == "" || content.Field(r, content.FieldProject) == project
+	rows, err := o.c.List(ctx, in.Store, func(src store.Source, r row.Row) bool {
+		return project.Keeps(src, r)
 	})
 	if err != nil {
 		return ListOut{}, err
@@ -214,16 +215,16 @@ func (o ops) edit(ctx context.Context, in EditIn) (content.WriteOut, error) {
 
 // search matches the query over name + body in every attached store.
 func (o ops) search(ctx context.Context, in SearchIn) (SearchOut, error) {
-	project, err := o.c.ProjectFilter(ctx, in.Project)
+	project, err := o.c.ProjectScopeOf(ctx, in.Project)
 	if err != nil {
 		return SearchOut{}, err
 	}
-	found, err := o.c.Search(ctx, content.SearchArgs{Query: in.Query, Limit: in.Limit, Columns: in.Columns, IncludeArchived: in.IncludeArchived, Store: in.Store},
-		func(r row.Row) bool { return project == "" || content.Field(r, content.FieldProject) == project })
+	found, more, err := o.c.Search(ctx, content.SearchArgs{Query: in.Query, Limit: in.Limit, Columns: in.Columns, IncludeArchived: in.IncludeArchived, Store: in.Store},
+		func(src store.Source, r row.Row) bool { return project.Keeps(src, r) })
 	if err != nil {
 		return SearchOut{}, err
 	}
-	out := SearchOut{SchemaVersion: content.SchemaVersion, Kind: KindSearch, Query: in.Query}
+	out := SearchOut{SchemaVersion: content.SchemaVersion, Kind: KindSearch, Query: in.Query, More: more}
 	for _, f := range found {
 		out.Data = append(out.Data, SearchHit{
 			ID: f.Row.ID.String(), Score: f.Score, Snippet: f.Snippet, Store: content.SourceOf(o.c.Labeler(), f.Source), Label: content.Label(o.c.Labeler(), f.Source),

@@ -77,7 +77,7 @@ type config struct {
 	// (WithTrailers): lore's own commits only, never a person's (FQ7).
 	trailers []string
 	// trailerFuncs add trailers asked for at each commit (WithTrailerFunc)
-	trailerFuncs []func() []string
+	trailerFuncs []func(context.Context) []string
 	// route gives the per-call git options and environment of the active
 	// setup's ssh route (WithRoute); nil = none.
 	route func(ctx context.Context, remote string) (args, env []string)
@@ -101,6 +101,37 @@ type config struct {
 	// identitySay is told when a write or sync gave an existing clone its
 	// identity (WithCloneIdentitySay); nil = nobody.
 	identitySay func(ctx context.Context, dir string, id CloneIdentity)
+	// folderFloor is the lore version the store's org declares its stores
+	// need (WithFolderFloor); nil = none.
+	folderFloor func(ctx context.Context, remote string) string
+	// markerOrg is the org and main store url the marker a first write
+	// adds names (WithMarkerOrg); nil = none.
+	markerOrg func(ctx context.Context, remote string) (org, main string)
+	// cloneFilter is store.clone_filter (WithCloneFilter, blobless.go):
+	// CloneFilterBlobless makes a new clone blobless; "" or none = full.
+	cloneFilter string
+}
+
+// WithMarkerOrg gives the backend the org (and the url of its main store)
+// that a store's new lore-store.yaml names ("", "" none; wire passes what
+// an admin's sync would name, devco:D-721). Why: the first row write into
+// an empty store adds the marker; naming the org there keeps that first
+// commit the only one, instead of the admin's next sync adding a second
+// just to name the org. Asked only when a write adds the marker, with
+// the remote url the clone fetches from.
+func WithMarkerOrg(f func(ctx context.Context, remote string) (org, main string)) Option {
+	return func(c *config) { c.markerOrg = f }
+}
+
+// WithFolderFloor gives the backend the lore version the org of a store
+// declares its stores need ("" none; wire passes the org entry's
+// min_lore_version, copied from lore-org.yaml). A folder the store clone
+// creates (its first write) declares it as its min_lore_version, so an
+// older lore is read-only in a folder made after the declaration too
+// (devco:D-735). It is asked only when a folder is created, with the
+// remote url the clone fetches from.
+func WithFolderFloor(f func(ctx context.Context, remote string) string) Option {
+	return func(c *config) { c.folderFloor = f }
 }
 
 // withOwnClone marks the clone NewOpener opens as a person's own clone.
@@ -177,10 +208,11 @@ func WithTrailers(lines ...string) Option {
 }
 
 // WithTrailerFunc adds trailer lines asked for at each commit (f is
-// called then, so a caller can resolve them lazily): wire names the agent
-// a person's commits were made through (Lore-Agent) here, because a
-// clone's git identity is always the person (owner bug 12).
-func WithTrailerFunc(f func() []string) Option {
+// called then, with the write's ctx, so a caller can resolve them lazily).
+// The ctx is the write's own (devco:D-695). No trailer names an agent: a
+// lore commit is the person's in author, committer and message
+// (devco:D-983; older versions added a Lore-Agent trailer here).
+func WithTrailerFunc(f func(context.Context) []string) Option {
 	return func(c *config) {
 		if f != nil {
 			c.trailerFuncs = append(c.trailerFuncs, f)
@@ -205,11 +237,11 @@ func Join(opts ...Option) Option {
 // extra ones (store.CommitTrailers, e.g. Lore-Moved-To; PROVENANCE 5.4),
 // after one blank line (git interpret-trailers form); msg unchanged when
 // there are none. A blank or multi-line entry is dropped.
-func (c config) withTrailers(msg string, extra ...string) string {
+func (c config) withTrailers(ctx context.Context, msg string, extra ...string) string {
 	var keep []string
 	all := slices.Clone(c.trailers)
 	for _, f := range c.trailerFuncs {
-		all = append(all, f()...)
+		all = append(all, f(ctx)...)
 	}
 	for _, t := range slices.Concat(all, extra) {
 		if t = strings.TrimSpace(t); t != "" && !strings.ContainsAny(t, "\r\n") {

@@ -110,6 +110,7 @@ $ ls .git/lore
 fetch-stamp
 identity
 lock
+maint-stamp
 remote-tip
 state
 $ head -12 README.md
@@ -157,8 +158,8 @@ lore-store.yaml
 
 # alice, in website
 $ lore sync
-lore: pushed store notes: commit 9b40ce7 to branch main (6 commits, 5 row files)
-store notes: pushed (sent 6, received 0, merged 0, refused 0); rows: 5 sent
+lore: pushed store notes: commit 05513aa to branch main (4 commits, 5 row files)
+store notes: pushed (sent 4, received 0, merged 0, refused 0); rows: 5 sent
 $ lore store use --path ~/code/notes --yes
 ✓ store notes now uses your clone ~/code/notes (recorded on this machine only)
   before: ~/.lore/stores/acme/notes
@@ -179,11 +180,35 @@ $ lore store use --default notes --yes
 ## What lore never does in a store clone
 
 - **A read never pushes and never sets up git.** A command that only reads (`list`, `show`, `search`, `where`, `doctor`) may fetch the store and fast-forward lore's clone, but it never pushes; when commits wait, it says `N local commit(s) wait to be pushed; a read never pushes: run lore sync`. It never installs the merge driver, hooks or your clone identity either; at most it prints one line naming the command that will (`lore sync`, `lore fix`, or the next write).
-- **A read in a new folder writes nothing.** A folder's project row is made by the first write in it (in that write's run, committed as `lore: project add prj_…: <folder>`). Every read before it (a list, `lore search`, `lore context`, `lore sql`, `lore whoami`, `lore doctor`) and every preview (`--dry-run` of any command, `lore render --check`, `--report`, `--trend`) leaves the clone exactly as it was: no commit, no file, no push.
+- **A read in a new folder writes nothing.** A folder's project row is made by the first write in it, in that write's commit (`lore: memory add mem_… (+ actor act_…, project prj_…)`; its own `lore: project add prj_…` commit when the write names no project). Every read before it (a list, `lore search`, `lore context`, `lore sql`, `lore whoami`, `lore doctor`) and every preview (`--dry-run` of any command, `lore render --check`, `--report`, `--trend`) leaves the clone exactly as it was: no commit, no file, no push.
 - **A read at the clone's root reads every folder.** The root of a store clone holds every folder's rows and is no project's folder, so a list or search there with no `--project` (`lore pattern list`, `lore tag list`, `lore repo list`, `lore link list`, the other kinds too) shows every folder's rows, as `lore memory list` does, and never makes a project row (`lore repo list` there, and under `--setup` from any folder, lists the repos recorded in every folder of the org's stores). `lore project show` with no name refuses there, saying the folder is the root of a store, and names the way out (`lore project show --id <name>`, `--store <store>`, `lore setup check --setup <name>`).
 - **It never touches your global git config.** The identity, merge driver and hook lore needs are written into the clone's own `.git/config`, `.git/info/attributes` and `.git/hooks/pre-commit`, each announced the first time ([Plain git in the store](editing-by-hand.md#plain-git-in-the-store)).
-- **The clone's git identity is always a person.** lore writes your name and email (in an org store, your identity in that org) as the clone's `user.name` and `user.email`, never an agent's. When an agent writes for you, the agent is named in a `Lore-Agent:` trailer of lore's commit, not in its author. `lore doctor` flags a clone whose identity is not yours (`store_identity`) with the exact command, and `lore fix` corrects it.
+- **The clone's git identity is always a person.** lore writes your name and email (in an org store, your identity in that org) as the clone's `user.name` and `user.email`, never an agent's. When an agent writes for you, lore's commit names only you (author, committer and message); the agent is credited on the rows it writes. `lore doctor` warns (`agent_commits`) about commits an older lore signed as an agent and prints how to rewrite them. `lore doctor` flags a clone whose identity is not yours (`store_identity`) with the exact command, and `lore fix` corrects it.
 - **It never deletes a file of yours.** Files that are not rows are reported by `lore doctor` (`store_files`) and left alone.
+
+## Lore keeps the clone packed
+
+Each write is one commit, and git stores every new commit, folder tree and row as its own small file until something packs them; git's own automatic clean-up waits for thousands of those files, so a busy store's clone used to grow to many times the size of its rows. Lore now packs its clones itself:
+
+- **At most once a day, in the background.** After any command, when a clone's last pass is older than `store.maintenance_every` (default `24h`), lore starts one `lore store maintain --all --due` in the background and the command you ran ends as usual. The pass packs the loose objects (and rolls small packs into bigger ones), removes unreachable objects older than two weeks, and writes git's commit-graph with changed-path filters, which makes per-row history (`lore task history --id <id> --git`) and lore's checks of who changed what faster. A clone lore just made is packed already; its first pass is a day later, and a small clone with nothing to pack is only marked as done.
+- **It never makes a command wait.** A second pass on the same clone skips at once; the pass never waits for the store lock (when a command holds it, the pass still packs and leaves the ref tidy-up for the next day). It changes no row, no branch and nothing on the remote, and runs with one pack thread.
+- **Git's own auto clean-up is off in the clone** (`gc.auto=0`, `maintenance.auto=false`), so git never starts one in the middle of a lore write.
+- **Run it now:** `lore store maintain --all` packs every clone and prints each one's size before and after; `lore store maintain --store <name>` packs one (a store name, its url, or its folder under `~/.lore/stores`, such as `acme/notes`). `lore doctor` shows a `store_maintenance` note for a clone whose `.git` is over twice the size of its packs (its size, packs, loose objects and last pass), with that command.
+- **Turn it off** for this machine with `store: {maintenance: off}` in `~/.lore/config.yaml` ([config](../reference/config.md)); a person's own clone (`lore store use`) is packed only when named with `--store`.
+
+## Blobless clones (opt-in)
+
+A store's clone holds every version of every row since the store began. With `store: {clone_filter: blob:none}` in `~/.lore/config.yaml` ([config](../reference/config.md)), every store clone this machine makes from then on is **blobless**: it holds every commit and folder tree (so ancestry, merges and lore's checks of who changed what work as before) but only the row files it checks out; an older version is fetched from the store's remote the first time a read needs it. It is never a shallow clone (`--depth`), which would break that history.
+
+- **New history comes complete.** Every later fetch brings new commits with all their files, so a blobless clone only ever lacks versions older than the clone itself.
+- **Missing versions are fetched in one request**, never one at a time: lore lists what a read lacks and asks the remote for all of it at once.
+- **Offline it says so.** With `LORE_OFFLINE=1` (or no network), a read that needs an old version the clone lacks, such as `lore task history --id <id> --git`, stops with `E_OFFLINE` and names `lore store prefetch --store <name>`; it never prints fewer versions. Reads of the current rows (`show`, `list`, `search`, `ask`) never need the network.
+- **Before going offline,** `lore store prefetch --store <name>` fetches every old version the clone lacks, in one request; a full clone has nothing to fetch.
+- **Existing clones stay as they are.** A full clone cannot drop its old versions in place; `lore store reclone --store <name> --filter blob:none` makes it again blobless, and `--filter none` makes a blobless one full again. The new clone takes over lore's state of the old one (its saved check of who changed what, the remote tip it saw, its claims), and the old one is kept under `~/.lore/cache/replaced-clones/` for a week, then the daily pass removes it. A clone with commits the remote does not have yet is refused: `lore sync` first.
+- **The first read of a new blobless clone still fetches most old versions.** Lore checks every commit of the store's history for who wrote what when it first reads a new clone, and that check reads every version of every row, so today it fetches them (in one request) and the clone ends up about as big as a full one. A clone made by `lore store reclone` keeps the old clone's saved check and skips that. This is why the setting is off by default; it becomes the default once that first check no longer reads old versions.
+- **Moving a store** (`lore store set-url`) first fetches every old version into a blobless clone, since the store's new address starts empty and the old one is the only place they live; offline it changes nothing.
+- **A server without partial clone support** sends everything; lore notices and the clone is a full one.
+- **Every machine of a team should run lore 0.1.54 or later** before anyone turns this on: an older lore read a version a blobless clone lacks as no such version.
 
 ## Every store at once, from anywhere
 
@@ -204,7 +229,7 @@ The example section `files` runs every step on this page in a throwaway world: [
 - **Deleting the clone while commits wait loses them.** A clone with nothing unpushed is safe to delete (lore clones it again when needed); `lore store forget` removes it cleanly and refuses while work waits.
 - **Do not put your own project files in a store.** lore leaves them alone, but your teammates get them too if you commit them; `lore doctor` lists them.
 - **A folder named like a kind of row is refused.** `lore store folder add --store notes --folder tasks` names the reserved names; pick another name.
-- **A folder another store of the org already holds is refused.** Folder names are unique across an org's stores (as `lore org link` refuses a duplicate): `lore store folder add --store <store> --folder acme` on one of the org's stores when the org's client store already has `acme/` answers `E_INVALID_INPUT` naming that store; write there with `--to <that store>/acme`, or pick another name.
+- **A folder another store of the org already holds is refused.** Folder names are unique across an org's stores (as `lore org link` refuses a duplicate): `lore store folder add --store <store> --folder acme` on one of the org's stores when the org's client store already has `acme/` answers `E_INVALID_INPUT` naming that store; write there with `--to <that store>/acme`, move the folder over keeping its name with `lore move --from <client-store>/acme --to <store>/acme --dry-run` (the hint prints it), or pick another name.
 
 ## Related
 

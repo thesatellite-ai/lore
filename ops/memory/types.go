@@ -1,6 +1,7 @@
 package memory
 
 import (
+	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	"time"
 
 	"github.com/thesatellite-ai/lore/engine"
@@ -52,7 +53,7 @@ type AddIn struct {
 	Kind string `json:"kind,omitempty" flag:"kind" desc:"core | retrieved | episodic | procedural | archival (default retrieved)"`
 	// Source is source_kind; empty means manual.
 	Source string `json:"source,omitempty" flag:"source" desc:"source_kind: manual | learn-from | agent-proposal | plugin | imported (default manual)"`
-	To     string `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	To     string `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 	// Repo scopes the memory to one repo of the project (mount name or
 	// rep_ id); empty is the project-wide ("master") scope.
 	Repo string `json:"repo,omitempty" flag:"repo" desc:"scope to a repo of the project (mount name or rep_ id; default project-wide)"`
@@ -79,6 +80,10 @@ type AddIn struct {
 	// over (project, key), so a retry with the same key finds the row it
 	// stored and returns it without writing; stored as idempotency_key.
 	Key string `json:"key,omitempty" flag:"key" desc:"idempotency key: a retry with the same key returns the memory already added and writes nothing"`
+	// At is the date the memory is about, stored as valid_at (P-9): a
+	// note written today about last week's call carries last week, and
+	// --since/--until of memory list/search and lore search find it there.
+	At string `json:"at,omitempty" flag:"at" desc:"the date this memory is about, stored as valid_at (YYYY-MM-DD, RFC3339 or a phrase: yesterday, mon, in 3d; default none: list/search --since/--until then use when it was added)"`
 }
 
 // WriteOut is the output of every write operation: the row's id, the store
@@ -94,6 +99,10 @@ type WriteOut struct {
 	Existing bool `json:"existing,omitempty"`
 	// CarriedMeta is how many metadata keys a --supersedes add copied (3.19).
 	CarriedMeta int `json:"carried_meta,omitempty"`
+	// Duplicates are the memories a move brings that repeat a memory --to
+	// already holds (devco D-854, the shape of row.move's): listed, both
+	// kept, never merged.
+	Duplicates []opsstores.NearDuplicate `json:"duplicates,omitempty"`
 	// Human is the v0.1.17 human line(s) the op set for this write (see
 	// Text); never part of --json or REST.
 	Human string `json:"-"`
@@ -121,6 +130,10 @@ type ListIn struct {
 	// Tags keeps memories carrying every named tag.
 	Tags  []string `json:"tags,omitempty" flag:"tag" desc:"only memories with this tag (repeatable: all must match)"`
 	Store string   `json:"store,omitempty" flag:"store" alias:"to" desc:"only memories of this store and its folders, <store>/<folder> (default every attached store)"`
+	// Since / Until keep memories whose date (valid_at, else created_at;
+	// schema.RowDate) falls in the window, days inclusive (P-9).
+	Since string `json:"since,omitempty" flag:"since" desc:"only memories about this day or later: valid_at (memory add --at), else when added (YYYY-MM-DD or a date phrase)"`
+	Until string `json:"until,omitempty" flag:"until" desc:"only memories about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
 	// MetaFlags: --meta / --place / --sort meta.<key> (METADATA 3.7).
 	metalist.Flags
 	// --limit / --page: the shared paging flags of every list (op.PageFlags, T-4).
@@ -135,6 +148,10 @@ type ListOut struct {
 	Data          []Record `json:"data"`
 	// Notes are the metadata filter's lines (METADATA 3.7, 3.13).
 	Notes []string `json:"notes,omitempty"`
+	// now is when the list was read: a memory whose valid_until is not
+	// after it prints as history (devco D-820); --json already carries
+	// valid_until and superseded_by_id.
+	now time.Time
 }
 
 // Record is one memory in v0.1.17's --json form: the ent Memory struct's
@@ -244,6 +261,8 @@ type EditIn struct {
 	// Tags adds and Untags removes tags by name (repeatable).
 	Tags   []string `json:"tags,omitempty" flag:"tag" desc:"add this tag (repeatable; the tag must exist)"`
 	Untags []string `json:"untags,omitempty" flag:"untag" desc:"remove this tag (repeatable)"`
+	// At changes the date the memory is about (valid_at, P-9).
+	At string `json:"at,omitempty" flag:"at" desc:"new date this memory is about, stored as valid_at (YYYY-MM-DD, RFC3339 or a date phrase)"`
 }
 
 // DeleteIn is the input of memory.delete.
@@ -278,9 +297,13 @@ type SearchIn struct {
 	Columns    []string `json:"columns,omitempty" flag:"column" desc:"restrict MATCH to these full-text fields (repeatable)"`
 	// Limit caps the hits AFTER the scope filter; 0 means
 	// DefaultSearchLimit.
-	Limit           int    `json:"limit,omitempty" flag:"limit" min:"1" desc:"at most this many results (default 10)"`
+	Limit           int    `json:"limit,omitempty" flag:"limit" min:"1" desc:"at most this many results (default 10); a cut list ends with a note and --json says \"more\": true"`
 	IncludeArchived bool   `json:"include_archived,omitempty" flag:"include-archived" desc:"include archived memories"`
 	Store           string `json:"store,omitempty" flag:"store" alias:"to" desc:"only memories of this store and its folders, <store>/<folder> (default every attached store)"`
+	// Since / Until keep memories whose date (valid_at, else created_at;
+	// schema.RowDate) falls in the window, days inclusive (P-9).
+	Since string `json:"since,omitempty" flag:"since" desc:"only memories about this day or later: valid_at (memory add --at), else when added (YYYY-MM-DD or a date phrase)"`
+	Until string `json:"until,omitempty" flag:"until" desc:"only memories about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
 }
 
 // SearchOut is the output of memory.search: v0.1.17's search envelope
@@ -291,6 +314,11 @@ type SearchOut struct {
 	Query         string      `json:"query"`
 	Count         int         `json:"count"`
 	Data          []SearchHit `json:"data"`
+	// More says the hits are cut at --limit: more memories in scope match
+	// (devco D-767; ten listed of fifty read as the whole answer).
+	More bool `json:"more,omitempty" desc:"more memories match than are listed; raise --limit to list more"`
+	// limit is the --limit the search ran with, for the cut note.
+	limit int
 }
 
 // SearchHit is one v0.1.17 search hit (entitySearchHit): id, BM25 score,
@@ -302,6 +330,9 @@ type SearchHit struct {
 	Row     HitRow  `json:"row"`
 	// Store is set for a hit of a store other than the repo's own.
 	Store store.SourceRef `json:"_source,omitempty,omitzero"`
+	// history marks a hit that is no longer current (schema.RowHistory,
+	// devco D-820) in the text; --json carries the row's own fields.
+	history string
 	// Label is v0.1.17's `_label`: "[<store label>]" (opsmemory.Label).
 	Label string `json:"_label,omitempty"`
 	// Meta / MetaMasked are the row's metadata by name, sensitive values

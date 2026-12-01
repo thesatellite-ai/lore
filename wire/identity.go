@@ -7,12 +7,12 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"testing"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/machine"
-	"github.com/thesatellite-ai/lore/adapters/procwalk"
 	"github.com/thesatellite-ai/lore/logic/agentdetect"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -76,7 +76,9 @@ func (a *App) StoreIdentities(ctx context.Context) ([]StoreIdentity, error) {
 // In loretest builds LORE_NO_DETECT=1 makes it see nothing (cl-gate).
 func DetectAgent() (agentdetect.Result, error) {
 	return detectAgent(func() agentdetect.Inputs {
-		return agentdetect.Inputs{Getenv: os.Getenv, TTY: stdinTTY(), Procs: procwalk.New(), Files: machine.OSFiles{}}
+		// a test binary walks no process tree and reads no terminal, so
+		// the shell running `go test` cannot change the answer (detect_testbinary.go)
+		return detectInputs(testing.Testing() && !hermeticOff())
 	})
 }
 
@@ -111,14 +113,15 @@ func (a *App) Who(ctx context.Context) (identity.Resolved, error) {
 
 // CallerAgent is the agent name the CLI puts on op.Caller.Agent so
 // agents.person_only also fires on the CLI (8.2): the stable key of an
-// agent identity (detected or LORE_ACTOR=agent:…), "" for a person, the
+// agent identity (detected or LORE_ACTOR=agent:…) or of a bot
+// (LORE_ACTOR=plugin:…, Resolved.PolicyAgent), "" for a person, the
 // CI actor, or an App whose actor was set by Options.
 func (a *App) CallerAgent(ctx context.Context) string {
 	who, err := a.Who(ctx)
 	if err != nil {
 		return ""
 	}
-	return who.Agent
+	return who.PolicyAgent() // a bot counts as an agent for every policy (H-259)
 }
 
 // ---- machine profile (AGENT_IDENTITY_DESIGN 6.8, CFG11) ----
@@ -299,8 +302,10 @@ func (a *App) wroteToMachineTarget(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	st.actorMu.Lock()
-	defer st.actorMu.Unlock()
+	// a chain that already holds actorMu (D-738) gets a no-op unlock: its
+	// holder is parked in the call this one runs inside, so the map is read as it stands
+	_, unlock, _ := lockActors(ctx, st)
+	defer unlock()
 	return st.wroteTo[target]
 }
 

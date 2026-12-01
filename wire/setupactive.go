@@ -43,7 +43,6 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/adapters/probe"
-	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/onboard"
 	"github.com/thesatellite-ai/lore/logic/orgresolve"
@@ -670,7 +669,7 @@ func checkPersonalTarget(ctx context.Context, home, dir, to string, instead func
 // `--to me` has no personal store, in the order to try them. Why (devco
 // D-690, owner use pass 4 weak 7): the refusal offered "--to repo" first,
 // which an own repo linked to a store folder refuses (its notes live in
-// the folder). A repo linked by its remote (no .lore/) offers its linked
+// the folder). A repo linked by its remote (no project id) offers its linked
 // folder as <org>/<folder>; a lore project offers repo, then its linked
 // folder when one is attached; anywhere else nothing is offered by name
 // (the caller prints the placeholder form and setup list).
@@ -680,7 +679,7 @@ func (a *App) personalNoneTargets(ctx context.Context) []string {
 		return nil
 	}
 	linked := a.linkedFolderTarget(ctx, top)
-	if a.LinkedByRemote(ctx) != "" && !loreFolderAt(top) {
+	if a.LinkedByRemote(ctx) != "" {
 		if linked != "" {
 			return []string{"--to " + linked}
 		}
@@ -701,7 +700,13 @@ func (a *App) personalNoneTargets(ctx context.Context) []string {
 // link's own --to (Options.RepoLinkTarget, set even when the folder is
 // not attached here); "" when no link names the repo.
 func (a *App) linkedFolderTarget(ctx context.Context, top string) string {
-	raw := rawOrgStores(ctx, a.opts)
+	return linkedFolderTargetOf(ctx, a.opts, top)
+}
+
+// linkedFolderTargetOf is linkedFolderTarget for code that holds only
+// Options (open's contractor gate, devco D-736).
+func linkedFolderTargetOf(ctx context.Context, opts Options, top string) string {
+	raw := rawOrgStores(ctx, opts)
 	for i, s := range renameOrgClashes(raw, top) {
 		if strings.Contains(string(raw[i].Name), targetSep) {
 			continue // the company (org/) folder, not the linked one
@@ -713,8 +718,8 @@ func (a *App) linkedFolderTarget(ctx context.Context, top string) string {
 			return string(s.Name) + targetSep + f
 		}
 	}
-	if a.opts.RepoLinkTarget != nil {
-		return a.opts.RepoLinkTarget(ctx)
+	if opts.RepoLinkTarget != nil {
+		return opts.RepoLinkTarget(ctx)
 	}
 	return ""
 }
@@ -734,10 +739,8 @@ func (a *App) checkMeTarget(ctx context.Context, e op.Entry, d op.Decoder) error
 	if err != nil {
 		return nil // the engine's Run reports the decode error itself
 	}
-	for _, tv := range in.Texts() {
-		if tv.Field == engine.InputTarget && tv.Text != "" {
-			return checkPersonalTarget(ctx, a.opts.Home, a.projectDir(), tv.Text, func() []string { return a.personalNoneTargets(ctx) })
-		}
+	if _, to := typedTarget(in); to != "" {
+		return checkPersonalTarget(ctx, a.opts.Home, a.projectDir(), to, func() []string { return a.personalNoneTargets(ctx) })
 	}
 	return nil
 }

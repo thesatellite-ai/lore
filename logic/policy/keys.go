@@ -72,6 +72,13 @@ const (
 	KeyBranchesLayers Key = "branches.layers"
 	// KeyBranchesDefaultMode: step 4, isolate (strictest) | share.
 	KeyBranchesDefaultMode Key = "branches.default_mode"
+	// KeyIdentityAgentDisplay: how a detected agent's coding tool shows in
+	// the files lore writes (actor display_name, migrated_via; issue #113;
+	// no git commit names the agent at all, devco:D-983): person
+	// (strictest) | agent | tool.
+	// The values mirror identity.AgentDisplays (this package imports no
+	// adapter).
+	KeyIdentityAgentDisplay Key = "identity.agent_display"
 	// KeyBranchesIsolate: step 2, glob patterns always isolated.
 	KeyBranchesIsolate Key = "branches.isolate"
 	// KeyBranchesMainLike: step 3, glob patterns that write to the shared
@@ -87,6 +94,15 @@ const (
 	// moves it to the trash.
 	KeyBranchesOrphanDays Key = "branches.orphan_days"
 	KeyAgentsPersonOnly   Key = "agents.person_only"
+	// KeyAgentsNoWrite: the agents a place refuses every write from (an
+	// agent name as lore detects it, e.g. codex, a bot's plugin:<label> or
+	// <label>, or "*" for every agent and bot (H-259);
+	// owner org-setup item 6, devco D-869). agents.person_only names
+	// commands, so a folder only people may change had no guard: this key
+	// names the place instead. It binds only the place whose own policies
+	// hold it (lore policy set --to <store>/<folder>), and the engine checks
+	// it in the one write sink, so every command that writes there obeys it.
+	KeyAgentsNoWrite Key = "agents.no_write"
 	// KeyAgentsMayManagePeople lets an agent run the team profile writes
 	// (actor edit, contacts, periods, offboard, rejoin, members, roles,
 	// contact types; TEAM_PROFILES 3.4, TS-4, TP-20). A flag, default
@@ -178,8 +194,13 @@ const (
 	KeyContextWarnAt Key = "context.warn_at"
 	// KeyContextHookCap: bytes of `lore context` output from a hook (under the 10,000-char hook cap).
 	KeyContextHookCap Key = "context.hook_cap"
+	// AgentHooksPersonal and AgentHooksShared are KeyContextAgentHooks' values.
+	AgentHooksPersonal = "personal"
+	AgentHooksShared   = "shared"
 	// KeyContextPromptSearch: lore setup --agent-hooks also installs the per-prompt search hook (CQ5: off).
 	KeyContextPromptSearch Key = "context.hooks.prompt_search"
+	// KeyContextAgentHooks: where lore setup --agent-hooks puts a tool's session hooks (D-732): personal (the tool's untracked file, .claude/settings.local.json) or shared (its committed file, .claude/settings.json).
+	KeyContextAgentHooks Key = "context.hooks.agent_hooks"
 	// KeyContextFullFile: render also writes .lore/LORE.full.md (CQ2).
 	KeyContextFullFile Key = "context.full_file"
 	// KeyContextDirFiles: render writes per-directory LORE.md files (6.2.7, CQ10): on by default in own repos; a client repo is off until set for that client.
@@ -253,13 +274,29 @@ const (
 	defaultContextHookCap       int64 = 9000
 	defaultContextBudgetDir     int64 = 8000
 	defaultContextBudgetDirCdx  int64 = 4000 // 6.1: each Codex folder block
-	defaultContextBudgetIntern  int64 = 8000 // 6.1: all private files of a repo
+	// defaultContextBudgetIntern: all private files of a repo (6.1). Why
+	// 32000 (devco D-725): 8000 sat under the pinned part of most real
+	// folders (300-row folders pin 17-23 KB of must rules and critical or
+	// high hotfixes, plus the org folder's rules), so every sync warned
+	// everyone. 32000 is the claude_code LORE.md budget: a typical
+	// company folder fits with room, and a folder over it pins more than
+	// ~8k tokens per session, which is worth an admin's look.
+	defaultContextBudgetIntern  int64 = 32000
 	defaultContextBudgetPath    int64 = 8000
 	defaultContextDirMinEntries int64 = 3
 	defaultContextChainMaxCodex int64 = 26000 // 6.1: 80% of Codex's 32 KiB cap (G-META-1)
 	defaultManagerTimeoutSec    int64 = 5     // SECRETS 6
 	ceilingManagerTimeoutSec    int64 = 30    // SECRETS 6: "max 30 s"
 )
+
+// ContextCeiling is the hard ceiling, in bytes, of everything lore adds
+// to one tool's instruction files together: the budgeted LORE.md, the
+// private per-store renders it imports, and the SessionStart answer. Why
+// (devco D-909): a client repo's private render pinned 175 must rules and
+// 61 critical/high hotfixes (146 KB) and a tool refused instruction files
+// over its total limit; a setting above the ceiling is clamped, never
+// honored, and render says so.
+const ContextCeiling = 40000
 
 // OnDetect is the value of secrets.on_detect.
 type OnDetect string
@@ -418,6 +455,8 @@ func Keys() []KeyDef {
 			Doc: "branch layers on: writes on an isolated code branch stay with that branch until lore branch land"},
 		{Key: KeyBranchesDefaultMode, Shape: ShapeRank, Choices: []string{"isolate", "share"}, Default: mustText("isolate"),
 			Doc: "a code branch no exact choice and no pattern names: isolate (its own layer) or share (the shared notes)"},
+		{Key: KeyIdentityAgentDisplay, Shape: ShapeRank, Choices: []string{"person", "agent", "tool"}, Default: mustText("tool"),
+			Doc: "a detected agent's name in written files: person (the person's name), agent (\"<person> (agent)\") or tool (\"<person> via <tool>\"); a lower level may only hide more"},
 		{Key: KeyBranchesIsolate, Shape: ShapeSet, Default: mustList(), Doc: "glob patterns of code branches that always get their own layer"},
 		{Key: KeyBranchesMainLike, Shape: ShapeSet, Default: mustTexts("dev", "staging", "release/*"),
 			Doc: "glob patterns of code branches that write to the shared notes (the default branch always does)"},
@@ -469,6 +508,8 @@ func Keys() []KeyDef {
 		{Key: KeyContextWarnAt, Shape: ShapeLimit, Ceiling: ceilingContextWarnAtPct, Default: value.Int(defaultContextWarnAtPct), Doc: "percent of a context budget above which doctor and lore render --check warn"},
 		{Key: KeyContextHookCap, Shape: ShapeLimit, Default: value.Int(defaultContextHookCap), Doc: "bytes of lore context output answered to a tool hook"},
 		// CQ5: off by default; off is the strict value (no search on every prompt).
+		// D-732: personal first (the strict value: no new file git would list).
+		{Key: KeyContextAgentHooks, Shape: ShapeRank, Choices: []string{AgentHooksPersonal, AgentHooksShared}, Default: mustText(AgentHooksPersonal), Doc: "where lore setup --agent-hooks puts the session hooks: personal (.claude/settings.local.json, never committed) or shared (.claude/settings.json, committed for the team)"},
 		{Key: KeyContextPromptSearch, Shape: ShapeFlag, Strict: false, Default: value.BoolOf(false), Doc: "lore setup --agent-hooks also installs the per-prompt search hook"},
 		{Key: KeyContextFullFile, Shape: ShapeFlag, Strict: false, Default: value.BoolOf(true), Doc: "lore render also writes .lore/LORE.full.md, every pinned entry in full"},
 		// CQ10: off is the strict value (no new files in a repo); client repos read an unset key as off.
@@ -490,6 +531,11 @@ func Keys() []KeyDef {
 		// --confirm; a lower level may not switch it back off.
 		{Key: KeyTrashPurgeOnDelete, Shape: ShapeFlag, Strict: true, Default: value.BoolOf(false), Doc: "every delete purges (tombstone, no trash) and needs --confirm"},
 		{Key: KeyAgentsPersonOnly, Shape: ShapeSet, Default: mustList(), Doc: "operations only a person may run"},
+		// A set: the place's own levels join, so a folder can only add
+		// agents to the list; an agent cannot take itself off it (its
+		// write of the policy row is a write into the same place).
+		{Key: KeyAgentsNoWrite, Shape: ShapeSet, Default: mustList(),
+			Doc: "agents and bots refused every write into the place holding this policy (an agent name, a bot's plugin:<label> or <label>, or * for every agent and bot); set it with --to <store>/<folder>"},
 		{Key: KeyAgentsMaxClaimsPerAgent, Shape: ShapeLimit, Default: value.Int(defaultMaxClaimsPerAgent),
 			Doc: "task claims one agent session (a person: one worktree) may hold at once; config.yaml may only lower it (at least 1)"},
 		// TS-4: false is stricter (agents refused), so a level that sets

@@ -19,6 +19,7 @@ package wire
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,7 +98,11 @@ func (a *App) runOutsideRepo(ctx context.Context, e op.Entry, d op.Decoder, c op
 		// folder, whatever this repo attaches.
 		// A read whose --store is op.StoreFlag (D-499: its operation
 		// does not filter by it) reads the store it names alone too.
-		orgRead := !write && (a.namesOrgRead(ctx, e, d) || routedStoreRead(e, d))
+		// A read naming the personal store (`--store me[/<folder>]`) reads
+		// it alone too (devco D-756): the repo's open attaches the personal
+		// store's root only, so `lore search --store me` and `lore sql run
+		// --store me` found none of the notes kept in its folders.
+		orgRead := !write && (a.namesOrgRead(ctx, e, d) || routedStoreRead(e, d) || a.personalRead(e, d))
 		// A read by id in a repo lore is not set up in reads the org
 		// folder holding the row, as an edit by id there writes it
 		// (devco D-551: memory edit --id worked, memory show --id refused).
@@ -157,13 +162,14 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 	if named, found := look.holderNamed(to); found {
 		h = named // an id live in two folders: the one --store names
 	}
+	byRow := false // to is the place holding the row, not one the person typed
 	if ok {
 		switch {
 		case to == "":
 			// ids are unique across the org's stores: a read by id finds
 			// its row as an edit by id does (devco D-550, D-553), with no
 			// --store and no setup covering this folder
-			to, useDefault = string(h.Name), false
+			to, useDefault, byRow = string(h.Name), false, true
 		case string(h.Name) == to:
 		case write:
 			holder = append(holder, h)
@@ -178,6 +184,13 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 			return op.Result{}, true, rowElsewhereErr(in, to, string(h.Name), spec.Name)
 		}
 	}
+	personalDefault := false
+	if useDefault && a.personalDefaultRead(ctx, e) {
+		// ask and search with no store named and no setup covering this
+		// folder read the personal store, as with --store me, where they
+		// refused E_NOT_A_STORE (personaldefault.go, devco:D-828)
+		to, useDefault, personalDefault = personalDefaultStore, false, true
+	}
 	if useDefault {
 		return a.runOnDefaultStore(ctx, e, d, c)
 	}
@@ -185,6 +198,9 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 		return op.Result{}, false, nil
 	}
 	target, created, err := a.outsideTarget(ctx, to, write, write && (c.Yes || createAsked(in)))
+	if err != nil && byRow && errs.CodeOf(err) == errs.NotFound {
+		return op.Result{}, true, a.rowStoreUnreachedErr(rowIDOf(in), to)
+	}
 	if err != nil {
 		return op.Result{}, true, err
 	}
@@ -204,6 +220,19 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 		}
 	}
 	also := append(a.companyFolderOf(ctx, target), holder...)
+	// devco D-712: a bulk move's --from folder is attached beside its
+	// target, writable (its tombstones land there), as prepareTarget
+	// attaches it in a repo; from the home folder `lore move --from
+	// <org>/<folder> --to <org>/<folder> --setup <s>` found "no attached
+	// store or folder" for the source while the target resolved
+	if src := bulkMoveSource(e, d); src != "" && write {
+		s, _, serr := a.outsideTarget(ctx, src, true, false)
+		if serr != nil {
+			return op.Result{}, true, serr
+		}
+		s.ReadOnly = false
+		also = append(also, s)
+	}
 	if !write {
 		// `--store <org>` reads every folder of the org's stores (D-431)
 		also = append(also, a.orgWideFolders(ctx, to, target)...)
@@ -228,9 +257,12 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 	if created.target != "" {
 		ctx = context.WithValue(ctx, newFolderKey{}, created)
 	}
-	res, err = eng.Run(ctx, e, d, c)
-	if err == nil && write {
+	res, err = a.runAsCaller(ctx, eng, e, d, c)
+	if err == nil && write && !previewRun(e, d) { // D-712: a dry run makes no project row
 		a.ensureFolderProject(ctx)
+	}
+	if err == nil && personalDefault {
+		markPersonalDefault(ctx) // App.Run adds the note after its other hooks
 	}
 	return res, true, err
 }
@@ -262,10 +294,16 @@ func (a *App) outsideTo(ctx context.Context, in op.Input, write bool, opName str
 			project = tv.Text
 		}
 	}
-	if filter == "" {
-		// an input naming its store through op.StoreRouter under another
-		// field (task show --from, devco D-507) routes as --store does
-		filter, _ = in.RoutedStore()
+	if _, typed := in.TargetFieldName(); typed {
+		// a write whose target flag is not --to (op.TargetFielder:
+		// handoff add --store) runs where it names, as --to does (D-966)
+		_, to = typedTarget(in)
+	}
+	// an input naming its store through op.StoreRouter routes as its
+	// router says: under another field (task show --from, devco D-507),
+	// or wider than its --store (resource show --with-refs, D-792)
+	if r, ok := in.RoutedStore(); ok {
+		filter = r
 	}
 	if to == "" && !write {
 		to = filter
@@ -326,7 +364,7 @@ func (a *App) projectFolderOutside(ctx context.Context, project string) (string,
 // "run git init".
 func (a *App) runOnDefaultStore(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (op.Result, bool, error) {
 	r, err := a.repoRoster(ctx)
-	if err != nil || r.src == store.SourceRepo {
+	if noOrgDefault(r, err) {
 		// E_NOT_A_STORE as before (exit 19, scripts key on it), but the
 		// hint names the flag: never "run git init here first". It names
 		// --setup too (devco:D-510, the where-you-stand matrix): from any
@@ -348,7 +386,7 @@ func (a *App) runOnDefaultStore(ctx context.Context, e op.Entry, d op.Decoder, c
 	if err != nil {
 		return op.Result{}, true, err
 	}
-	res, err := eng.Run(ctx, e, d, c)
+	res, err := a.runAsCaller(ctx, eng, e, d, c)
 	return res, true, err
 }
 
@@ -570,6 +608,11 @@ type rowLookup struct {
 	id     string
 	gone   *goneRow
 	looked []string
+	// skipped names each store the scans could not look in (no access at
+	// its last fetch, or unreadable), so "in no store" never hides one
+	// (devco D-741: a refused fetch's record hid two reachable stores and
+	// the refusal named only the other org's folders)
+	skipped []string
 	// livePath is the live row file found (a trashed row is live), ""
 	// when none was
 	livePath string
@@ -622,7 +665,11 @@ func (a *App) rowLookupOutside(ctx context.Context, in op.Input) (attach.Store, 
 	if h, ok := a.rowFolderIn(ctx, a.orgFolders(ctx), id, look); ok {
 		return h, true, look
 	}
-	h, ok := a.rowFolderIn(ctx, a.everyOrgFolders(ctx), id, look)
+	if h, ok := a.rowFolderIn(ctx, a.everyOrgFolders(ctx), id, look); ok {
+		return h, true, look
+	}
+	// devco:D-755: then the folders of the personal store (me/<folder>)
+	h, ok := a.rowFolderIn(ctx, a.personalIDScan(ctx), id, look)
 	return h, ok, look
 }
 
@@ -630,6 +677,16 @@ func (a *App) rowLookupOutside(ctx context.Context, in op.Input) (attach.Store, 
 // folder holding only a tombstone of id is no holder (look records it,
 // with every folder looked in).
 func (a *App) rowFolderIn(ctx context.Context, scan orgFolderScan, id string, look *rowLookup) (attach.Store, bool) {
+	for _, label := range scan.NoAccess {
+		if note := label + " (no access)"; !slices.Contains(look.skipped, note) {
+			look.skipped = append(look.skipped, note)
+		}
+	}
+	for _, label := range slices.Sorted(maps.Keys(scan.Unread)) {
+		if note := label + " (could not read it)"; !slices.Contains(look.skipped, note) {
+			look.skipped = append(look.skipped, note)
+		}
+	}
 	for _, f := range scan.Folders {
 		if f.Dir == "" {
 			continue
@@ -703,7 +760,7 @@ func (l *rowLookup) answer(to string) error {
 		for i, h := range l.live {
 			places[i] = h.place
 		}
-		return engine.AmbiguousIDErr(l.id, places)
+		return engine.AmbiguousIDErr(l.id, places, "") // no HLC read here: both directions
 	case l == nil || to != "" || l.livePath != "":
 		return nil
 	case l.gone != nil:
@@ -711,10 +768,29 @@ func (l *rowLookup) answer(to string) error {
 	case len(l.looked) == 0:
 		return nil
 	case storedRowID(l.id):
-		return noStoreHoldsErr(l.id, l.looked)
+		return noStoreHoldsErr(l.id, l.looked, l.skipped)
 	}
 	return nil
 }
+
+// rowStoreUnreachedErr is the refusal when the row an id command names was
+// found in place (<org>/<folder>) but no setup of this machine attaches
+// that store here. Why (devco:D-696): outsideTarget's own refusal talks
+// about "the stores --to takes here", and the person never typed --to;
+// this names the row's place and the --setup that reaches it.
+func (a *App) rowStoreUnreachedErr(id, place string) error {
+	base, _, _ := strings.Cut(place, targetSep)
+	setup := a.setupOfOrg(base)
+	hint := "add --setup " + setup + " to the same command (the setup of org " + base + ")"
+	if setup == "" {
+		hint = "add --setup <setup> to the same command, naming a setup of org " + base + "; lore setup list shows the setups"
+	}
+	return errs.New(errs.NotFound, "row "+id+" is in "+place+", a store no setup attaches here").WithHint(hint)
+}
+
+// onIDField is the input field comment, tag and reminder writes name the
+// row they are put on by (--on-id).
+const onIDField = "on_id"
 
 // trashTargetField is the input field trash restore and trash purge name
 // their row by (ops/trash TargetIn, PurgeIn).
@@ -730,12 +806,7 @@ func (a *App) withSetupOfTarget(ctx context.Context, in op.Input) context.Contex
 	if strings.TrimSpace(op.SetupOf(ctx)) != "" || strings.TrimSpace(os.Getenv(opssetup.EnvSetup)) != "" {
 		return ctx
 	}
-	var to string
-	for _, tv := range in.Texts() {
-		if tv.Field == engine.InputTarget {
-			to = tv.Text
-		}
-	}
+	_, to := typedTarget(in)
 	if to == "" {
 		to = routedWriteStore(in) // --store of a write (devco D-586)
 	}
@@ -815,7 +886,11 @@ func (a *App) orgHoldingRow(ctx context.Context, in op.Input) string {
 }
 
 // orgOfRow is orgHoldingRow for row id itself ("" for none): the org of
-// the home's org config whose store clone holds it.
+// the home's org config whose store clone holds it. The org of that store
+// is storeOrgs' answer, the same org the row's place is named by
+// (orgFolderStore), so the setup picked for it attaches the store under
+// that name (devco:D-696: a store two org entries list was the first
+// entry's here and the last one's there).
 func (a *App) orgOfRow(ctx context.Context, id string) string {
 	if id == "" {
 		return ""
@@ -824,6 +899,7 @@ func (a *App) orgOfRow(ctx context.Context, id string) string {
 	if err != nil || cfg == nil {
 		return ""
 	}
+	owners := a.storeOrgs()
 	for i := range cfg.Orgs {
 		for _, s := range a.orgConfigStores(cfg.Orgs[i].Name) {
 			dir, derr := a.storeDir(ctx, s)
@@ -831,6 +907,9 @@ func (a *App) orgOfRow(ctx context.Context, id string) string {
 				continue
 			}
 			if hits, _ := filepath.Glob(filepath.Join(dir, "*", "*", id+".json")); len(hits) > 0 {
+				if k, ok := storeKey(s.URL); ok && owners[k] != "" {
+					return owners[k]
+				}
 				return cfg.Orgs[i].Name
 			}
 		}
@@ -838,14 +917,24 @@ func (a *App) orgOfRow(ctx context.Context, id string) string {
 	return ""
 }
 
-// rowIDOf is the row id an input names (--id, or trash restore's target);
-// "" when none, or when it is a pattern rather than one id.
+// rowIDOf is the row id an input names (--id, or trash restore's target;
+// else the row a comment, tag or reminder is put on, --on-id); "" when
+// none, or when it is a pattern rather than one id. Why --on-id (devco:
+// D-696): `comment add --on-id <task>` from the home folder refused "not
+// inside a git work tree" while every --id command there found the row's
+// store; the comment belongs beside its row, so it finds it the same way.
 func rowIDOf(in op.Input) string {
-	id := ""
+	id, on := "", ""
 	for _, tv := range in.Texts() {
-		if tv.Field == idField || tv.Field == trashTargetField {
+		switch tv.Field {
+		case idField, trashTargetField:
 			id = strings.TrimSpace(tv.Text)
+		case onIDField:
+			on = strings.TrimSpace(tv.Text)
 		}
+	}
+	if id == "" {
+		id = on
 	}
 	if strings.ContainsAny(id, `/\*?[`) {
 		return ""
@@ -885,4 +974,27 @@ func namesPersonalStore(e op.Entry, d op.Decoder) bool {
 		}
 	}
 	return false
+}
+
+// personalRead reports whether d is a row read naming the personal store
+// with --store (or its alias --to): `--store me` or `--store me/<folder>`.
+// Such a read runs on the personal store alone from any folder, a repo
+// included, so it sees every folder of that store (personalFolders).
+// v0.1.17's local personal store (`personal.store: local`) is the
+// exception: only a repo's open attaches it (as me and me/everywhere,
+// localPersonalStores), so its reads keep the repo's path.
+func (a *App) personalRead(e op.Entry, d op.Decoder) bool {
+	if !orgReadOp(e.Spec()) || !namesPersonalStore(e, d) {
+		return false
+	}
+	mc, err := readMachineConfig(a.opts.Home)
+	return err == nil && mc.localPersonalV017(a.opts.Home) == ""
+}
+
+// previewRun reports whether d asks e for a preview only (--dry-run,
+// Spec.Previews): what Run does after a write (the folder's project row,
+// the machine profile) is skipped for it, since it wrote nothing (D-712).
+func previewRun(e op.Entry, d op.Decoder) bool {
+	in, err := e.Decode(d)
+	return err == nil && e.Spec().Previews(in)
 }

@@ -24,7 +24,9 @@ import (
 
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine/attach"
+	"github.com/thesatellite-ai/lore/logic/formatgate"
 	"github.com/thesatellite-ai/lore/logic/onboard"
 	"github.com/thesatellite-ai/lore/logic/storepush"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -134,7 +136,7 @@ func (a *App) pushView(ctx context.Context, name string, gb *git.Backend, place 
 	v := opsstores.PushView{Store: name, Place: opsstores.PlacePersonal}
 	switch place {
 	case placeOrg:
-		v.Place, v.Org, v.Admin = opsstores.PlaceOrg, org, isOrgAdmin(a.opts.Home, org)
+		v.Place, v.Org, v.Admin = opsstores.PlaceOrg, org, orgRosterAdmin(ctx, a.opts.Home, org)
 	case placeStore:
 		v.Place = opsstores.PlaceStore
 	}
@@ -149,6 +151,14 @@ func (a *App) pushView(ctx context.Context, name string, gb *git.Backend, place 
 	}
 	if s.CompactAfter > 0 {
 		v.CompactAfter = storepush.FormatAge(s.CompactAfter)
+	}
+	v.CompactArchive = storepush.CompactOff
+	if s.CompactArchive {
+		v.CompactArchive = storepush.CompactOn
+	}
+	v.Squash = storepush.SquashOn
+	if !s.Squash() {
+		v.Squash = storepush.SquashOff
 	}
 	v.Summary = s.Describe()
 	v.Epoch = gb.Epoch(ctx)
@@ -176,7 +186,7 @@ func normalized(cur storepush.Raw, set []storepush.Assignment) (storepush.Raw, e
 	for _, s := range set {
 		if _, err := storepush.Default().Apply(s.Key, s.Value); err != nil {
 			return cur, errs.New(errs.InvalidInput, "store set: "+err.Error()).
-				WithHint("push=now|batch|manual, push_every=<interval ≥ 1m>, compact=on|off, compact_after=<age ≥ 1d>")
+				WithHint("push=now|batch|manual, push_every=<interval ≥ 1m>, squash=on|off, compact=on|off, compact_after=<age ≥ 1d>")
 		}
 		v := strings.ToLower(strings.TrimSpace(s.Value))
 		if s.Key == storepush.KeyPushEvery || s.Key == storepush.KeyCompactAfter {
@@ -186,16 +196,7 @@ func normalized(cur storepush.Raw, set []storepush.Assignment) (storepush.Raw, e
 			}
 			v = storepush.FormatAge(d)
 		}
-		switch s.Key {
-		case storepush.KeyPush:
-			next.Push = v
-		case storepush.KeyPushEvery:
-			next.PushEvery = v
-		case storepush.KeyCompact:
-			next.Compact = v
-		case storepush.KeyCompactAfter:
-			next.CompactAfter = v
-		}
+		next = next.With(s.Key, v)
 	}
 	if _, err := storepush.FromRaw(next); err != nil {
 		return cur, errs.New(errs.InvalidInput, "store set: "+err.Error()).
@@ -237,8 +238,8 @@ func (a *App) SetStorePush(ctx context.Context, name string, set []storepush.Ass
 			}
 		}
 	case placeOrg, placeStore:
-		if place == placeOrg && !isOrgAdmin(a.opts.Home, org) {
-			return opsstores.PushView{}, errNotAdmin("store set", name, org)
+		if place == placeOrg && !orgRosterAdmin(ctx, a.opts.Home, org) {
+			return opsstores.PushView{}, errNotAdmin(a.opts.Home, "store set", name, org)
 		}
 		c, werr := a.setOrgStorePushAt(ctx, src, name, set)
 		if werr != nil {
@@ -292,7 +293,7 @@ func (a *App) setOrgStorePushAt(ctx context.Context, src attach.Store, name stri
 func writePersonalPush(home string, r storepush.Raw) error {
 	return editMachineConfig(home, func(root *yaml.Node) error {
 		p := mapChild(root, configKeyPersonal)
-		for _, kv := range [][2]string{{storepush.KeyPush, r.Push}, {storepush.KeyPushEvery, r.PushEvery}, {storepush.KeyCompact, r.Compact}, {storepush.KeyCompactAfter, r.CompactAfter}} {
+		for _, kv := range r.Pairs() {
 			if kv[1] == "" {
 				mapDelete(p, kv[0])
 				continue
@@ -315,10 +316,35 @@ func (a *App) CompactStore(ctx context.Context, in opsstores.CompactIn) (opsstor
 	}
 	defer done()
 	place, org = refinePlace(gb.Dir(), place, org)
-	if place == placeOrg && !isOrgAdmin(a.opts.Home, org) {
-		return opsstores.CompactOut{}, errNotAdmin("store compact", in.Store, org).WithHint("ask the org admin to run `lore store compact --store " + in.Store + "`; only an admin rewrites an org store's history")
+	if in.Verify { // a read: anyone with a copy checks it against the archive
+		v, verr := gb.VerifyEpoch(ctx)
+		if verr != nil {
+			return opsstores.CompactOut{}, verr
+		}
+		return opsstores.CompactOut{Store: in.Store, Verify: true, Verified: v.Verified, Reason: v.Reason, FromEpoch: v.Epoch, ToEpoch: v.Epoch,
+			Archive: v.Archive, OldTip: shortID(v.OldTip)}, nil
+	}
+	if place == placeOrg && !orgRosterAdmin(ctx, a.opts.Home, org) {
+		return opsstores.CompactOut{}, errNotAdmin(a.opts.Home, "store compact", in.Store, org).WithHint("ask the org admin to run `lore store compact --store " + in.Store + "`; only an admin rewrites an org store's history")
 	}
 	s := a.storeSettings(gb, place)
+	if !s.CompactArchive || !git.CompactV2Enabled() {
+		return opsstores.CompactOut{}, errs.New(errs.Refused, "store compact: compaction with an archive is behind its flag; "+in.Store+" needs compact_archive=on and the run LORE_COMPACT_V2=1").
+			WithHint("lore store set --store " + in.Store + " --settings compact_archive=on, then LORE_COMPACT_V2=1 lore store compact --store " + in.Store + " --dry-run")
+	}
+	// devco:D-1010: the org's floor refuses only the real run; a dry run
+	// shows its plan and says what the real run needs first
+	gap, raise := compactFloorGap(a.opts.Home, org, in.Store)
+	if gap != "" && !in.DryRun {
+		return opsstores.CompactOut{}, compactFloorErr(gap, raise)
+	}
+	if in.UndoEpoch != "" {
+		out, uerr := a.undoCompaction(ctx, gb, in, place, s)
+		if uerr == nil && in.DryRun && gap != "" {
+			out.WouldRefuse, out.Raise = gap, raise
+		}
+		return out, uerr
+	}
 	before := in.Before
 	switch {
 	case before != "":
@@ -338,10 +364,11 @@ func (a *App) CompactStore(ctx context.Context, in opsstores.CompactIn) (opsstor
 				WithHint("run `lore sync` in the repos that use that clone (or `lore store show` to find it), then compact again")
 		}
 	}
-	res, err := gb.Compact(ctx, git.CompactRequest{Cutoff: cutoff, DryRun: in.DryRun, Squash: s.Push != storepush.ModeNow})
+	res, err := gb.Compact(ctx, git.CompactRequest{Cutoff: cutoff, DryRun: in.DryRun, Squash: s.Squash()})
 	if err != nil {
 		return opsstores.CompactOut{}, err
 	}
+	wasDry := in.DryRun
 	if res.Nothing {
 		in.DryRun = false // nothing to do is an answer, not a plan
 	}
@@ -350,12 +377,91 @@ func (a *App) CompactStore(ctx context.Context, in opsstores.CompactIn) (opsstor
 		writeStamp(git.StateDirOf(gb.Dir()), pushStampFile, a.opts.Wall())
 	}
 	out := opsstores.CompactOut{Store: in.Store, DryRun: in.DryRun, Before: cutoff.UTC().Format(time.DateOnly), Nothing: res.Nothing,
-		Squashed: res.Squashed, Kept: res.Kept, Rows: res.Rows, FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, Backup: res.Backup}
+		Squashed: res.Squashed, Kept: res.Kept, Rows: res.Rows, FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, Backup: res.Backup,
+		Archive: res.Archive, Held: res.Held, Layers: res.Layers, LayerNote: res.LayerNote}
+	if wasDry && gap != "" {
+		out.WouldRefuse, out.Raise = gap, raise
+	}
 	if pushes := gb.TakePushes(); len(pushes) > 0 { // the rewrite's push, named in the output
 		last := pushes[len(pushes)-1]
 		out.Commit, out.Branch = last.Short(), last.Branch
 	}
 	return out, nil
+}
+
+// undoCompaction is `lore store compact --undo-epoch <n>`: the archived
+// history of epoch n back as a new epoch, the writes since kept.
+func (a *App) undoCompaction(ctx context.Context, gb *git.Backend, in opsstores.CompactIn, place pushPlace, s storepush.Settings) (opsstores.CompactOut, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(in.UndoEpoch))
+	if err != nil || n < 0 {
+		return opsstores.CompactOut{}, errs.New(errs.InvalidInput, "store compact: --undo-epoch "+in.UndoEpoch+" is not an epoch number").
+			WithHint("lore store show --store " + in.Store + " names the epoch; pass the one before it")
+	}
+	if !in.DryRun && place != placePersonal {
+		if pending := otherClonesUnpushed(ctx, a.opts.Home, gb.Dir()); len(pending) > 0 {
+			return opsstores.CompactOut{}, errs.New(errs.Refused, "store compact: another clone of "+in.Store+" on this machine holds unpushed work ("+strings.Join(pending, ", ")+")").
+				WithHint("run `lore sync` in the repos that use that clone, then undo again")
+		}
+	}
+	res, err := gb.UndoEpoch(ctx, git.UndoRequest{Epoch: n, DryRun: in.DryRun, Squash: s.Squash()})
+	if err != nil {
+		return opsstores.CompactOut{}, err
+	}
+	if !in.DryRun {
+		writeStamp(git.StateDirOf(gb.Dir()), pushStampFile, a.opts.Wall())
+	}
+	out := opsstores.CompactOut{Store: in.Store, DryRun: in.DryRun, Undo: true, UndoEpoch: n, Kept: res.Kept, FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch,
+		Backup: res.Backup, Archive: res.Archive, Layers: res.Layers, LayerNote: res.LayerNote}
+	if pushes := gb.TakePushes(); len(pushes) > 0 {
+		last := pushes[len(pushes)-1]
+		out.Commit, out.Branch = last.Short(), last.Branch
+	}
+	return out, nil
+}
+
+// compactFloorGap says why a compaction of an org's store is refused
+// while the org's min_lore_version is below the release that verifies
+// epochs (formatgate.VerifiedEpochs): a lore older than that takes any
+// higher epoch unverified, so it must be read-only on the org's stores
+// first (coordinator decision for devco D-1003). raise is the command that
+// declares that floor. Both are "" when the floor allows it; a store of no
+// org has no floor to raise.
+func compactFloorGap(home, org, storeName string) (gap, raise string) {
+	if org == "" {
+		return "", ""
+	}
+	f, ok := formatgate.Lookup(formatgate.VerifiedEpochs)
+	if !ok {
+		return "", ""
+	}
+	floor := ""
+	if cfg, _, err := orgcfg.LoadConfig(home); err == nil && cfg != nil {
+		if o := cfg.FindOrg(org); o != nil {
+			floor = strings.TrimSpace(o.MinLoreVersion)
+		}
+	}
+	if floor != "" && !formatgate.VersionBelow(floor, f.Since) {
+		return "", ""
+	}
+	have := "not set"
+	if floor != "" {
+		have = floor
+	}
+	return "org " + org + "'s min_lore_version is " + have + "; a compaction needs " + f.Since + " or later, so a lore too old to check the rewritten history is read-only on the org's stores instead of taking it unverified",
+		"lore org config set --org " + org + " --key min_lore_version --value " + f.Since + " --push --yes, then lore store compact --store " + storeName + " again"
+}
+
+// compactFloorErr is the real run's refusal for compactFloorGap's answer.
+func compactFloorErr(gap, raise string) error {
+	return errs.New(errs.Refused, "store compact: "+gap).WithHint(raise)
+}
+
+// shortID is a commit id cut to 12 characters ("" stays "").
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 // rawSettings is a store's settings as written: the personal: block for
@@ -444,16 +550,17 @@ func (b *storePush) autoCompact(ctx context.Context) {
 	b.compacted = true
 	s := b.pushSettings()
 	gb := gitOf(b.inner)
-	if !s.Compact || gb == nil {
-		return
+	if !s.Compact || gb == nil || !s.CompactArchive || !git.CompactV2Enabled() {
+		return // compaction runs only with its archive, behind its flag (store growth item 6)
 	}
 	now := b.res.now()
 	if !storepush.AutoCompactDue(readStamp(b.stateDir, compactStampFile), now) {
 		return
 	}
 	if b.name != store.Source(attach.ReservedMe) {
-		if org := cloneOrg(b.res.home, gb.Dir()); org != "" && !isOrgAdmin(b.res.home, org) {
-			return
+		org := cloneOrg(b.res.home, gb.Dir())
+		if gap, _ := compactFloorGap(b.res.home, org, string(b.name)); org != "" && (!orgRosterAdmin(ctx, b.res.home, org) || gap != "") {
+			return // not an admin, or the org's floor below the release that verifies epochs
 		}
 		if len(otherClonesUnpushed(ctx, b.res.home, gb.Dir())) > 0 {
 			return
@@ -464,7 +571,7 @@ func (b *storePush) autoCompact(ctx context.Context) {
 	// nothing (the branch moves only after the remote took the rewrite).
 	cctx, cancel := context.WithTimeout(ctx, 2*piggybackTimeout)
 	defer cancel()
-	res, err := gb.Compact(cctx, git.CompactRequest{Cutoff: s.Cutoff(now), Squash: s.Push != storepush.ModeNow})
+	res, err := gb.Compact(cctx, git.CompactRequest{Cutoff: s.Cutoff(now), Squash: s.Squash()})
 	b.reportPushes()
 	if err != nil || res.Nothing {
 		return
@@ -506,7 +613,7 @@ func (a *App) FlushBatches(ctx context.Context) {
 			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, piggybackTimeout) // never hold the hook up
-		rep, serr := gb.SyncWith(pctx, git.SyncOptions{Squash: true})
+		rep, serr := gb.SyncWith(pctx, git.SyncOptions{Squash: a.storeSettings(gb, place).Squash()})
 		cancel()
 		printPushes(a.pushNotes(), name, gb.TakePushes())
 		if serr == nil && !rep.Offline && len(rep.Refused) == 0 {

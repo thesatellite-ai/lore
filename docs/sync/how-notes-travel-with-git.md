@@ -36,6 +36,7 @@ lore initialized
 · context targets: codex (AGENTS.md) (no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>)
 ✓ ~/work/website/AGENTS.md (pointer → .lore/LORE.md)
 · saved as context.targets; change with: lore policy set --key context.targets --value <profiles> --yes
+· the session and pre-edit context hooks of codex are not installed (they put the rules and hotfixes of a file in front of the agent before it edits it); install them with: lore setup --agent-hooks --yes
   next: lore render            to write .lore/LORE.md for those tools
 $ git status --short
 ?? .gitattributes
@@ -66,7 +67,7 @@ $ git add -A && git commit -qm 'lore: init' && git push -q origin main
 ```
 <!-- /example -->
 
-A later line in `.gitattributes` wins in git, so a team rule appended after lore's block (`* text=auto eol=crlf` for a Windows team, `*.json binary`) would take `eol=lf` or the merge driver away from lore's files. `lore doctor` names such a line (``gitattributes: `* text=auto eol=crlf` comes after lore's block …``), and the next lore write (or `lore fix`) moves lore's block to the end of the file; commit `.gitattributes` then. A `.gitattributes` or pointer file (`CLAUDE.md`, `AGENTS.md`) that git checked out with CRLF line ends keeps them: lore changes only its own block, written with CRLF like the rest of the file (git warns on a file that mixes the two), a byte-order mark at the top stays the file's first bytes, and `lore render` leaves an unchanged pointer file as it is.
+A later line in `.gitattributes` wins in git, so a team rule appended after lore's block (`* text=auto eol=crlf` for a Windows team, `*.json binary`) would take `eol=lf` or the merge driver away from lore's files. `lore doctor` names such a line (``gitattributes: `* text=auto eol=crlf` comes after lore's block …``), and `lore fix` (or `lore doctor --fix`) moves lore's block to the end of the file; commit `.gitattributes` then. Until then a plain lore write changes no tracked file: it keeps lore's rules in the clone's own `.git/info/attributes`, which git reads before `.gitattributes`, so row files keep `eol=lf` in that clone. A `.gitattributes` or pointer file (`CLAUDE.md`, `AGENTS.md`) that git checked out with CRLF line ends keeps them: lore changes only its own block, written with CRLF like the rest of the file (git warns on a file that mixes the two), a byte-order mark at the top stays the file's first bytes, and `lore render` leaves an unchanged pointer file as it is.
 
 <!-- ds:block id=sync-datanames-dgnn2vn8 -->
 `.lore/data` has one folder per kind of row (`rules`, `memories`, `projects`, ...) and one file per row, named after the row's id. `_meta.json` says which project the data belongs to. Commit everything `lore init` wrote; the lock file, `.lore/state`, and a v0.1.17 `.lore/lore.db` are already in `.gitignore`.
@@ -212,7 +213,7 @@ $ LORE_SYNC_QUIET=1 lore memory add --body 'The client replies faster on WhatsAp
 ```
 <!-- /example -->
 
-`LORE_SYNC_GIT=0` writes the files but leaves git alone: no hooks and no `.gitattributes` until a pass runs without it:
+`LORE_SYNC_GIT=0` writes the files but leaves git alone: no hooks and no merge rules until a pass runs without it. That pass (`lore sync` here) adds the hooks and keeps lore's merge rules in the clone's own `.git/info/attributes`, because a plain lore command changes no tracked file outside `.lore/`; `lore fix` (or `lore doctor --fix`) writes them to the tracked `.gitattributes`, takes the clone's copy out, and names the file to commit:
 
 <!-- example: environment#sync-git-off -->
 ```console
@@ -226,12 +227,13 @@ lore initialized
 · context targets: codex (AGENTS.md) (no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>)
 ✓ ~/work/shop/AGENTS.md (pointer → .lore/LORE.md)
 · saved as context.targets; change with: lore policy set --key context.targets --value <profiles> --yes
+· the session and pre-edit context hooks of codex are not installed (they put the rules and hotfixes of a file in front of the agent before it edits it); install them with: lore setup --agent-hooks --yes
   next: lore render            to write .lore/LORE.md for those tools
 $ ls .git/hooks | grep -v sample; cat .gitattributes 2>/dev/null || echo '(no .gitattributes)'
 (no .gitattributes)
 $ lore sync
 · in sync; 5 file(s) in .lore/data wait for your commit (.lore/data/_meta.json, .lore/data/actors/act_b4f4…a5b0.json, .lore/data/policies/pol_28f8…03df.json, .lore/data/projects/prj_76bd…3f10.json, .lore/data/repos/rep_d431…313a.json): git add .lore/data && git commit
-$ ls .git/hooks | grep -v sample; cat .gitattributes
+$ ls .git/hooks | grep -v sample; cat .git/info/attributes; cat .gitattributes 2>/dev/null || echo '(no .gitattributes)'
 commit-msg
 post-checkout
 post-commit
@@ -239,6 +241,33 @@ post-merge
 post-rewrite
 pre-commit
 pre-push
+# >>> lore-sync >>>
+.lore/data/**/*.json text eol=lf merge=lore linguist-generated=true
+.lore/data/*.json text eol=lf merge=lore linguist-generated=true
+.lore/LORE.md text eol=lf merge=lore-keep-ours linguist-generated=true
+.lore/LORE.full.md text eol=lf merge=lore-keep-ours linguist-generated=true
+.claude/rules/lore/lore-*.md text eol=lf merge=lore-keep-ours linguist-generated=true
+.cursor/rules/lore-*.mdc text eol=lf merge=lore-keep-ours linguist-generated=true
+# <<< lore-sync <<<
+(no .gitattributes)
+$ lore fix
+lore fix: set up git for lore's row files in this clone: lore's merge rules in ~/work/shop/.gitattributes; lore's merge rules taken out of ~/work/shop/.git/info/attributes (.gitattributes holds them now) (`lore where` lists everything lore keeps here)
+lore fix: ~/work/shop
+  --     migrate (~/work/shop/.lore/data): current
+  --     folder scopes (~/work/shop): current
+  --     render (~/work/shop/.lore/LORE.md): current
+  --     agent hooks (~/work/shop): current
+  --     old clones (~/.lore/clones): current
+  --     0.1.17 files (~/work/shop/.lore): current
+  ok     git wiring (~/work/shop): wrote lore's lines to .gitattributes (the merge rules)
+  --     doctor fixes: current
+lore's lines in .gitattributes wait for your commit: git add .gitattributes && git commit -m "lore: git wiring"
+Status: HEALTHY
+$ git status --short; cat .gitattributes
+?? .gitattributes
+?? .gitignore
+?? .lore/
+?? AGENTS.md
 # >>> lore-sync >>>
 .lore/data/**/*.json text eol=lf merge=lore linguist-generated=true
 .lore/data/*.json text eol=lf merge=lore linguist-generated=true

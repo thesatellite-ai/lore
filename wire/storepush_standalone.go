@@ -20,13 +20,17 @@ package wire
 // logic/storepush) changes when the push happens:
 //
 //	now     as above
-//	batch   a write commits locally; the push (all unpushed commits as ONE
-//	        batch commit) runs when push_every has passed since the last
+//	batch   a write commits locally; the push runs when push_every has
+//	        passed since the last
 //	        push, on `lore sync`, and on a command that needs the remote
 //	        current (FetchAlways, the agent's session start); a read fetch
 //	        merges without pushing
 //	manual  a write commits locally; only an explicit Sync pushes (`lore
 //	        sync`, and the roster/coordination steps that push on purpose)
+//
+// Every push (all three modes) folds the unpushed commits into one batch
+// commit per author unless squash=off (store growth item 4); a hand edit
+// and a roster change keep their own commit (git pushmodes.go).
 //
 // After a push that landed, compact=on compacts the store at most once a
 // day (personal store, an org store from an admin's machine, or a
@@ -121,6 +125,9 @@ type storePush struct {
 	// earlier is what this command's read fetch and push-after-write syncs
 	// did, added to the next Sync's report (lore sync's store lines).
 	earlier store.SyncReport
+	// pendingPush: a write of this command waits for the command's one
+	// push at its end (commandpush.go); an explicit Sync clears it.
+	pendingPush bool
 	// pushFailed: this command's push already failed and said so (FLAG4:
 	// one note; later writes commit locally for `lore sync`).
 	pushFailed bool
@@ -144,6 +151,10 @@ type storePush struct {
 	// (reachOnline, reachOffline; reachUnknown without one): sayWaiting
 	// says the waiting commits again when it changed.
 	reach string
+	// unreachable: this command reads the local copy because the remote
+	// did not answer (its fetch failed, or it backs off after a failure
+	// a moment ago); every read names it (stalecopy.go, devco:D-853).
+	unreachable bool
 }
 
 var (
@@ -234,18 +245,42 @@ func (b *storePush) begin(ctx context.Context) {
 	if r := requestOf(ctx); r != b.req {
 		b.req, b.fetched, b.earlier, b.pushFailed = r, false, store.SyncReport{}, false
 		b.push, b.compacted, b.waitSaid, b.reach, b.localSaid = nil, false, false, reachUnknown, false
+		b.unreachable = false
 	}
 }
 
 // refresh syncs the store once per command before its first read when
-// the fetch is due; offline or failed, the command reads the local copy.
-// A store whose writes are held fetches without pushing, unless a batch
-// is due or the command needs the remote current (batch mode).
+// the fetch is due; offline or failed, the command reads the local copy
+// and every read of it says so (noteStale).
 func (b *storePush) refresh(ctx context.Context) {
 	if fetchDeferred(ctx) {
 		return // open before the pick-up of hand edits (handedit.go): no merge yet
 	}
 	b.begin(ctx)
+	b.refreshOnce(ctx)
+	b.noteStale(ctx)
+}
+
+// noteStale records in ctx that this command reads the store's local
+// copy because its remote did not answer, with the copy's last good
+// fetch (stalecopy.go, devco:D-853). Every read records it, not only the
+// first: the first read of a command can run before the command's own
+// record is in ctx.
+func (b *storePush) noteStale(ctx context.Context) {
+	if !b.unreachable {
+		return
+	}
+	at := time.Time{}
+	if b.stateDir != "" {
+		at = live.FetchStamp(b.stateDir)
+	}
+	noteStaleCopy(ctx, cloneStoreName(b.name), at)
+}
+
+// refreshOnce is refresh's decision, made once per command. A store
+// whose writes are held fetches without pushing, unless a batch is due
+// or the command needs the remote current (batch mode).
+func (b *storePush) refreshOnce(ctx context.Context) {
 	if b.fetched {
 		return
 	}
@@ -270,6 +305,7 @@ func (b *storePush) refresh(ctx context.Context) {
 		// fetch, no retried push, so an offline command never waits for the
 		// network's timeout again; `lore sync` always tries (devco:U-6)
 		b.backingOff = true
+		b.unreachable = true // devco:D-853: the read takes the local copy
 		if readRun(ctx) || opsmigrate.NoPushAsked(ctx) || opsmigrate.InCommand(ctx) {
 			// the remote was out of reach a moment ago: a read still names
 			// the commits that wait and how they are sent (devco:D-387)
@@ -333,6 +369,7 @@ func (b *storePush) refresh(ctx context.Context) {
 	}
 	if rep.Offline {
 		b.markUnreachable(in.Now)
+		b.unreachable = true // devco:D-853
 	}
 	if err != nil || rep.Offline || b.stateDir == "" {
 		return
@@ -386,10 +423,11 @@ func (b *storePush) hasUnpulled(ctx context.Context) bool {
 	return err == nil && n > 0
 }
 
-// syncInner syncs the clone: noPush fetches and merges only; a batch
-// store's push folds its unpushed commits into one batch commit. A manual
-// store (the default, C5) sends its commits as they are: each keeps its
-// subject and author (a layout commit, a hand edit, a settings change).
+// syncInner syncs the clone: noPush fetches and merges only; a push folds
+// the unpushed commits into one batch commit per author (squash=on, the
+// default in every push mode; store growth item 4: one commit per write
+// made a busy store ~600 commits a day). A hand edit and a roster change
+// keep their own commit; squash=off sends every commit as it is.
 //
 // A clone this command already fetched (any folder of it, markFetched) is
 // not fetched again (devco L-12-perf): a fetch-only sync of it has nothing
@@ -412,13 +450,13 @@ func (b *storePush) syncInner(ctx context.Context, noPush bool) (store.SyncRepor
 // syncOnce is syncInner's one sync of the clone.
 func (b *storePush) syncOnce(ctx context.Context, noPush bool) (store.SyncReport, error) {
 	gb := gitOf(b.inner)
-	if gb == nil || (!noPush && !b.held()) {
+	squash := !noPush && b.pushSettings().Squash()
+	if gb == nil || (!noPush && !b.held() && !squash) {
 		if noPush {
 			return store.SyncReport{}, nil // a store lore cannot sync without pushing is left alone
 		}
 		return b.sayHeld(b.inner.Sync(ctx))
 	}
-	squash := !noPush && b.pushSettings().Push == storepush.ModeBatch
 	return b.sayHeld(gb.SyncWith(ctx, gitbackend.SyncOptions{NoPush: noPush, Squash: squash}))
 }
 
@@ -473,6 +511,7 @@ func (b *storePush) pushNow(ctx context.Context) {
 		b.note("pushing failed")
 	case rep.Offline:
 		b.markUnreachable(b.res.now())
+		b.unreachable = true // devco:D-853: a read after it takes the local copy
 		b.note(b.offlineWhy(rep))
 	case len(rep.Refused) > 0:
 		if own, _ := splitHeld(rep.Refused); len(own) == 0 {
@@ -538,7 +577,9 @@ func (b *storePush) offlineWhy(rep store.SyncReport) string {
 
 // pushAfterWrite pushes the commit a write just made (autopush on, mode
 // now; batch only when push_every has passed); a failed push is a note
-// and the commit waits for `lore sync`.
+// and the commit waits for `lore sync`. Inside a command (App.Run) the
+// push waits for the command's end, so a command of several writes
+// pushes once (commandpush.go).
 func (b *storePush) pushAfterWrite(ctx context.Context) {
 	if fetchDeferred(ctx) && !readRun(ctx) {
 		return // the sync after the pick-up pushes it (handedit.go)
@@ -581,6 +622,9 @@ func (b *storePush) pushAfterWrite(ctx context.Context) {
 	if b.backingOff && (b.res == nil || !b.res.fetchAlways) {
 		b.sayBackingOff() // devco:U-6: no push while the remote was just out of reach
 		return
+	}
+	if deferPush(ctx, b) {
+		return // one push at the end of the command (commandpush.go)
 	}
 	b.pushNow(ctx)
 }
@@ -658,6 +702,13 @@ func (b *storePush) Read(ctx context.Context, cursor store.Cursor) ([]store.Row,
 	return b.inner.Read(ctx, cursor)
 }
 
+// RowNames implements store.RowNamer: the inner backend's names after
+// the same refresh a Read makes.
+func (b *storePush) RowNames(ctx context.Context) ([]store.RowName, bool, error) {
+	b.refresh(ctx)
+	return rowNamesOf(ctx, b.inner)
+}
+
 // Get implements store.Backend.
 func (b *storePush) Get(ctx context.Context, table row.Table, id ids.AnyID) (store.Row, error) {
 	b.refresh(ctx)
@@ -670,6 +721,7 @@ func (b *storePush) Get(ctx context.Context, table row.Table, id ids.AnyID) (sto
 // when its first read already pushed them.
 func (b *storePush) Sync(ctx context.Context) (store.SyncReport, error) {
 	b.begin(ctx)
+	b.pendingPush = false // this sync pushes what the command's writes left waiting
 	waiting := b.hasUnpushed(ctx)
 	noPush := opsmigrate.NoPushAsked(ctx) // a --no-push migration's sync merges only
 	if noPush {

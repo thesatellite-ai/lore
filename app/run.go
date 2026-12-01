@@ -85,9 +85,24 @@ func WithSetupUI(ui setupweb.UI) Option { return func(o *options) { o.ui = ui } 
 // cancelled context, Run over os.Args, and os.Exit with its status. It
 // never returns.
 func Main(opts ...Option) {
+	// devco:D-864 (issue #94): the options are applied before anything
+	// reads the process state they set. The read server's binary stamp
+	// ends in the version, so a client that asked it before Run applied
+	// WithVersion sent "dev" while its server (which applies them first)
+	// expected the release version: every call of a released lore was
+	// declined as another lore binary and ran one-shot.
+	applyOptions(opts)
+	if len(os.Args) == 2 && os.Args[1] == readServerWord {
+		os.Exit(serveReads()) // readserver.go: the local read server the CLI started (D-833)
+	}
 	gcDefaults() // gcdefaults.go: a short-lived CLI collects less often (fastgate:G1a)
 	if isSessionEndHook(os.Args[1:]) {
 		os.Exit(runSessionEnd(os.Args[1:])) // sessionend.go: always 0, silent, time-bounded
+	}
+	// readserver.go (D-833): a read the local read server runs answers from
+	// its warm caches; anything else, or no server, runs here one-shot.
+	if code, ok := callReadServer(os.Args[1:]); ok {
+		os.Exit(code)
 	}
 	// SIGTERM too (owner item 46): `lore fix --all` stops a child that ran
 	// past its limit with SIGTERM, and a cancelled run releases its locks
@@ -99,7 +114,7 @@ func Main(opts ...Option) {
 		<-ctx.Done()
 		stop()
 	}()
-	code := Run(ctx, os.Args[1:], opts...)
+	code := run(ctx, os.Args[1:])
 	stop()
 	os.Exit(code)
 }
@@ -109,6 +124,15 @@ func Main(opts ...Option) {
 // process's working directory, environment and stdio, so it is one
 // process's entry point, not a library call to run twice concurrently.
 func Run(ctx context.Context, args []string, opts ...Option) int {
+	applyOptions(opts)
+	return run(ctx, args)
+}
+
+// applyOptions sets the process state the Options carry (version,
+// setupUI). It is the one place they are applied, so every entry (Main,
+// before it asks the read server or serves as one; Run, for an importer
+// or an in-process test) reports the same version (devco:D-864).
+func applyOptions(opts []Option) {
 	o := options{}
 	for _, opt := range opts {
 		opt(&o)
@@ -117,7 +141,6 @@ func Run(ctx context.Context, args []string, opts ...Option) int {
 		version = o.version
 	}
 	setupUI = o.ui
-	return run(ctx, args)
 }
 
 // run builds the app and the command tree, executes args and returns the
@@ -131,8 +154,9 @@ func run(ctx context.Context, args []string) int {
 		fast.SetCacheDir(filepath.Join(home.Dir, "cache")) // kept answers live in the lore home, never in a repo
 	}
 	ctx = gitfast.With(ctx, fast)
-	defer gitfast.Install(fast)()        // callers that start from context.Background()
-	if err := refuseRoot(); err != nil { // guard.go: E_ROOT_REFUSED unless LORE_ALLOW_ROOT=1
+	ctx = withCacheBuildPace(ctx, os.Getenv) // gcbuild.go: a cache built from nothing collects in proportion to what it keeps (H-284)
+	defer gitfast.Install(fast)()            // callers that start from context.Background()
+	if err := refuseRoot(); err != nil {     // guard.go: E_ROOT_REFUSED unless LORE_ALLOW_ROOT=1
 		return printHostError(err)
 	}
 	if err := refuseRelativeHome(); err != nil { // home.go: E_INVALID_INPUT for a relative HOME (E-GAPS-1 S2)
@@ -143,6 +167,7 @@ func run(ctx context.Context, args []string) int {
 	}
 	defer offlineFixDryRun(args)() // fixoffline.go: lore fix --dry-run reaches no remote (owner bug 14) and writes nothing
 	capDoctorProcs(args)           // doctorprocs.go: doctor runs on at most min(4, CPUs) cores
+	paceDoctorGC(args, os.Getenv)  // doctorprocs.go: doctor collects at the Go default pace under a soft memory limit (H-277, H-278)
 	cleanOldBinary()               // winold.go: an upgrade's lore.exe.old, on Windows (8.3)
 	// `lore init --path <path>` runs the whole command in that folder (initpath.go).
 	if p, rest, ok := initPathArg(args); ok {
@@ -173,7 +198,15 @@ func run(ctx context.Context, args []string) int {
 	org.Now = clk.Now // a store clone's fetch_ttl on the same clock (storePush)
 	// The host hooks both binaries install (wire/host); the compat hook
 	// also prints v0.1.17's "  filed: <rule>" line under a routed create.
+	// J-11, devco:D-754: whether this repo resolves as a client repo of an
+	// org: the leak guard goes in, and no git wiring or .gitignore line
+	// changes a tracked file of it.
+	clientRepo := func(ctx context.Context) bool {
+		sit, err := org.Situation(ctx)
+		return err == nil && sit != nil && sit.ResolveErr == nil && sit.Result.Role == orgresolve.RoleClient
+	}
 	hooks := hosthooks.Replace(hosthooks.Default(wd), hosthooks.CompatFlagsHook(hosthooks.CompatOptions{Filed: org.Routed}))
+	hooks = hosthooks.Replace(hooks, hosthooks.GitignoreHookFor(wd, clientRepo))
 	// Live rows on refs/lore/live around every operation (LORE_TEAM_SPEC
 	// F1-F3, F8): the old binary has its own live wiring, so only this
 	// binary adds the hook.
@@ -196,7 +229,7 @@ func run(ctx context.Context, args []string) int {
 	// the flag is parsed later, so the runner reads it per call.
 	flags := &rootFlags{} // rootflags.go: --trace, --color
 	liveGit := hosthooks.TraceGit{Inner: gitref.Exec{}, On: hosthooks.TraceOn(&flags.trace), W: os.Stderr}
-	liveRows := hosthooks.NewLive(hosthooks.LiveConfig{Home: home, WorkDir: wd, Version: version, Clock: clk, LeakCheck: leak, Git: liveGit,
+	liveRows := hosthooks.NewLive(hosthooks.LiveConfig{Home: home, WorkDir: wd, Version: version, PinVersion: pinVersion(version), Clock: clk, LeakCheck: leak, Git: liveGit,
 		HoldFinishLines: true, // the run's push/landing lines follow the result (flushed after Execute)
 		RepoAddresses:   func(ctx context.Context) { app.SyncRepoAddresses(ctx, os.Stderr, os.Stdin, wire.StdinIsTerminal()) },
 		// FLAG4: live commits fall back to the lore identity, as store commits do.
@@ -209,9 +242,10 @@ func run(ctx context.Context, args []string) int {
 		// F-9: a removed person's later writes stay local, as in the store clones.
 		PushHold: func(ctx context.Context) (time.Time, string, bool) { return app.LivePushHold(ctx) },
 		// J-11: a link of a client repo with no .lore/ installs the leak guard there.
-		ClientRepo: func(ctx context.Context) bool {
-			sit, err := org.Situation(ctx)
-			return err == nil && sit != nil && sit.ResolveErr == nil && sit.Result.Role == orgresolve.RoleClient
+		ClientRepo: clientRepo,
+		// devco:D-1029: a read fetches its stores.yaml and personal store clones at once.
+		StoreFetches: func(ctx context.Context, root string, now time.Time) (context.Context, func()) {
+			return app.StartStoreFetches(ctx, root, now)
 		},
 		// P3-MODEB-2: the resolved org entry's live: block overrides the top level.
 		OrgLive: func(ctx context.Context) *orgconf.Live {
@@ -219,12 +253,19 @@ func run(ctx context.Context, args []string) int {
 				return sit.Result.Org.Live
 			}
 			return nil
+		},
+		// devco:D-735: live commits carry the resolved org's min_lore_version.
+		OrgFloor: func(ctx context.Context) string {
+			if sit, err := org.Situation(ctx); err == nil && sit != nil && sit.Result.Org != nil {
+				return sit.Result.Org.MinLoreVersion
+			}
+			return ""
 		}})
 	hooks = append(hooks, liveRows.Hook(), diskFullHook()) // guard.go: SQLITE_FULL / ENOSPC -> E_DISK_FULL
 	hooks = append(hooks, readOnlyHomeHook(home))          // guard.go: a write in a read-only lore home is refused up front
 	// E-FATES-5: after an upgrade, a writing command or `lore sync` moves an
 	// auto-pinned lore-sync-merge workflow to this release (v0.1.17 notice).
-	hooks = append(hooks, hosthooks.PinRefreshHook(wd, version, os.Stderr))
+	hooks = append(hooks, hosthooks.PinRefreshHook(wd, pinVersion(version), os.Stderr)) // pinversion_*.go: a test seam in loretest builds only
 	// F9: the lazy done -> merged check before task list / next, inbox and
 	// mission status, inside the live hook (mergedcheck.go).
 	hooks = append(hooks, mergedCheckHook(func(ctx context.Context) { app.MergedCheck(ctx, os.Stderr) }))
@@ -238,6 +279,8 @@ func run(ctx context.Context, args []string) int {
 	hooks = append(hooks, doctorRenderHook(rend, wd, home))
 	// after `lore sync`: private renders rebuilt, scope rename hints (syncrender.go).
 	hooks = append(hooks, syncRenderHook(rend, wd))
+	// after any other write: stale private render files refreshed (writerender.go, devco:D-921).
+	hooks = append(hooks, writeRenderHook(rend, wd))
 	base.Context.Render, base.Context.RenderHistory, base.Context.Fetch, base.Context.Setup = rend, rend, rend, &lateSetup{r: rend}
 	repoInit := &lateInit{} // init.go: repo.init gets the command host once it is built
 	base.Context.RepoInit = repoInit
@@ -265,7 +308,9 @@ func run(ctx context.Context, args []string) int {
 	defer func() { _ = app.Close() }() // a close error after the command finished has no one to report to
 	runner := hosthooks.NewRunner(app, hooks)
 	// setupweb.go: setup.run / join / repair returning a WebStart open the page (ONB 5.1).
-	root := cli.Build(app.Registry(), newPageRunner(app, org, home, runner, args), cli.WithInteractive(wire.StdinIsTerminal), cli.WithColor(flags.palette), cli.WithArgs(args), cli.WithActorNamer(app.ActorNamer))
+	// devco:D-826: a call whose words name one noun's commands mounts only
+	// that noun's operations (cli.NarrowNouns); help and the rest get all.
+	root := cli.Build(app.Registry(), newPageRunner(app, org, home, runner, args), cli.WithInteractive(wire.StdinIsTerminal), cli.WithColor(flags.palette), cli.WithArgs(args), cli.WithActorNamer(app.ActorNamer), cli.WithNouns(cli.NarrowNouns(app.Registry(), args)))
 	root.Version = version
 	addRootFlags(root, flags)
 	hosthooks.Install(root, runner)
@@ -319,6 +364,24 @@ func run(ctx context.Context, args []string) int {
 		app.FlushBatches(ctx)
 	}
 	_ = app.TouchKnownRepo(ctx) // ONB 6.1 / Q11: known_repos for doctor --all; best effort, throttled, only when the command opened the app
+	// Once a day and after every binary change, stale skill copies are
+	// re-installed (H-185: brew upgrade never refreshed them); a dry run
+	// writes nothing (wire.SkillAutoRefresh).
+	if !isDryRun(args) && !isHelpOrVersionCall(args) && !wire.SkillRefreshSkips(commandName(args)) {
+		app.SkillAutoRefresh(ctx, os.Stderr)
+	}
+	// Once a day the cache sweeps itself: caches of repo copies that are
+	// gone, unused for cache.max_age, or past cache.max_size (public issue
+	// #178; silent, lock-safe, time-capped; wire.CacheAutoPrune).
+	if !isDryRun(args) && !isHelpOrVersionCall(args) && !wire.CacheAutoPruneSkips(commandName(args)) {
+		app.CacheAutoPrune(ctx)
+	}
+	// Once a day each store clone is packed (store growth SG-2,
+	// devco:D-996): a detached `lore store maintain --all --due` child, so
+	// no command waits on it (wire.StoreAutoMaintain).
+	if !isDryRun(args) && !isHelpOrVersionCall(args) && !wire.StoreAutoMaintainSkips(commandName(args)) {
+		app.StoreAutoMaintain(ctx)
+	}
 	// Once-a-day new-release notice (or opt-in auto_upgrade) after the
 	// command's output, on stderr; quiet in CI, without a tty, for --json
 	// (FORMAT_EVOLUTION 8.6, 8.7; wire.UpgradeNotice).

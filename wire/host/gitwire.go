@@ -32,6 +32,7 @@ import (
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/gitref"
+	"github.com/thesatellite-ai/lore/adapters/machineguard"
 	"github.com/thesatellite-ai/lore/adapters/reposync"
 	"github.com/thesatellite-ai/lore/model/fspath"
 	"github.com/thesatellite-ai/lore/wire"
@@ -100,7 +101,9 @@ func mergeDriverConfig(bin string) [][2]string {
 func mergeDriverBinary() string { return reposync.RunningDriverBinary() }
 
 // wireMode is how far a command may change merge driver config the clone
-// already holds. The .gitattributes and hook blocks are the same in both.
+// already holds. The hook blocks are the same in both; the tracked
+// .gitattributes block and the .gitignore re-include are an install step's
+// only (devco:D-753: a plain write changes no tracked file outside .lore/).
 //
 // DECISION (mergedriver batch): an ordinary command (a check, a list, a
 // write) only fills a missing key and repairs a lore driver whose absolute
@@ -184,7 +187,7 @@ func hookBlocks(rel string) map[string]struct {
 	// P-2: the person may keep an older lore as `lore` on purpose (a newer
 	// build beside it as lore-dev): the first step names what they can do
 	// with the build they have, which points these hooks at itself.
-	needsCore := `echo "` + bn + `: .lore/data holds lore 0.1.18 rows but the ` + bn + ` these hooks run ($(command -v ` + bn + `)) is older; run doctor --fix here with your lore 0.1.18 or newer build (e.g. lore-dev doctor --fix) so the hooks run that build, or install lore 0.1.18 or newer as ` + bn + `" >&2; exit 1`
+	needsCore := `echo "` + bn + `: .lore/data holds lore 0.1.18 rows but the ` + bn + ` these hooks run ($(command -v ` + bn + `)) is older; run doctor --fix --pin-hooks here with your lore 0.1.18 or newer build (e.g. lore-dev doctor --fix --pin-hooks) so the hooks run that build, or install lore 0.1.18 or newer as ` + bn + `" >&2; exit 1`
 	absMsg := `m="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; `
 	// No lore that can check, in a clone the last check found to be a
 	// client repo (wire/clientmark.go): refuse rather than let the commit
@@ -282,7 +285,21 @@ func (s *liveSession) hooksFolder(ctx context.Context) (dir string, shared bool,
 		dir = p
 		shared = scope == gitScopeGlobal || scope == gitScopeSystem
 	}
+	if shared {
+		// devco H-119: the machine guard's folder holds dispatchers only;
+		// lore's blocks go where they chain (machineGuardChain)
+		if cd, cshared, ok := machineGuardChain(ctx, s.repo, s.h.cfg.Home, dir, s.top); ok {
+			return cd, cshared, nil
+		}
+	}
 	return dir, shared, nil
+}
+
+// machineGuardChain is machineguard.Own (devco H-119): the folder lore's
+// blocks go in when dir, a global or system hooks folder, is the machine
+// guard's.
+func machineGuardChain(ctx context.Context, g gitref.Git, home, dir, top string) (chained string, shared, ok bool) {
+	return machineguard.Own(ctx, g, home, dir, top)
 }
 
 // git config scopes (`git config --show-scope`) whose core.hooksPath names
@@ -362,7 +379,7 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 		rel = ""
 	}
 	bin := mergeDriverBinary()
-	pin := hookPinFor(s.top, dir, shared)
+	pin := hookPinFor(ctx, s.top, dir, shared)
 	blocks := hookBlocksFor(rel, shared, pin)
 	// the pin is in the fingerprint: a run of another build (lore and
 	// lore-dev side by side) re-points the blocks at itself
@@ -374,8 +391,9 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 		paths = append(paths, filepath.Join(dir, n))
 	}
 	sort.Strings(names)
-	// A-1: the clone's own attributes file is wired too (a teammate's
-	// clone of a migrated project keeps lore's rules there).
+	// A-1, devco:D-753: the clone's own attributes file is wired too (a
+	// plain write keeps lore's rules there until an install step writes
+	// the tracked block).
 	localAttrs, err := s.localAttributes(ctx)
 	if err != nil {
 		s.warn("git wiring: " + err.Error())
@@ -437,6 +455,12 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 	// before lore migrate run (.gitattributes, .gitignore); the clone's
 	// own .git/config and hooks are not tracked and are still set up
 	formatOld := wire.ProjectFormatOld(root)
+	// devco:D-754: a client repo that still holds row files (set up as an
+	// own project before an org named it a client repo) gets lore's rules
+	// in the clone's own attributes file, as a teammate's clone does: lore
+	// changes none of its tracked files (clientwiring.go), install steps
+	// included. Asked last: it may resolve the org.
+	client := wire.HoldsLoreData(root) && !private && !formatOld && clientRepoHere(ctx, s.h.cfg.ClientRepo)
 	switch {
 	case !wire.HoldsLoreData(root):
 		// no row files here (a client repo): the rules would only change
@@ -445,11 +469,15 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 		// D-500: the row files are never committed, so the rules would
 		// only change the team's .gitattributes for nothing
 	case formatOld:
-	case mode != wireInstall && !wire.TrackedWiringHere(ctx, root):
-		// A-1: a teammate's clone of a migrated project: the tracked
-		// block comes with the migrator's commit; until it is there the
-		// same rules apply from the clone's own attributes file, so the
-		// git pull that brings it finds no uncommitted .gitattributes.
+	case client || mode != wireInstall:
+		// devco:D-753 (A-1 widened): a plain write changes no tracked
+		// file outside .lore/, in the migrator's clone too; while the
+		// tracked block lacks lore's rules they apply from the clone's
+		// own attributes file, so the git pull that brings them finds no
+		// uncommitted .gitattributes. lore init, lore doctor --fix and
+		// lore fix (wireInstall) write the tracked block, except in a
+		// client repo, whose tracked block only ever comes from its
+		// owners (devco:D-754).
 		if err := repoWriteRefused(s.top, localAttrs); err != nil {
 			s.warn("git wiring: " + err.Error()) // D-502: this file only; the hooks below still wire
 			break
@@ -502,6 +530,8 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 		}
 		teamNew, teamChanged = nil, nil
 	}
+	s.noteTrackedAsked(teamNew)       // D-732: created on the person's yes; doctor --fix keeps them
+	oldPin, hadPin := dirHookPin(dir) // D-795: a pin this run removes is said
 	for _, n := range names {
 		b := blocks[n]
 		if skip[n] {
@@ -515,6 +545,9 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 			s.warn("git wiring: " + err.Error())
 			return
 		}
+	}
+	if _, still := dirHookPin(dir); hadPin && !still {
+		s.cmdNotice(ctx, pinRemovedLine(oldPin))
 	}
 	if changed := changedWiring(wired, before, dir); len(changed) > 0 {
 		// no hidden magic: each file lore changed in the clone, named the
@@ -565,6 +598,37 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 	if formatOld {
 		return // no stamp: the first command after lore migrate run adds the tracked rules
 	}
+	if client {
+		// devco:D-754: a rule of the client's .gitignore hiding row files
+		// is said, never rewritten
+		if still, err := stillIgnoredData(ctx, root, false); err != nil {
+			s.warn("git wiring: " + err.Error())
+			return
+		} else if len(still) > 0 {
+			s.warn(clientIgnoredNote + strings.Join(still, "\n  "))
+		}
+		if skipped == "" {
+			writeWiringStamp(s.stateDir, stamp, s.h.cfg.Version, fpBin, rel, paths)
+		}
+		return
+	}
+	if mode != wireInstall {
+		// devco:D-753: re-including the row files edits the tracked
+		// .gitignore, which only an install step does; a plain write warns
+		// like a read and names the step (`lore sync` refuses meanwhile).
+		switch still, err := stillIgnoredData(ctx, root, false); {
+		case err != nil:
+			s.warn("git wiring: " + err.Error())
+			return
+		case len(still) > 0:
+			s.warn(ignoredDataByWrite(still))
+		}
+		if skipped != "" {
+			return // not wired in full: the next write looks again
+		}
+		writeWiringStamp(s.stateDir, stamp, s.h.cfg.Version, fpBin, rel, paths)
+		return
+	}
 	switch changed, still, err := EnsureDataNotIgnored(ctx, root); {
 	case err != nil:
 		s.warn("git wiring: " + err.Error())
@@ -593,6 +657,7 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 		return
 	}
 	var missing []string
+	attrsStep := ""
 	for _, kv := range mergeDriverConfig(bin) {
 		cur, gerr := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--local", "--get", kv[0]}})
 		if driverConfigAction(wireAuto, kv[0], kv[1], string(cur), gerr == nil) {
@@ -601,26 +666,55 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 		}
 	}
 	data := wire.HoldsLoreData(root)
+	// devco:D-754: a client repo's rules go to the clone's own attributes
+	// file and its .gitignore is never rewritten (clientwiring.go)
+	client := data && !wire.ProjectFormatOld(root) && clientRepoHere(ctx, s.h.cfg.ClientRepo)
 	if attrs := filepath.Join(root, gitAttributesFile); data && dataDirExists(root) {
 		// the rules only matter for row files: a repo whose rows live in a
 		// store (a converted Mode B repo) is not told
 		if stale, err := fileBlockStale(attrs, gitBlockMarker, gitAttributeLines); err == nil && stale && !attributesHeldLocally(localAttrs) {
-			missing = append(missing, "lore's merge rules in "+attrs+" (then commit "+gitAttributesFile+")")
+			// devco:D-753: a sync or a write keeps them in the clone's own
+			// attributes file; only an install step writes the tracked one,
+			// and never in a client repo (devco:D-754)
+			if client {
+				missing = append(missing, "lore's merge rules in "+localAttrs+" (this clone's own file: lore changes none of a client repo's tracked files)")
+			} else {
+				attrsStep = "`lore doctor --fix` adds lore's merge rules to " + attrs + " (then commit " + gitAttributesFile + ")"
+			}
 		}
 	}
 	var stale []string
-	blocks := hookBlocksFor(rel, shared, hookPinFor(s.top, hooks, shared))
+	blocks := hookBlocksFor(rel, shared, hookPinFor(ctx, s.top, hooks, shared))
 	for n, b := range blocks {
 		if hookBlockStale(filepath.Join(hooks, n), b.marker, b.lines) {
 			stale = append(stale, n)
 		}
 	}
+	// D-709: a hooks folder committed with the repo takes only `lore fix
+	// --tracked-hooks` (hookBlocksCommand): `lore sync` and a write leave
+	// it alone, so the note never names them for its hook blocks.
+	var steps []string
+	tracked := ""
 	if len(stale) > 0 && !guardSays {
 		sort.Strings(stale)
-		missing = append(missing, "hook blocks in "+hooks+" ("+strings.Join(stale, ", ")+")")
+		what := "hook blocks in " + hooks + " (" + strings.Join(stale, ", ") + ")"
+		if cmd := s.hookBlocksCommand(ctx, hooks); cmd == trackedHooksCommand {
+			tracked = "`" + cmd + "` sets up " + what + "; that folder is committed with the repo, so a sync or a write leaves it alone: commit the blocks after"
+		} else {
+			missing = append(missing, what)
+		}
 	}
-	if len(missing) > 0 && !s.ci && !wire.ProjectFormatOld(root) { // live_still.go: a CI job never runs lore sync; fmt1: lore sync and writes set nothing up there before lore migrate run
-		s.cmdNotice(ctx, "git is not set up for lore's row files in this clone: `lore sync` (or the next lore write here) sets up "+strings.Join(missing, "; "))
+	if len(missing) > 0 {
+		steps = append(steps, "`lore sync` (or the next lore write here) sets up "+strings.Join(missing, "; "))
+	}
+	if attrsStep != "" {
+		steps = append(steps, attrsStep)
+	}
+	if tracked != "" {
+		steps = append(steps, tracked)
+	}
+	if len(steps) > 0 && !s.ci && !wire.ProjectFormatOld(root) { // live_still.go: a CI job never runs lore sync; fmt1: lore sync and writes set nothing up there before lore migrate run
+		s.cmdNotice(ctx, "git is not set up for lore's row files in this clone: "+strings.Join(steps, "; "))
 	}
 	if data {
 		switch still, err := stillIgnoredData(ctx, root, false); {
@@ -630,6 +724,10 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 			shown, more := still, ""
 			if len(still) > maxIgnoredShown {
 				shown, more = still[:maxIgnoredShown], "\n  and "+strconv.Itoa(len(still)-maxIgnoredShown)+" more"
+			}
+			if client {
+				s.cmdNotice(ctx, clientIgnoredNote+strings.Join(shown, "\n  ")+more)
+				break
 			}
 			s.cmdNotice(ctx, "git ignores lore data, so teammates will not receive it (`lore sync` refuses until it is fixed); a read leaves "+gitignoreName+" as it is: `lore doctor --fix` re-includes "+dataRel+" (then commit "+gitignoreName+"):\n  "+strings.Join(shown, "\n  ")+more)
 		}
@@ -897,4 +995,15 @@ func (s *liveSession) sayPrivate(ctx context.Context, root, stamp, fp string) {
 	}
 	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root)))
 	wire.MarkReadNotice(s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
+}
+
+// ignoredDataByWrite is the warning a plain write gives when git ignores
+// row files (devco:D-753): the write leaves .gitignore as it is and names
+// the install step that re-includes them, at most maxIgnoredShown paths.
+func ignoredDataByWrite(still []string) string {
+	shown, more := still, ""
+	if len(still) > maxIgnoredShown {
+		shown, more = still[:maxIgnoredShown], "\n  and "+strconv.Itoa(len(still)-maxIgnoredShown)+" more"
+	}
+	return "git ignores lore data, so teammates will not receive it (`lore sync` refuses until it is fixed); a lore write changes no tracked file outside .lore/: `lore doctor --fix` re-includes " + dataRel + " (then commit " + gitignoreName + "):\n  " + strings.Join(shown, "\n  ") + more
 }

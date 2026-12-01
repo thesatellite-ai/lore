@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
@@ -54,6 +55,7 @@ import (
 	"github.com/thesatellite-ai/lore/op"
 	opsagent "github.com/thesatellite-ai/lore/ops/agent"
 	opsarchitecturenote "github.com/thesatellite-ai/lore/ops/architecturenote"
+	opsask "github.com/thesatellite-ai/lore/ops/ask"
 	opsaudit "github.com/thesatellite-ai/lore/ops/audit"
 	opsbatch "github.com/thesatellite-ai/lore/ops/batch"
 	opsbehaviour "github.com/thesatellite-ai/lore/ops/behaviour"
@@ -132,6 +134,10 @@ import (
 
 // Options configures an App.
 type Options struct {
+	// agentDisplay is the identity.agent_display floor the opened engine's
+	// full policy (org, folder and store levels too) set (agentdisplay.go);
+	// a pointer so every copy of the App's Options sees it. Nil outside New.
+	agentDisplay *agentDisplayFloor
 	// RepoDir is any folder inside the code repository (usually the
 	// working directory). Required.
 	RepoDir string
@@ -215,6 +221,12 @@ type Options struct {
 	// under ~/.lore, its repo store is read-only, and its git is never
 	// wired (no hooks, .gitignore or .gitattributes lines).
 	RepoLinkedByRemote func(ctx context.Context) string
+	// RepoUnknownLinks are the folders that link this repo by its remote
+	// only in a store copy older than link_index.max_age while the store
+	// does not answer (linkunknown.go, devco:D-860): the repo is then not
+	// linked, so they are not read, and every read that lists what it
+	// searched names them. Nil: none.
+	RepoUnknownLinks func(ctx context.Context) []UnknownLink
 	// RepoLinkTarget is the --to that names the store folder this repo's
 	// link points at ("<store short name>/<folder>", which a write's --to
 	// resolves from config.yaml even when that folder is not attached
@@ -386,6 +398,10 @@ type App struct {
 	opts Options
 	reg  *op.Registry
 
+	// lensOpens counts lensFor calls (devco:D-808: a search names its
+	// resource hits' kinds without opening the SQL lens; tests read it).
+	lensOpens atomic.Int64
+
 	// watchPlaces (ServeAsPerson): each request checks whether a store
 	// moved since the state opened (servestale.go); placeFiles/placesAt
 	// are what it compares, retired the states it let go (closed by Close).
@@ -443,7 +459,27 @@ type App struct {
 
 // state is everything Open built; nil until the first use.
 type state struct {
-	eng *engine.Engine
+	// poolKey is the read server's key of a store-only open it may keep
+	// across calls (statepool.go, devco:D-890); "" never kept.
+	poolKey  string
+	openedAt time.Time // when it was opened (statepool.go stateMaxAge)
+	// repoKept marks a full repo open the read server may keep (App.state,
+	// statepool.go repoStateFingerprint, bug hunt H-216).
+	repoKept bool
+	// treePrint is the work tree print of a kept repo open
+	// (repoTreePrint), taken before this command read the trees, and
+	// treeSince its hash cutoff: the print it is checked against takes the
+	// same one (statepool.go treeHashSince, bug hunt H-217).
+	treePrint string
+	treeSince time.Time
+	// openNotes are the notices the open said from the files it was built
+	// from (liveNote, strayProjectNotes); a kept open says them again
+	// without reading those files again (they are in its fingerprint).
+	openNotes []string
+	// saidOnFinish: the pick-up of hand edits said a line for this open
+	// (App.finishOpen); such an open is never kept (statepool.go).
+	saidOnFinish bool
+	eng          *engine.Engine
 	// linkedByRemote is the remote a store link names this repo by when it
 	// holds no lore data (Options.RepoLinkedByRemote): the repo store is
 	// read-only and the repo cache lives under ~/.lore; "" otherwise.
@@ -496,6 +532,10 @@ type state struct {
 	// org when it differs from who (orgstoreactor.go, C19): rows written
 	// there are stamped with it and its actor row is written there.
 	storeWho map[store.Source]storeWriter
+	// storeOrgs is, per attached store with a location, the configured org
+	// whose stores list it ("" when none does); nil when the org store urls
+	// could not be read (resolveStoreWriters, StoreOrg).
+	storeOrgs map[store.Source]string
 	// unreachable holds the org stores (Options.OrgStores) left out at open
 	// because they have no local copy and cannot be reached, with that
 	// error; nil when every store opened (openAttached, unreachableGuard).
@@ -540,6 +580,7 @@ func New(opts Options) (*App, error) {
 	closeLoreHome(opts.Home)                 // homemode.go: an older lore left it open
 	movePersonalFolder(opts.Home, os.Stderr) // personalfolder.go: stores/me → stores/_me, once
 	dropForeignClones(opts.Home, os.Stderr)  // cloneforeign.go: a copied home never reaches the old home's clones (D-534)
+	opts.agentDisplay = &agentDisplayFloor{}
 	a := &App{opts: opts, probeLimiter: probe.NewLimiter(probe.DefaultConcurrency), doctorCache: opsdoctor.NewMemCache(0, opts.Wall), prefillCache: newPrefillCache(opts.Wall), aliasCache: newAliasCache(opts.Wall)}
 	if b, ok := opts.Audit.(appBinder); ok {
 		b.bindApp(a) // a sink that links sessions and stamps with the App's clock (wire/auditchain.go)
@@ -620,6 +661,8 @@ func Registry(a *App) (*op.Registry, error) {
 	entries = append(entries, opsexternalsource.Ops(a)...)
 	entries = append(entries, opsreminder.Ops(a)...)
 	entries = append(entries, opssql.Ops(a)...)
+	// devco D-807 (gate G-3): lore ask, one call that answers a question.
+	entries = append(entries, opsask.Ops(a)...)
 	// CLI 2.7 / 2.13, PROV 9.1: lore show|move <any id> (lore row show|move).
 	entries = append(entries, opsrow.Ops(a)...)
 	// D2/D3 plain files: lore row path|markdown|edit (lore path, lore open, lore edit).
@@ -655,13 +698,14 @@ func Registry(a *App) (*op.Registry, error) {
 	// P3-MISC-3: the context commands; their machinery is Options.Context (wire/context_hosts.go).
 	entries = append(entries, opswhycontext.Ops(a)...)
 	entries = append(entries, opssetup.Ops(a)...)
-	entries = append(entries, opssetup.GuidedOps(a)...)   // ONB 7.1: setup.plan/check/apply/fix/list/show/use/edit/remove/join/repair
-	entries = append(entries, opssetup.DiscoverOps(a)...) // setup.discover: account discovery for the setup page
-	entries = append(entries, opssetup.FolderOps(a)...)   // setup.folders / setup.browse: the Folders step's suggestions and folder browser
-	entries = append(entries, opssetup.ImportOps(a)...)   // setup.import_scan / setup.import: import an existing lore install
-	entries = append(entries, opsteam.Ops(a)...)          // ONB 4.6: team.invite, .list, .revoke, .resend
-	entries = append(entries, opsteam.TeamOps(a)...)      // F18: team.add, .list, .show, .remove, .member.add|remove
-	entries = append(entries, opsrepoinit.Ops(a)...)      // ONB 4.10: lore init as a registry op (repo.init) for the setup page
+	entries = append(entries, opssetup.GuidedOps(a)...)     // ONB 7.1: setup.plan/check/apply/fix/list/show/use/edit/remove/join/repair
+	entries = append(entries, opssetup.DiscoverOps(a)...)   // setup.discover: account discovery for the setup page
+	entries = append(entries, opssetup.FolderOps(a)...)     // setup.folders / setup.browse: the Folders step's suggestions and folder browser
+	entries = append(entries, opssetup.ImportOps(a)...)     // setup.import_scan / setup.import: import an existing lore install
+	entries = append(entries, opsteam.Ops(a)...)            // ONB 4.6: team.invite, .list, .revoke, .resend
+	entries = append(entries, opsteam.TeamOps(a)...)        // F18: team.add, .list, .show, .remove, .member.add|remove
+	entries = append(entries, opsteam.TeamContactOps(a)...) // team.contact.add|edit|remove|list: a team's chat channel, …
+	entries = append(entries, opsrepoinit.Ops(a)...)        // ONB 4.10: lore init as a registry op (repo.init) for the setup page
 	entries = append(entries, opscoord.Ops(a)...)
 	entries = append(entries, opssupportbundle.Ops(a)...)
 	entries = append(entries, contextop.Ops(a)...)
@@ -684,8 +728,10 @@ func Registry(a *App) (*op.Registry, error) {
 		return nil, err
 	}
 	// devco D-623: a resource-routed read's --json names the folder it
-	// read (resourcefolder.go); the OpenAPI document promises the field.
-	return reg.WithTopFields(routedTopFields), nil
+	// read (resourcefolder.go); the OpenAPI document promises the field,
+	// and the personal store's unread folders of an empty read (D-771,
+	// personalunread.go).
+	return reg.WithTopFields(topFieldsOf(entries)), nil
 }
 
 // Registry returns the operations every surface mounts.
@@ -763,6 +809,9 @@ func (a *App) state(ctx context.Context) (*state, error) {
 			return nil, err
 		}
 	}
+	if err = directPolicy(ctx, st); err != nil { // D-877: a direct path's agents.person_only
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -778,6 +827,9 @@ func (a *App) rowState(ctx context.Context) (*state, error) {
 	if err != nil {
 		return st, a.refineNoProject(ctx, err)
 	}
+	if err = directPolicy(ctx, st); err != nil { // D-877: a direct path's agents.person_only
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -789,7 +841,50 @@ func (a *App) finishOpen(ctx context.Context, st *state) error {
 	if err := a.finishRefresh(ctx, st); err != nil {
 		return err
 	}
-	return st.pickUpThenSync(ctx, a.opts)
+	opts := a.opts
+	if say := opts.Notice; st.repoKept && say != nil {
+		// a kept repo open never runs the pick-up again, so one that said
+		// something (a hand edit that waits, a row it took in) is not kept:
+		// every command says it, as a one-shot one does (H-216)
+		opts.Notice = func(n string) {
+			st.saidOnFinish = true
+			say(n)
+		}
+	}
+	return st.pickUpThenSync(ctx, opts)
+}
+
+// armEngine installs the App's hooks on st's engine: the write-time
+// store-then-rotate task (D21, wire/secretmgrs.go) and the role rule of
+// every row write (D-694, ops/profilestore/writeguard.go). Every open of
+// an App's state calls it, the full open and each open beside it (one
+// store or folder outside a repo, an org folder, the machine store).
+// Why: those opens set only the redact hook, so a member's write
+// `--to <org>/<folder>` from a folder with no lore project (a repo no org
+// matches) skipped the role rule and landed in a folder of a team the
+// member is not on (devco D-694).
+func (a *App) armEngine(st *state) {
+	st.eng.SetRedactHook(a.redactTask)
+	st.eng.SetWriteGuard(profilestore.WriteGuard{Env: a})
+	st.eng.SetIdentityHolder(a.linkedIdentityHolder) // D-736: a linked repo's repos id lives in the link
+	st.eng.SetAgentSource(a.writerAgent)             // D-869: agents.no_write sees the agent on every path
+}
+
+// writerAgent is the agent a write runs for (engine.AgentSource): the
+// stable key the identity chain resolves with agent detection, a bot's
+// key (plugin:helper, Resolved.PolicyAgent), "" for a person, a person-only App (`lore api`, a person-credited setup step) or
+// an identity that does not resolve (the write fails on its own then).
+// It resolves from the options, not the opened state, so a write from a
+// folder with no lore project (no row state) is judged the same.
+func (a *App) writerAgent(ctx context.Context) string {
+	if a.personOnly() {
+		return ""
+	}
+	who, err := resolveIdentity(ctx, a.opts)
+	if err != nil {
+		return ""
+	}
+	return who.PolicyAgent() // a bot is refused like an agent (H-259)
 }
 
 // openState is state's open under a.mu. finish reports that this call
@@ -804,21 +899,45 @@ func (a *App) openState(ctx context.Context, rowsOnly bool) (st *state, finish b
 	}
 	if !a.opened {
 		a.opened = true
-		a.st, a.err = open(ctx, a.opts, a.extra, false)
+		// one read of each store's small tables for the open and its
+		// notices (engine.WithTableSnapshot, bug hunt H-214); later reads
+		// of the command read afresh
+		ctx := engine.WithTableSnapshot(ctx)
+		key, kept := a.keptRepoState(ctx)
+		if kept != nil {
+			a.st, a.err = kept, nil // finished or not as it was when the last command closed
+		} else {
+			tree, since := "", treeHashSince(time.Now())
+			if key != "" {
+				tree = repoTreePrint(a.opts.Home, gitTopOf(a.opts.RepoDir), since) // before the open reads the trees
+			}
+			a.st, a.err = open(ctx, a.opts, a.extra, false)
+			if a.err == nil {
+				a.st.unfinished = true
+				if tree != "" && a.st.here == "" && a.st.repoTop == gitTopOf(a.opts.RepoDir) {
+					a.st.poolKey, a.st.openedAt, a.st.repoKept, a.st.treePrint, a.st.treeSince = key, time.Now(), true, tree, since
+				}
+			}
+		}
 		if a.err == nil {
-			a.st.unfinished = true
-			a.st.eng.SetRedactHook(a.redactTask) // D21: write-time store-then-rotate task (wire/secretmgrs.go)
-			a.notePlaces(a.st)                   // servestale.go
+			a.armEngine(a.st)
+			a.notePlaces(a.st) // servestale.go
 		}
 		if a.err == nil && a.opts.Notice != nil {
-			a.healedNotices(a.st)
+			if kept == nil {
+				a.healedNotices(a.st) // a kept open healed nothing for this command
+			}
 			if !a.st.refreshPending {
 				a.rowFileNotices(ctx, a.st) // fail closed: name every row file the refresh left out (rowfile_notice.go)
 			}
-			if n := liveNote(ctx, a.st); n != "" {
-				a.opts.Notice(n)
+			if kept == nil {
+				a.st.openNotes = nil
+				if n := liveNote(ctx, a.st); n != "" {
+					a.st.openNotes = append(a.st.openNotes, n)
+				}
+				a.st.openNotes = append(a.st.openNotes, strayProjectNotes(ctx, a.st)...)
 			}
-			for _, n := range strayProjectNotes(ctx, a.st) {
+			for _, n := range a.st.openNotes {
 				a.opts.Notice(n)
 			}
 		}
@@ -831,6 +950,30 @@ func (a *App) openState(ctx context.Context, rowsOnly bool) (st *state, finish b
 		a.st.unfinished, finish = false, true
 	}
 	return a.st, finish, a.err
+}
+
+// keptRepoState is the read server's kept repo open for this App's
+// inputs (statepool.go), or nil with the key a new open is kept under ("" =
+// never kept: reuse off, a folder attached for this one command, or an
+// identity that does not resolve). Why (bug hunt H-216): a served warm
+// lore ask spent about half its time opening the repo and every store it
+// attaches again (the backends, the actor checks over the store's rows,
+// the cache refresh, the pick-up of hand edits), though a read changes
+// none of it; the kept open is handed out only while every file it was
+// built from is unchanged and for at most stateMaxAge, so a teammate's
+// row that arrived by sync, a hand edit and a commit are seen by the next
+// command exactly as by a one-shot one. The open's notices are said again
+// by openState from the kept state, as a new open says them.
+func (a *App) keptRepoState(ctx context.Context) (string, *state) {
+	if !stateReuseOn() || len(a.extra) > 0 {
+		return "", nil
+	}
+	key := repoStateKey(ctx, a.opts)
+	if key == "" {
+		return "", nil
+	}
+	st := takeState(key, a.opts.Home, a.opts.RepoDir)
+	return key, st
 }
 
 // configState opens the repo-only state once (see App.cfg).
@@ -996,8 +1139,31 @@ func (a *App) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	if err != nil {
 		return op.Result{}, err
 	}
-	res, err := a.run(ctx, e, d, c)
-	err = fitHomeHint(ctx, e, err)        // hintflags.go (devco:D-539)
+	ctx = withPersonalDefaultMark(ctx)        // personaldefault.go (devco:D-828)
+	ctx = withStaleCopies(ctx)                // stalecopy.go (devco:D-853)
+	pushCtx, pushOnce := withCommandPush(ctx) // commandpush.go: one push per command
+	res, err := a.run(pushCtx, e, d, c)
+	pushOnce(ctx)                             // also after a failure: what the command committed is pushed
+	err = fitHomeHint(ctx, e, err)            // hintflags.go (devco:D-539)
+	err = a.personalStoreHint(ctx, e, d, err) // personalunread.go (devco:D-771)
+	if err == nil {
+		empty := emptyResult(res)
+		if emptySearchSpec(e.Spec()) {
+			ctx = withUnknownLinks(ctx, a.unknownLinks(ctx)) // linkunknown.go (devco:D-860)
+		}
+		res = a.noteUnreadPersonal(ctx, e, d, res) // personalunread.go (devco:D-771)
+		if empty {
+			res = a.noteEmptySearch(ctx, e, d, res) // emptysearch.go (devco:D-821)
+		}
+		res = noteStaleRead(ctx, e.Spec(), res, empty)   // stalecopy.go (devco:D-853)
+		res = noteLinkUnknown(ctx, e.Spec(), res, empty) // linkunknown.go (devco:D-860)
+		if personalDefaultMarked(ctx) {
+			// last, so the empty-answer hooks above still see the answer's
+			// own last line ("(no answer)")
+			res = notePersonalDefault(res)
+		}
+	}
+	err = a.heldNotFound(ctx, err)        // rosterhold.go (devco:D-858)
 	err = a.goneRowAnswer(ctx, e, d, err) // rowgone.go (devco:D-590)
 	err = purgedAsDeclared(e, err)        // rowgone.go: E_PURGED only where declared
 	if err != nil && top != "" {
@@ -1076,6 +1242,10 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// run the host's sync pass, which would record as accepted the very
 	// changes audit verify looks for.
 	if hostRunOp(e.Spec().Name) {
+		// D-877: agents.person_only of the store the verb opens (the
+		// roster's org folder, the repo's own roster), armed before
+		// prepareRoster opens one (directpolicy.go)
+		ctx = a.directContext(ctx, e, d, c)
 		if profilestore.IsDirect(e.Spec().Name) {
 			// TEAM_PROFILES 3.4: the profile ops read --yes (op.Confirmed)
 			// and the caller (TS-4) without the engine around them.
@@ -1087,7 +1257,7 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 				return op.Result{}, err
 			}
 		}
-		return runDirect(ctx, e, d)
+		return runDirect(ctx, e, d) // armed above (directContext)
 	}
 	// ONB 3.3 / BUGFIX-18: a --setup or LORE_SETUP naming no enabled setup
 	// is refused on reads too, before anything opens.
@@ -1106,7 +1276,7 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// org store holding both actors (or the one --store names) and opens
 	// it alone; the repo open here would refuse with E_NOT_A_STORE
 	if e.Spec().Name == opsinfra.OpActorMerge && !insideWorkTree(ctx, a.opts.RepoDir) {
-		return runDirect(op.WithConfirmed(ctx, c.Yes), e, d)
+		return a.runDirectAs(op.WithConfirmed(ctx, c.Yes), e, d, c)
 	}
 	// task next over an org store with no code repo (--store, or --setup
 	// from home) opens that store itself, per store (coord_store_queue.go,
@@ -1114,7 +1284,7 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// hold claim / release on an org store (--store, or no code repo here)
 	// opens that store itself too (coord_store_hold.go, devco:D-672)
 	if (!inCodeRepo(ctx, a.opts.RepoDir) && a.storeQueueRun(ctx, e, d)) || a.storeHeartbeatRun(ctx, e, d) || a.holdStoreRun(ctx, e, d) {
-		return runDirect(ctx, e, d)
+		return a.runDirectAs(ctx, e, d, c)
 	}
 	// a write naming its store (--to acme/org) outside any repo runs on
 	// that store alone (targetoutside.go)
@@ -1135,13 +1305,13 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// `lore sync` with no code repo here syncs every store of the setup,
 	// or the store checkout it runs in, each on its own App (syncsetup.go)
 	if e.Spec().Name == opssync.OpRun && a.opts.Sync != nil && a.setupSyncHere(ctx) {
-		return runDirect(ctx, e, d)
+		return a.runDirectAs(ctx, e, d, c)
 	}
 	// `lore sync status` there reads the same stores (H-10: it refused
 	// E_NOT_A_STORE from ~ while `lore sync` worked); a store checkout
 	// keeps the repo path, which already answers there
 	if e.Spec().Name == opssync.OpStatus && a.opts.Sync != nil && a.setupStatusHere(ctx) {
-		return runDirect(ctx, e, d)
+		return a.runDirectAs(ctx, e, d, c)
 	}
 	// AGENT_IDENTITY 8.2 (#7): the CLI caller carries the detected agent, so
 	// agents.person_only fires on the CLI too, not only for REST callers
@@ -1170,7 +1340,7 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	}
 	if opsstores.IsStoreOp(e.Spec().Name) {
 		if a.personalInitOutsideRepo(ctx, e, d) { // G-CORE-7: no repo needed
-			return runDirect(ctx, e, d)
+			return a.runDirectAs(ctx, e, d, c)
 		}
 		if err := a.refuseStoresFileOutsideRepo(ctx, e.Spec().Name); err != nil {
 			return op.Result{}, err
@@ -1230,6 +1400,9 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	if err != nil {
 		return op.Result{}, err
 	}
+	// devco:D-925: batch undo reaches the folders its batch wrote that this
+	// repo does not attach, as a row id does (batchundo_folders.go)
+	a.attachBatchFolders(ctx, e, d)
 	// D-484: a list or search reads every folder of a store the repo
 	// attaches whole, as sql does (readscope.go); attached for this run only
 	var res op.Result
@@ -1247,7 +1420,10 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 		res, rerr = eng.Run(a.narrowToStore(ctx, e, d, eng), e, d, c)
 		return rerr
 	})
-	if err == nil {
+	// devco D-712: a preview (--dry-run) wrote nothing, so it makes no
+	// folder project row and sends no profile: `lore move --from … --to
+	// <store>/<folder> --dry-run` committed "project add" in the target
+	if err == nil && !previewRun(e, d) {
 		a.ensureFolderProject(ctx) // the folder written to has its project row
 		a.afterWrite(ctx, e)       // OV3 MACH-AUTO: the profile goes with the next ordinary write
 	}
@@ -1271,11 +1447,9 @@ func (a *App) unreachableTarget(e op.Entry, d op.Decoder) error {
 	if err != nil {
 		return nil // the engine's Run reports the decode error itself
 	}
-	for _, tv := range in.Texts() {
-		if tv.Field == engine.InputTarget {
-			if uerr, ok := gone[store.Source(tv.Text)]; ok {
-				return uerr
-			}
+	if _, to := typedTarget(in); to != "" {
+		if uerr, ok := gone[store.Source(to)]; ok {
+			return uerr
 		}
 	}
 	return nil
@@ -1420,7 +1594,9 @@ func (a *App) Close() error {
 		a.cfgErr = errs.New(errs.Internal, "wire: the app is closed")
 	}
 	if a.st != nil {
-		all = append(all, a.st.close())
+		if a.err != nil || !putState(a.st, a.opts.Home, a.opts.RepoDir) { // statepool.go: the read server keeps it (devco:D-890)
+			all = append(all, a.st.close())
+		}
 		a.st = nil
 		a.err = errs.New(errs.Internal, "wire: the app is closed")
 	}
@@ -1473,15 +1649,44 @@ func (a *App) SyncStores(ctx context.Context, only string) (opsstores.SyncOut, e
 	if _, err := a.Engine(ctx); err != nil {
 		return opsstores.SyncOut{}, err
 	}
+	// devco:D-721: an admin's sync names the org in its other stores
+	// before they sync, so each store's own push sends the marker
+	var namedOrg []string
+	if only == "" {
+		namedOrg = a.nameOrgInStores(ctx)
+	}
 	out, err := opsstores.SyncAll(ctx, a, only)
 	if err == nil && only == "" {
+		out.Notes = append(out.Notes, namedOrg...)
 		out.Stores = append(out.Stores, a.pushWaitingOrgStores(ctx, out.Stores)...)
+		a.forwardStoreMoves(ctx, a.pushNotes()) // D-699: a set-url move owed to an old address
 		if !syncWasOffline(out) {
 			out.Notes = append(out.Notes, a.sweepLayers(ctx)...) // BRANCH_LAYERS 9, 10 (branchlayer_sweep.go)
 		}
 	}
+	// D-699: the open copied lore-org.yaml into the org entries as the
+	// clones stood before this sync fetched; a move the fetch just brought
+	// (an admin's set-url) is copied now, for the stores this sync touched
+	// only (D-278), so the teammate follows in this sync
+	refreshSyncedOrgSources(ctx, a.opts.Home, a.syncedStoreURLs(ctx, out.Stores))
+	out.Notes = append(out.Notes, droppedStoreNotes(a.opts.Home)...) // D-727: said once
 	a.forgetStoreChecks(ctx, out.Stores)
 	return out, err
+}
+
+// syncedStoreURLs maps each store a sync reported to its url (a store
+// whose url is unknown here is left out).
+func (a *App) syncedStoreURLs(ctx context.Context, reports []opsstores.Report) map[store.Source]string {
+	urls := map[store.Source]string{}
+	for _, r := range reports {
+		if r.Store == "" {
+			continue
+		}
+		if u := a.storeURLOf(ctx, r.Store); u != "" {
+			urls[store.Source(r.Store)] = u
+		}
+	}
+	return urls
 }
 
 // builtinRegistry is the schema every App validates against: the built-in

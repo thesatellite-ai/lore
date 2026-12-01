@@ -159,6 +159,19 @@ func (g *GitLinks) Links(ctx context.Context, projectID string, remotes []string
 	want := setOf(remotes)
 	var unknown, stale, forks, unrelated, otherOrgs []string
 	scanned := 0
+	// every org's due stores at the same time, not one org after another
+	// (devco:D-1026): each entryLinks below takes its stores' results
+	var orgs []*orgconf.Org
+	for i := range g.Config.Orgs {
+		if g.Only == nil || g.Only[g.Config.Orgs[i].Name] {
+			orgs = append(orgs, &g.Config.Orgs[i])
+		}
+	}
+	fctx := ctx
+	if g.Always {
+		fctx = withHeadRefresh(ctx) // lore sync asks each store for its HEAD branch again, as entryLinks does
+	}
+	ctx = context.WithValue(ctx, prefetchedKey{}, g.fetchDue(fctx, orgs))
 	for i := range g.Config.Orgs {
 		o := &g.Config.Orgs[i]
 		if g.Only != nil && !g.Only[o.Name] {
@@ -282,7 +295,7 @@ func (g *GitLinks) entryLinks(ctx context.Context, o *orgconf.Org, allowStaging 
 	if g.Always {
 		ctx = withHeadRefresh(ctx) // lore sync asks each store for its HEAD branch again
 	}
-	fetched := g.prefetch(ctx, o, ttl)
+	fetched := g.prefetch(ctx, o)
 	for _, sc := range o.Stores {
 		if sc.AdminsOnly() {
 			// D-442: no repo links to an admins-only store, so the link
@@ -299,16 +312,33 @@ func (g *GitLinks) entryLinks(ctx context.Context, o *orgconf.Org, allowStaging 
 		if berr := ensureClone(ctx, dir, sc.URL, own); berr != nil {
 			return nil, entryUnknown, "", berr
 		}
+		if gitbackend.NoAccessSkips(dir) && !g.Always {
+			continue // D-726: refused, and no copy here; skipped until the next lore sync (D-741)
+		}
 		last := lastFetch(dir)
 		offline := false
+		var ferr error
 		if res, done := fetched[dir]; done {
-			offline = res != nil
+			offline, ferr = res != nil, res
 		} else if g.Always || last.IsZero() || g.now().Sub(last) >= ttl {
-			if ferr := fetchLocked(ctx, g.Route, dir, g.now()); ferr != nil {
+			if ferr = fetchLocked(ctx, g.Route, dir, g.now()); ferr != nil {
 				offline = true
 			} else {
 				last = g.now()
 			}
+		}
+		if k, refused := noAccessFault(ferr); refused {
+			// D-726: the store refused this login (or is gone): not an
+			// outage, so it never makes the entry unknown; it is skipped
+			// for this person and named once by whoami and doctor
+			markNoAccess(dir, k, g.now())
+			if last.IsZero() {
+				continue
+			}
+			// D-741: a copy fetched here before is read as it is (the
+			// refusal may be this run's credentials, not the person's), as
+			// fresh as its last fetch says, never as an outage
+			offline = false
 		}
 		branch := sc.EffectiveBranch()
 		if branch != g.DefaultBranch(ctx, norm) && !allowStaging {
@@ -368,29 +398,52 @@ func (g *GitLinks) entryLinks(ctx context.Context, o *orgconf.Org, allowStaging 
 	return out, status, o.Name, nil
 }
 
-// prefetch fetches every store of o that is due (g.Always, never fetched,
-// or its last fetch older than ttl) at the same time, one goroutine per
-// clone, and returns each fetched clone's result by folder (nil: fetched).
-// Owner item M-4: a read on a Mac fetched three org stores one after
-// another, ~3 s each over ssh. A store whose url does not parse or whose
-// clone cannot be made is left to entryLinks, which reports it.
-func (g *GitLinks) prefetch(ctx context.Context, o *orgconf.Org, ttl time.Duration) map[string]error {
+// prefetchedKey is the context key of the stores Links fetched for every
+// org at once (fetchDue): map clone folder → fetch result.
+type prefetchedKey struct{}
+
+// prefetch is the fetch results entryLinks takes for o's stores: the ones
+// Links already fetched for every org at once when it did, else o's due
+// stores fetched now (fetchDue). A store in neither is fetched by
+// entryLinks itself when due.
+func (g *GitLinks) prefetch(ctx context.Context, o *orgconf.Org) map[string]error {
+	if pre, ok := ctx.Value(prefetchedKey{}).(map[string]error); ok {
+		return pre
+	}
+	return g.fetchDue(ctx, []*orgconf.Org{o})
+}
+
+// fetchDue fetches every store of orgs that is due (g.Always, never
+// fetched, or its last fetch older than its org's fetch TTL) at the same
+// time, one goroutine per clone, and returns each fetched clone's result
+// by folder (nil: fetched). Owner item M-4: a read on a Mac fetched three
+// org stores one after another, ~3 s each over ssh; devco:D-1026: the
+// stores of two orgs still went one org after the other. A store whose
+// url does not parse or whose clone cannot be made is left to entryLinks,
+// which reports it.
+func (g *GitLinks) fetchDue(ctx context.Context, orgs []*orgconf.Org) map[string]error {
 	type job struct{ dir, url, norm string }
 	var jobs []job
 	seen := map[string]bool{}
-	for _, sc := range o.Stores {
-		norm, err := repourl.NormalizeStore(sc.URL)
-		if err != nil || sc.AdminsOnly() {
-			continue // entryLinks never reads an admins-only store (D-442)
-		}
-		dir, _ := cloneDir(g.Home, norm)
-		if seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		last := lastFetch(dir)
-		if g.Always || last.IsZero() || g.now().Sub(last) >= ttl {
-			jobs = append(jobs, job{dir: dir, url: sc.URL, norm: norm})
+	for _, o := range orgs {
+		ttl := g.Config.FetchTTL(o)
+		for _, sc := range o.Stores {
+			norm, err := repourl.NormalizeStore(sc.URL)
+			if err != nil || sc.AdminsOnly() {
+				continue // entryLinks never reads an admins-only store (D-442)
+			}
+			dir, _ := cloneDir(g.Home, norm)
+			if seen[dir] {
+				continue
+			}
+			seen[dir] = true
+			if gitbackend.NoAccessSkips(dir) && !g.Always {
+				continue // D-726: skipped until the next lore sync (D-741: only with no copy here)
+			}
+			last := lastFetch(dir)
+			if g.Always || last.IsZero() || g.now().Sub(last) >= ttl {
+				jobs = append(jobs, job{dir: dir, url: sc.URL, norm: norm})
+			}
 		}
 	}
 	out := map[string]error{}
@@ -460,16 +513,13 @@ func resolveBranchTip(ctx context.Context, dir, branch string) (string, bool) {
 // _meta.json cannot be parsed is skipped (a broken meta must not hide
 // every other link; doctor reports it).
 func readLinks(ctx context.Context, dir, rev string) ([]indexedLink, error) {
-	out, err := gitRun(ctx, "-C", dir, "ls-tree", "-r", "-z", "--name-only", rev)
+	metas, err := metaFiles(ctx, dir, rev)
 	if err != nil {
 		return nil, err
 	}
 	var links []indexedLink
-	for _, p := range strings.Split(out, "\x00") {
-		folder, ok := metaFolder(p)
-		if !ok {
-			continue
-		}
+	for _, p := range metas {
+		folder, _ := metaFolder(p)
 		raw, rerr := gitRun(ctx, "-C", dir, "cat-file", "blob", rev+":"+p)
 		if rerr != nil {
 			return nil, rerr
@@ -486,6 +536,45 @@ func readLinks(ctx context.Context, dir, rev string) ([]indexedLink, error) {
 		}
 	}
 	return links, nil
+}
+
+// metaFiles lists the project markers at rev (every path metaFolder
+// takes), in the order git lists them: the top-level entries first, then
+// only the marker paths those can hold. Why (bug hunt H-277,
+// devco:D-1015): it listed every file of the store recursively to find a
+// few markers, a string per row file (1.2M at 1M commits) held by every
+// org links read, and the git memo kept the listing for the run.
+func metaFiles(ctx context.Context, dir, rev string) ([]string, error) {
+	top, err := gitRun(ctx, "-C", dir, "ls-tree", "-z", "--name-only", rev)
+	if err != nil {
+		return nil, err
+	}
+	var want []string
+	try := func(p string) {
+		if _, ok := metaFolder(p); ok {
+			want = append(want, p)
+		}
+	}
+	try(rowfs.MetaFileName)
+	try(rowfs.LoreDir + "/" + rowfs.DataDir + "/" + rowfs.MetaFileName)
+	eachZ(top, func(name string) {
+		try(name + "/" + rowfs.MetaFileName)
+		try(name + "/" + rowfs.LoreDir + "/" + rowfs.DataDir + "/" + rowfs.MetaFileName)
+	})
+	if len(want) == 0 {
+		return nil, nil
+	}
+	out, err := gitRun(ctx, append([]string{"-C", dir, "ls-tree", "-r", "-z", "--name-only", rev, "--"}, want...)...)
+	if err != nil {
+		return nil, err
+	}
+	var metas []string
+	eachZ(out, func(p string) {
+		if _, ok := metaFolder(p); ok {
+			metas = append(metas, p)
+		}
+	})
+	return metas, nil
 }
 
 // metaFolder reports whether p is a top-level folder's project marker
@@ -559,6 +648,9 @@ const OrgFileKept = rowfs.OrgFileKeptName
 
 // orgDefaultsDoc is the part of lore-org.yaml read here.
 type orgDefaultsDoc struct {
+	// Format is lore_org: a newer format is refused (orgfileformat.go)
+	// rather than its defaults guessed at.
+	Format   *int `yaml:"lore_org,omitempty"`
 	Defaults struct {
 		ClientRepos map[string]string `yaml:"client_repos,omitempty"`
 	} `yaml:"defaults,omitempty"`
@@ -588,20 +680,22 @@ func (g *GitLinks) ClientRepoDefaults(ctx context.Context, o *orgconf.Org) (map[
 	if !ok {
 		return nil, nil
 	}
-	var raw string
-	found := false
+	var raw, at string
 	for _, p := range orgFilePaths(sc.OrgFolder) {
 		if raw, err = gitRun(ctx, "-C", dir, "cat-file", "blob", tip+":"+p); err == nil {
-			found = true
+			at = p
 			break
 		}
 	}
-	if !found {
+	if at == "" {
 		return nil, nil // no lore-org.yaml (or migrated): no team defaults
 	}
 	var doc orgDefaultsDoc
 	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
 		return nil, fmt.Errorf("orgcfg: %s of %s: %w", orgDefaultsFile, o.Name, err)
+	}
+	if err := CheckOrgFileFormat(doc.Format); err != nil {
+		return nil, orgFileError(at, norm, err)
 	}
 	return doc.Defaults.ClientRepos, nil
 }

@@ -104,6 +104,15 @@ func (h *Host) contextForTask(ctx context.Context, raw string) (contextResult, e
 			}
 		}
 	}
+	// D-909: every always-on pinned row the private context lists only as
+	// one line, in full, whether or not the task names a file
+	h.indexedPinPicks(ctx, rows, func(k knowledgeRow, why string) int {
+		if seen[k.r.ID.String()] {
+			return 0
+		}
+		add(k, why)
+		return picks[len(picks)-1].Bytes
+	})
 	// Rows sharing a tag with the task.
 	if len(t.TagIDs) > 0 {
 		names := h.tagNames(ctx)
@@ -119,7 +128,7 @@ func (h *Host) contextForTask(ctx context.Context, raw string) (contextResult, e
 	// Notes on the task's words, best first.
 	words := contextfit.Words(t.Title + " " + t.Body)
 	// Semantic rules on the task's words (6.8 step 5, context_semantic.go).
-	semanticRulePicks(rows, words, add)
+	semanticRulePicks(rows, contextfit.SemanticWords(t.Title+" "+t.Body), add)
 	type scored struct {
 		k knowledgeRow
 		n int
@@ -133,6 +142,12 @@ func (h *Host) contextForTask(ctx context.Context, raw string) (contextResult, e
 			cand = append(cand, scored{k, n})
 		}
 	}
+	// one shared word is dropped once other notes share two (D-815)
+	best := 0
+	for _, c := range cand {
+		best = max(best, c.n)
+	}
+	cand = slices.DeleteFunc(cand, func(c scored) bool { return c.n < contextfit.Floor(words, best) })
 	sort.SliceStable(cand, func(i, j int) bool { return cand[i].n > cand[j].n })
 	for i, c := range cand {
 		if i >= contextNotesMax {
@@ -145,7 +160,13 @@ func (h *Host) contextForTask(ctx context.Context, raw string) (contextResult, e
 	if len(words) > 0 {
 		more = "lore search --query \"" + strings.Join(words, " ") + "\""
 	}
-	return contextResult{title: "task " + t.ID, picks: picks, more: more}, nil
+	uncapped := 0 // the cap is raised by the always-on rows above (D-909)
+	for _, cp := range picks {
+		if strings.HasSuffix(cp.Why, whyIndexed) {
+			uncapped += cp.Bytes
+		}
+	}
+	return contextResult{title: "task " + t.ID, picks: picks, more: more, uncapped: uncapped}, nil
 }
 
 // loadTaskForContext runs task.show (the same read and refs as `lore task

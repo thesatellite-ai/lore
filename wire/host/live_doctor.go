@@ -57,10 +57,6 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 			return base, err
 		}
 	}
-	s, folder, err := liveSync{h: d.h}.here(ctx)
-	if err != nil || s == nil {
-		return base, nil // not a lore project in a git repo: no live rows to report
-	}
 	warn := func(msg string) {
 		base.Warnings = append(base.Warnings, liveDoctorPrefix+msg)
 		if base.Status == opsdoctor.StatusHealthy {
@@ -68,6 +64,15 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 		}
 	}
 	note := func(msg string) { base.Notes = append(base.Notes, liveDoctorPrefix+msg) }
+	doctorWorkflowPin(ctx, d.h.cfg.WorkDir, d.h.pinVersion(), fix, warn) // devco:D-742
+	d.h.doctorMachineGuard(ctx, fix, warn, note)                         // devco H-119
+	s, folder, err := liveSync{h: d.h}.here(ctx)
+	if err != nil || s == nil {
+		// not a lore project in a git repo: no live rows to report; a
+		// client repo with no .lore/ still has its leak guard (D-730)
+		d.h.doctorClientGuard(ctx, fix, warn, note)
+		return base, nil
+	}
 	if s.ref.Remote != nil {
 		// plain doctor reads: it looks at the refspec and adds none
 		// (owner bug 6); --fix adds it
@@ -100,7 +105,9 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 	}
 	switch {
 	case errors.Is(s.blocked, live.ErrRemoteGoneURLUnknown):
-		warn(liveGoneURLUnknownText + "; writes are stopped: " + liveGoneURLUnknownHint)
+		warn(liveGoneURLUnknownText + "; live writes are stopped: " + liveGoneHint)
+	case errors.Is(s.blocked, live.ErrRemoteLiveGone):
+		warn(liveGoneText + "; live writes are stopped: " + liveGoneHint)
 	case s.blocked != nil:
 		warn("the remote live ref was deleted or rewritten; writes are stopped until `lore live restore`")
 	}
@@ -167,8 +174,12 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 	// S-8: row files removed by hand, not deleted with lore (handdelete.go)
 	if root := liveProjectRoot(d.h.cfg.WorkDir); root != "" {
 		if changed, _, cerr := changedUnder(ctx, s.repo, root, loreDataPathspec); cerr == nil {
-			if w := handDeletedWarning(handDeletedRows(ctx, s.repo, root, changed)); w != "" {
+			hand, moved, places, by := withoutMovedOut(ctx, root, handDeletedRows(ctx, s.repo, root, changed))
+			if w := handDeletedWarning(hand); w != "" {
 				warn(w)
+			}
+			if len(moved) > 0 {
+				note(movedOutDoctorLine(root, moved, places, by, movedOutTidied(ctx, s.repo, root)))
 			}
 		}
 	}
@@ -200,10 +211,11 @@ func (s *liveSession) doctorHooks(ctx context.Context, branch string, fix bool, 
 	if err != nil {
 		return
 	}
+	s.doctorTrackedHooks(ctx, dir, shared, fix, warn, note) // D-732
 	missing := missingRideHooks(dir)
 	if len(missing) == 0 {
 		note("post-commit and pre-push hook blocks installed")
-		s.doctorHookBuild(dir, shared, warn, note)
+		s.doctorHookBuild(ctx, dir, shared, warn, note)
 		return
 	}
 	what := "git hook block missing in " + strings.Join(missing, ", ") + " (rows cannot ride along on a protected " + branch + ")"
@@ -218,7 +230,13 @@ func (s *liveSession) doctorHooks(ctx context.Context, branch string, fix bool, 
 		// M-5: every teammate's fresh clone read DEGRADED, as if broken; a
 		// clone lore has not set up yet is a note (the merge driver's is one
 		// too), and its first lore write, sync or fix sets it up
-		note(what + "; this clone is not set up for lore yet (a fresh clone): the next lore write here, `lore sync` or `lore fix` installs it")
+		// D-709: a hooks folder committed with the repo takes the flag;
+		// a write, sync and plain fix leave it alone there
+		if cmd := s.hookBlocksCommand(ctx, dir); cmd == trackedHooksCommand {
+			note(what + "; this clone is not set up for lore yet (a fresh clone) and " + dir + " is committed with the repo: `" + cmd + "` installs it (then commit the blocks)")
+		} else {
+			note(what + "; this clone is not set up for lore yet (a fresh clone): the next lore write here, `lore sync` or `lore fix` installs it")
+		}
 		return
 	}
 	if !fix && len(s.guardOff(ctx, dir)) > 0 {
@@ -231,7 +249,7 @@ func (s *liveSession) doctorHooks(ctx context.Context, branch string, fix bool, 
 	// project (D-500).
 	rides := make([]hookWrite, 0, len(missing))
 	for _, h := range missing {
-		rides = append(rides, hookWrite{name: h, marker: rideHookMarker, lines: rideBlockLines(h, shared, hookPinFor(s.top, dir, shared))})
+		rides = append(rides, hookWrite{name: h, marker: rideHookMarker, lines: rideBlockLines(h, shared, hookPinFor(ctx, s.top, dir, shared))})
 	}
 	if created, changed := s.teamHookWrites(ctx, dir, rides); len(created)+len(changed) > 0 {
 		if !s.repoMayHoldLoreFiles(ctx, s.top) {
@@ -242,6 +260,7 @@ func (s *liveSession) doctorHooks(ctx context.Context, branch string, fix bool, 
 			warn(what + "; " + fmt.Sprintf(trackedHooksSkipped, teamHookNames(created, changed), dir))
 			return
 		}
+		s.noteTrackedAsked(created) // D-732: the person's yes; doctor --fix keeps them
 	}
 	if !fix {
 		warn(what + "; run `lore fix` (or `lore sync`) to install it; a read never does")
@@ -252,7 +271,7 @@ func (s *liveSession) doctorHooks(ctx context.Context, branch string, fix bool, 
 			warn(what + "; not installed: " + rerr.Error()) // D-502
 			return
 		}
-		if ierr := ensureHookBlock(dir, h, rideHookMarker, rideBlockLines(h, shared, hookPinFor(s.top, dir, shared))); ierr != nil {
+		if ierr := ensureHookBlock(dir, h, rideHookMarker, rideBlockLines(h, shared, hookPinFor(ctx, s.top, dir, shared))); ierr != nil {
 			warn(what + "; installing it failed: " + ierr.Error())
 			return
 		}
@@ -262,26 +281,26 @@ func (s *liveSession) doctorHooks(ctx context.Context, branch string, fix bool, 
 	warn(what + "; installed now in " + dir)
 }
 
-// doctorHookBuild says which lore the clone's hook blocks run when it is
-// not this build (devco P-2): a pinned build that is gone (the blocks then
-// run the first lore on PATH, which may be too old for this clone's rows)
-// is a warning; another build, pinned or first on PATH, is a note. Both
-// name the step that points the blocks at this build.
-func (s *liveSession) doctorHookBuild(dir string, shared bool, warn, note func(string)) {
-	b, err := os.ReadFile(filepath.Clean(filepath.Join(dir, hookPrePush)))
-	if err != nil {
+// doctorHookBuild says which lore the clone's hook blocks run (devco P-2,
+// D-795). A pin is a warning wherever it came from: every commit runs that
+// build, not the lore on PATH; the line names the build, its LORE_HOME and
+// the one command that removes it (lore fix run by the lore on PATH writes
+// bare blocks). Hooks that call the lore on PATH while another build runs
+// doctor are a note naming the opt-in that pins them to this build.
+func (s *liveSession) doctorHookBuild(ctx context.Context, dir string, shared bool, warn, note func(string)) {
+	if got, pinned := dirHookPin(dir); pinned {
+		gone := ""
+		if !executableHookFile(filepath.FromSlash(got.prog)) {
+			gone = ", which is gone, so they run the first lore on PATH (" + pathLore() + ") instead"
+		}
+		warn("git hooks in " + dir + " are pinned to " + got.describe() + gone + ": every commit there runs that build, not the lore on PATH; `" + unpinHooksCommand + "` run by the lore on PATH removes the pin")
 		return
 	}
-	want := hookPinFor(s.top, dir, shared)
-	fix := "; `doctor --fix` run with the build you want points them at it"
-	got, pinned := pinnedHookProgram(string(b))
-	switch {
-	case pinned && !executableHookFile(filepath.FromSlash(got.prog)):
-		warn("git hooks in " + dir + " run " + got.prog + ", which is gone: they run the first lore on PATH (" + pathLore() + ") instead" + fix)
-	case pinned && got.line() != want:
-		note("git hooks in " + dir + " run " + got.describe() + ", not this build" + fix)
-	case !pinned && want != "" && !shared && !hooksDirInWorkTree(s.top, dir):
-		note("git hooks in " + dir + " run the first lore on PATH (" + pathLore() + "), not this build" + fix)
+	if shared || hooksDirInWorkTree(s.top, dir) {
+		return
+	}
+	if r := thisRun(ctx); !runsAsPathLore(r.exe, r.home, r.lookPath) {
+		note("git hooks in " + dir + " run the first lore on PATH (" + pathLore() + "), not this build; `doctor --fix --" + pinHooksFlag + "` run with this build pins them to it")
 	}
 }
 
@@ -315,7 +334,10 @@ func missingRideHooks(dir string) []string {
 // `lore org link` puts into a client repo (clientguard.go, with
 // lore.clientrepo set) is not a set-up of the clone: the first lore init
 // there said "leak guard off … restored now (commits made meanwhile were
-// not checked)" for hooks lore had never installed (devco:N-10).
+// not checked)" for hooks lore had never installed (devco:N-10). Every
+// hook the guard installs counts (commit-msg and pre-push since D-730):
+// once the first link installed the guard (D-733), init named pre-push
+// as lore's wiring and said the guard was off.
 func (s *liveSession) neverWired(ctx context.Context, dir string) bool {
 	if out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--get", "merge." + mergeDriverLore + ".driver"}}); err == nil && strings.TrimSpace(string(out)) != "" {
 		return false
@@ -329,7 +351,7 @@ func (s *liveSession) neverWired(ctx context.Context, dir string) bool {
 		return true // no hook folder yet: nothing was ever installed
 	}
 	for _, e := range ents {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".sample") || (onlyGuard && e.Name() == hookCommitMsg) {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".sample") || (onlyGuard && slices.Contains(clientGuardHookNames, e.Name())) {
 			continue
 		}
 		if b, rerr := os.ReadFile(filepath.Clean(filepath.Join(dir, e.Name()))); rerr == nil && strings.Contains(string(b), gitBlockMarker) {

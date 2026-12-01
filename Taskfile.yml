@@ -32,6 +32,31 @@ tasks:
     cmds:
       - task: lore:check:after-land
 
+  bench:recall:
+    desc: alias → lore:bench:recall — the recall gate "lore beats grep" (report tmp/bench/recall.md)
+    cmds:
+      - task: lore:bench:recall
+
+  bench:agent:
+    desc: alias → lore:bench:agent — the blind agent runs (lore agent vs grep agent on the recall questions, lore agent vs plain agent on the coding traps; starts real agents; sections in tmp/bench/recall.md and tmp/bench/coding.md)
+    cmds:
+      - task: lore:bench:agent
+
+  bench:heldout:
+    desc: alias → lore:bench:heldout — the held-out evaluation of lore ask (HELDOUT_FILE, default tests/bench/heldout/tune.jsonl; report tmp/bench/heldout.md)
+    cmds:
+      - task: lore:bench:heldout
+
+  bench:heldout:dump:
+    desc: alias → lore:bench:heldout:dump — the held-out store as one markdown file per row for a question writer (HELDOUT_DUMP)
+    cmds:
+      - task: lore:bench:heldout:dump
+
+  bench:coding:
+    desc: alias → lore:bench:coding — the coding-agent context gate (report tmp/bench/coding.md)
+    cmds:
+      - task: lore:bench:coding
+
   upgrade:
     desc: update every Go dependency of the root module
     cmds:

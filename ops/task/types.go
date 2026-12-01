@@ -12,6 +12,7 @@ import (
 	"github.com/thesatellite-ai/lore/logic/refpoint"
 	"github.com/thesatellite-ai/lore/logic/tasktree"
 	"github.com/thesatellite-ai/lore/model/checklist"
+	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/timeentry"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -71,7 +72,7 @@ type AddIn struct {
 	Estimate string   `json:"estimate,omitempty" flag:"estimate" desc:"estimate: a number >= 0 (2 decimals) in the project's unit (tasks.estimate_unit: points or hours); hours also take 90m; no day unit"`
 	Ref      []string `json:"ref,omitempty" flag:"ref" desc:"a pointer to another row (<id> or <project>:<id>) or a commit (commit:<sha>); repeatable"`
 	Relation string   `json:"relation,omitempty" flag:"relation" desc:"the relation each --ref records (snake_case; default mentions)"`
-	To       string   `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	To       string   `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 	Repo     string   `json:"repo,omitempty" flag:"repo" desc:"scope to a repo of the project (mount name or rep_ id)"`
 	Project  string   `json:"project,omitempty" flag:"project" desc:"the project (prj_ id or name; default the repo's one project)"`
 	// Parent makes the task a sub-task (TASK 6.3); it inherits the
@@ -101,6 +102,12 @@ type AddIn struct {
 	// or a JSON field.
 	status    string
 	checklist []checklist.Item
+	// placeProject is the project of the store folder a secret auto-task
+	// goes to (AddSecretTask, devco:D-762). Without it add resolved "this
+	// repo's project", which a task written into a store folder from
+	// another place (store adopt's folder engine, a home folder) does not
+	// have. Never a flag or a JSON field; zero resolves --project.
+	placeProject ids.ID[ids.Project]
 }
 
 // Inherited is what a new sub-task copied from its parent (6.5: the output

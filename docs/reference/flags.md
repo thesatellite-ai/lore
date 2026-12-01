@@ -71,8 +71,8 @@ These matter when you work for an org in client repos. A **store** is a separate
 
 | Flag | What it does | Taken by |
 |---|---|---|
-| `--to repo\|<org>\|<org>/<folder>\|me\|me/<org>` | where the row is written: this repo, the org's linked internal project, one folder of the org's store, or your personal store. `--store` is the same flag | `rule add`, `memory add`, `decision add`, `comment add`, `mission add`, `task add`, `task note`; required by `move` and `share` |
-| `--store <name>` | only rows of that store (`repo`, `me` or an attached store's name). `--to` is the same flag, so one spelling works on add, list and search alike | the `list` and `search` commands of every row kind, and `lore search` |
+| `--to repo\|<org>\|<org>/<folder>\|me\|me/<org>` | where the row is written: this repo, the org's linked internal project, one folder of the org's store, or your personal store. A row written to `<org>/<folder>` belongs to that folder's project (and a `--tag` or parent named with it is looked up there), wherever you run the command. `--store` is the same flag | `rule add`, `memory add`, `decision add`, `comment add`, `mission add`, `task add`, `task note`; required by `move` and `share` |
+| `--store <name>` | only rows of that store (`repo`, `me` or an attached store's name); `me` is every folder of your personal store and `me/<folder>` one of them, from any folder. `--to` is the same flag, so one spelling works on add, list and search alike | the `list` and `search` commands of every row kind, and `lore search` |
 | `--create` | with `--to <org>/<folder>`: make that store folder if it does not exist yet (otherwise an unknown folder is refused) | `rule add`, `memory add`, `decision add`, `comment add` |
 | `--everywhere` | v0.1.17's way to make a `--to me` note load in every repo. 0.1.18 needs no flag: a `--to me` row is shown in every repo you work in, and the add commands refuse `--everywhere` as an unknown flag. Only `task note` still accepts it | `task note` |
 | `--from repo\|<org>\|<org>/<folder>` | which place an id belongs to, when it could be in more than one (`--store` is the same flag) | `task show`, `edit`, `done`, `cancel`, `merged`, `note`, `claim`, `release`, `revoke`, `reassign`, `gate request`, `gate approve` |
@@ -116,7 +116,7 @@ A flag that takes a value takes the next word, so a value that is another flag o
 |---|---|
 | `--yes` | answer yes to the question lore would ask (`rule add`, `memory add`, `decision add`, `comment add`, `org import`, `org link`, `move`). For `move` it is never accepted from an agent |
 | `--confirm` | required by commands that remove for good: `delete --purge`, `trash purge`, and a `delete` under policy `trash.purge_on_delete`. A plain `delete --confirm` still works: it moves the row to the trash, the same as `--yes` (v0.1.17's spelling, FA-DEL-1), and prints a hint at `lore trash purge` |
-| `--dry-run` | show what would happen and change nothing: the run is a read, so it never makes a folder's project row or pushes (`land`, `render`, `org link`, `live compact`, `sync promote`, `trash purge`, `sync fix-projects`, `sync install-action`, `sync ci-merge`, `skill compile`) |
+| `--dry-run` | show what would happen and change nothing: the run is a read, so it never makes a folder's project row or pushes (`land`, `render`, `org link`, `live compact`, `sync promote`, `trash purge`, `sync fix-projects`, `sync install-action`, `sync ci-merge`, `skill compile`). A write's dry run is a check-only write: every check of the real write runs (field values, references, metadata keys, secrets, policy, roles, a name already taken) and nothing is written, committed, cached or audited, so the dry runs of `task edit --where`, `task delete --where`, every `<noun> delete --where` and `<noun> archive --where`, `meta set`, `meta unset`, `batch apply`, `docs import`, `task add --template`, `task import`, `task split`, `task stale --close`, `mission apply`, `member add`, `actor merge`, `row move --from`, `trash add`, `repo merge-ids` and `sync fix-projects` fail with the write's own error code where the write would fail (a dry run that writes several rows checks each as the write would, a later row reading the earlier ones) |
 | `--auto` | opt in to automatic runs that spend GitHub Actions minutes (`sync install-action`: adds the pull request and push triggers; without it the workflow runs only when started by hand, and a re-run keeps the triggers the file already has) |
 
 ## Writing a row
@@ -131,6 +131,7 @@ A flag that takes a value takes the next word, so a value that is another flag o
 
 - `--json` is not on every command; when a command does not take it, lore stops with `unknown flag: --json`.
 - `--color` is spelled the American way; `--colour` is an unknown flag.
+- A command word lore does not have is named before any flag after it: typing lore delete --id mem_… (there is no top-level delete) says `unknown command "delete" for "lore"` with `did you mean lore memory delete or lore rule delete or lore decision delete?` (the commands of the id's kind first, then memory, rule, decision and task), never `unknown flag: --id`.
 - `--everywhere` on `rule add`, `memory add` and the other add commands is an unknown flag in 0.1.18; drop it, `--to me` alone already shows the row in every repo.
 - `--repo` only scopes a command inside a multi-repo project. To run a command on another checkout, run it inside that checkout.
 

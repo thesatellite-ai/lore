@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
@@ -186,6 +187,27 @@ func (r *OrgResolution) Situation(ctx context.Context) (*orgcfg.Situation, error
 	return r.sit, r.err
 }
 
+// Forget drops the kept answer, so the next Situation gathers again from
+// the config and the store clones as they are now. A command that changed
+// what the answer reads during its run calls it after the write: org link
+// and unlink (the store folder's links), org use (config.yaml) and org set
+// (.lore/org.yaml). devco:D-733: the first `lore org link` in a fresh
+// client clone kept the answer gathered before its own link write (no
+// link, so not a client repo), and the leak guard installed after a
+// successful link (wire/host clientguard.go) read that answer and wrote no
+// hook; only a second identical link installed it.
+func (r *OrgResolution) Forget() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done {
+		r.reloadLinkConfig()
+	}
+	r.done, r.sit, r.err = false, nil, nil
+}
+
 // uncachedSituationKey marks a ctx whose Situation call keeps nothing.
 type uncachedSituationKey struct{}
 
@@ -271,6 +293,9 @@ func (r *OrgResolution) Apply(o *Options) {
 	if o.RepoLinkTarget == nil {
 		o.RepoLinkTarget = r.LinkTarget
 	}
+	if o.RepoUnknownLinks == nil {
+		o.RepoUnknownLinks = r.UnknownLinks
+	}
 	if o.ClientRepo == nil {
 		o.ClientRepo = r.ClientRepo
 	}
@@ -294,23 +319,24 @@ func (r *OrgResolution) Apply(o *Options) {
 // ClientRepo is Options.ClientRepo: the org this checkout is a client repo
 // of by a match (a client link, or the org's repos: pattern), and its
 // linked folder (the default link, else the first client link). Zero for a
-// plain folder, a repo with no hosted remote, an own repo, no org, or an
-// org that cannot be resolved. A repo that is client only by the
+// plain folder, a repo with no remote (a path remote counts by its
+// _local/<path> key, devco D-706), an own repo, no org, or an org that
+// cannot be resolved. A repo that is client only by the
 // fail-closed default (nothing lists it as own) has Org "" and Unlisted
 // set (devco D-525).
 func (r *OrgResolution) ClientRepo(ctx context.Context) ClientRepo {
 	s, err := r.Situation(ctx)
-	if err != nil || s == nil || s.ResolveErr != nil || s.NotGitRepo || len(s.Remotes) == 0 {
+	if err != nil || s == nil || s.ResolveErr != nil || s.NotGitRepo || len(s.ClassRemotes()) == 0 {
 		return ClientRepo{}
 	}
 	res := s.Result
 	if res.Role != orgresolve.RoleClient {
 		return ClientRepo{}
 	}
-	if !orgresolve.ClientByMatch(res.Org, res.Links, s.Remotes) {
+	if !orgresolve.ClientByMatch(res.Org, res.Links, s.ClassRemotes()) {
 		// client by the fail-closed default alone (an own repo never
 		// listed under own:): Org stays "", Unlisted names the way out
-		return UnlistedClientRepo(res.Org, res.Links, s.Remotes)
+		return UnlistedClientRepo(res.Org, res.Links, s.ClassRemotes())
 	}
 	out := ClientRepo{Org: res.Org.Name}
 	for _, l := range res.Links {
@@ -343,6 +369,26 @@ func (r *OrgResolution) LinkedByRemote(ctx context.Context) string {
 		return ""
 	}
 	return s.LinkedByRemote
+}
+
+// UnknownLinks is Options.RepoUnknownLinks: the folders only a store copy
+// older than link_index.max_age links this repo to by its remote, as
+// "<org entry>/<folder>" (devco:D-860); nil when the situation cannot be
+// read (the read's own error says why).
+func (r *OrgResolution) UnknownLinks(ctx context.Context) []UnknownLink {
+	s, err := r.Situation(ctx)
+	if err != nil || s == nil {
+		return nil
+	}
+	out := make([]UnknownLink, 0, len(s.UnknownLinks))
+	for _, l := range s.UnknownLinks {
+		name := l.Entry
+		if f := strings.Trim(l.Folder, "/"); f != "" {
+			name += targetSep + f
+		}
+		out = append(out, UnknownLink{Store: name, Since: l.Since, MaxAge: l.MaxAge})
+	}
+	return out
 }
 
 // LinkTarget is Options.RepoLinkTarget: "<store short name>/<folder>" of
@@ -457,16 +503,7 @@ func (r *OrgResolution) OrgStores(ctx context.Context) ([]attach.Store, error) {
 		return nil, nil
 	}
 	var out []attach.Store
-	var linked *orgresolve.Link
-	for i := range links {
-		l := &links[i]
-		if l.Entry != org.Name {
-			continue
-		}
-		if linked == nil || (l.Default && !linked.Default) {
-			linked = l
-		}
-	}
+	linked := primaryLink(org.Name, links) // the leak guard's client team comes from this same link (leakscope.go)
 	switch {
 	case linked != nil:
 		if sc := org.StoreFor(linked.StoreURL); sc != nil {
@@ -584,15 +621,11 @@ func (r *OrgResolution) OrgSigners(ctx context.Context) ([]OrgSigner, error) {
 	var out []OrgSigner
 	for i := range cfg.Orgs {
 		org := &cfg.Orgs[i]
-		if strings.TrimSpace(org.Identity.Key) == "" || len(org.Stores) == 0 {
+		sig, ok := orgCommitSigner(org)
+		if !ok || len(org.Stores) == 0 {
 			continue
 		}
-		email := emailOfKey(org.Identity.Key)
-		name := strings.TrimSpace(org.Identity.Name)
-		if name == "" {
-			name, _, _ = strings.Cut(email, "@")
-		}
-		s := OrgSigner{Name: name, Email: email}
+		s := OrgSigner{Name: sig.Name, Email: sig.Email}
 		for _, st := range org.Stores {
 			s.StoreURLs = append(s.StoreURLs, st.URL)
 		}
@@ -618,12 +651,42 @@ func (r *OrgResolution) OrgStoreURLs(ctx context.Context) ([]OrgStoreURL, error)
 }
 
 // emailOfKey is the email of a `human:<email>` key, "" for another shape.
+// orgCommitSigner is the one author of every commit lore makes in a store
+// of org o (D-714), whichever op makes it: the git backend's writes and
+// merges (OrgSigners → git.WithSigner), wire's own commits (adopt, folder
+// add/remove, init, migrate: storeSigner.envFor) and the org-file commits
+// of link, unlink, org config, org store add/remove/audience and set-url
+// (storeSignature). It is orgs[<org>].identity: the identity's name (the
+// email's local part when it has none) and the email of its key. ok is
+// false when the org has no identity with an email.
+func orgCommitSigner(o *orgconf.Org) (git.Signature, bool) {
+	if o == nil {
+		return git.Signature{}, false
+	}
+	email := emailOfKey(strings.TrimSpace(o.Identity.Key))
+	if email == "" {
+		return git.Signature{}, false
+	}
+	name := strings.TrimSpace(o.Identity.Name)
+	if name == "" {
+		name, _, _ = strings.Cut(email, "@")
+	}
+	return git.Signature{Name: name, Email: email}, true
+}
+
 func emailOfKey(key string) string {
 	_, rest, ok := strings.Cut(key, ":")
 	if !ok || !strings.Contains(rest, "@") {
 		return ""
 	}
 	return rest
+}
+
+// isRoutedTable reports whether the table folder name holds a kind F14
+// routes: the notes a repo linked to a store folder keeps there (D-723).
+func isRoutedTable(table string) bool {
+	_, ok := routeKinds[row.Table(table)]
+	return ok
 }
 
 // routeKinds maps a core table to the kind name F14's routing rules
@@ -651,6 +714,17 @@ var routeKinds = map[row.Table]string{
 	schema.TableCookbookRecipes:   "cookbook_recipe",
 	schema.TableHandoffs:          "handoff",
 	schema.TableTechDocs:          "tech_doc",
+	// D-729: the rest of the notes a person writes, so a linked repo files
+	// every one of them in its store folder and none lands in a pull
+	// request of the code repo (tags, links, task views and templates are
+	// settings that stay with the rows they serve).
+	schema.TableBehaviours:      "behaviour",
+	schema.TableSuggestions:     "suggestion",
+	schema.TableTastePrefs:      "taste_pref",
+	schema.TableWorkflows:       "workflow",
+	schema.TableWorkspaces:      "workspace",
+	schema.TableSnapshots:       "snapshot",
+	schema.TableExternalSources: "external_source",
 }
 
 // Routed is the F14 rule that chose the target of this process's routed
@@ -685,6 +759,13 @@ func (r *OrgResolution) DefaultTarget(ctx context.Context, q WriteQuery) (store.
 		}
 		return r.linkedFolderTarget(ctx, s)
 	}
+	if s.Result.Role != orgresolve.RoleClient {
+		// D-723, D-729: an own repo linked to a store folder writes to
+		// that folder, whatever its .lore/data still holds; one not
+		// attached here is refused with the exact --to (L-4), as a repo
+		// linked by remote is.
+		return r.linkedFolderTarget(ctx, s)
+	}
 	attached, err := r.OrgStores(ctx)
 	if err != nil {
 		return "", err
@@ -698,10 +779,15 @@ func (r *OrgResolution) DefaultTarget(ctx context.Context, q WriteQuery) (store.
 	return "", nil
 }
 
-// linkedFolderTarget is the attached store of the folder a link by remote
-// names (OrgStores attaches it under the entry's name); "" when it is not
-// attached, and then the write fails on the read-only repo cache as before.
+// linkedFolderTarget is the attached store of the folder a link names
+// (OrgStores attaches it under the entry's name), for a repo linked by
+// remote (no lore files) and a linked own repo (D-723, D-729);
+// a linked folder that is not attached is refused naming the --to.
 func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situation) (store.Source, error) {
+	why := "this repo's link"
+	if s.LinkedByRemote != "" {
+		why = "this repo holds no lore files and its store link by remote (" + s.LinkedByRemote + ")"
+	}
 	attached, err := r.OrgStores(ctx)
 	if err != nil {
 		return "", err
@@ -716,7 +802,7 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 		// the org store attached at the linked folder; one attached at its
 		// root (the link's store is not the entry's) is not that folder
 		if a.Name == store.Source(s.Result.Org.Name) && linked[a.Folder] {
-			r.routed = "this repo holds no lore files; its store link by remote (" + s.LinkedByRemote + ") names " + string(a.Name) + "/" + a.Folder
+			r.routed = why + " names " + string(a.Name) + "/" + a.Folder
 			return a.Name, nil
 		}
 	}
@@ -727,7 +813,7 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 	for _, l := range s.Result.Links {
 		if l.Entry == s.Result.Org.Name && l.Folder != "" {
 			to := s.Result.Org.Name + "/" + l.Folder
-			return "", errs.New(errs.ReadOnly, "this repo holds no lore files and its store link by remote ("+s.LinkedByRemote+") names folder "+l.Folder+" of "+l.StoreURL+", which is not attached here, so a write has nowhere to go").
+			return "", errs.New(errs.ReadOnly, why+" names folder "+l.Folder+" of "+l.StoreURL+", which is not attached here, so a write has nowhere to go").
 				WithHint("name the folder: --to " + to + " (or add that store to the org entry in " + lorehome.Shown() + "/config.yaml so writes go there by themselves)")
 		}
 	}

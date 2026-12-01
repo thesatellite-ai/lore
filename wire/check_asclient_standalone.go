@@ -74,7 +74,10 @@ const (
 // explain adds each finding's rule and source. nil means nothing would
 // become visible; otherwise one E_LEAK_BLOCKED report (in CI only the
 // count: a CI log is the client's to read).
-func (a *App) CheckAsClient(ctx context.Context, root string, explain bool) error {
+// orgRes is the repo's org resolution: with it the index also reads every
+// folder of the org's stores cloned here (asClientIndex); nil reads the
+// attached stores only.
+func (a *App) CheckAsClient(ctx context.Context, orgRes *OrgResolution, root string, explain bool) error {
 	if r, err := a.knownRepoTop(ctx); err == nil && r != "" {
 		root = r // the project's own folder, also when run from a sub-folder
 	}
@@ -108,7 +111,7 @@ func (a *App) CheckAsClient(ctx context.Context, root string, explain bool) erro
 	// neither reads the other.
 	scanned := make(chan leakcheck.SecretScan, 1)
 	go func() { scanned <- presetSecrets(items, secrets) }()
-	idx, err := a.asClientIndex(ctx)
+	idx, err := a.asClientIndex(ctx, orgRes)
 	secrets = <-scanned
 	if err != nil {
 		return err
@@ -171,26 +174,61 @@ func asClientLine(f leakcheck.Finding, explain bool) string {
 }
 
 // asClientIndex is the leak index of a repo read as a client's: every
-// internal and personal row of every attached store, plus this repo's own
+// internal and personal row of every attached store and of every folder
+// of the org's stores cloned here (#135: the client must see no internal
+// row, not only none of the folders this repo attaches; a hand-over names
+// no client team yet, so no org store is shared), plus this repo's own
 // key rows for the foreign-key rule. An unreadable store refuses.
-func (a *App) asClientIndex(ctx context.Context) (*leakcheck.Index, error) {
-	idents, err := a.StoreIdentities(ctx)
-	if err != nil {
-		return nil, leakCannotCheckErr("", err)
+func (a *App) asClientIndex(ctx context.Context, res *OrgResolution) (*leakcheck.Index, error) {
+	idx, _, err := a.asClientIndexAllows(ctx, res)
+	return idx, err
+}
+
+// asClientIndexAllows is asClientIndex with the text allows (#129) of the
+// rows it indexes: `lore check leaks --history --as-client` (D-994) lets
+// an approved passage through in an old version as the commit hook does.
+func (a *App) asClientIndexAllows(ctx context.Context, res *OrgResolution) (*leakcheck.Index, []leakcheck.TextAllow, error) {
+	var scope leakScope
+	if res != nil {
+		s, serr := res.Situation(ctx)
+		if serr != nil {
+			return nil, nil, leakCannotCheckErr("", serr)
+		}
+		if s.ResolveErr == nil && s.Result.Org != nil {
+			expected, oerr := res.OrgStores(ctx)
+			if oerr != nil {
+				return nil, nil, leakCannotCheckErr("", oerr)
+			}
+			scope = a.leakScopeFor(s.Result.Org, "", a.leakAttached(ctx, expected))
+		}
 	}
-	names := make([]store.Source, 0, len(idents))
-	for _, si := range idents {
-		names = append(names, si.Name)
-	}
-	rows, err := a.leakRows(ctx, true, names)
+	var rows []leakcheck.IndexRow
+	var allows []leakcheck.TextAllow
+	err := a.withExtra(scope.Extra, func() error {
+		idents, ierr := a.StoreIdentities(ctx)
+		if ierr != nil {
+			return leakCannotCheckErr("", ierr)
+		}
+		names := make([]store.Source, 0, len(idents))
+		for _, si := range idents {
+			names = append(names, si.Name)
+		}
+		var rerr error
+		rows, rerr = a.leakRows(ctx, true, names, nil, nil)
+		if rerr != nil {
+			return rerr
+		}
+		allows, rerr = leakTextAllows(ctx, a, rows) // before the repo's own key rows join rows
+		return rerr
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	keys, err := a.List(ctx, store.SourceRepo, schema.TableMetaKeys)
 	if err != nil {
-		return nil, leakCannotCheckErr("the repo's key rows", err)
+		return nil, nil, leakCannotCheckErr("the repo's key rows", err)
 	}
-	return leakcheck.NewIndex(withRepoKeys(rows, keys), nil), nil
+	return leakcheck.NewIndex(withRepoKeys(rows, keys), nil), allows, nil
 }
 
 // asClientSecrets is the secret rule over tracked files: the write scanner
@@ -205,7 +243,8 @@ func (a *App) asClientSecrets(ctx context.Context, root string) (leakcheck.Secre
 	if err != nil {
 		return nil, err
 	}
-	_ = sc.Scan("", "") // build a lazy scanner once, before leakcheck.Check's workers share it
+	allows.entries = append(allows.entries, a.linkedAllows(ctx).entries...) // D-736: a linked repo's entries live in its folder
+	_ = sc.Scan("", "")                                                     // build a lazy scanner once, before leakcheck.Check's workers share it
 	return func(it leakcheck.Item) []leakcheck.SecretHit {
 		return scanDoc(sc, allows, it.Path, it.Content, false)
 	}, nil

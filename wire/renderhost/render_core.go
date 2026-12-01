@@ -139,6 +139,9 @@ type pinnedHotfix struct {
 	Dir string
 	// Origin is where the row came from (render_stamp.go).
 	Origin string
+	// Updated is the row's last edit (the files' "pinned rows as of"
+	// time, devco:D-952).
+	Updated time.Time
 }
 
 // pinSkips counts rows that would have been pinned before 0.1.18 but are
@@ -146,6 +149,9 @@ type pinnedHotfix struct {
 type pinSkips struct {
 	SupersededRules, SupersededHotfixes int
 	ManualRules                         int
+	// NearDuplicates counts pinned rows left out because a newer live row
+	// says the same thing (render_neardup.go, devco D-926).
+	NearDuplicates int
 	// PathScoped counts glob rules moved to path files (6.7).
 	PathScoped int
 	// IDs are the skipped rows with their reason, in load order; the
@@ -284,6 +290,7 @@ func (h *Host) loadPinnedRules(ctx context.Context, projectID string, skips *pin
 	}
 	var out []pinnedRule
 	mk := newRenderMetaKeys(h.app) // MQ13: metadata values on rendered rows
+	var cands []renderRow
 	for _, r := range rows {
 		if renderField(r.Row, renderFieldSeverity) != renderRuleSeverityMust {
 			continue
@@ -297,13 +304,20 @@ func (h *Host) loadPinnedRules(ctx context.Context, projectID string, skips *pin
 			skips.IDs = append(skips.IDs, reportEntry{ID: r.ID.String(), Reason: contextfit.ReasonSuperseded})
 			continue
 		}
-		act := renderField(r.Row, renderFieldActivation)
 		// 6.3: manual rules load only by lore show / lore context --topic.
-		if act == schema.RuleActivationManual {
+		if renderField(r.Row, renderFieldActivation) == schema.RuleActivationManual {
 			skips.ManualRules++
 			skips.IDs = append(skips.IDs, reportEntry{ID: r.ID.String(), Reason: contextfit.ReasonManual})
 			continue
 		}
+		cands = append(cands, r)
+	}
+	dups := skips.nearDups(cands) // D-926: the newer of two near-duplicates only
+	for _, r := range cands {
+		if dups[r.ID.String()] != "" {
+			continue
+		}
+		act := renderField(r.Row, renderFieldActivation)
 		out = append(out, pinnedRule{
 			ID: r.ID.String(), Severity: renderRuleSeverityMust,
 			TrustScore: renderTrust(r.Row), NeedsApproval: !trust.Approved(renderTrust(r.Row)), Body: mk.withMetaLine(ctx, renderField(r.Row, renderFieldBody), r.Row, false),
@@ -362,6 +376,7 @@ func (h *Host) loadPinnedHotfixes(ctx context.Context, projectID string, skips *
 	}
 	var out []pinnedHotfix
 	mk := newRenderMetaKeys(h.app) // MQ13: metadata values on rendered rows
+	var cands []renderRow
 	for _, r := range rows {
 		sev := renderField(r.Row, renderFieldSeverity)
 		if sev != renderHotfixSeverityCritical && sev != renderHotfixSeverityHigh {
@@ -375,11 +390,19 @@ func (h *Host) loadPinnedHotfixes(ctx context.Context, projectID string, skips *
 			skips.IDs = append(skips.IDs, reportEntry{ID: r.ID.String(), Reason: contextfit.ReasonSuperseded})
 			continue
 		}
+		cands = append(cands, r)
+	}
+	dups := skips.nearDups(cands) // D-926: the newer of two near-duplicates only
+	for _, r := range cands {
+		if dups[r.ID.String()] != "" {
+			continue
+		}
+		sev := renderField(r.Row, renderFieldSeverity)
 		out = append(out, pinnedHotfix{
 			ID: r.ID.String(), Severity: sev,
 			Title: renderField(r.Row, renderFieldTitle), Body: mk.withMetaLine(ctx, renderField(r.Row, renderFieldBody), r.Row, false),
 			Summary: renderField(r.Row, schema.FieldSummary), TagIDs: renderTagIDs(r.Row), ScopeID: repoScope(r, schema.FieldScope),
-			Pin: renderPin(r.Row), Origin: r.origin(),
+			Pin: renderPin(r.Row), Origin: r.origin(), Updated: renderUpdated(r.Row),
 		})
 	}
 	return out, nil

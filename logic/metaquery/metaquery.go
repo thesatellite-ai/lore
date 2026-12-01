@@ -2,6 +2,7 @@ package metaquery
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/thesatellite-ai/lore/logic/meta"
 )
@@ -154,11 +155,17 @@ func unquote(v string) string {
 	return v
 }
 
-// split cuts q at spaces outside double or single quotes.
+// split cuts q at spaces outside double or single quotes. A single
+// quote opens a quote only where no letter or digit stands before it (a
+// word's start, owner:'alice ng'): inside a word it is an apostrophe
+// (app's, don't). Why (devco:D-1034, bug hunt H-299): read as a quote,
+// the apostrophe of "a custom app's base url … (x)?" made the rest of the
+// question one FTS5 phrase that no row holds, and swallowed every
+// key:value after it.
 func split(q string) []string {
 	var out []string
 	var b strings.Builder
-	var quote rune
+	var quote, prev rune
 	flush := func() {
 		if b.Len() > 0 {
 			out = append(out, b.String())
@@ -172,7 +179,7 @@ func split(q string) []string {
 			if r == quote {
 				quote = 0
 			}
-		case r == '"' || r == '\'':
+		case r == '"' || r == '\'' && !unicode.IsLetter(prev) && !unicode.IsDigit(prev):
 			quote = r
 			b.WriteRune(r)
 		case r == ' ' || r == '\t' || r == '\n':
@@ -180,6 +187,7 @@ func split(q string) []string {
 		default:
 			b.WriteRune(r)
 		}
+		prev = r
 	}
 	flush()
 	return out
@@ -206,7 +214,9 @@ func FTS(terms []Term) string {
 			neg = append(neg, ftsWord(w))
 			continue
 		}
-		pos = append(pos, ftsWord(t.Word))
+		for _, p := range ColonParts(t.Word) {
+			pos = append(pos, ftsWord(p))
+		}
 	}
 	if len(pos) == 0 {
 		return ""
@@ -230,15 +240,16 @@ func Excluded(terms []Term) string {
 	return strings.Join(neg, " OR ")
 }
 
-// negPrefix marks a negated search term.
-const negPrefix = "-"
+// NegPrefix marks a negated search term (searchrank.Plain writes it back
+// in front of each negated word of a refused query it re-reads).
+const NegPrefix = "-"
 
 // Negated reports whether a term as written is a negation ("-friday",
 // -"on call") and returns the term without its '-'. A lone "-", "--x" and
 // "- x" are not negations; a '-' inside a word never is.
 func Negated(w string) (string, bool) {
-	rest, ok := strings.CutPrefix(w, negPrefix)
-	if !ok || rest == "" || strings.HasPrefix(rest, negPrefix) {
+	rest, ok := strings.CutPrefix(w, NegPrefix)
+	if !ok || rest == "" || strings.HasPrefix(rest, NegPrefix) {
 		return w, false
 	}
 	return rest, true
@@ -255,6 +266,59 @@ func OnlyNegated(q string) bool {
 	}
 	return len(words) > 0
 }
+
+// ColonParts is a text word cut at each ':' outside double quotes, the
+// words a search looks for (H-223): task and script names are written
+// lint:no-os-getenv or gqlkit:all, and a row may hold the parts apart
+// ("the no-os-getenv lint"), so the colon separates words as a space
+// does. Kept whole: a quoted word ("lint:x"), a word whose every ':' sits
+// between two digits (10:30, 16:9), a URL's "://" (url:https://x.example
+// is url and https://x.example), and a word with no ':'. Empty parts
+// (a leading, trailing or doubled ':') are dropped; a word of colons only
+// gives no part. A key:value condition on a known key never gets here:
+// Parse reads it as Cond first.
+func ColonParts(w string) []string {
+	if !strings.Contains(w, ":") || strings.HasPrefix(w, `"`) || digitColons(w) {
+		return []string{w}
+	}
+	var out []string
+	var b strings.Builder
+	quoted := false
+	for i, r := range w {
+		switch {
+		case r == '"':
+			quoted = !quoted
+			b.WriteRune(r)
+		case r == ':' && !quoted && !strings.HasPrefix(w[i+1:], "//"):
+			if b.Len() > 0 {
+				out = append(out, b.String())
+				b.Reset()
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() > 0 {
+		out = append(out, b.String())
+	}
+	return out
+}
+
+// digitColons reports whether every ':' in w has a digit on each side (a
+// time or a ratio: 10:30, 16:9), which stays one word.
+func digitColons(w string) bool {
+	for i := 0; i < len(w); i++ {
+		if w[i] != ':' {
+			continue
+		}
+		if i == 0 || i == len(w)-1 || !isDigit(w[i-1]) || !isDigit(w[i+1]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // ftsWord quotes one text word when FTS5 would read its punctuation as
 // syntax.

@@ -157,7 +157,17 @@ func TestJourneyFoldersManyStores(t *testing.T) {
 		lee.Lore(parent, "store", "show", "notes-three").OK(t).Says(t, "notes-three")
 		lee.Lore(parent, "store", "visibility", three.SSHURL(), "internal").OK(t)
 		lee.Lore(parent, "store", "set", three.SSHURL(), "push=batch").OK(t).Says(t, "push batch")
-		lee.Lore(parent, "store", "compact", three.SSHURL(), "--dry-run").OK(t)
+		// compaction is behind its flag (store growth item 6): the store
+		// setting and LORE_COMPACT_V2=1 for this one run
+		lee.Lore(parent, "store", "set", three.SSHURL(), "compact_archive=on").OK(t)
+		lee.SetEnv("LORE_COMPACT_V2", "1")
+		// resolved by its url, the org's store reaches the org floor check
+		// (devco D-1003); the floor itself is not raised in this journey: a
+		// dry run shows its answer and the floor line, the real run is
+		// refused (devco D-1010)
+		lee.Lore(parent, "store", "compact", three.SSHURL(), "--dry-run").OK(t).Says(t, "the real run would be refused now", "min_lore_version")
+		lee.Lore(parent, "store", "compact", three.SSHURL(), "--yes").Refused(t, "min_lore_version")
+		lee.SetEnv("LORE_COMPACT_V2", "")
 		lee.Lore(parent, "store", "set", three.SSHURL(), "push=now").OK(t)
 	})
 
@@ -212,18 +222,23 @@ func TestJourneyFoldersManyStores(t *testing.T) {
 			t.Errorf("org link --dry-run changed the client repo:\nbefore %s\nafter  %s", plain, after)
 		}
 		lee.LoreIn(hub, "org", "link", tlOrg, "--project", "client_a", "--store", two.SSHURL(), "--yes").OK(t).Says(t, "no tracked file of this repo was written")
-		// devco J-11: the link installs only the commit leak check in
-		// .git/hooks (no tracked file, no ignore); from here on nothing
-		// lore runs in the repo changes it
+		// devco J-11, D-730: the link installs only the leak checks in
+		// .git/hooks (commit-msg and pre-push; no tracked file, no
+		// ignore); from here on nothing lore runs in the repo changes it
 		guard, err := os.ReadFile(filepath.Join(hub.Dir, ".git", "hooks", "commit-msg"))
 		if err != nil {
 			t.Errorf("org link left the client repo without the commit leak check: %v", err)
 		}
+		push, err := os.ReadFile(filepath.Join(hub.Dir, ".git", "hooks", "pre-push"))
+		if err != nil {
+			t.Errorf("org link left the client repo without the push leak check: %v", err)
+		}
 		hubBefore = jRepoSnapshot(t, hub.Dir)
-		// the snapshot minus that one hook must be the plain repo's: same
+		// the snapshot minus those two hooks must be the plain repo's: same
 		// tree, same ignores, every other hook untouched
-		if without := strings.Replace(hubBefore, "hook:commit-msg="+string(guard)+";", "", 1); without != plain {
-			t.Errorf("org link changed the client repo beyond the commit-msg hook:\nbefore %s\nafter  %s", plain, hubBefore)
+		without := strings.Replace(hubBefore, "hook:commit-msg="+string(guard)+";", "", 1)
+		if without = strings.Replace(without, "hook:pre-push="+string(push)+";", "", 1); without != plain {
+			t.Errorf("org link changed the client repo beyond the commit-msg and pre-push hooks:\nbefore %s\nafter  %s", plain, hubBefore)
 		}
 		lee.LoreIn(hub, "task", "add", jManyTaskTitle).OK(t).Says(t, "client_a")
 		lee.LoreIn(hub, "sync").OK(t) // C5: the link and the task reach the store with Lee's sync

@@ -60,13 +60,18 @@ func TestE55_StorePushAttachedStoreSetBatchCompact(t *testing.T) {
 	if v := spShow(t, p.cb, spAttachedStore); v.Push.Push != "batch" || v.Push.PushEvery != "10m" {
 		t.Fatalf("the other clone must see the store's batch setting, got %+v", v.Push)
 	}
+	spFirstWrite(t, p, p.cb, spAttachedStore) // bob's first write registers him: its own commit
 	before := p.log()
 	p.add(t, p.cb, spAttachedStore, "kb bob one")
 	p.add(t, p.cb, spAttachedStore, "kb bob two")
 	spSameLog(t, "batched writes inside push_every", p.log(), before)
 	p.cb.MustLore("sync").Says(t, "store kb: pushed (sent ")
 	spOneBatchOnTop(t, before, p.log(), 2)
-	// The store's history compacts (asks first, then folds the old writes).
+	// The store's history compacts (asks first, then folds the old writes);
+	// compaction is behind its flag (store growth item 6), and the sync
+	// sends the compact_archive=on commit.
+	p.a.SetEnv(spEnvCompactV2, "1")
+	p.ca.MustLore("store", "set", spAttachedStore, "compact_archive=on")
 	p.ca.MustLore("sync")
 	p.ca.Lore("store", "compact", spAttachedStore).Fails(t, spExitNeedsConfirm, spCodeConfirm, "--yes")
 	p.ca.MustLore("store", "compact", spAttachedStore, "--yes").Says(t, "compacted kb", "epoch 0 → 1")
@@ -80,8 +85,8 @@ func TestE55_StorePushAttachedStoreSetBatchCompact(t *testing.T) {
 }
 
 // An org's store attached only in stores.yaml (bob never imported the org)
-// is still the org's: its lore-org.yaml names the org, so bob, who has no
-// admin setup of it, is refused set and compact and nothing moves.
+// is still the org's: its lore-org.yaml names the org, so bob, who holds no
+// admin role on its roster, is refused set and compact and nothing moves.
 // Break-verified by dropping refinePlace (bob's set lands on the remote).
 func TestE56_StorePushAttachedOrgStoreStaysAdminOnly(t *testing.T) {
 	w := newTeamWorld(t)

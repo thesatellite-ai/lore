@@ -9,6 +9,7 @@ import (
 	"github.com/thesatellite-ai/lore/logic/refpoint"
 	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/ops/content"
+	"github.com/thesatellite-ai/lore/ops/internal/morehits"
 	"github.com/thesatellite-ai/lore/ops/internal/wheredel"
 
 	"github.com/thesatellite-ai/lore/ops/internal/sourceref"
@@ -50,7 +51,7 @@ type AddIn struct {
 	Scope      string `json:"scope,omitempty" flag:"scope" desc:"where it attaches: global | project | repo | dir:<path> (folder scopes rank it in lore context)"`
 	Project    string `json:"project,omitempty" flag:"project" desc:"the project (prj_ id or name; default the repo's one project)"`
 	Supersedes string `json:"supersedes,omitempty" flag:"supersedes" desc:"pattern_id this entry replaces"`
-	To         string `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	To         string `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 }
 
 // ListIn is the input of pattern.list (v0.1.17 repo scope flags).
@@ -210,6 +211,9 @@ type SearchOut struct {
 	Query         string      `json:"query"`
 	Count         int         `json:"count"`
 	Data          []SearchHit `json:"data"`
+	// More says the hits are cut at --limit: more rows in scope match
+	// (devco D-770; ten listed of fifty read as the whole answer).
+	More bool `json:"more,omitempty" desc:"more rows match than are listed; raise --limit to list more"`
 }
 
 // Text prints v0.1.17's "<id> <title>" lines, or "(no matches)".
@@ -221,6 +225,7 @@ func (o SearchOut) Text() string {
 	for _, h := range o.Data {
 		b.WriteString(h.ID + " " + h.Row.Title + "\n")
 	}
+	b.WriteString(morehits.Line(o.More, len(o.Data)))
 	return b.String()
 }
 

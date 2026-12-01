@@ -12,11 +12,14 @@ package profilestore
 //	                    │ some
 //	                    ▼
 //	        roster admins ─► caller admin, or no admin yet ─► pass
-//	                      └─► E_REFUSED naming the rows and the admins;
-//	                          nothing was written
+//	                      ├─► the rows in the folder of a team the caller
+//	                      │   is on ─► theirs (devco D-1039, teamfolder.go)
+//	                      └─► E_REFUSED naming the other rows and the
+//	                          admins; nothing was written
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -38,7 +41,8 @@ const namedRows = 5
 // gets in full: a must rule, a critical or high hotfix. On company ground
 // (CompanyGround: the org folder, a store root, every project folder of
 // the company store, devco D-681) lowering, archiving, deleting, pinning
-// or moving one is an admin's change; other rows stay every member's.
+// or moving one is an admin's change, or, in a team's own folder, that
+// team's members' (devco D-1039); other rows stay every member's.
 func CompanyPinned(r row.Row) bool {
 	sev := fieldText(r, fieldSeverity)
 	switch r.Table {
@@ -93,19 +97,14 @@ func RequireAdminForRows(ctx context.Context, env PlaceEnv, rows []Placed, verb,
 	}
 	for _, o := range orgs {
 		group := byOrg[o]
-		if err := requireAdminForGroup(ctx, env, group[0].src, verb, line, narrow, func(org string) ([]string, store.Source) {
-			var hit []string
-			var at store.Source
+		if err := requireAdminForGroup(ctx, env, group[0].src, verb, line, narrow, func(org string) []groundRow {
+			var hit []groundRow
 			for _, c := range group {
-				if !CompanyGround(c.lv, c.src, org) {
-					continue
-				}
-				hit = append(hit, c.id)
-				if at == "" {
-					at = c.src
+				if CompanyGround(c.lv, c.src, org) {
+					hit = append(hit, groundRow{id: c.id, place: store.Source(labelOf(env, c.src))})
 				}
 			}
-			return hit, at
+			return hit
 		}); err != nil {
 			return err
 		}
@@ -113,17 +112,26 @@ func RequireAdminForRows(ctx context.Context, env PlaceEnv, rows []Placed, verb,
 	return nil
 }
 
+// groundRow is a company pinned row on company ground and its labelled
+// place (labelOf).
+type groundRow struct {
+	id    string
+	place store.Source
+}
+
 // requireAdminForGroup is RequireAdminForRows for rows of one store: the
 // roster src is judged by (openRoster), the rows that are company ground
-// of its org (ground), and the refusal when its caller may not.
-func requireAdminForGroup(ctx context.Context, env PlaceEnv, src store.Source, verb, line, narrow string, ground func(org string) ([]string, store.Source)) error {
+// of its org (ground), and the refusal when its caller may not. A row in
+// the folder of a team the caller is on is theirs to change (ownsFolder,
+// devco D-1039); the refusal names only the others.
+func requireAdminForGroup(ctx context.Context, env PlaceEnv, src store.Source, verb, line, narrow string, ground func(org string) []groundRow) error {
 	r, done, ok := openRoster(ctx, env, src)
 	defer done()
 	if !ok {
 		return nil
 	}
-	hit, at := ground(orgOf(r.Source()))
-	if len(hit) == 0 {
+	rows := ground(orgOf(r.Source()))
+	if len(rows) == 0 {
 		return nil
 	}
 	a, err := ReadAdmins(ctx, r)
@@ -133,12 +141,32 @@ func requireAdminForGroup(ctx context.Context, env PlaceEnv, src store.Source, v
 	if a.May() {
 		return nil
 	}
-	hint := "ask " + a.Who() + " to run: " + line
-	if narrow != "" {
-		hint = narrow + "; or " + hint
+	var hit []string
+	var at store.Source
+	for _, g := range rows {
+		owns, oerr := ownsFolder(ctx, r, g.place)
+		if oerr != nil {
+			return oerr
+		}
+		if owns {
+			continue
+		}
+		hit = append(hit, g.id)
+		if at == "" {
+			at = g.place
+		}
 	}
-	return errs.New(errs.Refused, "only an admin of the org can "+verb+" "+rowList(hit)+" (a must rule or a critical/high hotfix of the company folder "+string(at)+
-		", which every repo reading it is told), and you are not one on the roster of "+r.Where()+"; nothing was written").WithHint(hint)
+	if len(hit) == 0 {
+		return nil
+	}
+	err = refuseMember(r, a, verb+" "+rowList(hit)+" (a must rule or a critical/high hotfix of the company folder "+string(at)+", which every repo reading it is told)"+teamFolderNote, line)
+	if narrow != "" {
+		var e *errs.Error
+		if errors.As(err, &e) {
+			return e.WithHint(narrow + "; or " + e.Hint)
+		}
+	}
+	return err
 }
 
 // rowList is "rul_a" / "rul_a, rul_b" / "rul_a, … and 3 more".

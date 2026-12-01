@@ -428,7 +428,18 @@ func TestSideEffect28_RewrittenRemoteLiveStopsWrites(t *testing.T) {
 			if len(strings.TrimSpace(rt.c2.Git("for-each-ref", refBackupLive))) == 0 {
 				t.Fatal("the local live ref must be backed up under " + refBackupLive)
 			}
-			rt.c2.MustLore("live", "restore")
+			restore := []string{"live", "restore"}
+			if variant == "deleted" {
+				// no live ref on the remote any more: a plain restore
+				// refuses and pushes nothing, --publish is the explicit
+				// yes (H-171 #136, D-914)
+				rt.c2.Lore(restore...).Refused(t, "--publish", "nothing was pushed")
+				if rt.app.Has(refLive) {
+					t.Fatal("a plain restore on a remote with no live ref pushes nothing")
+				}
+				restore = append(restore, "--publish")
+			}
+			rt.c2.MustLore(restore...)
 			if _, ok := rt.liveTask(t, id); !ok {
 				t.Fatalf("restore must put the rows back: %v", rt.app.Files(refLive))
 			}
@@ -951,7 +962,7 @@ func TestF08_CompactKeepsRowsAndRaisesEpoch(t *testing.T) {
 	if rt.app.Rev(refLive) != revBefore {
 		t.Fatal("--dry-run must not change the ref")
 	}
-	rt.c1.MustLore("live", "compact")
+	rt.c1.MustLore("live", "compact", "--yes")
 	if n, p := rt.app.CommitCount(refLive), rt.app.Parents(refLive); n != 1 || p != 0 {
 		t.Fatalf("compacted live: %d commits, %d parents; want 1, 0", n, p)
 	}
@@ -995,7 +1006,7 @@ func TestE06_CompactionWhileACloneHoldsAPendingWrite(t *testing.T) {
 	pending := mustID(t, rt.c1.MustLore("task", "add", "pending on A", "--tasklist", rt.tasklist), "tsk")
 	b1 := rt.addTask(t, rt.c2, "B one")
 	b2 := rt.addTask(t, rt.c2, "B two")
-	rt.c2.MustLore("live", "compact")
+	rt.c2.MustLore("live", "compact", "--yes")
 	epoch, _ := rt.app.Read(refLive, liveEpochPath)
 	rt.dev1.Online()
 	if titles := listedTitles(t, rt.c1); !hasItem(titles, "pending on A") || !hasItem(titles, "B one") || !hasItem(titles, "B two") {
@@ -1018,7 +1029,7 @@ func TestF08_Race_CompactionVersusWriter(t *testing.T) {
 	old := rt.addTask(t, rt.c1, "old row")
 	rt.c2.MustLore("task", "list")
 	res := rt.w.Simultaneously(
-		rt.c2.Prepare("live", "compact"),
+		rt.c2.Prepare("live", "compact", "--yes"),
 		rt.c1.Prepare("task", "add", "racing row", "--tasklist", rt.tasklist),
 	)
 	res[0].OK(t)
@@ -1040,9 +1051,9 @@ func TestF08_OfflineAcrossTwoCompactions(t *testing.T) {
 	rt.dev1.Offline()
 	pending := mustID(t, rt.c1.MustLore("task", "add", "slept through two", "--tasklist", rt.tasklist), "tsk")
 	rt.addTask(t, rt.c2, "between")
-	rt.c2.MustLore("live", "compact")
+	rt.c2.MustLore("live", "compact", "--yes")
 	rt.addTask(t, rt.c2, "between again")
-	rt.c2.MustLore("live", "compact")
+	rt.c2.MustLore("live", "compact", "--yes")
 	rt.dev1.Online()
 	if !hasItem(listedTitles(t, rt.c1), "slept through two") {
 		t.Fatal("a write held across two compactions was lost in the reader path")
@@ -1066,7 +1077,7 @@ func TestLeak_LivePurgeDropsRowFromEveryClone(t *testing.T) {
 	if purged, _ := rt.app.Read(refLive, livePurgedPath); !strings.Contains(purged, id) {
 		t.Fatalf("%s must list the id: %q", livePurgedPath, purged)
 	}
-	rt.c1.MustLore("live", "compact")
+	rt.c1.MustLore("live", "compact", "--yes")
 	for _, rev := range strings.Split(rt.w.Git(rt.app.Dir, "rev-list", refLive), "\n") {
 		if strings.Contains(rt.w.Git(rt.app.Dir, "ls-tree", "-r", "--name-only", rev), id) {
 			t.Fatal("compaction must remove the purged row from the ref's history")
@@ -1093,7 +1104,9 @@ func TestSideEffect23_RestoreSkipsLandedAndPurgedRows(t *testing.T) {
 	rt.c1.MustLore("sync")
 	rt.app.DeleteRef(refLive)
 	rt.c1.Lore("task", "list")
-	rt.c1.MustLore("live", "restore")
+	// a remote with no live ref gets the old rows only with --publish
+	// (H-171 #136, D-914)
+	rt.c1.MustLore("live", "restore", "--publish")
 	if _, ok := rt.liveTask(t, keep); !ok {
 		t.Fatal("restore must bring the open row back")
 	}

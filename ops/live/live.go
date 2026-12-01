@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/op"
@@ -101,6 +102,11 @@ type History struct {
 // (already landed on the default branch, or purged).
 type Restored struct {
 	Rows, LeftOut int
+	// Fresh: the old live rows were kept only in Backup and nothing was
+	// pushed (lore live restore --fresh, devco D-913).
+	Fresh bool
+	// Backup is the local backup ref holding the old live rows (fresh only).
+	Backup string
 }
 
 // CompactPlan is what a compaction keeps and changes.
@@ -114,6 +120,17 @@ type CompactPlan struct {
 	FromEpoch, ToEpoch int
 	// Purged counts purged rows the compaction drops.
 	Purged int
+	// Remote names the code repo's remote the rewrite is pushed to
+	// ("origin"); "" when the repo has none and only the local ref changes.
+	// Why: the question and the result line must say that every teammate's
+	// clone fetches the rewritten ref (devco D-751).
+	Remote string
+	// KeptLocal: the remote has no live ref yet and live writes wait for
+	// lore sync (live.autopush off), so the compaction stays on this
+	// machine and lore sync sends the compacted ref. Why: a yes to the
+	// rewrite is not a yes to sending waiting writes, and a leaked row that
+	// never left must not reach the remote even in history (devco D-881).
+	KeptLocal bool
 }
 
 // Compacted is the result of a compaction. Nothing is true when there was
@@ -144,8 +161,16 @@ type Ref interface {
 	// there is no live ref yet).
 	Log(ctx context.Context, n int) (History, error)
 	// Restore pushes the local copy (or the newest backup) back to the
-	// remote, leaving out landed and purged rows (§6.6).
-	Restore(ctx context.Context) (Restored, error)
+	// remote, leaving out landed and purged rows (§6.6). publish is the
+	// person's explicit yes (--publish) to sending every old live row to a
+	// remote that has no live ref any more (a new repository at the same
+	// url, or the ref deleted there): without it Restore refuses that case
+	// and pushes nothing (#136, devco D-914).
+	Restore(ctx context.Context, publish bool) (Restored, error)
+	// StartFresh keeps the local copy as a backup ref and removes the
+	// local live ref, pushing nothing: the next live write starts a new
+	// live ref (after the remote was replaced by a new repository, #136).
+	StartFresh(ctx context.Context) (Restored, error)
 	// Compact rewrites the ref to one parentless commit with a higher epoch
 	// (F8); dryRun only plans.
 	Compact(ctx context.Context, dryRun bool) (Compacted, error)
@@ -258,17 +283,39 @@ type LogOut struct {
 // Text prints the epoch line and git's log lines.
 func (o LogOut) Text() string { return fmt.Sprintf("epoch %d\n%s", o.Epoch, o.Log) }
 
-// RestoreIn is the input of live.restore (none).
-type RestoreIn struct{}
+// RestoreIn is the input of live.restore.
+type RestoreIn struct {
+	// Fresh pushes nothing: the old live rows stay in a local backup ref
+	// and the next live write starts a new live ref. Why: the safe choice
+	// when the remote is a new repository (e.g. about to be public) that
+	// must not get the old live rows (#136, devco D-913).
+	Fresh bool `json:"fresh,omitempty" flag:"fresh" desc:"push nothing: keep the old live rows in a local backup ref and start a new live ref with the next live write"`
+	// Publish is the explicit yes to sending every old live row to a
+	// remote that has no live ref any more (a new repository at the same
+	// url, or the ref deleted there). Why a flag: that remote may be about
+	// to be public, so lore never publishes the old rows there unless the
+	// person names it (#136, devco D-914). A live ref rewritten by other
+	// history restores without it, as before.
+	Publish bool `json:"publish,omitempty" flag:"publish" desc:"when the remote has no live ref any more (a new repository at the same url, or the ref deleted there): publish every old live row on it"`
+}
 
 // RestoreOut is the output of live.restore.
 type RestoreOut struct {
 	Rows    int `json:"rows"`
 	LeftOut int `json:"left_out"`
+	// Fresh and Backup: --fresh kept the old rows in Backup, pushed nothing.
+	Fresh  bool   `json:"fresh,omitempty"`
+	Backup string `json:"backup,omitempty"`
 }
 
-// Text prints v0.1.17's confirmation line.
+// Text prints v0.1.17's confirmation line (or the --fresh line).
 func (o RestoreOut) Text() string {
+	if o.Fresh {
+		if o.Backup == "" {
+			return "✓ started fresh: no local live ref to keep; nothing was pushed, the next live write starts a new live ref\n"
+		}
+		return fmt.Sprintf("✓ started fresh: your old live rows are kept in %s on this machine; nothing was pushed, the next live write starts a new live ref (`lore live restore --publish` would publish the old rows)\n", o.Backup)
+	}
 	return fmt.Sprintf("✓ restored refs/lore/live: %d rows (left out %d already landed or purged)\n", o.Rows, o.LeftOut)
 }
 
@@ -289,6 +336,13 @@ type CompactOut struct {
 	ToEpoch   int    `json:"to_epoch"`
 	Purged    int    `json:"purged"`
 	Backup    string `json:"backup,omitempty"`
+	// Remote is the code repo's remote the rewritten ref went to (or, in a
+	// dry run, would go to); empty when the repo has no remote.
+	Remote string `json:"remote,omitempty"`
+	// KeptLocal: compacted (or, in a dry run, would be) on this machine
+	// only, because Remote has no live ref yet and live writes wait for
+	// lore sync, which sends the compacted ref (devco D-881).
+	KeptLocal bool `json:"kept_local,omitempty"`
 }
 
 // Text prints v0.1.17's plan line (--dry-run) or result line.
@@ -305,9 +359,38 @@ func (o CompactOut) Text() string {
 		if o.Purged > 0 {
 			s += fmt.Sprintf(", dropping %d purged rows", o.Purged)
 		}
+		switch {
+		case o.KeptLocal:
+			s += fmt.Sprintf(", on this machine only (the remote %s has no live ref yet; `lore sync run` sends the compacted ref with the live writes waiting here)", o.Remote)
+		case o.Remote != "":
+			s += fmt.Sprintf(", and force-push it to the remote %s (every clone fetches the rewritten ref)", o.Remote)
+		}
 		return s + "\n"
 	}
-	return fmt.Sprintf("✓ compacted %s to 1 commit (epoch %d); backup kept locally as %s\n", o.Ref, o.ToEpoch, o.Backup)
+	if o.KeptLocal {
+		return fmt.Sprintf("✓ compacted %s to 1 commit (epoch %d) on this machine only; the remote %s has no live ref yet, and `lore sync run` sends it with the live writes waiting here; backup kept locally as %s\n", o.Ref, o.ToEpoch, o.Remote, o.Backup)
+	}
+	if o.Remote == "" {
+		return fmt.Sprintf("✓ compacted %s to 1 commit (epoch %d) on this machine only (no remote); backup kept locally as %s\n", o.Ref, o.ToEpoch, o.Backup)
+	}
+	return fmt.Sprintf("✓ compacted %s to 1 commit (epoch %d) and force-pushed it to the remote %s, so every clone gets the rewritten ref on its next fetch; backup kept locally as %s\n", o.Ref, o.ToEpoch, o.Remote, o.Backup)
+}
+
+// compactQuestion is the confirm question of a compaction that will run:
+// it names the remote rewrite, so the person (or the agent relaying
+// E_NEEDS_CONFIRM) knows teammates' clones are affected (devco D-751).
+func compactQuestion(o CompactOut) string {
+	what := fmt.Sprintf("rewrite %s (%d commits) to 1 commit, epoch %d → %d", o.Ref, o.Commits, o.FromEpoch, o.ToEpoch)
+	if o.Purged > 0 {
+		what += fmt.Sprintf(", dropping %d purged rows", o.Purged)
+	}
+	if o.KeptLocal {
+		return what + ", on this machine only (the remote " + o.Remote + " has no live ref yet; `lore sync run` sends the compacted ref)?"
+	}
+	if o.Remote == "" {
+		return what + ", on this machine only (no remote)?"
+	}
+	return what + ", and force-push it to the remote " + o.Remote + " that every teammate's clone fetches (a backup stays on this machine)?"
 }
 
 // PurgeIn is the input of live.purge. Like `lore trash purge`, only the
@@ -371,19 +454,24 @@ func Ops(env Env) []op.Entry {
 		}, func(ctx context.Context, in LogIn) (LogOut, error) { return logOf(ctx, env, in) }),
 		op.Define(op.Spec{
 			Name:       OpRestore,
-			Summary:    "Put the live rows back on the remote from the local copy after it was deleted or rewritten",
+			Summary:    "Put the live rows back on the remote from the local copy after it was deleted or rewritten (--fresh: push nothing, keep them in a local backup and start a new live ref; a remote with no live ref gets the old rows only with --publish)",
 			Permission: op.PermWrite, Access: op.AccessWrite, RESTNoun: restNoun,
 			Confirm:  op.ConfirmRule{PersonOnlyEligible: true},
 			Errors:   writeErrors,
-			Examples: []op.Example{{Title: "put the live rows back after the remote ref was deleted", CLI: "lore live restore"}},
-		}, func(ctx context.Context, _ RestoreIn) (RestoreOut, error) { return restore(ctx, env) }),
+			Examples: []op.Example{{Title: "the remote is a new repository: keep the old live rows off it", CLI: "lore live restore --fresh"}, {Title: "the remote ref was deleted (or the repo moved): publish the old live rows there", CLI: "lore live restore --publish"}, {Title: "put the live rows back after the remote ref was rewritten", CLI: "lore live restore"}},
+		}, func(ctx context.Context, in RestoreIn) (RestoreOut, error) { return restore(ctx, env, in) }),
 		op.Define(op.Spec{
 			Name:       OpCompact,
-			Summary:    "Rewrite the live ref to one commit with a higher epoch (keeps every row; a local backup is kept)",
+			Summary:    "Rewrite the live ref to one commit with a higher epoch and force-push it to the code repo's remote, which every clone fetches (keeps every row and a local backup; asks first, --yes without a terminal)",
 			Permission: op.PermWrite, Access: op.AccessWrite, RESTNoun: restNoun,
-			Confirm:  op.ConfirmRule{PersonOnlyEligible: true},
-			Errors:   writeErrors,
-			Examples: []op.Example{{Title: "see what a compaction would do", CLI: "lore live compact --dry-run"}, {Title: "rewrite the live ref to one commit", CLI: "lore live compact"}},
+			// MayAsk: it asks only when there is something to rewrite (a
+			// no-op compaction answers "nothing to compact" without a
+			// question), so the question is asked by compact itself (D-751).
+			Confirm: op.ConfirmRule{MayAsk: true, PersonOnlyEligible: true, NoSecretFindings: true},
+			// Refused: live writes wait for lore sync under live.autopush
+			// off, and the compaction would push them (devco D-881).
+			Errors:   append(append([]errs.Code{}, writeErrors...), errs.NeedsConfirm, errs.Refused),
+			Examples: []op.Example{{Title: "see what a compaction would do", CLI: "lore live compact --dry-run"}, {Title: "rewrite the live ref to one commit and push it to the remote", CLI: "lore live compact --yes"}},
 		}, func(ctx context.Context, in CompactIn) (CompactOut, error) { return compact(ctx, env, in) }),
 		op.Define(op.Spec{
 			Name:       OpPurge,
@@ -458,33 +546,72 @@ func logOf(ctx context.Context, env Env, in LogIn) (LogOut, error) {
 }
 
 // restore pushes the local copy back (§6.6).
-func restore(ctx context.Context, env Env) (RestoreOut, error) {
+// With --fresh it pushes nothing and starts a new live ref instead; a
+// remote with no live ref gets the old rows only with --publish (D-914).
+func restore(ctx context.Context, env Env, in RestoreIn) (RestoreOut, error) {
+	if in.Fresh && in.Publish {
+		return RestoreOut{}, errs.New(errs.InvalidInput, "live restore: --fresh pushes nothing and --publish publishes the old live rows; pick one").
+			WithHint("run `lore live restore --fresh` to keep the old live rows off the remote, or `lore live restore --publish` to publish them there")
+	}
 	r, err := env.LiveRef(ctx)
 	if err != nil {
 		return RestoreOut{}, err
 	}
-	res, err := r.Restore(ctx)
+	var res Restored
+	if in.Fresh {
+		res, err = r.StartFresh(ctx)
+	} else {
+		res, err = r.Restore(ctx, in.Publish)
+	}
 	if err != nil {
 		return RestoreOut{}, err
 	}
 	return RestoreOut(res), nil
 }
 
-// compact plans (--dry-run) or runs the compaction (F8).
+// compact plans (--dry-run) or runs the compaction (F8). A compaction
+// force-pushes the rewritten ref to the code repo's remote, the ref every
+// teammate's clone fetches, so it is never a silent side effect: unless
+// the caller already confirmed (--yes, a terminal's yes) it plans first
+// and answers E_NEEDS_CONFIRM naming the rewrite and the remote; a plan
+// with nothing to do answers at once without a question (devco D-751,
+// standing rule: nothing reaches a remote unasked).
 func compact(ctx context.Context, env Env, in CompactIn) (CompactOut, error) {
 	r, err := env.LiveRef(ctx)
 	if err != nil {
 		return CompactOut{}, err
 	}
+	if !in.DryRun && !engine.Confirmed(ctx) && !op.Confirmed(ctx) {
+		c, perr := r.Compact(ctx, true)
+		if perr != nil {
+			return CompactOut{}, perr
+		}
+		plan := compactOut(c, true)
+		if c.Nothing {
+			plan.DryRun = false
+			return plan, nil
+		}
+		q := compactQuestion(plan)
+		return CompactOut{}, errs.New(errs.NeedsConfirm, "live compact: "+q).
+			WithQuestion(q).
+			WithHint("ask the person, then rerun with --yes (--dry-run shows the plan and changes nothing)").
+			WithNext("lore", "live", "compact", "--yes")
+	}
 	c, err := r.Compact(ctx, in.DryRun)
 	if err != nil {
 		return CompactOut{}, err
 	}
+	return compactOut(c, in.DryRun), nil
+}
+
+// compactOut is the output of a compaction result.
+func compactOut(c Compacted, dryRun bool) CompactOut {
 	p := c.Plan
 	return CompactOut{
-		Ref: p.Ref, DryRun: in.DryRun, Nothing: c.Nothing, Commits: p.Commits, Threshold: p.Threshold,
+		Ref: p.Ref, DryRun: dryRun, Nothing: c.Nothing, Commits: p.Commits, Threshold: p.Threshold,
 		Files: p.Files, FromEpoch: p.FromEpoch, ToEpoch: p.ToEpoch, Purged: p.Purged, Backup: c.Backup,
-	}, nil
+		Remote: p.Remote, KeptLocal: p.KeptLocal,
+	}
 }
 
 // purge removes the ids from live for good (§6.6).

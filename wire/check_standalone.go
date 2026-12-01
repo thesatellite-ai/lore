@@ -9,6 +9,9 @@ package wire
 //	leaks   ─▶ --ci: key loosening since the default branch, then every
 //	           .lore/data row file must belong to this project (no store)
 //	        ─▶ --as-client: CheckAsClient (check_asclient_standalone.go)
+//	        ─▶ --history: CheckHistory (check_history.go, D-870): secrets and
+//	           (D-994) internal notes of every version; with --as-client
+//	           read as the client would
 //	        ─▶ default: staged files (+ --commit-msg) ─▶ LeakCheckDocs
 //	           ("commit"); silent when clean
 //
@@ -107,12 +110,19 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 			return opscheck.LeaksOut{}, cerr
 		}
 		return opscheck.LeaksOut{Message: checkCIClean}, nil
+	case in.History: // devco D-870 (check_history.go)
+		a, aerr := l.appOf()
+		if aerr != nil {
+			return opscheck.LeaksOut{}, aerr
+		}
+		msg, herr := a.CheckHistory(ctx, l.res, root, in.Since, in.AsClient, in.Explain)
+		return opscheck.LeaksOut{Message: msg}, herr
 	case in.AsClient: // later 515 (check_asclient_standalone.go)
 		a, aerr := l.appOf()
 		if aerr != nil {
 			return opscheck.LeaksOut{}, aerr
 		}
-		if cerr := a.CheckAsClient(ctx, root, in.Explain); cerr != nil {
+		if cerr := a.CheckAsClient(ctx, l.res, root, in.Explain); cerr != nil {
 			return opscheck.LeaksOut{}, cerr
 		}
 		return opscheck.LeaksOut{Message: AsClientClean}, nil
@@ -149,8 +159,21 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 	compiled := compiledProgramsLine(ctx, gitTop(ctx, root), docs)
 	// Secrets first, in every repo (hooksecrets.go), then F16 (client repos).
 	old, serr := a.hookSecrets(ctx, root, checkWhereCommit, docs)
+	var allowed []leakcheck.Finding // #129: text findings a text allow covered, named below
 	if serr == nil {
-		serr = a.LeakCheckDocsExplain(ctx, l.res, checkWhereCommit, docs, in.Explain)
+		// devco:D-720: F16 reads only the lines this commit adds, so an
+		// edit to an already-committed file is not refused for its old text.
+		leakDocs := docs
+		if in.Staged || in.CommitMsg == "" {
+			added, aerr := stagedAddedLines(ctx, root)
+			if aerr != nil {
+				serr = aerr
+			}
+			leakDocs = addedLinesOnly(docs, added)
+		}
+		if serr == nil {
+			allowed, serr = a.leakCheckDocsAllowed(ctx, l.res, checkWhereCommit, leakDocs, in.Explain)
+		}
 	}
 	if serr != nil {
 		// D3: a refused commit leaves the index as the person staged it,
@@ -159,9 +182,10 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 		return opscheck.LeaksOut{}, serr
 	}
 	var lines []string
-	if old > 0 { // values the same rows already held at HEAD: let through, named once
-		lines = append(lines, historyLine(old, checkWhereCommit))
-	}
+	// values already in history (the same row at HEAD, the same file on
+	// the remote): let through, named once
+	lines = append(lines, historyLines(old, checkWhereCommit)...)
+	lines = append(lines, textAllowedLines(allowed)...)
 	if compiled != "" {
 		lines = append(lines, "lore: "+compiled)
 	}

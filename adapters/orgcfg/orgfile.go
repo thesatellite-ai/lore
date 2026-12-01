@@ -50,6 +50,9 @@ var (
 // OrgFileDoc is lore-org.yaml (v0.1.17 stores.OrgFileDefaults, same keys
 // and order so both binaries write one byte form).
 type OrgFileDoc struct {
+	// Format is lore_org, the file's format version (orgfileformat.go):
+	// absent in files written before it existed, which read as 1.
+	Format int `yaml:"lore_org,omitempty"`
 	// Name is the suggested entry name.
 	Name string `yaml:"name,omitempty"`
 	// Stores are the org's stores.
@@ -62,6 +65,14 @@ type OrgFileDoc struct {
 		// <org>/<folder>.
 		ClientRepos map[string]string `yaml:"client_repos,omitempty"`
 	} `yaml:"defaults,omitempty"`
+	// MinLoreVersion is the lore version the org's stores need (devco:
+	// D-735). It lives here, beside the store list, so every member's org
+	// entry copies it (orgconf.Refresh) and each lore that creates a
+	// folder or live ref for the org stamps it there; the _meta.json
+	// floors alone covered only the folders that existed when it was
+	// declared. Every lore reads this file leniently (yamlerr.Lenient
+	// since 0.1.18), so an older one ignores the key.
+	MinLoreVersion string `yaml:"min_lore_version,omitempty"`
 }
 
 // OrgFileStore is one store in lore-org.yaml.
@@ -168,6 +179,7 @@ func (g *GitLinks) WriteOrgFile(ctx context.Context, w OrgFileWrite) (OrgFileRes
 	if err != nil {
 		return OrgFileResult{}, err
 	}
+	w.Doc.Format = OrgFileFormat
 	body, err := yaml.Marshal(w.Doc)
 	if err != nil {
 		return OrgFileResult{}, fmt.Errorf("orgcfg: encode %s: %w", orgDefaultsFile, err)
@@ -198,6 +210,7 @@ func (g *GitLinks) WriteOrgFile(ctx context.Context, w OrgFileWrite) (OrgFileRes
 			return nil, nil
 		}})
 	res.Pushed, res.Offline = cr.Pushed, cr.Offline
+	res.NoPush = res.NoPush || cr.Held // committed on top of waiting work; lore sync sends it
 	return res, err
 }
 
@@ -253,6 +266,9 @@ type Suggestion struct {
 func parseOrgFileDoc(raw string) (OrgFileDoc, error) {
 	var doc OrgFileDoc
 	if err := yamlerr.Decode([]byte(raw), &doc, yamlerr.Lenient); err != nil {
+		return OrgFileDoc{}, err
+	}
+	if err := checkDocFormat([]byte(raw), &doc); err != nil {
 		return OrgFileDoc{}, err
 	}
 	return doc, nil

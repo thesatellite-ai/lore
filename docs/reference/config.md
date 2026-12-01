@@ -84,6 +84,7 @@ untrusted_hosts:
   - build-*.client.example
 upgrade_notice: true
 auto_upgrade: false
+read_server: true
 context:
   profiles:
     - name: mytool
@@ -105,8 +106,9 @@ $ lore config check
 | `identity.name` | none | your name in those repos |
 | `identity.handle` | none | your short name after `@` (lowercase letters, digits, `_` or `-`) |
 | `personal.store` | none (no personal store) | your personal store, the target of `--to me`, shown in all your repos: a git URL of your own private store, the path of a bare git repository on this machine (`/srv/git/lore-me.git`, a git store), or a local folder `file:///<absolute path>`. `lore store init --name me` with no URL makes `file://~/.lore/stores/_me` and records it here; with another URL it also moves every setup whose own `personal_store` is that local folder to follow this key (`inherit`): a person has one personal store `me`. The v0.1.17 value `local` (`~/.lore/personal`) is still accepted and attached as `me`, in a folder named after your org when one resolves |
-| `personal.push` | `manual` | how your writes to the personal store reach its remote: `manual` (the default) keeps them on this machine until you run `lore sync` or `lore store push`; `batch` pushes them as one commit once `personal.push_every` has passed, on `lore sync` and when a coding tool starts a session; `now` pushes each write at once, an opt-in you choose. `lore store set --store me --settings push=…` writes it; see [How writes reach the remote](../team/identity-and-stores.md#how-writes-reach-the-remote) |
+| `personal.push` | `manual` | how your writes to the personal store reach its remote: `manual` (the default) keeps them on this machine until you run `lore sync` or `lore store push`; `batch` pushes them (one commit per author, `personal.squash`) once `personal.push_every` has passed, on `lore sync` and when a coding tool starts a session; `now` pushes at the end of each command that wrote (one push per store), an opt-in you choose. `lore store set --store me --settings push=…` writes it; see [How writes reach the remote](../team/identity-and-stores.md#how-writes-reach-the-remote) |
 | `personal.push_every` | `5m` | how long a batch may wait before it is pushed, at least `1m` |
+| `personal.squash` | `on` | `on`: a push sends the commits waiting for it as one commit per author (a hand edit and a roster change keep their own); `off`: one remote commit per write |
 | `personal.compact` | `off` | `on`: fold the personal store's history older than `personal.compact_after` into one commit by itself, at most once a day (`lore store compact --store me` does it by hand) |
 | `personal.compact_after` | none | how old history must be before it is folded, at least `1d` (such as `30d`); `personal.compact: on` needs it |
 | `orgs` | none | one entry per company you work for (see below) |
@@ -126,6 +128,13 @@ $ lore config check
 | `untrusted_hosts` | none | names of machines the client owns, such as `build-*.client.example`; `lore doctor` warns when your private stores are set up on one of them |
 | `upgrade_notice` | `true` | `false` turns off the once-a-day "a new lore release is out" line |
 | `auto_upgrade` | `false` | `true` upgrades lore instead of printing the notice, when lore was installed with Homebrew or the install script |
+| `cache.max_age` | `14d` | a cache file under `~/.lore/cache` that nothing used for this long is removed by the daily cache sweep (rebuilt from the row files if a repo needs it again); at least `1h` |
+| `cache.max_size` | `2GB` | above this size the daily cache sweep removes the least recently used cache files first, never one used in the last day; a number with `KB`, `MB`, `GB` or `TB` (powers of 1024), at least `100MB` |
+| `cache.auto_prune` | `true` | `false` turns the daily cache sweep off; `lore cache prune` still works by hand |
+| `store.maintenance` | `auto` | `off` stops lore packing its store clones by itself once a day; `lore store maintain --all` still works by hand (see [Lore keeps the clone packed](../sync/store-clones.md#lore-keeps-the-clone-packed)) |
+| `store.maintenance_every` | `24h` | how old a clone's last pass may get before the next command starts one in the background; a duration from `1h` to `720h` |
+| `store.clone_filter` | `none` | `blob:none` makes every new store clone of this machine blobless: every commit and tree, old row versions fetched when a read needs them; existing clones stay as they are (`lore store reclone --store <name> --filter blob:none` remakes one); see [Blobless clones](../sync/store-clones.md#blobless-clones-opt-in) |
+| `read_server` | `true` | `false` turns off the local read server, so every command runs in its own process (see [The local read server](../operations/where-lore-keeps-things.md#the-local-read-server)) |
 | `policies.<key>` | none | a stricter limit for this machine only, for any key `lore policy show` lists (see below) |
 | `context.profiles` | none | your own tool profiles for `lore render`, added after the built-in ones (see below) |
 | `access` | none | how this machine reaches store urls that shared config names in their canonical form: a list of `url` (the prefix shared config uses, scoped to an owner, such as `git@github.com:agency/`) and `via` (the prefix this machine uses instead, such as `git@work-gh:agency/`); see [Reaching stores through your own ssh alias](#reaching-stores-through-your-own-ssh-alias-access) |
@@ -165,7 +174,7 @@ This marks github.com/client/website as a CLIENT repo of agency: internal notes 
 and the leak guards turn on for everyone in agency.
   link: project prj_d431…313a at github.com/client/website → github.com/agency/notes@main:client/ (default=false)
 ✓ github.com/client/website (prj_d431…313a) linked to github.com/agency/notes client/ (created; committed in the local clone; `lore sync` sends it)
-  no tracked file of this repo was written; the leak guard hook (commit-msg) is in this clone's git hooks
+  no tracked file of this repo was written; the leak guard hooks (commit-msg, pre-push) are in this clone's git hooks
 ```
 <!-- /example -->
 
@@ -262,7 +271,7 @@ The keys of one `setups:` entry:
 | `stores[].name` | the repo name of `url` without `.git`, in lower case (`git@github.com:agency/lore-x.git` is `lore-x`) | the store's short name: `lore store list` shows it in the NAME column, output names the store by it, and store commands and `<store>/<folder>` targets take it (the url still works). Lowercase letters, digits, `.`, `_` or `-`; `team`, `me` and `repo` are taken. Two stores of one entry may not end up with the same short name: set `name` on one of them |
 | `stores[].branch` | `main` | the store branch this entry uses; no `/` in the name. A branch other than the store's main branch makes this a staging entry |
 | `stores[].org_folder` | none | set on exactly one store: the folder that holds the org's people list (the roster), teams and company rules; `.` means the top of the store |
-| `own` | none | patterns for the org's own code repos, such as `github.com/agency/*` |
+| `own` | none | patterns for the org's own code repos, such as `github.com/agency/*`. A pattern matches a remote in its normalised form `host/path` (scheme, user, port and `.git` dropped). A repo on a server reached by its ssh name has no forge host: its remote `buildbox:/srv/git/agency/tools.git` (or `ssh://buildbox/srv/git/agency/tools.git`) normalises to `buildbox/srv/git/agency/tools`, so `buildbox/srv/git/agency/*` (also accepted as `buildbox:/srv/git/agency/*`) marks every repo in that folder own. The name is the one this machine uses for the server; a teammate who reaches it under another ssh name needs that spelling too. A remote that is a path on this machine (`/srv/git/agency/tools.git`, `file:///srv/git/agency/tools.git`, or a relative `../tools.git`, read from the clone's top folder) is matched as `_local/<absolute path>` with `.git` dropped, so `_local/srv/git/agency/*` marks every repo in that folder own; that spelling is used only to match `own:` and `repos:` patterns, never as an address, and a repo whose path remote no pattern names resolves as one with no remote |
 | `repos` | none | patterns for client repos the org works in, such as `github.com/client/*` |
 | `defaults.client_repos.<kind>` | the linked internal project | where a new row of this kind goes in a client repo when you give no `--to`: `repo`, the org's name, or `<org>/<folder>`. Another org's name is refused |
 | `agent_details` | `internal` | where agent work notes go in a client repo: `internal` keeps them in the agency's store, `client` writes them to the client repo |
@@ -297,6 +306,8 @@ policies:
   meta.max_bytes: 4096
 ```
 
+`identity.agent_display: person` (or `agent`) keeps a detected coding tool's name out of the files this machine writes (the agent's actor row, `migrated_via`; no git commit names the agent in any mode); a team sets the same key for everyone with `lore policy set --key identity.agent_display --value person --to <store>/org --yes` ([agents](../team/agents.md#your-coding-agent-acts-as-you)).
+
 In the [setups example](#setups-and-their-page-setups-setup-doctor) above, `meta.max_bytes: 4096` shows up in `lore policy show` with the source `machine`, and the misspelled `meta.max_bytez` is only a warning. A value of the wrong type is an error, as in the [refused setups below](#what-lore-config-check-refuses).
 
 ### Your own tool profiles (`context.profiles`)
@@ -321,9 +332,9 @@ A bad entry is `E_CONFIG_INVALID` naming `context.profiles`.
 | Key | Default | What it means |
 |---|---|---|
 | `live.max_age` | `7d` | an open live row is copied to `main` once it is this old, and again every 7 days while it still differs |
-| `live.fetch_ttl` | `5m` | lore fetches once per command, cached 5 minutes for a read and at most 60 seconds for a write (the repo and every store, the org stores at the same time): a command skips the fetch when the last one is younger than this. `lore sync` always fetches, once per remote |
+| `live.fetch_ttl` | `5m` | lore fetches once per command, cached 5 minutes for a read and at most 60 seconds for a write (the repo and every store; a read fetches all of them at the same time, each once): a command skips the fetch when the last one is younger than this. `lore sync` always fetches, once per remote |
 | `live.autopush` | `false` | unset or `false`: live writes stay on your machine until you run `lore sync` or your own `git push` (which sends them), and lore fetches only then; lore says so once per repo. `true`: push each live write at once (lore says once per repo how to turn it off). Claims, releases and holds always reach the remote at once unless this is set to `false`. Either way, finished rows land on `main` only on `lore sync`, `lore land` or your own `git push` |
-| `live.compact_after` | `1000` | how many commits the live list may collect before lore squeezes it into one |
+| `live.compact_after` | `1000` | how many commits the live list may collect before lore squeezes it into one (by itself only in a run whose live writes go out: `live.autopush` on, or `lore sync`) |
 | `live.remote` | `origin` | the git remote that holds the live rows |
 | `live.defaults.<kind>` | see the next table | whether rows of this kind are live without `--live` |
 | `lease.ttl` | `20m` | how long a claim lasts without a renewal (a heartbeat) |
@@ -366,6 +377,7 @@ The rules it checks, in plain words:
 | `personal.store` | a git URL or a `file://` path (or the v0.1.17 value `local`) |
 | `personal.push` | `manual`, `batch` or `now` |
 | `personal.push_every` | at least `1m` |
+| `personal.squash` | `on` or `off` |
 | `personal.compact` | `on` or `off`; `on` needs `personal.compact_after` |
 | `personal.compact_after` | at least `1d` |
 | `orgs[].name` | see the org entry table; two entries may not share a name |
@@ -463,6 +475,7 @@ The marker at the top of a store repo. Its presence is what makes a repo a store
 | `org_folder` | none | the folder suggested for the roster and company rules; only a hint, the org entry's `org_folder` decides |
 | `push` | `manual` | how every member's writes to this store reach the remote: `manual` (the default: each person's `lore sync` sends their writes), `batch` or `now`, as `personal.push` above. Only an org admin sets it, with `lore store set --store <store> --settings push=…`; a member cannot override it |
 | `push_every` | `5m` | how long a member's batch may wait before it is pushed, at least `1m` |
+| `squash` | `on` | `on`: every member's push sends the commits waiting for it as one commit per author (a hand edit, a roster change, `lore-org.yaml` and `lore-store.yaml` keep their own); `off`: one remote commit per write |
 | `compact` | `off` | `on`: the admin's machine folds history older than `compact_after` into one commit by itself, at most once a day |
 | `compact_after` | none | how old history must be before it is folded, at least `1d`; `compact: on` needs it |
 | `epoch` | `0` | how many times the history was folded; `lore store compact` raises it, and a copy that sees a higher epoch moves onto the new history and replays its unpushed work. Never edit it by hand |
@@ -486,14 +499,26 @@ stores:
 
 ## `<org_folder>/lore-org.yaml`
 
-The org entry a team suggests to its members, kept in the store's org folder. It never holds a person's identity. `lore org import` copies it into your `~/.lore/config.yaml` and adds your identity; `lore org refresh --org <org>` copies `stores`, `own`, `repos` and `defaults` again when the team changed the file (a key the file no longer has is removed from your entry). lore also reads `defaults.client_repos` from it every time, and the team's value wins over a looser one in your own file. An admin changes the patterns with a command instead of editing the file: `lore org config get --org <org>` prints `own`, `repos` and `stores`, plus a note for each `own` pattern that also matches `repos` entries (`own github.com/acme/* overlaps 65 repos entries (…); repos entries win (client), whether exact or a pattern`; `lore store doctor` prints the same note under the org's store), and `lore org config set --org <org> --key repos --add 'github.com/acme/client-*' --yes` (or `--key own`; `--remove <pattern>`, or `--value` repeated for the whole list) commits the change in the org store's clone (`--push` sends it now; without it the line names `lore store push --store <store-url>`, which sends it later from any folder) and copies it into this machine's entry at once; teammates get it at their next `lore org refresh`. Stores have their own commands (`lore org store add`, `remove`, `audience`).
+The org entry a team suggests to its members, kept in the store's org folder. It never holds a person's identity. `lore org import` copies it into your `~/.lore/config.yaml` and adds your identity; `lore org refresh --org <org>` copies `stores`, `own`, `repos`, `min_lore_version` and `defaults` again when the team changed the file (a key the file no longer has is removed from your entry). Where a kind of row goes in a client repo is the team's `routing.client_repos` policy, not a key of this file: `lore policy set --key routing.client_repos --value task=<org>,memory=<org> --to <store>/org --yes` (each item `<kind>=<target>`, the target `repo`, `<org>` or `<org>/<folder>`; `lore policy show` prints it). A file from lore 0.1.17 may still hold `defaults.client_repos`: lore reads it every time until `lore migrate run` moves it into that policy (step `org_defaults_to_policy`, the old text kept beside it as `lore-org.yaml.migrated`), and per kind a store target in either beats `repo` and the team's value wins over a looser one in your own file. An admin changes the patterns with a command instead of editing the file: `lore org config get --org <org>` prints `own`, `repos` and `stores`, plus a note for each `own` pattern that also matches `repos` entries (`own github.com/acme/* overlaps 65 repos entries (…); repos entries win (client), whether exact or a pattern`; `lore store doctor` prints the same note under the org's store), and `lore org config set --org <org> --key repos --add 'github.com/acme/client-*' --yes` (or `--key own`; `--remove <pattern>`, or `--value` repeated for the whole list) commits the change in the org store's clone (`--push` sends it now; without it the line names `lore store push --store <store-url>`, which sends it later from any folder) and copies it into this machine's entry at once; teammates get it at their next `lore org refresh`. Stores have their own commands (`lore org store add`, `remove`, `audience`). `lore org config set --org <org> --key min_lore_version --value 0.1.20 --push --yes` declares the lore version the org's stores need: it writes `min_lore_version` into every folder's `_meta.json` of each store the org lists (one commit per store; a folder that already needs more keeps it, and the floor is never lowered) and records it as `min_lore_version` in `lore-org.yaml`, which every member's org entry copies. A folder made later (`lore store folder add`, a first write, a repo linked with `lore org link`), a store added later with `lore org store add` and every live ref of a repo of the org (`_live/meta.json`, raised by the next live write of a current lore) get the same floor. Every lore since 0.1.18 checks that floor before it writes, so an older lore still reads the org's notes but refuses every write there with the version it needs and `lore upgrade`, with no new release needed on the old side. Only an admin sets it, never above their own lore; `lore org config get --org <org>` prints it as `min_lore_version`.
 
 | Key | What it means |
 |---|---|
+| `lore_org` | the file's format version, a whole number of at least 1 (lore writes `1`, as the first key); a file without it is format 1. A lore that meets a newer format reads nothing from the file and says so with `E_OLD_LORE` and `lore upgrade` |
 | `name` | the suggested entry name |
 | `stores[]` | the org's stores, with `url`, `name`, `branch` and `org_folder` as in your config. Write each `url` in its canonical form, the way every teammate reaches it (`git@github.com:agency/notes.git` or `https://…`), never with an ssh alias of your own; each machine maps it in its own `access:` |
-| `own`, `repos` | the repo patterns |
-| `defaults.client_repos.<kind>` | where rows of each kind go in client repos |
+| `stores[].audience` | who in the org uses the store: left out, every member; `admins`, only the org's admins; `team:@<team>`, that roster team's members and the admins. A member outside the audience gets an org entry without the store, so their lore never clones or reads it. Set it with `lore org store add --audience <who>` or `lore org store audience --org <org> --url <store-url> --audience <who> --push --yes` (`everyone` removes the key). In a client repo linked to a folder of a `team:@<team>` store, that team is the client's team: stores with that audience are shared with the client, every other org store is internal to the leak guard |
+| `own`, `repos` | the repo patterns (`lore org config set --org <org> --key own` or `--key repos`) |
+| `min_lore_version` | the lore version the org's stores need (left out: no floor beyond each folder's own). Set it with `lore org config set --org <org> --key min_lore_version --value <version> --push --yes`, never by hand: the command also writes the floor into every folder's `_meta.json`, which is what an older lore checks |
+| `defaults.client_repos.<kind>` | lore 0.1.17 only, no longer written: where rows of each kind go in client repos is now the `routing.client_repos` policy (`lore policy set --key routing.client_repos --value <kind>=<target> --to <store>/org --yes`). An old file's value is read until `lore migrate run` moves it into that policy |
+
+### Format version and stability
+
+`lore_org` works like `lore_store` in `lore-store.yaml`. What lore promises about the file:
+
+- **Within one format, only additions.** A new lore may add an optional key; every lore since 0.1.18 skips a key it does not know, so an older teammate keeps reading the file. A key is never renamed, removed or given another meaning without a new `lore_org`.
+- **Older formats are always read.** A file without `lore_org` (every file written before the key existed) is format 1, and a lore that writes a newer format still reads every older one.
+- **Migration is the next write.** Each command that changes the file (`lore org create`, `lore org config set`, `lore org store add`, `remove` and `audience`, a store move, `lore migrate run`) writes it in the current format, keeping every value, key order and comment; a format 1 file without the key gets `lore_org: 1` as its first key. Nothing rewrites the file only to stamp it, and reading never changes it.
+- **A newer format is refused, never guessed at.** A lore that meets a `lore_org` above its own reads nothing from the file and changes nothing in it: `lore org refresh --org <org>`, `lore org config get --org <org>`, `lore org config set`, the other commands that change the file and the org's client-repo defaults stop with `E_OLD_LORE` (`org/lore-org.yaml in <store>: lore_org: 2 is the format of a newer lore; this lore reads up to lore_org: 1 and leaves the file unread: run lore upgrade`), and `lore doctor` warns about it under `org_source` with the fix `lore upgrade`. Your org entry keeps what it last copied.
 
 ## `.lore/lore.yaml` (shared database)
 
@@ -530,7 +555,7 @@ not set
 - A store branch name may not contain `/`. Use `staging`, not `team/staging`.
 - `identity.key` is `human:` plus your email, not your email alone and not your name.
 - `1d12h` is refused; write `36h`.
-- `personal.push`, `push_every`, `compact` and `compact_after` apply to your personal store only. An org store keeps its own in its `lore-store.yaml`, set by the org admin with `lore store set`.
+- `personal.push`, `push_every`, `squash`, `compact` and `compact_after` apply to your personal store only. An org store keeps its own in its `lore-store.yaml`, set by the org admin with `lore store set`.
 - An ssh alias of yours in lore-org.yaml or `.lore/stores.yaml` works on your machine only: teammates cannot reach the store. Put the canonical url there and the alias in your own `access:`; `lore doctor` names every such url.
 - `LORE_HOME` moves lore's whole home (`~/.lore`): config (your identity included), store clones, caches and state all go there, and `${LORE_HOME}` in `db_path` is that folder. To point `${LORE_HOME}` in `db_path` at another folder without moving the home, set `LORE_V017_HOME` for the `lore migrate run`.
 

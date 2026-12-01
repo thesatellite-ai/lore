@@ -18,11 +18,15 @@ package stories
 //	       in a linked project-folder repo is refused a demotion, a pin and
 //	       a policy write there, and the warning labels those commands as
 //	       the admin's
-//	D-681/branch: a member's lore branch share|isolate (and policy set of
-//	       branches.shared / branches.isolated) still runs in a company
-//	       folder; branches.main_like and the budget stay the admin's
+//	D-694: a member's lore branch share|isolate (their --undo, and every
+//	       branches.* policy) is refused in a company folder like any
+//	       policy there (the D-681 exemption is reversed); a member adds
+//	       rules only in their own team's folder
 //	D-658: a budget set at the store root names that store in its raise
 //	       (never the literal `<store>`), and the raise runs as printed
+//	D-725: the over-budget warning goes only to who can fix it (an admin
+//	       of the folder), once per sync; the default budget (32000) holds
+//	       a real folder's pinned part
 
 import (
 	"path/filepath"
@@ -40,6 +44,8 @@ const (
 	wubKey    = "context.budget.internal"
 	wubJoin   = "acme"
 	wubRoot   = "kb" // the whole store attached in a repo set up with lore init (D-658)
+	// wubWarn is the over-budget warning's own words (D-725: an admin's only)
+	wubWarn = "pinned rules and hotfixes of the internal stores are"
 )
 
 // wubRuleID finds a rule id in a list.
@@ -62,6 +68,9 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 	m.Lore(pc.Dir, "member", "add", "--email", wubMember.Email, "--name", wubMember.Name, "--handle", "mo", "--role", "member", "--yes").OK(t)
 	m.Lore(m.Home, "org", "config", "set", "--org", wOrg, "--key", "own", "--add", "github.com/acme-co/*", "--yes").OK(t)
 	m.Lore(pc.Dir, "store", "folder", "add", "team", wubFolder).OK(t)
+	// devco D-694: a member adds rules and notes only in the folder of a
+	// team they are on; Mo is on @web, whose folder is web
+	m.Lore(pc.Dir, "team", "add", "--handle", "@"+wubFolder, "--members", "mo").OK(t)
 	wc := m.Clone(web, "web")
 	m.MoveClone(t, wc, filepath.Join(m.Home, "code", "web"))
 	m.Lore(wc.Dir, "org", "link", "--org", wOrg, "--project", wubFolder, "--own", "--yes").OK(t)
@@ -76,8 +85,11 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 	company := wubRuleIn(t, m, wc.Dir, wOrg+"/org")
 
 	s.Step("D-636/admin-fix-works-where-printed", func() {
-		m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "the web app ships behind a flag", "--yes").OK(t)
-		r := m.Lore(wc.Dir, "sync").OK(t)
+		// H-196 (devco:D-935): the write that changes the private render
+		// (H-179 refreshes it) is the one that warns, as render and sync
+		// warn only when they change the file (D-573)
+		r := m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "the web app ships behind a flag", "--yes").OK(t)
+		m.Lore(wc.Dir, "sync").OK(t)
 		raise := wubPrinted(t, r.Out(), "raise the budget with `")
 		if !strings.Contains(raise, "--to "+inWeb) {
 			t.Fatalf("devco:D-636: the raise names no linked folder: %s\n%s", raise, r)
@@ -89,25 +101,34 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 		}
 	})
 
-	s.Step("D-637/member-is-sent-to-an-admin", func() {
+	s.Step("D-725/only-admins-are-warned-once", func() {
+		// devco D-725 (owner, replaces D-637's ask-an-admin warning): a
+		// member of a company folder may change neither its pinned rows
+		// nor its budget, so the over-budget warning is not theirs: every
+		// sync warned every member. The admin of the folder gets it once
+		// per sync, with commands that run as printed.
 		m.Lore(wc.Dir, "policy", "set", "--key", wubKey, "--value", "1000", "--to", inWeb, "--yes").OK(t)
-		m.Lore(wc.Dir, "sync").OK(t)
+		// H-196: the admin's rule add warns (it changed the private
+		// render); the sync after it changes nothing and repeats nothing
+		aout := m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "web errors carry a request id", "--yes").OK(t).Out()
+		if sout := m.Lore(wc.Dir, "sync").OK(t).Out(); strings.Contains(sout, wubWarn) {
+			t.Fatalf("devco:D-573: the sync after the warning write repeats it:\n%s", sout)
+		}
+		if n := strings.Count(aout, wubWarn); n != 1 {
+			t.Fatalf("devco:D-725: the admin's write warns %d times, want once:\n%s", n, aout)
+		}
+		raise := wubPrinted(t, aout, "raise the budget with `")
 		out := mo.Lore(mc.Dir, "sync").OK(t).Out()
-		if own, _, _ := strings.Cut(out, "the admin would run"); strings.Contains(own, "lore rule edit --id "+company) {
-			t.Fatalf("devco:D-637: a member is told to demote a company must rule:\n%s", out)
+		for _, bad := range []string{wubWarn, "lore policy set", "lore rule edit", "the admin would run"} {
+			if strings.Contains(out, bad) {
+				t.Fatalf("devco:D-725: a member's sync prints %q (a fix only an admin may make):\n%s", bad, out)
+			}
 		}
-		if !strings.Contains(out, "ask an admin of "+wOrg+" ("+wAdmin.Name+")") {
-			t.Fatalf("devco:D-637: the member is not told which admin to ask:\n%s", out)
-		}
-		// devco D-681: the project folder's budget is company ground too: the
-		// member gets no policy command of their own, only the admin's, labelled
-		own, admins, _ := strings.Cut(out, "the admin would run")
-		if strings.Contains(own, "lore policy set") || strings.Contains(own, "--severity should`") {
-			t.Fatalf("devco:D-681: a member is given a shared-setting command:\n%s", out)
-		}
-		raise := wubPrinted(t, admins, "`lore policy set")
-		mo.Lore(mc.Dir, wubFields(t, "lore policy set"+raise)...).Refused(t, "E_REFUSED", "only an admin of the org")
-		wubRun(t, m, wc.Dir, "lore policy set"+raise).Says(t, wubKey)
+		// --report gives the member the sizes and no command
+		mo.Lore(mc.Dir, "render", "--report").OK(t).Says(t, "the pinned part alone is", "changed by an admin of the org").Never(t, "lore policy set", "lore rule edit")
+		// what the admin was told is the admin's: refused for the member, runs for the admin
+		mo.Lore(mc.Dir, wubFields(t, raise)...).Refused(t, "E_REFUSED", "only an admin of the org")
+		wubRun(t, m, wc.Dir, raise).Says(t, wubKey)
 	})
 
 	s.Step("D-658/store-root-budget-names-the-store", func() {
@@ -174,8 +195,13 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 		mo.Lore(mc.Dir, "pin", "unset", "--id", company).Refused(t, "E_REFUSED", "only an admin of the org", "lore pin unset --id "+company)
 		m.Lore(wc.Dir, "pin", "unset", "--id", company).OK(t)
 		// devco D-681: a project folder's must rule is company ground too
-		own := wubRuleID.FindString(mo.Lore(mc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "web forms validate on the server", "--yes").OK(t).Out())
-		mo.Lore(mc.Dir, "pin", "set", "--id", own, "--context", "line").Refused(t, "E_REFUSED", "only an admin of the org", "lore pin set --id "+own+" --context line")
+		// H-196: the member's write refreshes the private render over the
+		// budget, and the warning is still only an admin's (D-725)
+		own := wubRuleID.FindString(mo.Lore(mc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "web forms validate on the server", "--yes").OK(t).Never(t, wubWarn).Out())
+		// devco D-1039: web is the folder of Mo's team @web, so how its
+		// must rule shows is his; org/'s stays an admin's
+		mo.Lore(mc.Dir, "pin", "set", "--id", own, "--context", "line").OK(t)
+		mo.Lore(mc.Dir, "pin", "set", "--id", company, "--context", "line").Refused(t, "E_REFUSED", "only an admin of the org", "lore pin set --id "+company+" --context line")
 	})
 
 	s.Step("D-637/member-cannot-demote-company-rows", func() {
@@ -188,9 +214,11 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 		web := wubRuleID.FindString(m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "web releases are tagged", "--yes").OK(t).Out())
 		m.Lore(wc.Dir, "sync").OK(t)
 		mo.Lore(mc.Dir, "sync").OK(t)
-		mo.Lore(mc.Dir, "rule", "edit", "--id", web, "--severity", "should").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name, "nothing was written")
+		// devco D-1039: web is the folder of Mo's team @web, so lowering its
+		// must rule is his; its policy stays an admin's
+		mo.Lore(mc.Dir, "rule", "edit", "--id", web, "--severity", "should").OK(t)
 		mo.Lore(mc.Dir, "policy", "set", "--key", wubKey, "--value", "30000", "--to", inWeb, "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
-		mo.Lore(mc.Dir, "rule", "show", "--id", web).OK(t).Says(t, "must")
+		mo.Lore(mc.Dir, "rule", "show", "--id", web).OK(t).Says(t, "should")
 		// a should rule stays every member's
 		should := wubRuleID.FindString(mo.Lore(mc.Dir, "rule", "add", "--to", inWeb, "--severity", "should", "--body", "web copy uses sentence case", "--yes").OK(t).Out())
 		mo.Lore(mc.Dir, "rule", "edit", "--id", should, "--severity", "may").OK(t)
@@ -198,18 +226,39 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 		m.Lore(wc.Dir, "rule", "edit", "--id", company, "--severity", "should").OK(t)
 	})
 
-	s.Step("D-681/member-keeps-the-branch-choice", func() {
-		// devco D-681 regression: a teammate's own branch choice (the
-		// exact names lore branch share|isolate write) stays every
-		// member's in a company folder; the rule for every branch at once
-		// (branches.main_like) and the budget stay the admin's.
-		mo.Lore(mc.Dir, "branch", "share", "--branch", "feat/mo-share").OK(t).Says(t, "feat/mo-share", "branches.shared")
-		mo.Lore(mc.Dir, "branch", "isolate", "--branch", "feat/mo-own").OK(t).Says(t, "feat/mo-own", "branches.isolated")
-		mo.Lore(mc.Dir, "policy", "set", "--key", "branches.shared", "--value", "feat/mo-share,feat/mo-two", "--to", inWeb, "--yes").OK(t)
-		mo.Lore(mc.Dir, "branch", "share", "--branch", "feat/mo-share", "--undo").OK(t).Says(t, "removed the share choice")
-		mo.Lore(mc.Dir, "policy", "unset", "--key", "branches.isolated", "--to", inWeb, "--yes").OK(t)
+	s.Step("D-694/branch-choice-is-the-admins", func() {
+		// devco D-694 (owner use pass 5, reverses the D-681 exemption): a
+		// branch's mode in a company folder is a policy for everyone in
+		// it, so a member's lore branch share|isolate, their --undo and a
+		// policy set|unset of any branches.* key are refused with the
+		// ask-an-admin hint; the admin may, with --yes.
+		mo.Lore(mc.Dir, "branch", "share", "--branch", "feat/mo-share", "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name, "nothing was written")
+		mo.Lore(mc.Dir, "branch", "isolate", "--branch", "feat/mo-own", "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name, "nothing was written")
+		mo.Lore(mc.Dir, "policy", "set", "--key", "branches.shared", "--value", "feat/mo-share,feat/mo-two", "--to", inWeb, "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
 		mo.Lore(mc.Dir, "policy", "set", "--key", "branches.main_like", "--value", "feat/*", "--to", inWeb, "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
 		mo.Lore(mc.Dir, "policy", "set", "--key", wubKey, "--value", "30000", "--to", inWeb, "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
+		m.Lore(wc.Dir, "branch", "share", "--branch", "feat/mo-share", "--yes").OK(t).Says(t, "feat/mo-share", "branches.shared")
+		m.Lore(wc.Dir, "branch", "isolate", "--branch", "feat/mo-own", "--yes").OK(t).Says(t, "feat/mo-own", "branches.isolated")
+		m.Lore(wc.Dir, "sync").OK(t)
+		mo.Lore(mc.Dir, "sync").OK(t)
+		mo.Lore(mc.Dir, "branch", "share", "--branch", "feat/mo-share", "--undo", "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
+		mo.Lore(mc.Dir, "branch", "isolate", "--branch", "feat/mo-own", "--undo", "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
+		mo.Lore(mc.Dir, "policy", "unset", "--key", "branches.isolated", "--to", inWeb, "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
+		m.Lore(wc.Dir, "branch", "share", "--branch", "feat/mo-share", "--undo", "--yes").OK(t).Says(t, "removed the share choice")
+		m.Lore(wc.Dir, "policy", "unset", "--key", "branches.isolated", "--to", inWeb, "--yes").OK(t)
+	})
+
+	s.Step("D-725/default-budget-holds-a-real-folder", func() {
+		// devco D-725: the default 8000 sat under the pinned part of most
+		// real folders (17-23 KB in 300-row folders); with no budget set,
+		// a folder pinning ~20 KB renders with no warning for anyone
+		m.Lore(pc.Dir, "policy", "unset", "--key", wubKey, "--to", wubRoot, "--yes").OK(t)
+		m.Lore(wc.Dir, "policy", "unset", "--key", wubKey, "--to", inWeb, "--yes").OK(t)
+		m.Lore(wc.Dir, "policy", "show", "--id", wubKey).OK(t).Says(t, "32000\tdefault")
+		m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", strings.Repeat("every web page is served with a strict content security policy. ", 300), "--yes").OK(t)
+		m.Lore(wc.Dir, "sync").OK(t).Never(t, wubWarn)
+		mo.Lore(mc.Dir, "sync").OK(t).Never(t, wubWarn)
+		m.Lore(wc.Dir, "render", "--report").OK(t).Says(t, wubKey+" 32000").Never(t, "the pinned part alone is")
 	})
 }
 

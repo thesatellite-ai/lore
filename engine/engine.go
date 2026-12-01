@@ -146,6 +146,15 @@ type IDSource interface {
 // Engine runs operations and their reads and writes. Safe for concurrent
 // use: it holds no mutable state of its own beyond the clock, which locks.
 type Engine struct {
+	// guard is the role check every write passes (writeguard.go).
+	guard WriteGuard
+	// agentOf resolves the writing agent when the caller does not say
+	// (SetAgentSource, agentnowrite.go; devco D-869).
+	agentOf AgentSource
+	// repoFormatOld is set when the repo is still on the lore 0.1.17
+	// format (WithRepoFormatOld): it is read, never written, so an
+	// E_AMBIGUOUS_ID hint there names lore migrate run (devco:D-749).
+	repoFormatOld bool
 	// open is every stage (Staging) this engine writes into and that is
 	// not committed or discarded yet, so a lookup that has no context
 	// (ActorAs: agentOwner) still sees an actor row the running write
@@ -201,6 +210,9 @@ type Engine struct {
 	readMaskOnce sync.Once
 	readMask     *readMasks
 	readScanner  scan.Scanner // nil: reads are not masked (WithReadScanner)
+	// identity answers for a ref whose target's identity is held outside
+	// the rows (SetIdentityHolder, D-736); nil: none.
+	identity IdentityHolder
 }
 
 // Option configures New.
@@ -322,6 +334,12 @@ func (e *Engine) StoreName(name store.Source) store.Source {
 	return name
 }
 
+// WithRepoFormatOld marks the repo as still on the lore 0.1.17 format
+// (wire D13): its rows are read, writes are refused, so the commands an
+// E_AMBIGUOUS_ID hint names elsewhere (row move, lore fix) cannot run
+// there and the hint names lore migrate run instead (devco:D-749).
+func WithRepoFormatOld() Option { return func(e *Engine) error { e.repoFormatOld = true; return nil } }
+
 // WithCache sets the cache port (required).
 func WithCache(c store.Cache) Option { return func(e *Engine) error { e.cache = c; return nil } }
 
@@ -424,6 +442,18 @@ func New(opts ...Option) (*Engine, error) {
 
 // Stores lists the attached store names in precedence order.
 func (e *Engine) Stores() []store.Source { return slices.Clone(e.order) }
+
+// LocationOf is where the attached store name's rows physically live
+// (Attached.Location); "" for an unknown name or a place of its own. The
+// by-id folder search (wire, devco:D-923) skips the folder of the store
+// whose tombstone it is looking past: that folder was read already.
+func (e *Engine) LocationOf(name store.Source) string {
+	at, err := e.attached(name)
+	if err != nil {
+		return ""
+	}
+	return at.Location
+}
 
 // AnswersRepo reports whether a store answers for the repo store (one
 // attached as repo, or the alias a store-only open names for it). A

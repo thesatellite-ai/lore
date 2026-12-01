@@ -30,6 +30,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/gitfault"
+	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/model/errs"
 	opsstores "github.com/thesatellite-ai/lore/ops/stores"
@@ -85,6 +86,13 @@ func bareLines(ctx context.Context, dir string) []string {
 // not need a repo.
 func (a *App) setupSyncStatus(ctx context.Context) (opssync.StatusOut, error) {
 	out := opssync.StatusOut{SchemaVersion: opssync.SchemaVersion, Kind: opssync.KindStatus, Lines: append([]string{setupStatusLine}, bareLines(ctx, a.opts.RepoDir)...)}
+	if stores, err := a.setupStores(ctx); err == nil {
+		// D-877: sync.status listed for people only refuses an agent here
+		// as in a code repo (directpolicy.go)
+		if err = a.directStoresPolicy(ctx, stores); err != nil {
+			return out, err
+		}
+	}
 	a.syncStoreStates(ctx, &out)
 	if len(out.Data.Stores) == 0 {
 		out.Lines = append(out.Lines, "no stores: this folder is in no setup with a team or personal store (`lore setup list`)")
@@ -176,6 +184,11 @@ func (a *App) SyncSetup(ctx context.Context) (opssync.RunOut, error) {
 			}
 		}
 	}
+	// D-877: an agent's sync is refused before any store syncs when the
+	// policy of one of them lists sync.run for people only (directpolicy.go)
+	if err := a.directStoresPolicy(ctx, stores); err != nil {
+		return out, err
+	}
 	out.Lines = bareLines(ctx, a.opts.RepoDir)
 	if out.Data.Pass != opssync.PassStore && !insideWorkTree(ctx, a.opts.RepoDir) {
 		out.Lines = append(out.Lines, a.noSetupScope(ctx)...)
@@ -190,8 +203,21 @@ func (a *App) SyncSetup(ctx context.Context) (opssync.RunOut, error) {
 			codes = append(codes, code)
 		}
 	}
+	// devco:D-721: an admin's sync names the org in its other stores
+	// before they sync, so each store's own push below sends the marker
+	var namedOrg []string
+	if out.Data.Pass != opssync.PassStore {
+		namedOrg = a.nameOrgInStores(ctx)
+	}
 	synced := map[string]bool{} // normalized urls this pass reported
 	for i, one := range stores {
+		if org := orgOfURL(a.opts.Home, one.URL); org != "" && out.Data.Pass != opssync.PassStore && refusedClone(a.opts.Home, one.URL, one.Branch) {
+			// D-726: an org store this login may not read (the link
+			// reader's no-access record) is skipped with one line, never
+			// a failed store; `lore sync` in its clone still tries it
+			out.Lines = append(out.Lines, "store "+string(one.Name)+": skipped: no access ("+orgNoAccessHint(org)+")")
+			continue
+		}
 		r, code := a.syncOneStore(ctx, one)
 		name := ""
 		if i < len(shown) {
@@ -203,6 +229,7 @@ func (a *App) SyncSetup(ctx context.Context) (opssync.RunOut, error) {
 		}
 	}
 	if out.Data.Pass != opssync.PassStore {
+		out.Lines = append(out.Lines, namedOrg...)
 		// D-224: an org store written from a folder in no setup (`lore
 		// store folder add` from ~) said "lore sync sends it"; its clone's
 		// waiting commits go out here as they do from a repo
@@ -211,6 +238,13 @@ func (a *App) SyncSetup(ctx context.Context) (opssync.RunOut, error) {
 			add(r, code, "")
 		}
 	}
+	a.forwardStoreMoves(ctx, a.pushNotes()) // D-699: a set-url move owed to an old address, once the new one has it
+	// D-699: the open refreshed each org entry from lore-org.yaml as its
+	// clone stood before this sync fetched; a move the fetch just brought
+	// (an admin's set-url) is copied now, so the teammate follows in this
+	// sync, not at their next command (local reads only, no network)
+	refreshOrgSources(ctx, a.opts.Home, nil)
+	out.Lines = append(out.Lines, droppedStoreNotes(a.opts.Home)...) // D-727: a store no longer read, said once
 	if len(out.Data.Stores) == 0 {
 		out.Lines = append(out.Lines, "no stores to sync: this folder is in no setup with a team or personal store (`lore setup list`, `lore store list`)")
 		return out, nil
@@ -371,21 +405,25 @@ func orgStoreLabel(home, raw string) string {
 	if same == nil {
 		return ""
 	}
-	for i := range cfg.Orgs {
-		o := &cfg.Orgs[i]
-		main := o.OrgFolderStore()
-		if main == nil && len(o.Stores) > 0 {
-			main = &o.Stores[0]
+	// the org whose store this is when two entries list it (storeOwnerOrg,
+	// devco:D-696): the ops org's store is "<ops org>", not the company's
+	// short name for it
+	o := storeOwnerOrg(cfg.Orgs, func(sc orgconf.Store) bool { return same(sc.URL) })
+	if o == nil {
+		return ""
+	}
+	main := o.OrgFolderStore()
+	if main == nil && len(o.Stores) > 0 {
+		main = &o.Stores[0]
+	}
+	for _, sc := range o.Stores {
+		if !same(sc.URL) {
+			continue
 		}
-		for _, sc := range o.Stores {
-			if !same(sc.URL) {
-				continue
-			}
-			if main != nil && main.URL == sc.URL {
-				return o.Name
-			}
-			return sc.ShortName()
+		if main != nil && main.URL == sc.URL {
+			return o.Name
 		}
+		return sc.ShortName()
 	}
 	return ""
 }
@@ -615,7 +653,7 @@ func openStoreApp(ctx context.Context, opts Options, org string, one attach.Stor
 	if err != nil {
 		return nil, err
 	}
-	st.eng.SetRedactHook(x.redactTask) // D21, as App.state does
+	x.armEngine(st) // D21 and D-694, as App.state does
 	x.mu.Lock()
 	x.opened, x.st = true, st
 	x.cfgOpened = true

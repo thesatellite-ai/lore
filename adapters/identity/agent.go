@@ -26,7 +26,8 @@ const (
 )
 
 // Resolve runs the person chain, then agent detection (package flow).
-// LORE_ACTOR always wins; detection never changes who the person is, it
+// LORE_ACTOR always wins, then LORE_HUMAN=1, then a tool session bound by
+// `lore agent start` (binding.go); detection never changes who the person is, it
 // only says "this person's tool did it" (section 3).
 func Resolve(ctx context.Context, in Inputs) (Resolved, error) {
 	r, err := resolveChain(ctx, in)
@@ -66,28 +67,39 @@ func Resolve(ctx context.Context, in Inputs) (Resolved, error) {
 	case h != "":
 		r.Notes = append(r.Notes, EnvHuman+" ignored: only the value 1 counts")
 	}
+	if det.IsAgent() && det.SessionID != "" {
+		// devco:D-889: `lore agent start` bound this tool session to its
+		// agent, so every new shell of the session writes as that agent,
+		// but only for the person it was started for (devco:D-895)
+		if b, ok := boundFor(in.Home, r, det); ok {
+			return boundOf(r, b, &det), nil
+		}
+	}
 	if det.IsAgent() {
-		return agentOf(r, det, ownerShortHex)
+		return agentOf(r, det, ownerShortHex, in.AgentDisplay)
 	}
 	if det.CI != nil {
-		return ciOf(det), nil
+		c := ciOf(det)
+		c.ActorNote = r.ActorNote // H-116: an ignored LORE_ACTOR is said under CI too
+		return c, nil
 	}
 	return r, nil
 }
 
 // agentOf is the detected agent's identity, owned by person (6.1): key
 // agent:auto/<tool>/<first 6 hex of the owner's act_ id>, display
-// "<owner> via <tool>", label the tool slug. The owner's handle is only
+// "<owner> via <tool>" (or what mode makes of it, agentdisplay.go), label
+// the tool slug. The owner's handle is only
 // the display, because handles change and stable_key cannot (OQ9).
-func agentOf(person Resolved, det agentdetect.Result, width int) (Resolved, error) {
+func agentOf(person Resolved, det agentdetect.Result, width int, mode AgentDisplay) (Resolved, error) {
 	ownerID, err := person.ActorID() // an email change keeps the owner's id, so its agents keep theirs
 	if err != nil {
 		return person, err
 	}
 	key := agentAutoKey(ownerID, det.Tool, width)
 	owner := person
-	out := Resolved{StableKey: key, DisplayName: person.DisplayName + " via " + det.Tool, Kind: KindAgent, Step: StepDetected,
-		Org: person.Org, Notes: person.Notes, Agent: key, Label: det.Tool, Owner: &owner, Detection: &det}
+	out := Resolved{StableKey: key, DisplayName: agentDisplayName(person.DisplayName, det.Tool, mode), Kind: KindAgent, Step: StepDetected,
+		Org: person.Org, Notes: person.Notes, ActorNote: person.ActorNote, Agent: key, Label: det.Tool, Owner: &owner, Detection: &det, AgentDisplay: mode}
 	return out, nil
 }
 
@@ -123,7 +135,7 @@ func ReownAgent(r Resolved, owner Resolved) (Resolved, bool, error) {
 	if r.Step != StepDetected || r.Owner == nil || r.Detection == nil {
 		return r, false, nil
 	}
-	w, err := agentOf(owner, *r.Detection, ownerShortHex)
+	w, err := agentOf(owner, *r.Detection, ownerShortHex, r.AgentDisplay)
 	if err != nil {
 		return r, false, err
 	}
@@ -147,7 +159,7 @@ func WidenAgentKey(r Resolved) (Resolved, bool, error) {
 	if r.Step != StepDetected || r.Owner == nil || r.Detection == nil {
 		return r, false, nil
 	}
-	w, err := agentOf(*r.Owner, *r.Detection, ownerWideHex)
+	w, err := agentOf(*r.Owner, *r.Detection, ownerWideHex, r.AgentDisplay)
 	if err != nil {
 		return r, false, err
 	}

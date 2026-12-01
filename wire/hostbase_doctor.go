@@ -34,6 +34,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
@@ -41,8 +42,10 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/selfupdate"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/formatgate"
+	"github.com/thesatellite-ai/lore/logic/leakcheck"
 	"github.com/thesatellite-ai/lore/op"
 	opsdoctor "github.com/thesatellite-ai/lore/ops/doctor"
+	opslint "github.com/thesatellite-ai/lore/ops/lint"
 	opssettings "github.com/thesatellite-ai/lore/ops/settings"
 	opstask "github.com/thesatellite-ai/lore/ops/task"
 	"github.com/thesatellite-ai/lore/schema"
@@ -97,20 +100,32 @@ func (a *App) CoreDoctorBase(ctx context.Context, fix bool) (opsdoctor.Base, err
 	// project lookup made a store folder's missing project row, a store
 	// commit no repair asked for. Only the repair below writes.
 	fixCtx := ctx
-	ctx = engine.WithAccess(engine.WithReadSnapshot(ctx), op.AccessRead)
+	// A plain doctor run's checks reuse this snapshot (D-739:
+	// EnsureReadSnapshot keeps the one ops/doctor runRepo made for the
+	// pass); a fixing run reads afresh, as before.
+	snap := engine.WithReadSnapshot(ctx)
+	if !fix {
+		snap = engine.EnsureReadSnapshot(ctx)
+	}
+	ctx = engine.WithAccess(snap, op.AccessRead)
 	b.Sync = a.doctorSync(ctx, warn, note)             // hostbase_doctor_sync.go (E-GAPS-1 G4)
 	waits := a.doctorStoreConflicts(ctx, b.Sync, warn) // doctor_store_conflicts.go (I-1)
 	a.doctorPushModes(ctx, warn, note, waits)          // storepushops.go: each store's push mode
 	b.RepoAddresses = a.doctorRepoAddresses(ctx, warn, note)
 	a.doctorDuplicateImports(ctx, warn)
+	a.doctorNearDuplicates(ctx, warn) // devco D-926: an import and its rewrite, both live
+	a.doctorCopiedIDs(ctx, warn)      // devco D-929: one row live in two stores
+	a.doctorStaleFacts(ctx, warn)     // devco:D-941: a fact whose evidence changed since it was verified
 	a.doctorTaskTree(ctx, warn)
 	a.doctorMetaQuarantine(ctx, warn)
 	a.doctorSecretRulesOff(ctx, note)
+	a.doctorTextAllows(ctx, note) // #129
 	a.doctorCIPins(ctx, warn)
 	a.doctorClaudeLocal(ctx, warn)
-	a.doctorAttrOverride(ctx, warn)  // gitattr_override.go: a later .gitattributes line beats lore's block (devco:Q-11)
-	a.doctorStaleLinks(ctx, warn)    // hostbase_doctor_links.go: links on rewritten commits (H-8)
-	a.doctorSignals(ctx, warn, note) // hostbase_doctor_signals.go: expired files only report (a note: they do not change the status)
+	a.doctorAttrOverride(ctx, warn)    // gitattr_override.go: a later .gitattributes line beats lore's block (devco:Q-11)
+	a.doctorStaleLinks(ctx, warn)      // hostbase_doctor_links.go: links on rewritten commits (H-8)
+	a.doctorLinkedLeftovers(ctx, warn) // hostbase_doctor_leftover.go: notes left in a linked repo (D-729)
+	a.doctorSignals(ctx, warn, note)   // hostbase_doctor_signals.go: expired files only report (a note: they do not change the status)
 	if pin, floorErr := a.doctorVersionPin(ctx); floorErr != "" {
 		b.Errors = append(b.Errors, floorErr)
 		b.Status = opsdoctor.StatusBroken
@@ -133,6 +148,7 @@ func (a *App) CoreDoctorBase(ctx context.Context, fix bool) (opsdoctor.Base, err
 	if err := a.doctorSupersedes(ctx, fix, warn, note, fail, fixed); err != nil { // hostbase_doctor_supersede.go
 		return opsdoctor.Base{}, err
 	}
+	a.doctorLinkedRows(ctx, fix, warn, fixed) // hostbase_doctor_linkrows.go: rows a linked repo with no notes left does not need (D-736)
 	return b, nil
 }
 
@@ -178,6 +194,82 @@ func (a *App) doctorDuplicateImports(ctx context.Context, warn func(string)) {
 		warn("duplicate_import " + d.Source + " " + d.ExtID + ": " + strings.Join(d.IDs, ", ") +
 			"; keep the oldest: " + strings.Join(d.FixCommand(), "; "))
 	}
+}
+
+// doctorNearDuplicates counts the pairs of live rows that repeat each
+// other (devco D-926: an import and its rewrite a month later both stayed
+// live, so every pinned rule rendered twice) and names the lint command
+// that lists each pair with the command to archive one.
+func (a *App) doctorNearDuplicates(ctx context.Context, warn func(string)) {
+	found, err := opslint.FindNearDuplicates(ctx, a)
+	if err != nil {
+		warn(string(opslint.NearDuplicate) + ": the rows could not be read: " + err.Error())
+		return
+	}
+	if len(found) == 0 {
+		return
+	}
+	warn(string(opslint.NearDuplicate) + ": " + strconv.Itoa(len(found)) + " pair(s) of live rows say the same thing (an import and its rewrite, a copy in two folders), so both copies are rendered and found; each pair with the command that archives the older one: lore lint --code " + string(opslint.NearDuplicate))
+}
+
+// doctorCopiedIDs counts the rows live in two stores (devco D-929, bug
+// hunt H-187: `lore store adopt` keeps ids, so an edit reached one copy and
+// search kept finding the other's old text) and names the lint command
+// that lists each with the command that keeps one copy.
+func (a *App) doctorCopiedIDs(ctx context.Context, warn func(string)) {
+	// devco:D-934: over the folders lists read too (a store attached
+	// whole: lensFolders), where lore store adopt puts the copies
+	var found []opslint.Finding
+	err := a.withExtra(a.lensFolders(ctx), func() error {
+		// open with the folders first: the store list FindCopiedIDs walks
+		// (ReadStores) is empty until a read opens the state
+		if _, eerr := a.Engine(ctx); eerr != nil {
+			return eerr
+		}
+		var ferr error
+		found, ferr = opslint.FindCopiedIDs(ctx, a)
+		return ferr
+	})
+	if err != nil {
+		warn(string(opslint.CopiedID) + ": the rows could not be read: " + err.Error())
+		return
+	}
+	if len(found) == 0 {
+		return
+	}
+	warn(string(opslint.CopiedID) + ": " + strconv.Itoa(len(found)) + " row(s) live in two stores (lore store adopt and a copied row file keep ids), so an edit reaches one copy only; list, search and ask show the newest; each with the command that keeps one copy: lore lint --code " + string(opslint.CopiedID))
+}
+
+// doctorStaleFacts counts the rows stating a fact about code whose
+// evidence files changed in git after the fact was verified (devco:D-941,
+// bug hunt H-190) and names the lint command that lists each with the
+// changed files and the command that re-verifies it.
+func (a *App) doctorStaleFacts(ctx context.Context, warn func(string)) {
+	found, err := opslint.FindStaleFacts(ctx, a)
+	if err != nil {
+		warn(string(opslint.StaleFact) + ": the rows could not be read: " + err.Error())
+		return
+	}
+	unchecked := 0
+	stale := found[:0:0]
+	for _, f := range found {
+		switch {
+		case f.Code == opslint.UncheckedFact && f.ID == "":
+			unchecked += f.Rows
+		case f.Code == opslint.UncheckedFact:
+			unchecked++
+		default:
+			stale = append(stale, f)
+		}
+	}
+	found = stale
+	if unchecked > 0 { // bug hunt H-298: never quietly fresh
+		warn(string(opslint.UncheckedFact) + ": " + strconv.Itoa(unchecked) + " row(s)' evidence (fact_evidence) could not be checked (run inside the code repo they are about): lore lint --code " + string(opslint.UncheckedFact))
+	}
+	if len(found) == 0 {
+		return
+	}
+	warn(string(opslint.StaleFact) + ": " + strconv.Itoa(len(found)) + " row(s) state a fact whose evidence (fact_evidence) changed in git after it was verified (fact_verified_at), so it may no longer hold; each with the changed files and the command that re-verifies it: lore lint --code " + string(opslint.StaleFact))
 }
 
 // doctorTaskTree is the sub-task tree check (TASK 6.13): cycles, orphans,
@@ -246,6 +338,49 @@ func (a *App) doctorSecretRulesOff(ctx context.Context, note func(string)) {
 		}
 		note(line + "; turn it back on: lore secrets rule on --id " + rule.RuleID + " --to " + rule.Store)
 	}
+}
+
+// doctorTextAllows lists every text allow (#129): a passage of an internal
+// note that may ship in a client repo is never invisible; each line names
+// the note, where, the reason, the author and the command that removes it.
+func (a *App) doctorTextAllows(ctx context.Context, note func(string)) {
+	e, ok := a.Registry().Lookup(opssettings.OpSecretAllowList)
+	if !ok {
+		return
+	}
+	res, err := runDirect(ctx, e, op.JSONDecoder{Body: []byte("{}")})
+	if err != nil {
+		note("text allows could not be read: " + err.Error())
+		return
+	}
+	raw, err := res.JSON()
+	if err != nil {
+		return
+	}
+	var out opssettings.AllowsOut
+	if err := json.Unmarshal(raw, &out); err != nil {
+		note("text allows could not be decoded: " + err.Error())
+		return
+	}
+	for _, al := range out.Data {
+		if al.RuleID != leakcheck.TextAllowRule {
+			continue
+		}
+		note(textAllowDoctorLine(al))
+	}
+}
+
+// textAllowDoctorLine is doctor's line for one text allow.
+func textAllowDoctorLine(al opssettings.Allow) string {
+	where := "anywhere"
+	if al.Path != "" {
+		where = "in " + al.Path
+	}
+	line := "text allow " + al.ID + ": a passage of internal note " + al.RowID + " may ship " + where + " (" + al.Reason
+	if al.CreatedBy != "" {
+		line += "; by " + al.CreatedBy
+	}
+	return line + "); remove it: lore secrets allow rm --id " + al.ID
 }
 
 // workflowsDir is where GitHub keeps CI workflows (FORMAT_EVOLUTION 4).
@@ -355,8 +490,10 @@ const attrBlockMarker = "lore-sync"
 // doctorAttrOverride warns when a line after lore's block in the repo's
 // .gitattributes takes text, eol or merge back for lore's files: git
 // applies the later line, so row files check out with the team's line
-// ends and lore's merge driver may not run (devco:Q-11). The next write
-// (or lore fix) moves lore's block to the end.
+// ends and lore's merge driver may not run (devco:Q-11). lore fix (or
+// lore doctor --fix) moves lore's block to the end; a plain write keeps
+// lore's rules in the clone's own .git/info/attributes, which git reads
+// first, and changes no tracked file (devco:D-753).
 func (a *App) doctorAttrOverride(ctx context.Context, warn func(string)) {
 	top, err := a.repoTop(ctx)
 	if err != nil || top == "" || !HoldsLoreData(top) {
@@ -367,7 +504,7 @@ func (a *App) doctorAttrOverride(ctx context.Context, warn func(string)) {
 		return
 	}
 	if line, over := AttrBlockOverride(string(b), attrBlockMarker); over {
-		warn("gitattributes: `" + line + "` comes after lore's block in .gitattributes and overrides it for lore's files (row files get its line ends, lore's merge driver may not run); `lore fix` (or the next lore write here) moves lore's block to the end, then commit .gitattributes")
+		warn("gitattributes: `" + line + "` comes after lore's block in .gitattributes and overrides it for lore's files (row files get its line ends, lore's merge driver may not run); `lore fix` moves lore's block to the end, then commit .gitattributes (until then a lore write keeps lore's rules in this clone's .git/info/attributes)")
 	}
 }
 

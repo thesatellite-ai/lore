@@ -59,6 +59,13 @@ type Ref struct {
 	PushRetries int
 	// Backoff returns the pause before retry n (1-based); nil = no pause.
 	Backoff func(n int) time.Duration
+	// Floor is the lore version the repo's org declares its stores need
+	// (lore org config set --key min_lore_version; "" none). Every commit
+	// this ref makes carries _live/meta.json's min_lore_version at least
+	// Floor, so a live ref made after the declaration (or one an older
+	// lore wrote meanwhile) refuses an older lore's live writes too:
+	// v0.1.17+ checks that floor before every live write (devco:D-735).
+	Floor string
 
 	// fetchedFrom is the url this run's last fetch or push reached (""
 	// = none yet). A fetch keeps it here and writes no file: a read
@@ -81,9 +88,30 @@ var ErrRemoteRewritten = errors.New("live: the remote live ref was deleted or re
 // has no live ref and this clone's seen marker carries no remote url (it
 // was written by a lore that did not record one): a repo moved to a new
 // remote looks exactly like a deleted ref, so callers name both causes
-// and `lore live restore` as the way to confirm a move (G-1). It wraps
+// and `lore live restore --publish` as the way to confirm a move (G-1). It wraps
 // ErrRemoteRewritten, so every errors.Is check of that keeps holding.
 var ErrRemoteGoneURLUnknown = fmt.Errorf("%w: the remote has no live ref and the url of the last sync was not recorded, so a moved remote cannot be told from a deleted ref", ErrRemoteRewritten)
+
+// ErrRemoteLiveGone is the ErrRemoteRewritten case where the remote has
+// no live ref at all while this clone saw one on the same url: the remote
+// is a new repository at that address (an old repo renamed away and a
+// fresh one made under its name, #136) or the ref was deleted there. Both
+// look the same from here, and in both lore must not push the old live
+// rows back on its own. Why a separate error: only live writes stop (rows
+// that never touch the live ref go on), lore sync reports instead of
+// failing, and the hint names `lore live restore --fresh` (pushes nothing)
+// before `lore live restore --publish` (publishes every live row; plain
+// restore refuses here, devco D-914) (devco D-913). It
+// wraps ErrRemoteRewritten, so every errors.Is check of that keeps holding.
+var ErrRemoteLiveGone = fmt.Errorf("%w: the remote has no live ref (a new repository at the same url, or the ref was deleted there)", ErrRemoteRewritten)
+
+// RemoteGone reports whether err says the remote has no live ref any more
+// (ErrRemoteLiveGone, or ErrRemoteGoneURLUnknown when the url of the last
+// sync was not recorded), as opposed to a live ref replaced by other
+// history: the gone cases stop live writes only (devco D-913).
+func RemoteGone(err error) bool {
+	return errors.Is(err, ErrRemoteLiveGone) || errors.Is(err, ErrRemoteGoneURLUnknown)
+}
 
 // ErrBelowFloor means this binary is older than the live ref's
 // min_lore_version (E_OLD_LORE): it may read, never write.
@@ -218,7 +246,7 @@ func (r *Ref) Integrate(ctx context.Context) (IntegrateResult, error) {
 			if r.seenURLUnknown() {
 				return r.rewrittenAs(ctx, s, ErrRemoteGoneURLUnknown)
 			}
-			return r.rewritten(ctx, s)
+			return r.rewrittenAs(ctx, s, ErrRemoteLiveGone)
 		}
 		return IntegrateResult{Action: IntegrateNothing}, nil
 	case s.Local == "":
@@ -561,6 +589,36 @@ func (r *Ref) seenElsewhere() bool {
 // remote moved since cannot be told.
 func (r *Ref) seenURLUnknown() bool {
 	return r.RemoteURL != "" && readTrim(r.stateFile(seenURLSuffix)) == ""
+}
+
+// StartFresh lets this clone leave its old live rows off the remote: the
+// local live ref is kept as a backup (refs/lore-backup/live/<stamp>) and
+// then removed, with the seen marker and the pending list, so the next
+// live write starts a new live ref holding only what is written from now
+// on. Nothing is pushed. Why: after the remote was replaced by a new
+// repository (#136), `lore live restore --publish` would publish every old live row
+// there; this is the choice that publishes none (devco D-913). backup is
+// "" when there was no local live ref.
+func (r *Ref) StartFresh(ctx context.Context) (backup string, err error) {
+	local, _, err := r.Repo.ResolveRef(ctx, r.Name)
+	if err != nil {
+		return "", err
+	}
+	if local != "" {
+		if backup, err = r.ensureBackupOf(ctx, local); err != nil {
+			return "", err
+		}
+		if err = r.Repo.DeleteRef(ctx, r.Name, local); err != nil {
+			return "", fmt.Errorf("live: start fresh: %w", err)
+		}
+	}
+	if err = r.ClearSeen(); err != nil {
+		return "", err
+	}
+	if err = os.Remove(r.stateFile(pendingSuffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("live: start fresh: %w", err)
+	}
+	return backup, nil
 }
 
 // ClearSeen forgets the last integrated remote commit (after `lore live

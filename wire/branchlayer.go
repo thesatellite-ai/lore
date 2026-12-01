@@ -136,8 +136,11 @@ func readCodeRepo(ctx context.Context, top string) (codeRepo, bool) {
 	if c.Default == "" {
 		c.Default = defaultCodeBranch
 	}
-	if c.Head != "" {
-		c.Split = run("merge-base", "HEAD", "refs/remotes/origin/"+c.Default)
+	// the default branch resolved first: a clone that never fetched it
+	// answers no split without a failing git process, and the merge base of
+	// two commit ids is kept in-process (gitfast, bug hunt H-215)
+	if origin, ok := liveRefCommit(ctx, top, "refs/remotes/origin/"+c.Default); c.Head != "" && ok {
+		c.Split = run("merge-base", c.Head, origin)
 	}
 	return c, true
 }
@@ -467,6 +470,32 @@ func (l *layerBackend) Read(ctx context.Context, cursor store.Cursor) ([]store.R
 		}
 	}
 	return out, store.Cursor(layerCursorPrefix + nowTip + layerCursorSep + string(next)), nil
+}
+
+// RowNames implements store.RowNamer: the clone's names, plus every row
+// the layer holds while this command reads it (Read lays them over the
+// clone's rows or adds them); ok false when the clone cannot name its
+// rows.
+func (l *layerBackend) RowNames(ctx context.Context) ([]store.RowName, bool, error) {
+	names, ok, err := rowNamesOf(ctx, l.inner)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	iso, err := l.isolated(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if !iso {
+		return names, true, nil
+	}
+	_, layer, err := l.layerRows(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	for k := range layer {
+		names = append(names, store.RowName(k)) // a name twice is harmless
+	}
+	return names, true, nil
 }
 
 // parseLayerCursor splits a layer cursor into the layer tip and the

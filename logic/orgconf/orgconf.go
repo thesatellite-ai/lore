@@ -92,6 +92,8 @@ type Config struct {
 	// other keys are validated.
 	Live      Live      `yaml:"live,omitempty"`
 	LinkIndex LinkIndex `yaml:"link_index,omitempty"`
+	// Cache is the `cache:` block (cache.go, public issue #178).
+	Cache Cache `yaml:"cache,omitempty"`
 	// Access is how this machine reaches canonical store urls (access.go).
 	Access []Access `yaml:"access,omitempty"`
 	// Settings are the machine's other keys, validated only (machine.go).
@@ -102,17 +104,21 @@ type Config struct {
 type Personal struct {
 	// Store is PersonalStoreLocal (the default when empty) or a store url.
 	Store string `yaml:"store,omitempty"`
-	// Push, PushEvery, Compact and CompactAfter are the personal store's
-	// push and compaction settings (logic/storepush; `lore store set me`).
+	// Push, PushEvery, Squash, Compact and CompactAfter are the personal
+	// store's push and compaction settings (logic/storepush; `lore store
+	// set me`).
 	Push         string `yaml:"push,omitempty"`
 	PushEvery    string `yaml:"push_every,omitempty"`
 	Compact      string `yaml:"compact,omitempty"`
 	CompactAfter string `yaml:"compact_after,omitempty"`
+	Squash       string `yaml:"squash,omitempty"`
+	// CompactArchive is compact_archive (store growth item 6).
+	CompactArchive string `yaml:"compact_archive,omitempty"`
 }
 
 // PushRaw is the personal store's push settings as written.
 func (p Personal) PushRaw() storepush.Raw {
-	return storepush.Raw{Push: p.Push, PushEvery: p.PushEvery, Compact: p.Compact, CompactAfter: p.CompactAfter}
+	return storepush.Raw{Push: p.Push, PushEvery: p.PushEvery, Compact: p.Compact, CompactAfter: p.CompactAfter, Squash: p.Squash, CompactArchive: p.CompactArchive}
 }
 
 // Org is one entry under `orgs:` (F13).
@@ -125,10 +131,17 @@ type Org struct {
 	// Own are patterns of the org's own code repos (no client guards).
 	Own []string `yaml:"own,omitempty"`
 	// Repos are patterns of client repos the org works in.
-	Repos        []string     `yaml:"repos,omitempty"`
-	Source       *OrgSource   `yaml:"source,omitempty"` // source.go: the lore-org.yaml stores, own, repos and defaults were copied from
-	Defaults     OrgDefaults  `yaml:"defaults,omitempty"`
-	AgentDetails AgentDetails `yaml:"agent_details,omitempty"`
+	Repos  []string   `yaml:"repos,omitempty"`
+	Source *OrgSource `yaml:"source,omitempty"` // source.go: the lore-org.yaml stores, own, repos and defaults were copied from
+	// MinLoreVersion is the lore version the org's stores need (copied
+	// from lore-org.yaml's min_lore_version, set by `lore org config set
+	// --key min_lore_version`; "" none). Every folder, store and live ref
+	// a current lore creates for the org gets it as its min_lore_version,
+	// so an older lore is read-only there too, not only in the folders
+	// that existed when it was declared (devco:D-735).
+	MinLoreVersion string       `yaml:"min_lore_version,omitempty"`
+	Defaults       OrgDefaults  `yaml:"defaults,omitempty"`
+	AgentDetails   AgentDetails `yaml:"agent_details,omitempty"`
 	// Live overrides the top level's live.fetch_ttl for this entry.
 	Live *Live `yaml:"live,omitempty"`
 	// OrgSettings are the entry's lease/agents/merge_check overrides,
@@ -467,8 +480,11 @@ func (o *Org) validate() []error {
 			add(fmt.Errorf("%s: same store and branch as stores[%d]", w, j))
 		}
 		stores[key] = i
-		if s.Audience != AudienceEveryone && s.Audience != AudienceAdmins {
-			add(fmt.Errorf("%s.audience %q: use %q or leave it out (every member)", w, s.Audience, AudienceAdmins))
+		if !s.Audience.WellFormed() {
+			// D-734: an audience kind this lore does not know validates
+			// (a newer lore wrote it; the store is kept from members and
+			// named by whoami/doctor), a value no lore could write does not
+			add(fmt.Errorf("%s.audience %q: use %q, %q or leave it out (every member)", w, s.Audience, AudienceAdmins, audienceTeamPrefix+"<team>"))
 		}
 		if s.OrgFolder != "" {
 			orgFolders++

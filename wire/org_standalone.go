@@ -25,7 +25,6 @@ import (
 	"gopkg.in/yaml.v3"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
-	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
@@ -46,10 +45,6 @@ const (
 	// other natural id (v0.1.17 stores_project.go), so a link and another
 	// clone's first write to the folder name the same project.
 	storeFolderIDDomain = "store-folder-project"
-	// fallbackStoreName / fallbackStoreEmail sign a store commit when the
-	// entry has no identity (v0.1.17's last resort).
-	fallbackStoreName  = "lore"
-	fallbackStoreEmail = "lore@localhost"
 	// configKeyRepoOrgs is config.yaml's repo_orgs mapping (F10 rule 2).
 	configKeyRepoOrgs = "repo_orgs"
 	// orgFileName is the committed org choice under .lore/.
@@ -136,6 +131,7 @@ func (h *standaloneOrg) Use(ctx context.Context, in opsorgcmd.UseIn) (opsorgcmd.
 		if cerr != nil {
 			return opsorgcmd.Report{}, cerr
 		}
+		h.res.Forget() // D-733: the rest of the run reads the choice as it is now
 		if !removed {
 			return opsorgcmd.Report{Lines: []string{"(no choice was recorded for this project)"}}, nil
 		}
@@ -159,6 +155,7 @@ func (h *standaloneOrg) Use(ctx context.Context, in opsorgcmd.UseIn) (opsorgcmd.
 	if err != nil {
 		return opsorgcmd.Report{}, err
 	}
+	h.res.Forget() // D-733: the rest of the run resolves through the new choice
 	return opsorgcmd.Report{Lines: []string{
 		fmt.Sprintf("✓ %s uses org %s on this machine", s.ProjectID, in.Entry),
 		fmt.Sprintf("  recorded in %s (machine-only, nothing committed)", configPath(h.home)),
@@ -199,6 +196,7 @@ func (h *standaloneOrg) Set(ctx context.Context, in opsorgcmd.SetIn) (opsorgcmd.
 	if err := writeFileAtomic(path, b, orgYAMLMode); err != nil {
 		return opsorgcmd.Report{}, err
 	}
+	h.res.Forget() // D-733: the rest of the run resolves through the committed file
 	return opsorgcmd.Report{Lines: []string{fmt.Sprintf("✓ wrote %s (org %s)", path, in.Org), "  commit it with git so teammates resolve the same org"}}, nil
 }
 
@@ -244,8 +242,8 @@ func (h *standaloneOrg) Link(ctx context.Context, in opsorgcmd.LinkIn, yes bool)
 		return opsorgcmd.Report{Lines: lines, Ask: "Continue?"}, nil
 	}
 	res, err := g.WriteLink(ctx, orgcfg.LinkWrite{Plan: plan, Signature: storeSignature(org), FolderProjectID: storeFolderProjectID,
-		NewMarker: func() ([]byte, error) {
-			m, merr := rowfs.NewMarker(h.wall()())
+		NewMarker: func(store string) ([]byte, error) {
+			m, merr := newStoreMarker(ctx, h.home, store, h.wall())
 			if merr != nil {
 				return nil, merr
 			}
@@ -254,6 +252,7 @@ func (h *standaloneOrg) Link(ctx context.Context, in opsorgcmd.LinkIn, yes bool)
 	if err != nil {
 		return opsorgcmd.Report{Lines: lines}, linkError(err)
 	}
+	h.res.Forget() // D-733: the rest of the run (the client guard) reads the repo as linked now
 	state := "pushed"
 	switch {
 	case res.Offline:
@@ -389,6 +388,7 @@ func (h *standaloneOrg) Unlink(ctx context.Context, in opsorgcmd.UnlinkIn, yes b
 	if err != nil {
 		return opsorgcmd.Report{Lines: lines}, linkError(err)
 	}
+	h.res.Forget() // D-733: the rest of the run reads the repo as unlinked now
 	state := "pushed"
 	switch {
 	case res.Removed == 0:
@@ -407,29 +407,32 @@ func (h *standaloneOrg) Unlink(ctx context.Context, in opsorgcmd.UnlinkIn, yes b
 // and no tracked file of the repo at dir changed. A client repo's link
 // installs lore's leak guard hook in the clone before the link runs, so
 // "nothing was written to this repo" right after the line saying so read
-// as a contradiction (devco D-597): the line names the hook when the clone
-// has it.
+// as a contradiction (devco D-597): the line names the hooks the clone
+// has (commit-msg, and pre-push since D-730).
 func repoUntouchedLine(ctx context.Context, dir string) string {
 	if dir != "" && commitGuardInstalled(ctx, dir) {
+		if hookHolds(ctx, dir, "pre-push", pushCheckHookLine) {
+			return "  no tracked file of this repo was written; the leak guard hooks (commit-msg, pre-push) are in this clone's git hooks"
+		}
 		return "  no tracked file of this repo was written; the leak guard hook (commit-msg) is in this clone's git hooks"
 	}
 	return "  no tracked file of this repo was written"
 }
 
-// storeSignature is the author of a store commit: the entry's identity
-// (§6.5: never a personal git email), else lore's last resort.
+// storeSignature is the author of an org-file commit (link, unlink, org
+// config, org store add/remove/audience, set-url): the org identity, the
+// same one every other commit in the org's stores carries
+// (orgCommitSigner, D-714; §6.5: never a personal git email). An org with
+// no identity gets a signature with no name or email: orgcfg then signs
+// with the store clone's git identity, as the git backend does in that
+// store (FLAG4, commitSignature), so no store commit names lore@localhost
+// while git knows the person.
 func storeSignature(o *orgconf.Org) gitref.Signature {
 	when := time.Now()
-	if o != nil && o.Identity.Key != "" {
-		name := o.Identity.Name
-		if name == "" {
-			name = o.Name
-		}
-		if email := emailOfKey(o.Identity.Key); email != "" {
-			return gitref.Signature{Name: name, Email: email, When: when}
-		}
+	if sig, ok := orgCommitSigner(o); ok {
+		return gitref.Signature{Name: sig.Name, Email: sig.Email, When: when}
 	}
-	return gitref.Signature{Name: fallbackStoreName, Email: fallbackStoreEmail, When: when}
+	return gitref.Signature{When: when}
 }
 
 // storeFolderProjectID is the prj_ id of a store folder a link creates
@@ -452,6 +455,10 @@ func linkError(err error) error {
 		return errs.New(errs.NotAStore, err.Error()).WithHint(hintEmptyStore)
 	case errors.Is(err, orgcfg.ErrNoStoreBranch):
 		return errs.New(errs.InvalidInput, err.Error()).WithHint(hintNoBranch)
+	case errors.Is(err, orgcfg.ErrStoreNoAccess):
+		// D-726: the forge refused this login; an admin grants access
+		return errs.New(errs.StoreUnreachable, strings.Replace(err.Error(), "orgcfg: no access to the store", "no access to the store", 1)).
+			WithHint("Ask an admin of the org for read access to it, then run `lore sync` and link again; or link into another store of the org (`lore store list` names them)")
 	case errors.Is(err, orgcfg.ErrStoreOffline):
 		if k := gitfault.Classify(err.Error()); k == gitfault.Missing {
 			// G-16: the host answers that there is no repository: the

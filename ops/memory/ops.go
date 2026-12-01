@@ -3,6 +3,8 @@ package memory
 import (
 	"context"
 	"errors"
+	"github.com/thesatellite-ai/lore/ops/profilestore"
+	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/thesatellite-ai/lore/ops/internal/bulk"
 	"github.com/thesatellite-ai/lore/ops/internal/creator"
+	"github.com/thesatellite-ai/lore/ops/internal/dateflag"
+	"github.com/thesatellite-ai/lore/ops/internal/repohome"
 	"github.com/thesatellite-ai/lore/ops/internal/wheredel"
 
 	"github.com/thesatellite-ai/lore/engine"
@@ -63,7 +67,7 @@ const (
 	fieldTxAt       = "tx_at"
 	fieldTrust      = "trust_score"
 	fieldConfidence = "confidence"
-	fieldValidAt    = "valid_at"
+	fieldValidAt    = schema.FieldValidAt
 	fieldValidated  = "last_validated_at"
 	fieldCreatedBy  = "created_by_actor_id"
 	fieldValidBy    = "validated_by_actor_id"
@@ -251,6 +255,10 @@ func (o ops) add(ctx context.Context, in AddIn) (WriteOut, error) {
 			return WriteOut{}, err
 		}
 	}
+	atNote, err := o.atField(ctx, store.Source(in.To), in.At, fields)
+	if err != nil {
+		return WriteOut{}, err
+	}
 	ctx = creator.Want(ctx) // D-439: the engine fills the column when the actor row is not cached yet
 	if v := creator.Ref(ctx, o.env); v != nil {
 		fields[fieldCreatedBy] = v // the calling actor, never caller-set (INTEG-AUDIT-1)
@@ -321,8 +329,31 @@ func (o ops) add(ctx context.Context, in AddIn) (WriteOut, error) {
 	out.CarriedMeta = carry.Count
 	// v0.1.17: "✓ <id> <label>" ("" in the repo, keeping its space), then
 	// the scope line.
-	out.Human = strings.TrimSpace(mark+" "+out.ID+" "+Label(LabelerOf(o.env), src)) + "\n  scope: [" + addScopeLabel(st, in.Repo) + "]\n" + carry.Line()
+	out.Human = strings.TrimSpace(mark+" "+out.ID+" "+Label(LabelerOf(o.env), src)) + "\n  scope: [" + addScopeLabel(st, in.Repo) + "]\n" + atNote + carry.Line()
 	return out, nil
+}
+
+// atField reads --at (P-9) into fields as valid_at, the date the memory
+// is about, with the phrase table every date flag reads (dateflag); the
+// returned line says what a phrase was read as ("" for a plain date or
+// no --at), since lore never converts a date silently (R12).
+func (o ops) atField(ctx context.Context, target store.Source, raw string, fields map[string]value.Value) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	clk, err := dateflag.Clock(ctx, o.env, target)
+	if err != nil {
+		return "", err
+	}
+	r, note, err := dateflag.Parse(clk, "at", raw)
+	if err != nil {
+		return "", err
+	}
+	fields[fieldValidAt] = value.DateTimeFrom(r.At)
+	if note == "" {
+		return "", nil
+	}
+	return "  " + note + "\n", nil
 }
 
 // addScopeLabel is the scope the add line prints. --scope global or
@@ -407,7 +438,7 @@ func (o ops) checkSupersedes(ctx context.Context, project ids.ID[ids.Project], r
 		return ids.ID[ids.Memory]{}, "", row.Row{}, lookup.BadID("--supersedes "+textcut.Cut(strings.TrimSpace(raw), maxQuotedID, maxQuotedID)+": not a memory id (mem_…)", err)
 	}
 	src, r, err := o.env.Get(ctx, engine.Ref{Table: table, ID: id.Any()})
-	if errs.Has(err, errs.NotFound) || (err == nil && (r.Deleted || field(r, fieldProject) != project.String())) {
+	if errs.Has(err, errs.NotFound) || (err == nil && (r.Deleted || !repohome.SameProject(ctx, o.env, project, field(r, fieldProject)))) {
 		return ids.ID[ids.Memory]{}, "", row.Row{}, notFound
 	}
 	if err != nil {
@@ -440,12 +471,13 @@ func (o ops) finishSupersedes(ctx context.Context, oldSrc store.Source, old ids.
 }
 
 // project resolves --project (a prj_ id or a project name among the repo
-// store's projects); "" is the repo's one project (Env.Project).
+// store's projects and, in a cleaned linked repo, its folder's:
+// repohome.ProjectRows); "" is the repo's one project (Env.Project).
 func (o ops) project(ctx context.Context, flag string) (ids.ID[ids.Project], error) {
 	if flag == "" {
 		return o.env.Project(ctx)
 	}
-	rows, err := o.env.List(ctx, store.SourceRepo, schema.TableProjects)
+	rows, err := repohome.ProjectRows(ctx, o.env) // D-736: the linked folder's too
 	if err != nil {
 		return ids.ID[ids.Project]{}, err
 	}
@@ -494,11 +526,15 @@ func (o ops) list(ctx context.Context, in ListIn) (ListOut, error) {
 	if err != nil {
 		return ListOut{}, err
 	}
+	win, err := dateflag.Window(dateflag.LocalClock(o.env), in.Since, in.Until)
+	if err != nil {
+		return ListOut{}, err
+	}
 	sources := engine.ReadStoresOf(o.env)
 	if in.Store != "" {
 		sources = engine.NamedSources(o.env, store.Source(in.Store))
 	}
-	out := ListOut{SchemaVersion: SchemaVersion, Kind: KindList, Data: []Record{}}
+	out := ListOut{SchemaVersion: SchemaVersion, Kind: KindList, Data: []Record{}, now: opclock.Now(o.env)}
 	var idx tagref.Index
 	if len(in.Tags) > 0 {
 		if idx, err = tagref.Load(ctx, o.env); err != nil {
@@ -515,7 +551,8 @@ func (o ops) list(ctx context.Context, in ListIn) (ListOut, error) {
 			return ListOut{}, lerr
 		}
 		for _, r := range rows {
-			if (in.Kind != "" && field(r, fieldKind) != in.Kind) || (project != "" && field(r, fieldProject) != project) || !hasTags(idx, r, in.Tags) {
+			if (in.Kind != "" && field(r, fieldKind) != in.Kind) || (project != "" && field(r, fieldProject) != project) || !hasTags(idx, r, in.Tags) ||
+				!win.Keeps(schema.RowDate(r)) {
 				continue
 			}
 			// what the scope and the archive filter leave out is counted
@@ -616,11 +653,17 @@ func (o ops) edit(ctx context.Context, in EditIn) (WriteOut, error) {
 		}
 		patch[schema.FieldTagIDs] = v
 	}
+	atNote, err := o.atField(ctx, "", in.At, patch)
+	if err != nil {
+		return WriteOut{}, err
+	}
 	if len(patch) == 0 && !engine.MetaBound(ctx) {
 		return WriteOut{}, errs.New(errs.InvalidInput, "memory edit: nothing to change").
-			WithHint("give at least one of --body, --kind, --source, --source-ref, --scope, --rebind-repo, --rebind-master, --tag, --untag")
+			WithHint("give at least one of --body, --kind, --source, --source-ref, --at, --scope, --rebind-repo, --rebind-master, --tag, --untag")
 	}
-	return withLine(o.patch(ctx, id, patch))("updated")
+	out, err := withLine(o.patch(ctx, id, patch))("updated")
+	out.Human += atNote
+	return out, err
 }
 
 // retagPatch is the new tag_ids of memory id: its tags plus add, minus
@@ -701,15 +744,33 @@ func (o ops) move(ctx context.Context, in MoveIn) (WriteOut, error) {
 	// sent the person looking on another branch (campaign knowledge
 	// 2026-11-08).
 	// A trashed row falls through: the move answers E_IN_TRASH for it.
-	if src, r, gerr := o.env.Get(ctx, engine.Ref{Table: table, ID: id.Any()}); gerr == nil && !r.Deleted && src == store.Source(in.To) {
-		return WriteOut{}, errs.New(errs.InvalidInput, "memory move: "+id.String()+" is already in store "+in.To).
-			WithHint("name another attached store with --to (`lore store list` shows them)")
+	var dups []opsstores.NearDuplicate
+	if src, r, gerr := o.env.Get(ctx, engine.Ref{Table: table, ID: id.Any()}); gerr == nil && !r.Deleted {
+		if src == store.Source(in.To) {
+			return WriteOut{}, errs.New(errs.InvalidInput, "memory move: "+id.String()+" is already in store "+in.To).
+				WithHint("name another attached store with --to (`lore store list` shows them)")
+		}
+		// D-854: the bulk move's near-duplicate check, read before the
+		// move (after it the memory is in --to, one copy)
+		if f, ok := o.env.(NearDuplicateFinder); ok {
+			if dups, err = f.MoveNearDuplicates(ctx, []row.Row{r}, store.Source(in.To)); err != nil {
+				return WriteOut{}, err
+			}
+		}
 	}
 	w, err := mv.Move(ctx, engine.Ref{Table: table, ID: id.Any()}, store.Source(in.To))
 	if err != nil {
 		return WriteOut{}, err
 	}
-	return withLine(writeOut(store.Source(in.To), w), nil)("moved to " + in.To)
+	out, err := withLine(writeOut(store.Source(in.To), w), nil)("moved to " + in.To)
+	out.Duplicates = dups
+	// the pairs as the bulk move prints them, read in the full place (a
+	// linked folder as <store>/<folder>)
+	place := profilestore.PlaceTo(ctx, o.env, store.Source(in.To))
+	for _, l := range (opsstores.NearDupPrint{Place: place, Suffix: setupSuffix(ctx)}).Lines(dups) {
+		out.Human += l + "\n"
+	}
+	return out, err
 }
 
 // search matches the query against every attached store's cache, keeps the
@@ -734,6 +795,10 @@ func (o ops) search(ctx context.Context, in SearchIn) (SearchOut, error) {
 	if err != nil {
 		return SearchOut{}, err
 	}
+	win, err := dateflag.Window(dateflag.LocalClock(o.env), in.Since, in.Until)
+	if err != nil {
+		return SearchOut{}, err
+	}
 	hits, err := SearchFields(ctx, o.env, Noun, table, in.Query, in.Columns, in.Store, searchFetch)
 	if err != nil {
 		return SearchOut{}, err
@@ -742,9 +807,6 @@ func (o ops) search(ctx context.Context, in SearchIn) (SearchOut, error) {
 	// (entitySearchEnvelope), and --json is byte-compatible with it.
 	out := SearchOut{SchemaVersion: SchemaVersion, Kind: KindSearch, Query: in.Query}
 	for _, h := range hits {
-		if len(out.Data) == limit {
-			break
-		}
 		src, r, err := o.env.Get(ctx, engine.Ref{Store: h.Source, Table: table, ID: h.ID})
 		if errs.Has(err, errs.NotFound) {
 			continue // deleted since the cache was refreshed
@@ -754,13 +816,30 @@ func (o ops) search(ctx context.Context, in SearchIn) (SearchOut, error) {
 		}
 		archived := field(r, fieldArchivedAt) != ""
 		if r.Deleted || (archived && !in.IncludeArchived) || !sc.keeps(repoOf(r), repo) ||
-			(project != "" && field(r, fieldProject) != project) {
+			(project != "" && field(r, fieldProject) != project) || !win.Keeps(schema.RowDate(r)) {
 			continue
+		}
+		if len(out.Data) == limit {
+			// D-767: one more row in scope matches: say the list is cut
+			out.More, out.limit = true, limit
+			break
 		}
 		out.Data = append(out.Data, hitOf(LabelerOf(o.env), src, h, r))
 		hm := metashow.Row(ctx, o.env, r) // MQ13: metadata on every read
 		out.Data[len(out.Data)-1].Meta, out.Data[len(out.Data)-1].MetaMasked = hm.Meta, hm.MetaMasked
+		out.Data[len(out.Data)-1].history = schema.RowHistory(r, opclock.Now(o.env))
 	}
+	// devco D-820: a superseded or expired memory never stands where the
+	// current answer goes: after every current hit, marked
+	slices.SortStableFunc(out.Data, func(a, b SearchHit) int {
+		switch {
+		case a.history == "" && b.history != "":
+			return -1
+		case a.history != "" && b.history == "":
+			return 1
+		}
+		return 0
+	})
 	out.Count = len(out.Data)
 	return out, nil
 }
@@ -881,4 +960,13 @@ func checkKind(k string) error {
 		return nil
 	}
 	return errs.New(errs.InvalidInput, "memory: --kind "+strconv.Quote(k)+" is not one of "+strings.Join(schema.MemoryKinds(), " | "))
+}
+
+// setupSuffix is the " --setup <name>" every printed command of a run
+// with --setup carries ("" without), so each runs where printed.
+func setupSuffix(ctx context.Context) string {
+	if s := strings.TrimSpace(op.SetupOf(ctx)); s != "" {
+		return " --setup " + s
+	}
+	return ""
 }

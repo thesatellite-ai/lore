@@ -8,8 +8,12 @@ import "github.com/thesatellite-ai/lore/op"
 
 // ---------------------------------------------------------------- inputs
 
-// RunIn is the input of sync.run (`lore sync`): no flags of its own.
-type RunIn struct{}
+// RunIn is the input of sync.run (`lore sync`).
+type RunIn struct {
+	// PinHooks (devco D-795) is the explicit ask to pin the clone's hook
+	// blocks to the running build; without it they call lore from PATH.
+	PinHooks bool `json:"pin_hooks,omitempty" flag:"pin-hooks" desc:"pin the clone's git hook blocks to the lore build running this command (with its LORE_HOME), also a build in a tmp folder or a source tree; without it the hooks run the first lore on PATH, and the lore on PATH removes a pin"`
+}
 
 // StatusIn is the input of sync.status.
 type StatusIn struct{}
@@ -65,6 +69,9 @@ type PromoteIn struct {
 	IDs    []string `json:"ids" arg:"0" rest:"true" desc:"row ids to commit onto the branch"`
 	Branch string   `json:"branch" flag:"to" alias:"branch" desc:"target branch (required)"`
 	DryRun bool     `json:"dry_run,omitempty" flag:"dry-run" desc:"show what would be committed"`
+	// Take settles a row whose same text both this checkout and the
+	// target branch changed since they split (H-207).
+	Take string `json:"take,omitempty" flag:"take" desc:"branch or main: the side kept for a text both this checkout and the --to branch changed since they split (branch = this checkout's, main = the --to branch's; every other field still merges)"`
 }
 
 // MergeRowsIn is the input of sync.merge_rows.

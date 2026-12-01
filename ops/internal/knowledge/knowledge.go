@@ -28,6 +28,7 @@ import (
 	"github.com/thesatellite-ai/lore/ops/internal/lookup"
 	"github.com/thesatellite-ai/lore/ops/internal/metalist"
 	"github.com/thesatellite-ai/lore/ops/internal/opclock"
+	"github.com/thesatellite-ai/lore/ops/internal/repohome"
 	"github.com/thesatellite-ai/lore/ops/internal/textcut"
 	opsmemory "github.com/thesatellite-ai/lore/ops/memory"
 	"github.com/thesatellite-ai/lore/schema"
@@ -298,7 +299,7 @@ func checkSupersedes(ctx context.Context, env Env, n Noun, project ids.ID[ids.Pr
 		return ids.AnyID{}, "", row.Row{}, lookup.BadID("--supersedes "+textcut.Cut(strings.TrimSpace(raw), maxQuoted, maxQuoted)+": not a "+n.Name+" id ("+string(n.Prefix)+"_…)", err)
 	}
 	src, r, err := env.Get(ctx, engine.Ref{Table: n.Table, ID: id})
-	if errs.Has(err, errs.NotFound) || (err == nil && (r.Deleted || Field(r, FieldProject) != project.String())) {
+	if errs.Has(err, errs.NotFound) || (err == nil && (r.Deleted || !repohome.SameProject(ctx, env, project, Field(r, FieldProject)))) {
 		return ids.AnyID{}, "", row.Row{}, notFound
 	}
 	if err != nil {
@@ -336,12 +337,13 @@ func finishSupersedes(ctx context.Context, env Env, n Noun, oldSrc store.Source,
 }
 
 // ResolveProject resolves --project (a prj_ id or a project name among
-// the repo store's projects); "" is the repo's one project.
+// the repo store's projects and, in a cleaned linked repo, its folder's:
+// repohome.ProjectRows); "" is the repo's one project.
 func ResolveProject(ctx context.Context, env Env, n Noun, flag string) (ids.ID[ids.Project], error) {
 	if flag == "" {
 		return env.Project(ctx)
 	}
-	rows, err := env.List(ctx, store.SourceRepo, schema.TableProjects)
+	rows, err := repohome.ProjectRows(ctx, env) // D-736: the linked folder's too
 	if err != nil {
 		return ids.ID[ids.Project]{}, err
 	}
@@ -572,43 +574,44 @@ type Found struct {
 
 // Search matches query against every attached store's cache, keeps live
 // hits in scope (archived only with withArchived), best first, cut at
-// limit after the filter (0 = DefaultSearchLimit).
-func Search(ctx context.Context, env Env, n Noun, query string, columns []string, limit int, s Scope, withArchived bool) ([]Found, error) {
+// limit after the filter (0 = DefaultSearchLimit). more says one more hit
+// in scope matched past the limit (devco D-770: the cut was silent).
+func Search(ctx context.Context, env Env, n Noun, query string, columns []string, limit int, s Scope, withArchived bool) (found []Found, more bool, err error) {
 	if strings.TrimSpace(query) == "" {
-		return nil, errs.New(errs.InvalidInput, n.Name+" search: empty query")
+		return nil, false, errs.New(errs.InvalidInput, n.Name+" search: empty query")
 	}
 	switch {
 	case limit == 0:
 		limit = DefaultSearchLimit
 	case limit < 0 || limit > MaxSearchLimit:
-		return nil, errs.New(errs.InvalidInput, n.Name+" search: --limit must be between 1 and 1000")
+		return nil, false, errs.New(errs.InvalidInput, n.Name+" search: --limit must be between 1 and 1000")
 	}
 	f, err := s.resolve(ctx, env, n)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	hits, err := opsmemory.SearchFields(ctx, env, n.Name, n.Table, query, columns, s.Store, MaxSearchLimit)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var out []Found
 	for _, h := range hits {
-		if len(out) == limit {
-			break
-		}
 		src, r, err := env.Get(ctx, engine.Ref{Store: h.Source, Table: n.Table, ID: h.ID})
 		if errs.Has(err, errs.NotFound) {
 			continue // deleted since the cache was refreshed
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if r.Deleted || (!withArchived && Archived(r)) || !f.keeps(r) {
 			continue
 		}
+		if len(out) == limit {
+			return out, true, nil // one more hit in scope: the list is cut
+		}
 		out = append(out, Found{Item: Item{Source: src, Row: r}, Hit: h})
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // StoreOf names the store that holds id after a write: the requested one,

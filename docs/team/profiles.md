@@ -78,6 +78,8 @@ ERROR: [E_INVALID_INPUT] actor edit --timezone: "Istanbul time" is not an IANA z
 ```
 <!-- /example -->
 
+A field lore has no flag for (an emoji, a desk, a pager rotation) is a custom field: `lore actor edit --actor @mira --meta emoji=🌊 --meta desk=4F --yes` stores it on the person's roster row as [metadata](../knowledge/variables-and-metadata.md), the same key registry notes and resources use (the org store's, where a key first set there starts internal). `lore actor show` prints the fields under `meta:`, and `lore actor show --json` and `lore actor list --json` carry them as `meta` (a sensitive key's value masked and named in `meta_masked`). `lore meta set --id <id> --pair desk=5A` (the person's `act_` id) changes one and `lore meta unset --id <id> --key desk` removes it; `lore member edit --who @mira --meta desk=5A` does the same from the member commands. An older lore reads and edits such a person and keeps the fields; it only does not print them. A key can be required on teams but not on people: lore writes a person's row itself (their first write, `lore actor register`, `lore member add`), none of which takes `--meta`, so `lore meta edit --id desk --required-on actors` (or `--default-on actors`) is refused with `E_INVALID_INPUT` naming the tables it takes. A key that lore v0.1.29 or v0.1.30 let you require on actors is ignored there, and `lore meta lint` prints the edit that drops it.
+
 ## Step 2 — Add contacts
 
 A person can have any number of contacts. Each one has:
@@ -125,7 +127,7 @@ acn_c0f3…b5b8 Mira Patel (@mira)       phone     +90 532 000 0000             
 
 | Command | What it does |
 |---|---|
-| `lore actor contact add --actor <actor> --type <type> --value <value> [--label l] [--primary] [--identity] [--note t] [--merge] [--yes]` | add a contact; adding the same one again prints "already there" and changes nothing |
+| `lore actor contact add --actor <actor> --type <type> --value <value> [--label l] [--primary] [--identity] [--note t] [--merge] [--yes]` | add a contact; adding the same one again prints "already there" and changes nothing, unless it asks for `--primary` or `--identity` the contact lacks: then that contact is edited to it (the other primary of its type cleared) |
 | `lore actor contact edit --id <acn_id> [--value v] [--label l] [--primary] [--no-primary] [--identity] [--no-identity] [--note t]` | change one contact |
 | `lore actor contact remove --id <acn_id> [--reason t]` | remove one contact (it goes to the trash and can be restored); rows the person wrote keep their name |
 | `lore actor contact list [--actor <actor>] [--type t] [--identity] [--json]` | one person's contacts, or everyone's (a phone list for the org) |
@@ -379,6 +381,10 @@ created 2026-11-02T10:00:00Z by mira · updated 2026-11-02T10:00:00Z by tomas
 ```
 <!-- /example -->
 
+`lore actor show` also prints a `teams:` line (and `"teams"` in `--json`) when the person is on a roster team.
+
+To read everyone at once (a bot building the people list, a script syncing a directory), add `--with` to `lore actor list`: `lore actor list --with contacts,teams --json` returns every person with their contacts and teams in one call. The parts are `profile`, `contacts`, `teams`, `projects` (the `memberships` key in JSON), `periods`, `meta` (the person's custom fields as one `key=value` line in text; `--json` carries `meta` on every person without asking), or `all` for every one; comma-separated or repeated. In JSON an asked-for list is `[]` for a person who has none, and an empty profile is left out; in text each part is an indented line under the person (`-` when empty), and `projects` lists only current memberships. Without `--with` the list is unchanged. An unknown part is `E_INVALID_INPUT` naming the set.
+
 `project member edit` sets the current roles; `remove` ends the membership on a date and keeps it in `--history`. Removing someone who is not a member is `E_NOT_FOUND`:
 
 <!-- example: profiles#member-edit-and-remove -->
@@ -413,7 +419,7 @@ Adding someone again on the day an ended membership began reopens that membershi
 Teams (`@frontend` and so on) are org-wide groups; adding someone to a project does not change any team. When a member of a team the project uses has no membership on the project, `project member list --project <project>` ends with a warning, and `project member remove` prints the same warning when the person stays in an org team. A team the project uses is one tied to the project, one with at least one member of the project, or one whose handle is the project's name (`@sync` for `sync`); the other teams of the org (a client's team, say) say nothing. Inside a store clone's project folder, `project member list` with no `--project` lists that folder's project:
 
 ```text
-W_TEAM_NOT_MEMBER @frontend: @carol is in the org team but not a member of acme-hub (lore project member add acme-hub @carol --role dev)
+W_TEAM_NOT_MEMBER @frontend: @carol is in the org team but not a member of acme-hub (lore project member add --project acme-hub --actor @carol --role dev)
 ```
 
 With `--json`, the keys `actor show` printed before team profiles are unchanged; `status`, `leave_from`, `leave_until`, `profile`, `contacts`, `periods` and `memberships` are added. A status line appears once the person is not `active`.
@@ -649,9 +655,9 @@ $ lore machine label --label 'office desktop'
 lore: wrote ~/.lore/personal/agency/actors/act_4f89…b64b.json (store me/agency)
 lore: wrote ~/.lore/personal/agency/machines/mch_ada3…c018.json (store me/agency)
 ✓ machine mch_017941fe labelled "office desktop"
-$ lore machine list | cut -c1-38
-ID            LABEL           HOST    
-mch_017941fe  office desktop  devbox  
+$ lore machine list | cut -c1-30
+ID            LABEL           
+mch_017941fe  office desktop  
 $ lore machine show --id mch_017941fe | grep -e '^mch_' -e 'label:' -e 'host:' -e 'runtime:' -e 'last_write:'
 mch_017941fe53b8eca065d80ff150a20e9fa70f8cec380c9b853a906dd8c07a7eff
   label:     office desktop

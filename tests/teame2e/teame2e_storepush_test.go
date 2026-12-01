@@ -10,7 +10,7 @@ package teame2e
 //
 //	personal store me   two machines of one person (laptop, desktop),
 //	                    each with ~/.lore/config.yaml personal.store = the url
-//	org store           alice (creates org acme, later an admin setup) and
+//	org store           alice (creates org acme: its admin on the roster) and
 //	                    bob (a member who imported the org)
 
 import (
@@ -61,6 +61,10 @@ const (
 	spCodeConfirm      = "E_NEEDS_CONFIRM"
 )
 
+// spEnvCompactV2 is the switch a compaction runs behind (with the store's
+// compact_archive=on): store growth item 6.
+const spEnvCompactV2 = "LORE_COMPACT_V2"
+
 // spPair is one store with two clones: a and b each run lore in their own
 // checkout of a code repo, with their own HOME.
 type spPair struct {
@@ -98,8 +102,8 @@ func newSPPersonal(t *testing.T, start time.Time) *spPair {
 	return p
 }
 
-// newSPOrg: org acme with store acme_notes; a created it (and is made an
-// admin by spMakeAdmin), b imported it as a member.
+// newSPOrg: org acme with store acme_notes; a created it (so the roster
+// makes a its admin), b imported it as a member.
 func newSPOrg(t *testing.T, start time.Time) *spPair {
 	t.Helper()
 	w := newTeamWorld(t)
@@ -118,32 +122,33 @@ func newSPOrg(t *testing.T, start time.Time) *spPair {
 	return p
 }
 
-// spPushNow sets store to push now from p.ca (an org store needs an admin
-// setup, which it adds once): the compaction tests build their history one
-// pushed commit per write, the opt-in mode (the default, manual, sends a
-// batch on lore sync: C5). The other machine syncs the setting.
+// spPushNow sets store to push now from p.ca (an org store's setting is
+// its admin's: a, the org's creator, on the roster): the compaction tests
+// build their history one pushed commit per write, the opt-in mode (the
+// default, manual, sends a batch on lore sync: C5). The other machine
+// syncs the setting.
 func (p *spPair) spPushNow(t *testing.T, store string) {
 	t.Helper()
-	if store != "me" {
-		spMakeAdmin(t, p.a)
-	}
 	p.ca.MustLore("store", "set", store, "push=now")
 	p.cb.MustLore("sync")
 }
 
-// spMakeAdmin gives a's machine an admin setup of org acme (config.yaml
-// setups: kind admin), the only thing that lets it change the org store's
-// settings or compact it.
-func spMakeAdmin(t *testing.T, a *th.Actor) {
+// spArchiveOn lets p.ca compact store: compaction is behind its flag
+// (store growth item 6), so a gets LORE_COMPACT_V2=1 and store gets
+// compact_archive=on. A shared store's setting is a commit that waits for
+// a's sync (C5), sent here so it lands before the history a test counts;
+// the personal store's setting is a's own machine config.
+func (p *spPair) spArchiveOn(t *testing.T, store string) {
 	t.Helper()
-	path := a.LorePath("config.yaml")
-	b, err := os.ReadFile(filepath.Clean(path))
-	if err != nil {
-		t.Fatal(err)
+	p.a.SetEnv(spEnvCompactV2, "1")
+	p.ca.MustLore("store", "set", store, "compact_archive=on")
+	if store == spOrgStore {
+		// an org store also needs the org's min_lore_version at the release
+		// that verifies epochs (devco D-1003)
+		p.ca.MustLore("org", "config", "set", "--org", spOrg, "--key", "min_lore_version", "--value", "0.1.57", "--push", "--yes")
 	}
-	body := string(b) + "setups:\n  - name: acme-admin\n    kind: admin\n    org: " + spOrg + "\n"
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
+	if store != "me" {
+		p.ca.MustLore("sync")
 	}
 }
 
@@ -188,6 +193,16 @@ func spOneBatchOnTop(t *testing.T, before, after []string, memories int) {
 	}
 }
 
+// spFirstWrite writes a first row to store from c and syncs it: a first
+// write also registers its writer, a roster row a push keeps as a commit
+// of its own when it squashes (devco:D-1000), so it goes out before a
+// test counts the commits of a batch.
+func spFirstWrite(t *testing.T, p *spPair, c *th.Clone, store string) {
+	t.Helper()
+	p.add(t, c, store, "a first fact")
+	c.MustLore("sync")
+}
+
 // spPushView is the part of `lore store show --store <store> --json` the tests read.
 type spPushView struct {
 	Push struct {
@@ -198,6 +213,8 @@ type spPushView struct {
 		Epoch     int    `json:"epoch"`
 		Unpushed  int    `json:"unpushed"`
 		Admin     bool   `json:"admin"`
+		// CompactArchive is the store's compact_archive (on/off).
+		CompactArchive string `json:"compact_archive"`
 	} `json:"push"`
 }
 
@@ -250,6 +267,7 @@ func (p *spPair) spCompacted(t *testing.T, epoch, kept int) {
 func TestE40_StorePushBatchCombinesWrites(t *testing.T) {
 	p := newSPPersonal(t, spNow)
 	p.ca.MustLore("store", "set", "me", "push=batch", "push_every=10m").Says(t, "me: push batch every 10m")
+	spFirstWrite(t, p, p.ca, "me")
 	before := p.log()
 	ids := []string{
 		p.add(t, p.ca, "me", "batched fact one"),
@@ -285,7 +303,7 @@ func TestE40_StorePushBatchCombinesWrites(t *testing.T) {
 func TestE41_StorePushBatchPushesWhenIntervalPassed(t *testing.T) {
 	p := newSPPersonal(t, spNow)
 	p.ca.MustLore("store", "set", "me", "push=batch", "push_every=10m")
-	p.ca.MustLore("sync") // the last push is now
+	spFirstWrite(t, p, p.ca, "me") // the last push is now
 	before := p.log()
 	p.add(t, p.ca, "me", "interval fact one")
 	p.a.Advance(5 * time.Minute)
@@ -304,7 +322,7 @@ func TestE41_StorePushBatchPushesWhenIntervalPassed(t *testing.T) {
 func TestE42_StorePushOfflineBatchThenOnline(t *testing.T) {
 	p := newSPPersonal(t, spNow)
 	p.ca.MustLore("store", "set", "me", "push=batch", "push_every=1m")
-	p.ca.MustLore("sync")
+	spFirstWrite(t, p, p.ca, "me")
 	before := p.log()
 	away := p.store.Dir + ".away"
 	if err := os.Rename(p.store.Dir, away); err != nil {
@@ -335,11 +353,13 @@ func TestE42_StorePushOfflineBatchThenOnline(t *testing.T) {
 // ---------------------------------------------------------------- manual
 
 // Manual mode (the default, C5): writes and later reads (even after a long
-// time) never reach the remote; only `lore sync` pushes, sending the waiting
-// commits as they are (each keeps its title and author; only batch folds).
+// time) never reach the remote; only `lore sync` pushes, and it sends the
+// waiting writes as one batch commit (squash on, the default in every push
+// mode since devco:D-1000).
 func TestE43_StorePushManualPushesOnlyOnSync(t *testing.T) {
 	p := newSPPersonal(t, spNow)
 	p.ca.MustLore("store", "set", "me", "push=manual").Says(t, "me: push manual")
+	spFirstWrite(t, p, p.ca, "me")
 	before := p.log()
 	p.add(t, p.ca, "me", "manual fact one")
 	p.add(t, p.ca, "me", "manual fact two")
@@ -353,6 +373,23 @@ func TestE43_StorePushManualPushesOnlyOnSync(t *testing.T) {
 	p.cb.MustLore("sync")
 	p.cb.MustLore("memory", "list").Never(t, "manual fact one")
 	p.ca.MustLore("sync").Says(t, "store me: pushed (sent ")
+	spOneBatchOnTop(t, before, p.log(), 3)
+	p.cb.MustLore("sync")
+	spSees(t, p.cb, "manual fact one", "manual fact two", "manual fact three")
+}
+
+// squash=off (devco:D-1000): a team that wants one commit per write in its
+// git history keeps it; `lore sync` sends the waiting commits as they are,
+// each with its own title and author.
+func TestE43b_StorePushSquashOffKeepsEachCommit(t *testing.T) {
+	p := newSPPersonal(t, spNow)
+	p.ca.MustLore("store", "set", "me", "push=manual", "squash=off").Says(t, "me: push manual, squash off")
+	spFirstWrite(t, p, p.ca, "me")
+	before := p.log()
+	for _, b := range []string{"plain fact one", "plain fact two", "plain fact three"} {
+		p.add(t, p.ca, "me", b)
+	}
+	p.ca.MustLore("sync").Says(t, "store me: pushed (sent ")
 	after := p.log()
 	if len(after) <= len(before) || !slices.Equal(after[len(after)-len(before):], before) {
 		t.Fatalf("the sync must add commits on top of the old history:\nbefore %q\nafter  %q", before, after)
@@ -360,7 +397,7 @@ func TestE43_StorePushManualPushesOnlyOnSync(t *testing.T) {
 	adds := 0
 	for _, s := range after[:len(after)-len(before)] {
 		if strings.HasPrefix(s, "lore: batch ") {
-			t.Fatalf("a manual sync folded the commits into a batch: %q", after)
+			t.Fatalf("squash=off folded the commits into a batch: %q", after)
 		}
 		if strings.Contains(s, "memory add mem_") {
 			adds++
@@ -370,7 +407,7 @@ func TestE43_StorePushManualPushesOnlyOnSync(t *testing.T) {
 		t.Fatalf("want the three memory adds as their own commits, got %q", after)
 	}
 	p.cb.MustLore("sync")
-	spSees(t, p.cb, "manual fact one", "manual fact two", "manual fact three")
+	spSees(t, p.cb, "plain fact one", "plain fact two", "plain fact three")
 }
 
 // ---------------------------------------------------------------- compaction
@@ -382,6 +419,7 @@ func TestE43_StorePushManualPushesOnlyOnSync(t *testing.T) {
 func TestE44_StorePushCompactPersonalKeepsEveryRow(t *testing.T) {
 	p := newSPPersonal(t, spOld)
 	p.spPushNow(t, "me")
+	p.spArchiveOn(t, "me") // compaction is behind its flag (store growth item 6)
 	old := []string{"old fact one", "old fact two", "old fact three"}
 	for _, b := range old {
 		p.add(t, p.ca, "me", b)
@@ -438,6 +476,7 @@ func TestE45_StorePushRESTSetShowCompact(t *testing.T) {
 	p.b.SetNow(spNow)
 	p.add(t, p.ca, "me", "rest new")
 	p.ca.MustLore("sync")
+	p.a.SetEnv(spEnvCompactV2, "1") // compaction is behind its flag (store growth item 6); the API process inherits it
 	api := startAPI(t, p.ca)
 
 	var shown spPushView
@@ -446,7 +485,7 @@ func TestE45_StorePushRESTSetShowCompact(t *testing.T) {
 		t.Fatalf("GET /v1/stores/me: want me, personal, push manual, got %+v", shown.Push)
 	}
 	var set spSetOut
-	spDecode(t, api.spDo(t, http.MethodPost, "/v1/stores/set", spJSON(t, spSetBody{Store: "me", Settings: []string{"push=batch", "push_every=15m"}})), http.StatusOK, &set)
+	spDecode(t, api.spDo(t, http.MethodPost, "/v1/stores/set", spJSON(t, spSetBody{Store: "me", Settings: []string{"push=batch", "push_every=15m", "compact_archive=on"}})), http.StatusOK, &set)
 	if set.Push != "batch" || set.PushEvery != "15m" || !set.Changed {
 		t.Fatalf("POST /v1/stores/set: got %+v", set)
 	}
@@ -488,6 +527,7 @@ func TestE45_StorePushRESTSetShowCompact(t *testing.T) {
 func TestE46_StorePushOrgCompactReplaysMemberWork(t *testing.T) {
 	p := newSPOrg(t, spOld)
 	p.spPushNow(t, spOrgStore)
+	p.spArchiveOn(t, spOrgStore) // compaction is behind its flag (store growth item 6)
 	old := []string{"org old one", "org old two", "org old three"}
 	for _, b := range old {
 		p.add(t, p.ca, spOrgStore, b)
@@ -528,21 +568,23 @@ func TestE46_StorePushOrgCompactReplaysMemberWork(t *testing.T) {
 	}
 }
 
-// A machine without an admin setup of the org is refused set and compact,
-// on the CLI and through REST; nothing on the remote changes.
+// A member of the org (bob: no admin role on its roster) is refused set and
+// compact, on the CLI and through REST; nothing on the remote changes. The
+// org's creator (alice) is its admin by the roster with no admin setup on
+// her machine (devco:D-852, H-109: the old check asked for a setup).
 func TestE47_StorePushNonAdminRefused(t *testing.T) {
 	p := newSPOrg(t, spOld)
+	p.spArchiveOn(t, spOrgStore) // the creator's dry run below: compaction is behind its flag (store growth item 6)
 	p.add(t, p.ca, spOrgStore, "refusal old one")
 	p.add(t, p.ca, spOrgStore, "refusal old two")
 	p.a.SetNow(spNow)
 	p.b.SetNow(spNow)
 	p.cb.MustLore("sync")
 	before := p.log()
-	for _, c := range []*th.Clone{p.ca, p.cb} { // alice has no admin setup yet; bob is a member
-		c.Lore("store", "set", spOrgStore, "push=batch").Fails(t, spExitRefused, spCodeRefused, "only an admin of "+spOrg)
-		c.Lore("store", "compact", spOrgStore, "--yes").Fails(t, spExitRefused, spCodeRefused, "only an admin of "+spOrg)
-		c.Lore("store", "compact", spOrgStore, "--dry-run").Fails(t, spExitRefused, spCodeRefused)
-	}
+	p.cb.Lore("store", "set", spOrgStore, "push=batch").Fails(t, spExitRefused, spCodeRefused, "only an admin of "+spOrg, "human:bob@example.test", "no admin role on the roster")
+	p.cb.Lore("store", "compact", spOrgStore, "--yes").Fails(t, spExitRefused, spCodeRefused, "only an admin of "+spOrg)
+	p.cb.Lore("store", "compact", spOrgStore, "--dry-run").Fails(t, spExitRefused, spCodeRefused)
+	p.ca.MustLore("store", "compact", spOrgStore, "--dry-run") // the creator, with no admin setup, may
 	api := startAPI(t, p.cb)
 	for _, r := range []apiReply{
 		api.spDo(t, http.MethodPost, "/v1/stores/set", spJSON(t, spSetBody{Store: spOrgStore, Settings: []string{"push=manual"}})),
@@ -556,6 +598,45 @@ func TestE47_StorePushNonAdminRefused(t *testing.T) {
 	if v := spShow(t, p.cb, spOrgStore); v.Push.Push != "manual" || v.Push.Epoch != 0 {
 		t.Fatalf("refusals change nothing, got %+v", v.Push)
 	}
+}
+
+// devco:D-1010 (H-272): the creator's row waits in her clone (manual
+// push) while bob's sync moved the remote; raising the org's floor with
+// --push lost the push race and used to rebuild its commit on the remote's
+// tip, dropping the waiting commits (E47's compact_archive=on setting).
+// They stay, and the printed lore store push sends them. A compaction dry run never refuses for the floor:
+// it shows its plan and says what the real run needs first; the real run
+// is refused until the floor is raised.
+func TestE47b_StorePushDryRunNamesTheOrgFloor(t *testing.T) {
+	p := newSPOrg(t, spOld)
+	p.a.SetEnv(spEnvCompactV2, "1")
+	p.ca.MustLore("store", "set", spOrgStore, "compact_archive=on")
+	p.cb.MustLore("sync") // bob's own commits reach the remote first
+	p.add(t, p.ca, spOrgStore, "floor old one")
+	p.add(t, p.ca, spOrgStore, "floor old two")
+	p.a.SetNow(spNow)
+	p.ca.MustLore("store", "compact", spOrgStore, "--dry-run").
+		Says(t, "would squash", "the real run would be refused now", "min_lore_version is not set",
+			"lore org config set --org "+spOrg+" --key min_lore_version --value 0.1.57 --push --yes")
+	p.ca.Lore("store", "compact", spOrgStore, "--yes").Fails(t, spExitRefused, spCodeRefused, "a compaction needs 0.1.57")
+	// the race: alice's row waits in her clone (manual push) while bob
+	// pushes first
+	p.add(t, p.ca, spOrgStore, "alice waits for her sync")
+	p.add(t, p.cb, spOrgStore, "bob pushed first")
+	p.cb.MustLore("sync")
+	push := "lore store push --store " + p.store.URL() // printed for the commit left in the clone, and it runs as printed
+	p.ca.MustLore("org", "config", "set", "--org", spOrg, "--key", "min_lore_version", "--value", "0.1.57", "--push", "--yes").
+		Says(t, "committed in the store clone", push)
+	if v := spShow(t, p.ca, spOrgStore); v.Push.CompactArchive != "on" {
+		t.Fatalf("raising the floor must keep the waiting compact_archive=on, got %+v", v.Push)
+	}
+	p.ca.MustLore(strings.Fields(push)[1:]...)
+	p.cb.MustLore("sync")
+	if v := spShow(t, p.cb, spOrgStore); v.Push.CompactArchive != "on" {
+		t.Fatalf("lore sync sends the kept setting, bob sees %+v", v.Push)
+	}
+	p.cb.MustLore("search", "alice waits").Says(t, "alice waits for her sync")
+	p.ca.MustLore("store", "compact", spOrgStore, "--dry-run").Says(t, "would squash").Never(t, "would be refused")
 }
 
 // The code repo is never a push-mode store: set and compact are refused
@@ -586,7 +667,7 @@ func spCrashSetup(t *testing.T) (*spPair, []string, []string) {
 	t.Helper()
 	p := newSPPersonal(t, spNow)
 	p.ca.MustLore("store", "set", "me", "push=batch", "push_every=10m")
-	p.ca.MustLore("sync")
+	spFirstWrite(t, p, p.ca, "me")
 	before := p.log()
 	bodies := []string{"crash fact one", "crash fact two", "crash fact three"}
 	for _, b := range bodies {

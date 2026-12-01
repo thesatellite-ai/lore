@@ -51,6 +51,8 @@ type Session struct {
 
 	mu    sync.Mutex
 	repos map[string]*repo // discovery dir -> repo (nil: not readable here)
+	// noRepo: discovery dir -> git finds no repository there (noRepoAt)
+	noRepo map[string]bool
 	// immutable holds answers that depend only on object ids.
 	immutable map[string]Reply
 	// configs holds `config --list -z --show-scope` per dir + -c options.
@@ -89,6 +91,11 @@ func (s *Session) SetCacheDir(dir string) {
 type Reply struct {
 	Out  []byte
 	Code int
+	// Stderr is what git prints on standard error for this answer: empty
+	// for the quiet answers (an unset key, a missing ref), git's own
+	// message for "not a git repository" (noRepoReply), so an error built
+	// around it reads as before.
+	Stderr string
 }
 
 // ctxKey keys the Session in a context.
@@ -99,7 +106,7 @@ const EnvOff = "LORE_GIT_FAST"
 
 // New makes an empty Session.
 func New() *Session {
-	return &Session{repos: map[string]*repo{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{}, disabled: os.Getenv(EnvOff) == "0"}
+	return &Session{repos: map[string]*repo{}, noRepo: map[string]bool{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{}, disabled: os.Getenv(EnvOff) == "0"}
 }
 
 // With returns ctx carrying s.
@@ -136,7 +143,7 @@ func (s *Session) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range s.repos {
-		if r != nil && r.objs != nil {
+		if r != nil && r.objs != nil && !r.objsShared {
 			r.objs.close()
 		}
 	}
@@ -144,6 +151,22 @@ func (s *Session) Close() {
 }
 
 // repoFor discovers (once) the repository dir is in.
+// noRepoAt reports, once per folder, whether git finds no repository at
+// or above dir (noRepoAbove).
+func (s *Session) noRepoAt(dir string) bool {
+	s.mu.Lock()
+	none, seen := s.noRepo[dir]
+	s.mu.Unlock()
+	if seen {
+		return none
+	}
+	none = noRepoAbove(dir)
+	s.mu.Lock()
+	s.noRepo[dir] = none
+	s.mu.Unlock()
+	return none
+}
+
 func (s *Session) repoFor(dir string) *repo {
 	s.mu.Lock()
 	r, seen := s.repos[dir]
@@ -165,10 +188,17 @@ func (s *Session) repoFor(dir string) *repo {
 
 // objectsPlain reports whether the object store has none of the things
 // that make git read objects differently (replace refs, grafts, shallow).
+// It also marks a partial clone (r.promisor): reads stay in process, but an
+// object missing from the local store falls back to git, which fetches it.
 func (r *repo) objectsPlain() bool {
 	if fileExists(filepath.Join(r.common, "info", "grafts")) || fileExists(filepath.Join(r.common, "shallow")) {
 		return false
 	}
+	promisor, ok := partialClone(filepath.Join(r.common, "config"))
+	if !ok {
+		return false
+	}
+	r.promisor = promisor
 	if os.Getenv("GIT_NO_REPLACE_OBJECTS") == "" {
 		if entries, err := os.ReadDir(filepath.Join(r.common, "refs", "replace")); err == nil && len(entries) > 0 {
 			return false
@@ -184,6 +214,35 @@ func (r *repo) objectsPlain() bool {
 		}
 	}
 	return true
+}
+
+// partialClone reports whether the repository config at path makes the
+// repository a partial clone: extensions.partialClone set, or any
+// remote.<name>.promisor true. ok=false: the config does not parse the
+// plain way, so the caller leaves the repository to git.
+func partialClone(path string) (promisor, ok bool) {
+	entries, ok := parseLocalConfig(path)
+	if !ok {
+		return false, false
+	}
+	for _, e := range entries {
+		switch {
+		case e.key == "extensions.partialclone" && e.value != "":
+			return true, true
+		case strings.HasPrefix(e.key, "remote.") && strings.HasSuffix(e.key, ".promisor"):
+			if !e.hasValue {
+				return true, true // a bare key is true in git
+			}
+			switch strings.ToLower(e.value) {
+			case "true", "yes", "on", "1":
+				return true, true
+			case "false", "no", "off", "0", "":
+			default:
+				return false, false // another spelling of a bool (2, -1): ask git
+			}
+		}
+	}
+	return false, true
 }
 
 // Answer answers one git invocation without a process when it can.
@@ -228,6 +287,9 @@ func (s *Session) Answer(ctx context.Context, dir string, args, env []string, st
 	}
 	r := s.repoFor(inv.dir)
 	if r == nil {
+		if inv.sub == "rev-parse" && needsRepo(inv.args) && s.noRepoAt(inv.dir) {
+			return noRepoReply(), true // devco:D-826: a read outside any repo starts no git
+		}
 		return Reply{}, false
 	}
 	if persistable(inv, stdin) {
@@ -301,7 +363,7 @@ func (s *Session) noteWriteEnd() {
 
 // clone copies a reply so no caller can change a kept answer.
 func clone(r Reply) Reply {
-	return Reply{Out: append([]byte(nil), r.Out...), Code: r.Code}
+	return Reply{Out: append([]byte(nil), r.Out...), Code: r.Code, Stderr: r.Stderr}
 }
 
 // execGit runs git for the Session's own reads (the config snapshot).
@@ -517,4 +579,15 @@ func OutputQuiet(ctx context.Context, dir string, args, env []string, stdin []by
 		return rep.Out, nil
 	}
 	return Output(ctx, dir, args, env, stdin, run)
+}
+
+// PartialClone reports whether the git repository whose config file is at
+// configPath is a partial clone (extensions.partialClone, or a
+// remote.<name>.promisor that is true). A config that does not parse the
+// plain way, or is missing, reads as false. Why exported: the store
+// backend asks it before every fetch, so a blobless store clone fetches
+// new history with every blob (store growth SG-3b, devco:D-1001).
+func PartialClone(configPath string) bool {
+	promisor, ok := partialClone(configPath)
+	return ok && promisor
 }

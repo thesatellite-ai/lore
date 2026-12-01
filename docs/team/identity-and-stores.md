@@ -199,6 +199,7 @@ lore: wrote ~/.lore/stores/agency/notes/client/memories/mem_76bd…3f10.json (st
 lore: wrote ~/work/website/.lore/data/memories/mem_76bd…3f10.json
 lore: wrote ~/.lore/stores/agency/notes/client/_meta.json (store agency/client)
 ✓ mem_76bd…3f10 moved to store agency (same id; the old copy is tombstoned)
+  warning: projects/prj_05e9…4603 stays: repos/rep_d431…313a project_id references it
 $ lore memory list
 mem_76bd…3f10 [retrieved] the client replies faster on WhatsApp than email [agency/client]
 ```
@@ -241,16 +242,16 @@ nothing to prune: every cache file belongs to a repo on this machine or a store 
 
 ## Who signs lore's commits in a store
 
-A commit lore makes in a store clone (a note, a merge, a marker) is signed by the same identity a commit you make by hand in that clone would carry, with one exception for org stores:
+Every commit lore makes in a store clone (a note, a merge, a marker, an adopt, an `org link`, a folder or org config change) follows one rule per store, whichever command makes it:
 
 | Store | Signed by |
 |---|---|
-| an org's store | your git identity for that clone when its email is your identity in the org (`lore whoami`); otherwise the org identity. A personal git email (`@gmail.com` and so on) never signs an org store's commit. |
+| an org's store | your identity in that org (`orgs.<org>.identity` in `~/.lore/config.yaml`, what `lore whoami` shows there), as author and committer, whatever the clone's git `user.name` says. A personal git email (`@gmail.com` and so on) never signs an org store's commit. An org entry with no identity signs like any other store (next row), `org link` and org config commits included. |
 | any other store (`me`, a `.lore/stores.yaml` store) | your git identity for that clone when git has one (environment, the clone's config, then global and system config); otherwise your lore identity |
 
-So when lore's commits show your org name ("Mira Dev") and your own commits in the clone show your git name ("mira-agency") with the same email, give the clone the git identity you want: git's `includeIf "gitdir:~/.lore/stores/"` in your global config, or `git config user.name` in the clone. lore writes `user.name` and `user.email` into a store clone's own `.git/config` only when it clones the store or finds no `user.email` there, announces it in one line, and later changes only the value it wrote itself ([Plain git in the store](../sync/editing-by-hand.md#plain-git-in-the-store)); it never touches your global git config.
+lore gives an org store's clone that same identity as its own `user.name` and `user.email` (in the clone's `.git/config`, never your global git config) when it clones the store, finds no `user.email` there or commits org settings there (a store added with `lore org store add` too), announces it in one line, and later changes only the value it wrote itself ([Plain git in the store](../sync/editing-by-hand.md#plain-git-in-the-store)), so a commit you make by hand in the clone carries it too. If you set another `user.name` in the clone (your git handle beside the org email), your hand commits carry that name while lore's own commits still carry your org identity, so `lore doctor` flags it (`store_identity` names both, the clone's and your org identity) and prints the `git -C <clone> config …` line that sets both; `lore doctor --fix` writes them.
 
-When a coding agent writes for you, the commit is still signed as the table above says, never as the agent: the agent is named in a `Lore-Agent:` trailer of the commit message.
+When a coding agent writes for you, the commit is still signed as the table above says, never as the agent, and its message does not name the agent either; the agent is credited on the rows it writes.
 
 ## Admins-only stores
 
@@ -262,6 +263,8 @@ What each person's lore does with it:
 - **An admin**: the entry lists it like any other store; `lore store list` shows `admins` in its AUDIENCE column; writes go there with `--to ops/<folder>`, reads with `--store ops` or from the setup's folders.
 - **A member made admin** (`lore actor period edit --period @ann --org-role admin`): their next sync (any command that opens the org's store) copies the entry again with the store in it, with no command of their own. An admin whose stint ends loses it the same way; a clone already on disk stays there.
 
+A store of the org (audience everyone) that a member's git login has no access to, or that is gone, never breaks their reads (devco D-726). When its fetch is refused (not found, permission denied, a folder they may not read; no answer at all still counts as offline), lore skips that store for this person: their other stores and their repo's own folder read, list and sync as normal, `lore whoami` still shows the `reads` row, and `lore whoami` and `lore doctor` name the store once, as information: `lore-secret: no access, skipped (…); ask an admin of acme for read access to it, then run lore sync`. The refusal is remembered until the next `lore sync`, which tries the store once more; any fetch that works ends it (a sync, a push, an open of the store, the link reader's own fetch). It only ever skips a store this machine has no copy of: one run whose fetch was refused (an editor's commit hook without the ssh agent, a run under other credentials) never hides a store you have fetched before, which is read from its copy as an offline store is, so `lore show --id <id> --setup <setup>` from the home folder and `lore show --id <id>` in a repo linked to one of its folders keep finding its rows (devco D-741). When a read by id finds no row, its refusal names the folders it looked in and each store it did not look in (`did not look in lore-secret (no access)`). Every command that walks all of the org's stores (folder lists, `lore project list`, a link picking its store, the setup's `lore sync` outside a repo) skips it the same way with one quiet line, and never asks it again in between. A write into that store refuses with the true cause, never "go online": `no access to lore-secret (…): your git login cannot read it, or it is gone`, with the hint to ask an admin of the org for read access (or to put you in the store's audience), then run `lore sync` and write again; a link that names it with `--store` refuses the same way.
+
 Decisions (devco D-442):
 
 - **The filter sits where lore-org.yaml is copied, not in each reader.** Every reader (setup, sync, doctor, reads, render, the link index, the leak and client checks) works from the org entry, so one copy step that leaves the store out covers them all, including readers added later. Who is an admin is read from the roster in the org store's clone at the commit lore-org.yaml was read at, by the same rule that decides who may change lore-org.yaml.
@@ -270,11 +273,26 @@ Decisions (devco D-442):
 - **An `audience:` value lore does not know** is read as admins-only, so a member never tries a store the file does not plainly open to them; `lore config check` refuses it in `config.yaml`.
 - **An older lore ignores the key** and treats the store as before (every member tries it): upgrade the team before relying on it.
 
+## Team stores
+
+A store can also be kept to one roster team, for example a client's notes that only the people working for that client may read: `lore org store add --org acme --url git@github.com:acme/lore-secret.git --audience team:@secret --push --yes` (or `lore org store audience --org acme --url git@github.com:acme/lore-secret.git --audience team:@secret --push --yes` for a store the org already lists). The store's entry in `lore-org.yaml` gets `audience: team:@secret`. Only an admin sets it (a member is refused with the same line as for `--audience admins`), and the team must already be on the org's roster (`lore team add --handle @secret --members @lee`, then `lore sync`); a team the roster does not hold is refused, naming the teams it does hold. As for admins-only stores, give only that team access to the repo on the git host.
+
+What each person's lore does with it:
+
+- **A member of @secret, and every admin**: the org entry lists it like any other store; reads, writes (`--to lore-secret/<folder>`), sync and links work as usual, and repos may be linked to its folders. `lore store list` shows `team:@secret` in its AUDIENCE column, `lore whoami` lists it under `stores` with `(audience team:@secret)`, and the `store <org>` line of `lore doctor` names every store of the entry with who uses it (`· stores lore-team (org folder), lore-secret (team:@secret)`).
+- **The leak guard**: a client repo linked to a folder of a team-audience store takes that team as the client's team: rows of the org's stores with that same audience pass its leak checks, and rows of every other org store are internal there (docs/team/how-it-works.md, "Which stores are internal in a client repo").
+- **A member outside @secret**: the copy of `lore-org.yaml` in their org entry leaves the store out, so their lore never clones, fetches, syncs, searches or renders it, and no command names it (not `lore whoami`, `lore doctor` or sync output): they have no reason to know it exists.
+- **Added to the team** (`lore team member add --handle @secret --members @ann`): their next sync after the roster change reaches them copies the entry again with the store in it. **Removed from the team** (or the store's audience changed away from them): their next sync drops it and says so once, `lore-secret: no longer read: audience team:@secret, you are not on it; the clone at <path> is left as it is: lore store forget --url <url> --yes removes it`; no later sync repeats it.
+
+**A lore too old for the audience.** Team audiences need lore 0.1.19 or later. An admin can make an older lore say so instead of skipping the store: `lore org config set --org <org> --key min_lore_version --value 0.1.19 --push --yes` turns lore 0.1.18 read-only on every store of the org, with its upgrade line (reads keep working). `lore org store add` and `lore org store audience` print that command for a team audience while the org's stores need less; they never set it themselves. lore 0.1.18 reads `team:@secret` as admins-only, so even a member of @secret gets no clone, no `reads` line in a repo linked to the store and no word about it: run `lore upgrade`, then `lore sync`. From lore 0.1.20 on, an audience kind lore does not know (one a newer lore adds) is kept as unknown instead of skipped silently: the store stays off a member's machine, `lore whoami` shows an `audience` row and `lore doctor` a warning with the fix `lore upgrade`, both naming the store: `acme's store lore-secret is for <audience> (audience in lore-org.yaml); this lore <version> cannot read that audience, so it does not clone or read the store: upgrade with lore upgrade, then run lore sync` (devco D-734).
+
+Decisions (devco D-727): team membership is read from the roster's `teams` rows in the org store's clone, at the commit `lore-org.yaml` was read at, in the same copy step as the admin check, so every reader follows it; a team that left (inactive) counts for nobody; the org folder's store is never a team store.
+
 ## What lore takes from a store, and from whom
 
 A store is a plain git repo, and everyone who can push to it can commit anything there with git alone. So lore checks what it reads instead of trusting the branch as it stands:
 
-- **The org's `lore-org.yaml` is changed by an admin only.** Its store list, `own:` and `repos:` patterns and defaults decide where lore clones from and pushes to. Every lore reads the file's history and takes a change only from a commit whose git author is an admin of the org in the roster at that commit, the same trusted roster every reader replays for roster changes (an open stint with org role admin that an admin gave; a stint a member edited to admin by hand never counts; for an org made before org roles, the person who created the org). A change by anyone else is held back: lore keeps the version it had, never clones, reads or pushes to a store only that change added, and `lore sync` names it: `lore: org acme: commit 3e07be6 by Kai Lane <kai@example.com> ("tidy") changed org/lore-org.yaml: held back, Kai Lane is not an admin of the org at that commit …`. An admin settles it by making the change with lore (`lore org store add`, `lore store set-url`), or by reverting the commit in the store clone (`git revert <sha>`, then `lore sync`). A change that only moves or reformats the file is taken from anyone, so lore's own layout moves never hold it back. A machine that synced such a change before this check may still hold a clone of the outside repo under `~/.lore/stores`: `lore doctor` names it (`store_trust`: a store clone no org, setup or repo on this machine uses), and `lore fix --yes` removes it when it holds no commit of its own (one that does is named, never removed).
+- **The org's `lore-org.yaml` is changed by an admin only.** Its store list, `own:` and `repos:` patterns and defaults decide where lore clones from and pushes to. Every lore reads the file's history and takes a change only from a commit whose git author is an admin of the org in the roster at that commit, the same trusted roster every reader replays for roster changes (an open stint with org role admin that an admin gave; a stint a member edited to admin by hand never counts; for an org made before org roles, the person who created the org). A change by anyone else is held back: lore keeps the version it had, never clones, reads or pushes to a store only that change added, and `lore sync` names it: `lore: org acme: commit 3e07be6 by Kai Lane <kai@example.com> ("tidy") changed org/lore-org.yaml: held back, Kai Lane is not an admin of the org at that commit …`. An admin settles it by making the change with lore (`lore org store add`, `lore store set-url`), or by reverting the commit in the store clone (`git revert <sha>`, then `lore sync`). A change that only moves or reformats the file is taken from anyone, so lore's own layout moves never hold it back. A merge commit that leaves a version of the file neither side had (a hand-made merge resolved with an edit) is judged the same way, as its author's change; revert such a merge with `git revert -m 1 <sha>`. The changes come from the roster replay lore already keeps, so no command walks the whole history to check the file. A machine that synced such a change before this check may still hold a clone of the outside repo under `~/.lore/stores`: `lore doctor` names it (`store_trust`: a store clone no org, setup or repo on this machine uses), and `lore fix --yes` removes it when it holds no commit of its own (one that does is named, never removed).
 - **Files lore does not own are skipped, never fatal.** A repo with `lore-store.yaml` at its top stays a lore store whatever else is pushed into it: a stray file, a folder lore does not know, a broken row. lore reads the rest as before, and `lore sync` names each file with the commit and author that added it and the step to drop them (`git -C <clone> rm -r -- <file>`, commit, `lore sync`). Only a repo without `lore-store.yaml` that holds other files (a code repo) is refused with `E_NOT_A_STORE`.
 - **A store a repo's `.lore/stores.yaml` attaches on a host outside your org waits for your yes.** On a machine with an org, a store that the committed file attaches, which is not a store of your org, not under the same host and owner as one, not matched by its `own:` or `repos:` patterns, and that nobody attached on this machine before, is not cloned and its notes never reach your agent's context. `lore sync` names it with the commit that last changed the file; `lore store trust --name <store>` is your yes, recorded on this machine only (`~/.lore/state/trusted-stores.json`), and the next command clones and reads it.
 
@@ -292,15 +310,15 @@ Your personal store (`me`), your org's stores and the stores a repo attaches in 
 |---|---|---|
 | `manual` (the default) | commits on your machine only | only when you run `lore sync` or `lore store push` (or `git push` in the store clone) |
 | `batch` | commits on your machine only | when the oldest waiting write is `push_every` (default `5m`) old and you run any lore command that uses the store, on `lore sync`, on commands that need the remote current (`lore sync status`, `lore land`), when your coding tool starts or ends a session, and from the repo's git hooks lore installs (after a commit, before a push) |
-| `now` (your opt-in) | commits and pushes | at once, one commit per write, roster and link writes included |
+| `now` (your opt-in) | commits and pushes | at the end of each command that wrote, one push per store (a command that fails part way pushes what it committed), roster and link writes included |
 
-Each store commit is titled after what you did, in one form for every kind of record: the command and the record's id, as in `lore: memory add mem_01ab…` or `lore: task add tsk_01cd…` (with `(N rows)` when more of its own rows, such as a task list, went into the same commit). A title names only records the commit holds. A record lore writes on the side of your command is named too: your actor row when your first write registers you (or your agent) is listed, as in `lore: memory add mem_01ab… (+ actor act_02ef…)`, or gets its own commit, `lore: actor register act_02ef…`; a folder's project row, made at the folder's first write, gets its own commit, `lore: project add prj_03aa…`. No text of a record goes into a commit title: not a note's body, not a task's or plan's title, not a folder's or person's name, since a title can hold private words as easily as a body and a commit title stays readable in `git log` after a delete or purge; `lore show --id <id>` gives the record. In `batch` and `manual` mode every write is still a commit on your machine, so a crash loses nothing, and your own reads see the note at once. In `manual` mode `lore sync` sends the waiting commits as they are, each with its own title and author. In `batch` mode they go out as **one** commit, `lore: batch N rows (memories 2, tasks 1)`, with one line per note in its message. Setting `LORE_LIVE_AUTOPUSH=0` still stops the push after a write, in every mode.
+Each store commit is titled after what you did, in one form for every kind of record: the command and the record's id, as in `lore: memory add mem_01ab…` or `lore: task add tsk_01cd…` (with `(N rows)` when more of its own rows, such as a task list, went into the same commit). A title names only records the commit holds. A record lore writes on the side of your command is named too: your actor row when your first write registers you (or your agent) is listed, as in `lore: memory add mem_01ab… (+ actor act_02ef…)`, or gets its own commit, `lore: actor register act_02ef…`; a folder's project row, made at the folder's first write, is listed after your actor row in that write's commit, as in `lore: memory add mem_01ab… (+ actor act_02ef…, project prj_03aa…)`, and gets its own commit, `lore: project add prj_03aa…`, only when that write names no project. No text of a record goes into a commit title: not a note's body, not a task's or plan's title, not a folder's or person's name, since a title can hold private words as easily as a body and a commit title stays readable in `git log` after a delete or purge; `lore show --id <id>` gives the record. In `batch` and `manual` mode every write is still a commit on your machine, so a crash loses nothing, and your own reads see the note at once. A push (in every mode: `lore sync`, `lore store push`, a `batch` push, the push after a write in mode `now`) sends the waiting commits as **one** commit per author, `lore: batch N rows (memories 2, tasks 1)` with one line per note in its message, in the order they were written; one waiting commit goes out as it is, with its own title. Some commits keep their own commit, title and author, so the org's checks of who may change what judge exactly the same changes: a hand edit, a roster or membership change (`lore member add`, `lore team add`, your actor row on a first write), `lore-org.yaml` and the store's `lore-store.yaml`; a waiting commit a branch's own notes (a branch layer) were started on goes out as it is, with every commit before it, so the branch still lands. `lore batch undo`, `lore meta set --where`, `lore meta import`, `lore task delete --where`, `lore resource delete`, `lore task import` (sub-tasks included), `lore task add --template` and `lore task stale --close` write one commit per store, however many rows they change; one of them refused part way writes nothing. A store whose team wants one commit per write in its git history sets `squash=off` (`lore store set --store <store> --settings squash=off`); then a push sends the waiting commits as they are. Setting `LORE_LIVE_AUTOPUSH=0` still stops the push after a write, in every mode.
 
 Your actor row and your machine profile live in one folder of a store, the folder that holds your row (the org folder, where the roster is), not in every folder you write to. A write in another folder of the same store (`task edit --id … --assign @lee` in `sync/`) commits only that row: one commit, with no `sync/actors/…` or `sync/machines/…` file beside it, since a folder's reads attach the org folder and find you there. A coding agent's first write in a store adds the agent's own row to that same folder, once, as its own commit; later writes carry only their rows. A folder of a store that holds no row of yours yet (a store with no org folder) still gets your actor row with your first write there.
 
 lore has no daemon, timer or background process, and never starts one. A batch goes out only when something runs lore: a command you (or your coding tool) run anyway checks the age of the oldest waiting write and, once it is `push_every` old, pushes the batch inside that command. That push gets a short time limit, so a slow or unreachable remote never holds your command up; what did not go out stays committed for the next command. If nothing runs lore, the batch simply stays on your machine, safe. `lore store show`, `lore sync status` and `lore doctor` show how old the oldest waiting write is, and `lore doctor` warns once it is more than a day old. Run `lore sync` to push it.
 
-Alice batches her personal store. Her two notes wait on her machine, together with the rows lore records about her and her machine on a first write; `lore store show` says how many commits are waiting, and `lore sync` pushes them as one commit:
+Alice batches her personal store. Her two notes wait on her machine, together with the rows lore records about her and her machine on a first write; `lore store show` says how many commits are waiting, and `lore sync` pushes them as two commits: the first write, which also adds her actor row (a roster change keeps its own commit), and one batch of the rest:
 
 <!-- example: store-push#batch -->
 ```console
@@ -330,15 +348,13 @@ me: push batch every 10m, compact off
   epoch     0
   waiting   3 local commit(s) not pushed yet, the oldest under 1m old (`lore sync` pushes them)
 $ lore sync
-lore: pushed store me: commit 601d285 to branch main (1 commit, 4 row files)
-store me: pushed (sent 1, received 0, merged 0, refused 0); rows: 4 sent
+lore: pushed store me: commit 601d285 to branch main (2 commits, 4 row files)
+store me: pushed (sent 2, received 0, merged 0, refused 0); rows: 4 sent
 store agency/client: up to date
 store agency/org: up to date
 $ git fetch -q https://github.com/alice/lore-me main && git log -1 --format=%B FETCH_HEAD
-lore: batch 4 rows (actors 1, machines 1, memories 2)
-actors act_7a67…9504
+lore: batch 2 rows (machines 1, memories 1)
 machines mch_162d…9666
-memories mem_2ad3…f891
 memories mem_54fe…28f2
 Lore-Version: dev
 ```
@@ -361,8 +377,8 @@ $ lore doctor | grep 'store me:'
 
 ### Where the setting lives, and who may change it
 
-- **Your personal store:** in the `personal:` block of `~/.lore/config.yaml` (keys `push`, `push_every`, `compact`, `compact_after`). `lore store set --store me --settings …` writes it; `lore config set --key personal.push --value batch` works too, and `lore config check` checks the values.
-- **An org's store:** in the store's own `lore-store.yaml`, so every member gets the same setting. Only an admin of the org may change it: a machine whose `~/.lore/config.yaml` holds an admin setup of that org (`setups:` with `kind: admin` and `org: <org name>`, see [Guided setup](guided-setup.md)). A member cannot override it on their own machine.
+- **Your personal store:** in the `personal:` block of `~/.lore/config.yaml` (keys `push`, `push_every`, `squash`, `compact`, `compact_after`). `lore store set --store me --settings …` writes it; `lore config set --key personal.push --value batch` works too, and `lore config check` checks the values.
+- **An org's store:** in the store's own `lore-store.yaml`, so every member gets the same setting. Only an admin of the org may change it: the person this machine is in that org (`orgs[<org>].identity` in `~/.lore/config.yaml`) must hold the admin role on the org's roster (`lore member list` shows it), as the org's creator does from `lore org create` on, with or without an admin setup. An admin setup on a machine whose person the roster names a member gives no admin rights; only where this machine cannot read the roster (no clone of the org's store yet, or a store with no `lore-org.yaml`) does the admin setup decide. A member cannot override it on their own machine.
 - **A store attached in `.lore/stores.yaml`** (`lore store init` or `lore store add`) that belongs to no org: in the store's own `lore-store.yaml` too, so every clone of it gets the same setting. There is no admin to ask, so anyone who can push to the store may change it with `lore store set --store <store> --settings …`, and compact it. If the store holds an org's `lore-org.yaml` (it is an org's store that this machine attached by its address without `lore org import`), it is that org's store and only the org's admin may change it.
 
 The admin sets it once and every member's next sync picks it up:
@@ -403,8 +419,10 @@ The values `lore store set` takes:
 |---|---|---|
 | `push` | `manual`, `batch`, `now` | `manual` |
 | `push_every` | how long a batch may wait, at least `1m` (such as `10m`, `1h`) | `5m` |
+| `squash` | `on`: a push folds the waiting commits into one commit per author (a hand edit, a roster change, `lore-org.yaml` and `lore-store.yaml` keep their own); `off`: one remote commit per write | `on` |
 | `compact` | `on` or `off`: fold old history by itself (below) | `off` |
 | `compact_after` | how old history must be to be folded, at least `1d` (such as `30d`); `compact=on` needs it | none |
+| `compact_archive` | `on`: compaction keeps the replaced history in an archive and every copy checks the rewrite (below); while this is new, a compaction needs it on and the run `LORE_COMPACT_V2=1` | `off` |
 
 ### What is refused, and why
 
@@ -427,7 +445,7 @@ ERROR: [E_REFUSED] store set: `repo` is the code repository's own .lore/data; lo
 
 # bob, in website
 $ lore store set --store agency --settings push=batch
-ERROR: [E_REFUSED] store set: store agency belongs to org agency and only an admin of agency may change its shared settings; this machine has no admin setup of agency
+ERROR: [E_REFUSED] store set: store agency belongs to org agency and only an admin of agency may change its shared settings; human:bob@agency.example (this machine's identity in agency) holds no admin role on the roster of agency
   hint: ask the org admin to run `lore store set --store agency --settings …`; a member cannot override the org's setting locally
 (exit 23)
 
@@ -443,25 +461,39 @@ ERROR: [E_INVALID_INPUT] store set: push_every 30s: must be at least 1m
 
 `lore store compact --store <store>` turns every commit older than the cutoff into **one** snapshot commit, `lore: snapshot of the store history before <date>`, keeps the later commits as they were, and adds a commit `lore: compact store history (epoch N)`. Every note is kept; only the list of old commits is gone. The **epoch** is a counter in `lore-store.yaml` that goes up by one with each compaction, so every copy of the store can tell that the history was rewritten.
 
-- The cutoff is `--before` (such as `--before 30d`), else the store's `compact_after`, else `30d`.
+**When to compact.** Every new clone of a store downloads and replays the store's whole history on its first sync, so a store with a very long history (hundreds of thousands of commits) makes that first sync slow. Compaction folds the old history into one snapshot, so a new clone downloads only the snapshot and the commits after it. On a synthetic store of 1,000,000 commits compacted to keep its newest 1% ([`TestBenchCompaction`](../../tests/bench/storegrowth/README.md#compaction)), a new clone's first fetch went from 1,524 MB in 319 s to 439 MB in 31.5 s and its first `lore sync` from 726 s to 209 s; the compaction itself took 244 s. The trust rules stay the same: the snapshot holds only accepted versions (see below), so a change lore holds back stays held. A store of a few thousand commits gains little from it.
+
+Compaction is behind a flag while it is new: the store needs `compact_archive=on` (`lore store set --store <store> --settings compact_archive=on`) and the run `LORE_COMPACT_V2=1`; without them `lore store compact` and `compact=on` refuse with `E_REFUSED` and change nothing. On an org's store the org's `min_lore_version` must also be 0.1.57 or later (`lore org config set --org <org> --key min_lore_version --value 0.1.57 --push --yes`): a lore older than that takes a higher epoch without checking it, so it has to be read-only on the org's stores first; until then the compaction refuses with that command. A `--dry-run` never refuses for it: it prints its plan and adds `the real run would be refused now` with that command.
+
+- The cutoff is `--before` (such as `--before 30d`), else the store's `compact_after`, else `30d`. A later merge whose other side started before the cutoff, or an open branch layer based before it, moves the cut back to where they start, so every kept merge keeps both parents and every open layer can still land.
 - `--dry-run` says what would change and changes nothing.
 - It asks first. Without a terminal it stops with `E_NEEDS_CONFIRM` (exit 26) until you pass `--yes`.
+- Before anything is rewritten, the old history is pushed to an **archive**: the ref `refs/lore-archive/epoch-<n>` in the store's own repo (no copy downloads it), or the repository `archive_url:` in `lore-store.yaml` names. If that push is refused, nothing is rewritten.
+- The snapshot is the store as lore reads it, not as the files are: a change lore holds back (a member making themselves admin by hand, or a member's edit of the org's `lore-org.yaml`, say) is in the snapshot as its last accepted version, so a compaction never turns a held change into a trusted one. The output counts them (`held change(s) are in the snapshot as their last accepted version`).
+- Only an admin of the store's org compacts, checked against the store's own roster; your personal store is yours.
 - The rewrite is pushed only if nobody pushed since lore last looked (`E_CONTENDED` otherwise; run it again). Offline it is `E_OFFLINE`. In both cases nothing changes.
-- The old history stays on your machine under `refs/lore/backup/compact-<epoch>-<commit>`.
-- On an org store only the admin may compact; your personal store is yours.
+- Branch layers, open and in the trash, are moved onto the new history and pushed with it, so they still land and every copy downloads only the new history. A trashed layer older than the cut cannot move and keeps its ref; the output says how many (`layer ref(s) older than the cut still reach the old history`).
+- The old history also stays on your machine under `refs/lore/backup/compact-<epoch>-<commit>`.
 
-<!-- example: store-push#compact only=2,3,4 -->
+<!-- example: store-push#compact only=2,3,4,5 -->
 ```console
 # alice, in website
-$ lore store compact --store agency --before 30d --dry-run
-would squash 6 commit(s) of agency before 2026-10-03 into one snapshot, keep 2 later commit(s) and every one of its 5 row file(s); epoch 0 → 1
-$ lore store compact --store agency --before 30d
-ERROR: [E_NEEDS_CONFIRM] store compact agency: rewrite the history of store agency: squash 6 commit(s) before 2026-10-03 into one snapshot (every row is kept; every clone re-fetches at epoch 1)?
+$ lore store set --store agency --settings compact_archive=on
+committed locally to store agency; lore sync sends it
+agency: push batch every 15m, compact off
+  set in    the store's lore-store.yaml (org agency; set by an org admin, which this machine is)
+  epoch     0
+  waiting   1 local commit(s) not pushed yet, the oldest under 1m old (`lore sync` pushes them)
+  pushed    2026-11-02T10:01:05Z
+$ LORE_COMPACT_V2=1 lore store compact --store agency --before 30d --dry-run
+would squash 5 commit(s) of agency before 2026-10-03 into one snapshot, keep 3 later commit(s) and every one of its 5 row file(s); epoch 0 → 1
+$ LORE_COMPACT_V2=1 lore store compact --store agency --before 30d
+ERROR: [E_NEEDS_CONFIRM] store compact agency: rewrite the history of store agency: squash 5 commit(s) before 2026-10-03 into one snapshot (every row is kept; every clone re-fetches at epoch 1)?
   hint: ask the person, then rerun with --yes
 (exit 26)
-$ lore store compact --store agency --before 30d --yes
-✓ compacted agency: 6 commit(s) before 2026-10-03 are one snapshot, 2 later commit(s) kept, all 5 row file(s) kept; epoch 0 → 1 (old history kept locally in refs/lore/backup/compact-0-86dbae41af28)
-  pushed store agency: commit 05513aa to branch main
+$ LORE_COMPACT_V2=1 lore store compact --store agency --before 30d --yes
+✓ compacted agency: 5 commit(s) before 2026-10-03 are one snapshot, 3 later commit(s) kept, all 5 row file(s) kept; epoch 0 → 1 (old history archived as refs/lore-archive/epoch-0)
+  pushed store agency: commit 9b40ce7 to branch main
 ```
 <!-- /example -->
 
@@ -480,9 +512,9 @@ me: push manual, compact on after 90d
 
 ### What a member sees after a compaction
 
-Nothing to do. On Bob's next sync lore sees the higher epoch, moves his copy onto the new history instead of merging the two, and replays his unpushed notes on top as one commit, `lore: replay local work onto epoch N` (a note both sides changed is merged field by field, as always). His old copy stays under `refs/lore/backup/epoch-<n>-<commit>`. Here Bob had written a note that was still waiting for his next batch when Alice compacted:
+Nothing to do. On Bob's next sync lore sees the higher epoch and first checks the rewrite against his own copy: it re-does the compaction from his own history (fetching the archive when his copy lacks the old tip) and takes the new history only when every commit comes out the same and the person who compacted was an admin there. Then it moves his copy onto the new history instead of merging the two, and replays his unpushed notes on top as one commit, `lore: replay local work onto epoch N` (a note both sides changed is merged field by field, as always). His old copy stays under `refs/lore/backup/epoch-<n>-<commit>`. Here Bob had written a note that was still waiting for his next batch when Alice compacted: His copy, like the admin's, keeps judging the old rows as before: lore carries what it knows about each row over the rewrite (old commit to new commit) instead of reading the new history from the snapshot, so a note someone edited by hand before the cut still names the person who committed it as its writer (a fresh clone, which trusts the snapshot as it trusts any first commit, names the writer the note states). Neither the compaction nor this check reads the old history again: both start from what lore already knows at the tip (a 100,000-commit store compacts in about 20 s, and a copy takes it in under a minute).
 
-<!-- example: store-push#compact only=1,5,6,7 -->
+<!-- example: store-push#compact only=1,6,7,8 -->
 ```console
 # bob, in website
 $ lore memory add --body 'the client wants the invoice on the 1st' --to agency
@@ -491,8 +523,8 @@ lore: wrote ~/.lore/stores/agency/notes/client/memories/mem_05e9…4603.json (st
 ✓ mem_05e9…4603 [agency/client]
   scope: [project]
 $ lore sync
-lore: pushed store agency/client: commit dfd8dc8 to branch main (1 commit, 1 row file)
-store agency/client: pushed (sent 1, received 4, merged 0, refused 0); rows: 0 received
+lore: pushed store agency/client: commit 05513aa to branch main (1 commit, 1 row file)
+store agency/client: pushed (sent 1, received 5, merged 0, refused 0); rows: 0 received
 store agency/org: up to date
 $ lore memory list
 mem_c0f3…b5b8 [retrieved] the client signs off designs on Thursdays [agency/client]
@@ -502,10 +534,23 @@ $ git fetch -q https://github.com/agency/notes main && git log --format=%s FETCH
 lore: replay local work onto epoch 1
 lore: compact store history (epoch 1)
 lore: store set agency
+lore: store set agency
 lore: actor register act_d431…313a
 lore: snapshot of the store history before 2026-10-03
 ```
 <!-- /example -->
+
+A rewrite lore cannot re-do that way (a higher epoch someone pushed by hand, a compaction by a member, or a snapshot that differs from what the old history allows) is refused on every copy: the sync says `the store's history was rewritten to epoch N by <name> <email> and this clone cannot verify it (<why>); it stays on its own history: check it with lore store compact --store <url> --verify and ask an admin`, pushes nothing and keeps the copy as it was. A new copy made after a compaction starts from the snapshot and trusts it as any copy trusts a store's first commit; `lore store compact --store <store> --verify` fetches the archive, replays its roster and re-does the rewrite, back through every earlier compaction:
+
+<!-- example: store-push#compact only=9 -->
+```console
+# bob, in website
+$ lore store compact --store agency --verify
+✓ store agency: epoch 1 verified against its archive refs/lore-archive/epoch-0 (old tip dfd8dc87ab36): the snapshot is the trusted view of the old history and every kept commit is unchanged
+```
+<!-- /example -->
+
+To put the old history back, an admin runs `lore store compact --store <store> --undo-epoch <n>`, where `<n>` is the epoch the newest compaction replaced (`lore store show` names the current one): the archived history comes back with every write made since on top of it, as the next epoch (epochs only go up, so every copy takes it through the same check), and the compacted history is archived in turn. It asks first, like the compaction, and is behind the same flag.
 
 ## Try it
 

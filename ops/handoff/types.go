@@ -9,6 +9,7 @@ import (
 	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/ops/content"
 
+	"github.com/thesatellite-ai/lore/ops/internal/morehits"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -41,10 +42,21 @@ type AddIn struct {
 	Task  string `json:"task,omitempty" flag:"task" desc:"the task it is about (its mission is recorded too)"`
 	Body  string `json:"body,omitempty" flag:"body" desc:"the handoff text" ui:"widget=markdown"`
 	Text  string `json:"text,omitempty" arg:"0" rest:"true" argof:"body" desc:"the handoff text, instead of --body"`
-	Store string `json:"store,omitempty" flag:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	Store string `json:"store,omitempty" flag:"store" desc:"shared:write-to"`
 	// Project is the project the handoff belongs to.
 	Project string `json:"project,omitempty" flag:"project" desc:"the project (prj_ id or name; default the repo's one project)"`
 }
+
+// TargetField implements op.TargetFielder: --store is this op's write
+// target (its --to is the old alias of --for), so the Runner treats it as
+// it treats `--to` for every other kind: team/company and folder names
+// resolved, a `<store>/<folder>` attached and made the call's target, so
+// the actor and project rows the write makes land there too (devco D-966:
+// a repo linked to another folder refused "no store named
+// <store>/<folder> is attached" writing the actor row).
+func (AddIn) TargetField() string { return "store" }
+
+var _ op.TargetFielder = AddIn{}
 
 // ListIn is the input of handoff.list.
 type ListIn struct {
@@ -162,6 +174,9 @@ type SearchOut struct {
 	Query         string      `json:"query"`
 	Count         int         `json:"count"`
 	Data          []SearchHit `json:"data"`
+	// More says the hits are cut at --limit: more rows in scope match
+	// (devco D-770; ten listed of fifty read as the whole answer).
+	More bool `json:"more,omitempty" desc:"more rows match than are listed; raise --limit to list more"`
 }
 
 // hitBodyWidth is v0.1.17's search line cut of the body (trunc(body, 80)).
@@ -177,6 +192,7 @@ func (o SearchOut) Text() string {
 	for _, h := range o.Data {
 		b.WriteString(h.ID + " [" + h.Row.StatusStr + "] " + cut(h.Row.Body, hitBodyWidth) + "\n")
 	}
+	b.WriteString(morehits.Line(o.More, len(o.Data)))
 	return b.String()
 }
 

@@ -36,6 +36,11 @@ import (
 // rowFileExt is a row file's extension.
 const rowFileExt = ".json"
 
+// showCommand is the read of any one row by id (`lore show`, the row.show
+// op's top-level name) that the notes of a row in an unattached folder
+// name with --store (devco:D-923).
+const showCommand = defaultCommandName + " show"
+
 // idArg is the row id an operation's first positional argument holds, ""
 // when it takes none or the value is no row id.
 func idArg(e op.Entry, d op.Decoder) string {
@@ -75,7 +80,12 @@ type idSearch struct {
 // attachFolderOfID is the B2-21 step (see the file comment); the returned
 // search is non-nil when the id was not found anywhere, for the hint.
 func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*idSearch, error) {
-	id := idArg(e, d)
+	return a.attachFolderOfRow(ctx, idArg(e, d))
+}
+
+// attachFolderOfRow is attachFolderOfID for the row id id ("" or no row
+// id: nothing to do). batchundo_folders.go runs it for the rows of a batch.
+func (a *App) attachFolderOfRow(ctx context.Context, id string) (*idSearch, error) {
 	if id == "" {
 		return nil, nil
 	}
@@ -88,6 +98,17 @@ func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*
 		return nil, nil // the operation reports the open error itself
 	}
 	src, got, gerr := eng.Get(ctx, engine.Ref{ID: anyID})
+	// attachedGone is the tombstone an attached store holds for id. It is
+	// no answer yet (devco:D-923, bug hunt H-181): `lore row move --id X
+	// --to <store>/<other folder>` leaves a tombstone where the row was, so
+	// in a linked repo (or one attaching the folder the row left) every
+	// by-id command answered "X was deleted from <store>" although the row
+	// lives on, by the same id, in the folder it moved to. The folders are
+	// searched first; only when none holds the row live does the tombstone
+	// answer, as before.
+	var attachedGone *goneRow
+	goneLoc := "" // the tombstoning store's place: read already, never searched again
+	repoGone := false
 	if gerr == nil && got.Deleted {
 		// devco:D-590: an attached store holds the row's tombstone (Get
 		// returns tombstones); the read's not-found says where and when
@@ -96,18 +117,28 @@ func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*
 		// ref keeps its own purge list and dated answer (live_notfound.go
 		// whyMissingCode), which a purge before a sync only reaches there.
 		if src == store.SourceRepo {
-			return nil, nil
+			repoGone = true
+		} else {
+			day := ""
+			if !got.HLC.Wall.IsZero() {
+				day = got.HLC.Wall.UTC().Format(dayLayout)
+			}
+			// a purged id is gone for good: E_PURGED, never the trash list
+			// (an unreadable list counts as purged, as purgedInFolderOf)
+			purged, perr := eng.IsPurged(ctx, src, anyID)
+			attachedGone = &goneRow{id: id, place: string(src), day: day, purged: purged || perr != nil}
+			goneLoc = eng.LocationOf(src)
+			if attachedGone.purged {
+				return &idSearch{id: id, gone: attachedGone}, nil // purged ids never move
+			}
 		}
-		day := ""
-		if !got.HLC.Wall.IsZero() {
-			day = got.HLC.Wall.UTC().Format(dayLayout)
-		}
-		// a purged id is gone for good: E_PURGED, never the trash list
-		// (an unreadable list counts as purged, as purgedInFolderOf)
-		purged, perr := eng.IsPurged(ctx, src, anyID)
-		return &idSearch{id: id, gone: &goneRow{id: id, place: string(src), day: day, purged: purged || perr != nil}}, nil
-	}
-	if gerr == nil || !errs.Has(gerr, errs.NotFound) {
+	} else if gerr == nil {
+		// devco:D-934: found live here; a copy in a folder of a store
+		// attached whole (what lists read) is attached too, so the
+		// lookup sees both copies (idcopies.go)
+		a.attachCopiesBeside(ctx, id)
+		return nil, nil
+	} else if !errs.Has(gerr, errs.NotFound) {
 		return nil, nil
 	}
 	search := &idSearch{id: id}
@@ -121,6 +152,12 @@ func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*
 		// clone, which is under no setup's folders)
 		scan = a.cloneIDScan(ctx, sc)
 	}
+	// devco:D-755: a row in a folder of the personal store (me/<folder>)
+	// is found by id from any folder, as an org folder's row is
+	scan = a.withPersonalFolders(ctx, scan)
+	// devco:D-923: and the other folders of the stores .lore/stores.yaml
+	// attaches (a store outside any org reaches its folders only so)
+	scan = a.withAttachedStoreFolders(ctx, scan)
 	var gone *goneRow
 	for _, f := range scan.Folders {
 		name := f.Org
@@ -128,6 +165,12 @@ func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*
 			name = f.Label
 		}
 		target := name + targetSep + f.Folder
+		if goneLoc != "" && location(f.URL, f.Folder) == goneLoc {
+			// the folder whose store answered the tombstone: its clone's
+			// file may lag the store's own view (a trashed row reads live
+			// there), and the engine's answer for it stands
+			continue
+		}
 		search.folders = append(search.folders, target)
 		dir := f.Dir
 		if dir == "" {
@@ -149,8 +192,20 @@ func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*
 			continue
 		}
 		a.attachExtra(attach.Store{Name: store.Source(target), URL: f.URL, Folder: f.Folder, Branch: f.Branch})
-		_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s, which is not attached here; read from there for this command (lore store add … --folder %s attaches it for good)\n", id, target, f.Folder)
+		if name == attach.ReservedMe {
+			// devco:D-755: `me` is no name store add takes, and an id finds
+			// its personal folder from every folder: no step to print
+			_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s (your personal store); found there for this command\n", id, target)
+			return nil, nil
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s, which is not attached here; read from there for this command (every command by id finds it so; lists here leave it out: %s --store %s --id %s reads it with that folder named)\n", id, target, showCommand, target, id)
 		return nil, nil
+	}
+	switch {
+	case repoGone:
+		return nil, nil // the repo's read answers its own tombstone
+	case attachedGone != nil:
+		return &idSearch{id: id, gone: attachedGone}, nil
 	}
 	if gone != nil {
 		return nil, gone.err()
@@ -163,7 +218,7 @@ func (a *App) attachFolderOfID(ctx context.Context, e op.Entry, d op.Decoder) (*
 // (attached already: the read looked there).
 func (a *App) cloneIDScan(ctx context.Context, sc storeCheckout) orgFolderScan {
 	all := a.cloneFolderScan(ctx, sc)
-	out := orgFolderScan{Unread: all.Unread, Searched: all.Searched}
+	out := orgFolderScan{Unread: all.Unread, Searched: all.Searched, NoAccess: all.NoAccess}
 	for _, f := range all.Folders {
 		if f.Dir == sc.top && f.Folder == sc.folder {
 			continue
@@ -185,7 +240,7 @@ func (a *App) cloneFolderScan(ctx context.Context, sc storeCheckout) orgFolderSc
 	}
 	base := string(root.Name)
 	scan.Searched = append(scan.Searched, base)
-	own, err := storeFolders(ctx, sc.top)
+	own, err := storeFolders(ctx, sc.top, folderOf(ctx))
 	if err != nil {
 		scan.Unread[base] = err
 	}
@@ -206,6 +261,7 @@ func (a *App) cloneFolderScan(ctx context.Context, sc storeCheckout) orgFolderSc
 	for k, v := range others.Unread {
 		scan.Unread[k] = v
 	}
+	scan.NoAccess = others.NoAccess
 	return scan
 }
 

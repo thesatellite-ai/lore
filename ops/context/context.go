@@ -43,7 +43,7 @@ const errNeedsMode = "pass --for-file <path>, --for-task <id>, --topic <name>, -
 
 // errOneMode refuses two modes at once: the fetch answers one question, and
 // silently answering only one of two would read as the answer to both.
-const errOneMode = "pass only one of --for-file, --for-task, --topic, --topics, --for-prompt, --hook or --internal"
+const errOneMode = "pass only one of --for-file (--for-prompt may go with it), --for-task, --topic, --topics, --for-prompt, --hook or --internal"
 
 // FetchIn is the input of context.fetch (the v0.1.17 flags).
 type FetchIn struct {
@@ -55,7 +55,7 @@ type FetchIn struct {
 	ForTask      string `json:"for_task,omitempty" flag:"for-task" desc:"the task, its plan and links, then what applies to the files it names"`
 	Topic        string `json:"topic,omitempty" flag:"topic" desc:"every row tagged with this topic"`
 	Topics       bool   `json:"topics,omitempty" flag:"topics" desc:"list the topics with their counts"`
-	ForPrompt    string `json:"for_prompt,omitempty" flag:"for-prompt" desc:"rows matching this free text"`
+	ForPrompt    string `json:"for_prompt,omitempty" flag:"for-prompt" desc:"rows matching this free text; with --for-file, what the text adds to the rows for that file (one call for a change: the file and what it is for)"`
 	Hook         string `json:"hook,omitempty" flag:"hook" desc:"answer a tool hook (claude_code, codex, gemini_cli)"`
 	HookStdin    bool   `json:"hook_stdin,omitempty" flag:"hook-stdin" desc:"with --hook: read the hook input JSON from stdin"`
 	SessionStart bool   `json:"session_start,omitempty" flag:"session-start" desc:"with --hook: answer SessionStart (in a repo with no LORE.md the always-on rules first, then in-flight tasks, rows changed since your last session)"`
@@ -77,6 +77,28 @@ type Answer struct {
 	Text string
 	// Data is the --json "data" value, encoded (nil for a hook).
 	Data []byte
+	// Read is what a row fetch (--for-file, --for-prompt, --topic) read
+	// when nothing applied, nil otherwise: the composition root prints it
+	// under the empty line with what to run next (devco D-824).
+	Read *Reading
+}
+
+// NothingApplies is the line a row fetch prints when nothing applies. It
+// had a "<keywords>" placeholder in a try command that ran nowhere; what
+// was read and the next commands now follow it (devco D-824, as an empty
+// search since D-821).
+const NothingApplies = "(no rows apply here)"
+
+// Reading is what an empty row fetch read, so the answer can say it: the
+// stores and kinds, and how it read the file (its path, the folder scopes
+// covering it, its topic words), the prompt (its words) or the topic.
+type Reading struct {
+	Stores  []string
+	Kinds   []string
+	Path    string
+	Folders []string
+	Words   []string
+	Topic   string
 }
 
 // Host is the machinery behind lore context, supplied by the binary.
@@ -128,18 +150,23 @@ type FetchOut struct {
 	Data []FetchItem `json:"data,omitempty" desc:"the picks, the topic index (--topics) or the internal rows (--internal: id, table, _source and the row's own fields)"`
 	raw  RawJSON
 	text string
+	read *Reading
 }
 
-// FetchItem is one item of data: a pick (id, kind, why, bytes, meta) or a
-// topic line (name, counts).
+// FetchItem is one item of data: a pick (id, kind, why, bytes, meta,
+// stale, reverify) or a topic line (name, counts).
 type FetchItem struct {
-	ID     string            `json:"id,omitempty" desc:"a pick, an internal row: the row id"`
-	Kind   string            `json:"kind,omitempty" desc:"a pick: the row kind (rule, hotfix, memory, …)"`
-	Why    string            `json:"why,omitempty" desc:"a pick: why it applies"`
-	Bytes  int               `json:"bytes,omitempty" desc:"a pick: its size in the answer"`
-	Meta   map[string]string `json:"meta,omitempty" desc:"a pick with --meta: the row's metadata"`
-	Name   string            `json:"name,omitempty" desc:"--topics: the topic (tag) name"`
-	Counts TopicCounts       `json:"counts,omitzero" desc:"--topics: live rows per kind under the topic"`
+	ID    string            `json:"id,omitempty" desc:"a pick, an internal row: the row id"`
+	Kind  string            `json:"kind,omitempty" desc:"a pick: the row kind (rule, hotfix, memory, …)"`
+	Why   string            `json:"why,omitempty" desc:"a pick: why it applies"`
+	Bytes int               `json:"bytes,omitempty" desc:"a pick: its size in the answer"`
+	Meta  map[string]string `json:"meta,omitempty" desc:"a pick with --meta: the row's metadata"`
+	// Stale and Reverify: a pick stating a fact whose evidence changed
+	// after it was verified (devco:D-953).
+	Stale    string      `json:"stale,omitempty" desc:"a pick whose fact_evidence changed in git after fact_verified_at: stale: evidence changed since <day> (<files>)"`
+	Reverify string      `json:"reverify,omitempty" desc:"a stale pick: the command that clears it once the row and the code were read again"`
+	Name     string      `json:"name,omitempty" desc:"--topics: the topic (tag) name"`
+	Counts   TopicCounts `json:"counts,omitzero" desc:"--topics: live rows per kind under the topic"`
 }
 
 // TopicCounts is a topic line's counts per kind (the index's kinds).
@@ -162,7 +189,7 @@ func (o FetchOut) MarshalJSON() ([]byte, error) {
 // decoded into Data (a host whose JSON does not fit is E_INTERNAL, never a
 // silent empty list); --internal rows stay only in raw.
 func fetchOutOf(in FetchIn, a Answer) (FetchOut, error) {
-	out := FetchOut{raw: a.Data, text: a.Text}
+	out := FetchOut{raw: a.Data, text: a.Text, read: a.Read}
 	if len(a.Data) == 0 || in.Internal {
 		return out, nil
 	}
@@ -174,6 +201,15 @@ func fetchOutOf(in FetchIn, a Answer) (FetchOut, error) {
 
 // Text implements op.Texter.
 func (o FetchOut) Text() string { return o.text }
+
+// EmptyRead is what the fetch read when nothing applied; ok is false for
+// an answer that holds rows, or a mode that reads no rows (devco D-824).
+func (o FetchOut) EmptyRead() (r Reading, ok bool) {
+	if o.read == nil {
+		return Reading{}, false
+	}
+	return *o.read, true
+}
 
 // Ops returns the context operation bound to env, for op.NewRegistry.
 func Ops(env Env) []op.Entry {
@@ -228,9 +264,11 @@ func Fetch(ctx context.Context, h Host, in FetchIn, stdin io.Reader) (FetchOut, 
 
 // modes counts the fetch modes in names (--session-start, --hook-stdin,
 // --table, --search, --meta and --max-bytes refine a mode; they are none).
+// --for-file with --for-prompt is one mode: the change an agent is about
+// to make, its file and its words (devco D-815).
 func modes(in FetchIn) int {
 	n := 0
-	for _, on := range []bool{in.Internal, in.Hook != "", in.Topics, in.ForFile != "", in.ForTask != "", in.Topic != "", in.ForPrompt != ""} {
+	for _, on := range []bool{in.Internal, in.Hook != "", in.Topics, in.ForFile != "" || in.ForPrompt != "", in.ForTask != "", in.Topic != ""} {
 		if on {
 			n++
 		}

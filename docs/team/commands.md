@@ -212,7 +212,7 @@ Flags:
 ### `lore actor register`
 
 <!-- help: actor register -->
-Put yourself (or, with --kind agent, an agent you own) on the org roster
+Put yourself (or, with --kind agent|system|cron|plugin, an agent or bot you own) on the org roster
 
 ```text
 Usage:
@@ -223,12 +223,14 @@ Examples:
   lore actor register
   # register an agent you own
   lore actor register --kind agent --label agent-frontend --owner @alice
+  # register a nightly job that writes as cron:nightly-sync (you answer for it)
+  lore actor register --kind cron --label nightly-sync
 
 Flags:
       --json           print the result (or the error) as JSON
-      --kind string    human (default) or agent
-      --label string   with --kind agent: the session label
-      --owner string   with --kind agent: the owning human as @handle (default: you)
+      --kind string    human (default), agent, or a bot: system, cron, plugin (it then writes as LORE_ACTOR=<kind>:<label>)
+      --label string   with --kind agent: the session label; with a bot kind: its name
+      --owner string   with --kind agent or a bot kind: the owning human as @handle (default: you)
       --read-only      refuse writes (also LORE_READ_ONLY=1)
       --yes            answer yes to the confirmation without a terminal
 ```
@@ -264,8 +266,8 @@ Team profiles are in development for lore 0.1.18 (branch `feat/team-profiles`) a
 | Command | Usage | What it does |
 |---|---|---|
 | `lore actor show` | `lore actor show --id <actor> [--store s] [--json]` | the profile, contacts, company periods and project memberships |
-| `lore actor list` | `lore actor list [--store s] [--status s] [--archived] [--json]` | the roster; archived people only with `--archived`; in a repo nobody ran `lore init` in, it (and `actor show`) reads the org's roster store and leaves the repo untouched |
-| `lore actor edit` | `lore actor edit --actor <actor> [--display-name t] [--title t] [--timezone tz] [--location t] [--photo-url u] [--bio t] [--birthday d] [--clear f,f]` | change profile fields |
+| `lore actor list` | `lore actor list [--store s] [--status s] [--archived] [--with contacts,teams,profile,projects,periods,meta,all] [--json]` | the roster; archived people only with `--archived`; `--with` joins each person's parts into the list (one call for the whole people list, [Team profiles](profiles.md#memberships)); in a repo nobody ran `lore init` in, it (and `actor show`) reads the org's roster store and leaves the repo untouched |
+| `lore actor edit` | `lore actor edit --actor <actor> [--display-name t] [--title t] [--timezone tz] [--location t] [--photo-url u] [--bio t] [--birthday d] [--clear f,f] [--meta k=v]` | change profile fields and custom fields (metadata) |
 | `lore actor contact add` | `lore actor contact add --actor <actor> --type <type> --value <value> [--label l] [--primary] [--identity] [--note t] [--merge] [--yes]` | add a contact; `--merge` folds a duplicate actor of that email into this one |
 | `lore actor contact edit` | `lore actor contact edit --id <acn_id> [--value v] [--label l] [--primary] [--no-primary] [--identity] [--no-identity] [--note t]` | change a contact |
 | `lore actor contact remove` | `lore actor contact remove --id <acn_id> [--reason t]` | remove a contact (restorable from the trash) |
@@ -351,10 +353,12 @@ Examples:
   lore store set --store me --settings push=batch --settings push_every=10m
   # compact an org store's history older than 30 days
   lore store set --store team --settings compact=on --settings compact_after=30d
+  # keep one remote commit per write (a push folds them into one per author by default)
+  lore store set --store me --settings squash=off
 
 Flags:
       --json                   print the result (or the error) as JSON
-      --settings stringArray   key=value: push=now|batch|manual, push_every=5m, compact=on|off, compact_after=30d (required)
+      --settings stringArray   key=value: push=now|batch|manual, push_every=5m, squash=on|off, compact=on|off, compact_after=30d (required)
       --store string           the store: me (personal), an org's store (team, or its name), or a .lore/stores.yaml store (required)
 ```
 <!-- /help -->
@@ -375,6 +379,8 @@ Examples:
   lore store compact --store me --before 30d --dry-run
   # compact the personal store
   lore store compact --store me --yes
+  # check a compacted store against its archive
+  lore store compact --store me --verify
 
 Flags:
       --before string            squash history older than this age (e.g. 30d; default: the store's compact_after, else 30d)
@@ -385,6 +391,8 @@ Flags:
       --secret-ref stringArray   replace detected secrets with this vault reference (<manager>://<locator>; repeat once per finding)
       --secret-unstored          replace every detected secret with ${secret:unstored} and add a store-then-rotate task
       --store string             the store: me (personal), an org's store (team, or its name), or a .lore/stores.yaml store (required)
+      --undo-epoch string        put back the history the newest compaction archived (the epoch it replaced, e.g. 0) as a new epoch; writes made since are kept
+      --verify                   check this clone's compacted history against its archive (fetches it, replays the roster, re-does the rewrite); changes nothing
       --yes                      answer yes to the confirmation without a terminal
 ```
 <!-- /help -->
@@ -515,7 +523,7 @@ Flags:
 ### `lore live compact`
 
 <!-- help: live compact -->
-Rewrite the live ref to one commit with a higher epoch (keeps every row; a local backup is kept)
+Rewrite the live ref to one commit with a higher epoch and force-push it to the code repo's remote, which every clone fetches (keeps every row and a local backup; asks first, --yes without a terminal)
 
 ```text
 Usage:
@@ -524,8 +532,8 @@ Usage:
 Examples:
   # see what a compaction would do
   lore live compact --dry-run
-  # rewrite the live ref to one commit
-  lore live compact
+  # rewrite the live ref to one commit and push it to the remote
+  lore live compact --yes
 
 Flags:
       --dry-run   print what would happen, change nothing
@@ -534,28 +542,34 @@ Flags:
 ```
 <!-- /help -->
 
-Each compaction raises the epoch by exactly one. A live ref that is already one commit with no purged rows to drop has nothing to compact: the command says `nothing to compact: refs/lore/live is already 1 commit with no purged rows (epoch N, unchanged)`, writes nothing and keeps the epoch, so teammates are not sent through the re-apply path for nothing.
+A compaction force-pushes the rewritten ref to the code repo's remote, which every teammate's clone fetches, so it asks first: at a terminal it asks yes or no; without one it answers `E_NEEDS_CONFIRM` with a question naming the rewrite and the remote, changes nothing, and runs only as `lore live compact --yes`. `--dry-run` and a ref with nothing to compact never ask. It never pushes live writes that wait for `lore sync` (`live.autopush` off): while the remote has no live ref yet it compacts on this machine only and says so (`lore sync run` sends the compacted ref); while the remote has one and writes wait, it answers `E_REFUSED`, changes nothing, and names `lore sync run` to run first. Each compaction raises the epoch by exactly one. A live ref that is already one commit with no purged rows to drop has nothing to compact: the command says `nothing to compact: refs/lore/live is already 1 commit with no purged rows (epoch N, unchanged)`, writes nothing and keeps the epoch, so teammates are not sent through the re-apply path for nothing.
 
 ### `lore live restore`
 
 <!-- help: live restore -->
-Put the live rows back on the remote from the local copy after it was deleted or rewritten
+Put the live rows back on the remote from the local copy after it was deleted or rewritten (--fresh: push nothing, keep them in a local backup and start a new live ref; a remote with no live ref gets the old rows only with --publish)
 
 ```text
 Usage:
   lore live restore
 
 Examples:
-  # put the live rows back after the remote ref was deleted
+  # the remote is a new repository: keep the old live rows off it
+  lore live restore --fresh
+  # the remote ref was deleted (or the repo moved): publish the old live rows there
+  lore live restore --publish
+  # put the live rows back after the remote ref was rewritten
   lore live restore
 
 Flags:
-      --json   print the result (or the error) as JSON
-      --yes    answer yes to the confirmation without a terminal
+      --fresh     push nothing: keep the old live rows in a local backup ref and start a new live ref with the next live write
+      --json      print the result (or the error) as JSON
+      --publish   when the remote has no live ref any more (a new repository at the same url, or the ref deleted there): publish every old live row on it
+      --yes       answer yes to the confirmation without a terminal
 ```
 <!-- /help -->
 
-Someone deleted `refs/lore/live` on the server. From then on every live write, `lore sync` and `lore land` fail with `E_READ_ONLY` and `lore doctor` says why; `lore live restore` pushes the local copy back:
+Someone deleted `refs/lore/live` on the server, or the remote was replaced by a new empty repository at the same url (an old repo renamed away and a fresh one made under its name). Lore cannot tell the two apart and pushes nothing there on its own: from then on every live write and `lore land` fail with `E_READ_ONLY`, `lore sync` reports `! live rows not sent` and does the rest, and `lore doctor` says why; writes of rows that are not live (`lore memory add`, rules, …) go on. `lore live restore --fresh` pushes nothing: it keeps the old live rows in a local backup ref (`refs/lore-backup/live/<stamp>`) and the next live write starts a new live ref with only what is written from then on (the safe choice when the new repository must not get the old rows, e.g. it is about to be public). A plain `lore live restore` refuses there and pushes nothing; `lore live restore --publish` is the explicit yes that pushes the local copy back, publishing every live row on that remote. A live ref replaced on the remote by other history (the remote still has one) is put back by a plain `lore live restore`, as before:
 
 <!-- example: live-repair#live-ref-deleted only=3,4,5 -->
 ```console
@@ -566,11 +580,11 @@ remote: warning: allowing deletion of corrupt ref
 86dbae476bd6	HEAD
 86dbae476bd6	refs/heads/main
 $ lore task add --title 'close the books for Q1'
-ERROR: [E_READ_ONLY] the remote live ref was deleted or rewritten; lore stopped writing to it (your local copy is kept as refs/lore-backup/live/20261102T100020)
-  hint: run `lore live restore` to put your live rows back on the remote
+ERROR: [E_READ_ONLY] the remote has no live ref any more: it is a new repository at the same url, or the ref was deleted there; lore stopped writing live rows to it (your local copy is kept as refs/lore-backup/live/20261102T100020)
+  hint: to keep your old live rows off that remote, run `lore live restore --fresh` (pushes nothing: they stay in a local backup ref and the next live write starts a new live ref); to publish them there, run `lore live restore --publish`. Writes of rows that are not live go on meanwhile
 (exit 23)
-$ lore doctor | grep 'remote live ref'
-  - live: the remote live ref was deleted or rewritten; writes are stopped until `lore live restore`
+$ lore doctor | grep 'no live ref'
+  - live: the remote has no live ref any more: it is a new repository at the same url, or the ref was deleted there; live writes are stopped: to keep your old live rows off that remote, run `lore live restore --fresh` (pushes nothing: they stay in a local backup ref and the next live write starts a new live ref); to publish them there, run `lore live restore --publish`. Writes of rows that are not live go on meanwhile
 ```
 <!-- /example -->
 
@@ -578,6 +592,10 @@ $ lore doctor | grep 'remote live ref'
 ```console
 # alice, in billing
 $ lore live restore
+ERROR: [E_REFUSED] the remote has no live ref any more: it is a new repository at the same url, or the ref was deleted there; `lore live restore` would publish every old live row there, so it runs only with --publish; nothing was pushed
+  hint: to keep your old live rows off that remote, run `lore live restore --fresh` (pushes nothing: they stay in a local backup ref and the next live write starts a new live ref); to publish them there, run `lore live restore --publish`. Writes of rows that are not live go on meanwhile
+(exit 23)
+$ lore live restore --publish
 ✓ restored refs/lore/live: 3 rows (left out 0 already landed or purged)
 $ git ls-remote origin refs/lore/live
 601d2851af28	refs/lore/live
@@ -678,20 +696,29 @@ Move any row to another store, keeping its id (the old copy is tombstoned)
 
 ```text
 Usage:
-  lore move --id <id>
+  lore move [--id <id>]
 
 Examples:
   # move a row to your personal store
   lore row move --id mem_0c3a --to me
+  # move every row of a folder to another store, one commit per store (list first)
+  lore move --from notes/old --to notes/new --dry-run
 
 Flags:
-      --drop-internal      into a client repo: remove the row's internal metadata values instead of refusing
-      --id string          any row id (required)
-      --json               print the result (or the error) as JSON
-      --to string          the target store: repo | me | <store>[/<folder>] (required)
-      --with-children      a task: move its whole subtree too; every sub-task keeps its id and parent
-      --with-time string   totals | none: per-worker time totals for a task moved into a client repo (default: the time.client_share policy, none)
-      --yes                answer yes to the confirmation without a terminal
+      --drop-internal            into a client repo: remove the row's internal metadata values instead of refusing
+      --dry-run                  with --from: list what would move, write nothing
+      --from string              bulk move: every row of this store or folder (<store>[/<folder>], repo or me), in one commit at --to and one at --from
+      --id string                any row id (or --from for every row of a store or folder)
+      --json                     print the result (or the error) as JSON
+      --not-a-secret             keep a detected secret as a false positive (needs --reason; --yes without a terminal)
+      --reason string            why the detected text is not a secret (with --not-a-secret)
+      --secret-ref stringArray   replace detected secrets with this vault reference (<manager>://<locator>; repeat once per finding)
+      --secret-unstored          replace every detected secret with ${secret:unstored} and add a store-then-rotate task
+      --to string                the target store: repo | me | <store>[/<folder>] (required)
+      --where stringArray        with --from: only rows matching this filter (field=value, field~=text, created_at<2026-06-01, table=memories; repeatable, all must match)
+      --with-children            a task: move its whole subtree too; every sub-task keeps its id and parent
+      --with-time string         totals | none: per-worker time totals for a task moved into a client repo (default: the time.client_share policy, none)
+      --yes                      answer yes to the confirmation without a terminal
 ```
 <!-- /help -->
 
@@ -700,7 +727,7 @@ Flags:
 ### `lore check leaks`
 
 <!-- help: check leaks -->
-Check staged files and the commit message (hooks), or the tree structure (--ci), for internal or personal content
+Check staged files and the commit message (hooks), the tree structure (--ci) or the whole history (--history), for internal or personal content
 
 ```text
 Usage:
@@ -717,15 +744,20 @@ Examples:
   lore check leaks --as-client
   # every stored row with today's secret rules
   lore check leaks --rows
+  # every commit of the repo's history
+  lore check leaks --history
+  # every commit, as the client would read it, before a hand-over
+  lore check leaks --history --as-client
 
 Flags:
-      --as-client           check the whole repo as the client would see it (before a hand-over)
-      --ci                  CI mode: secrets in the files (and names) the pushed commits add or change, ids and structure of .lore/data; no store access, names nothing internal
+      --as-client           check the whole repo as the client would see it (before a hand-over); with --history, every file version and commit message too
+      --ci                  CI mode: secrets in the files (and names) the pushed commits add or change, ids and structure of .lore/data; no store access, names nothing internal. CI cannot read your private store: a not-a-secret allow kept in a store folder (where a linked repo saves them) is not seen here; the commit and pre-push hooks on each member's machine enforce it, and a committed .lore/data/secret_allows entry or .gitleaksignore line is seen
       --commit-msg string   also check this commit message file (the commit-msg hook's $1)
       --explain             print the rule, the source and the matched words of each finding
+      --history             scan every file version and commit message reachable from HEAD for secrets and, in a client repo or with --as-client, internal notes (each version read once), naming the commit that added each one; with --since, only the commits after that one
       --json                print the result (or the error) as JSON
       --rows                re-scan every stored row of every attached store with today's secret rules
-      --since string        with --ci: check the commits after this one (the last commit CI checked); default: the CI's own push range (GitHub Actions event, GitLab before-sha), else the commits since origin/HEAD, else the last 50 commits
+      --since string        with --ci: check the commits after this one (the last commit CI checked); default: the CI's own push range (GitHub Actions event, GitLab before-sha), else the commits since origin/HEAD, else the last 50 commits. With --history: check only the commits after this one
       --staged              check the staged files (default unless --commit-msg is given alone)
 ```
 <!-- /help -->
@@ -773,7 +805,7 @@ Available Commands:
 
 Flags:
       --for-file string     rules, hotfixes and notes for this path
-      --for-prompt string   rows matching this free text
+      --for-prompt string   rows matching this free text; with --for-file, what the text adds to the rows for that file (one call for a change: the file and what it is for)
       --for-task string     the task, its plan and links, then what applies to the files it names
       --hook string         answer a tool hook (claude_code, codex, gemini_cli)
       --hook-stdin          with --hook: read the hook input JSON from stdin
@@ -905,7 +937,7 @@ Flags:
       --template string          apply this task template (its name or ttp_ id); the title comes from the template
       --timebox duration         time box, e.g. 60m (active lease time summed across holders)
       --title string             the task title (several words are joined; omitted with --template)
-      --to string                store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo) (also --store)
+      --to string                where the row is written: a name from .lore/stores.yaml, me, <store>/<folder>, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo (also --store)
       --yes                      answer yes to the confirmation without a terminal
 ```
 <!-- /help -->
@@ -1181,7 +1213,7 @@ Flags:
       --starts-at string         when the mission's work starts (YYYY-MM-DD or a date phrase)
       --target string            target completion date (YYYY-MM-DD or a date phrase: eom, next fri, in 2w, …)
       --title string             the mission title (several words are joined) (required)
-      --to string                store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo) (also --store)
+      --to string                where the row is written: a name from .lore/stores.yaml, me, <store>/<folder>, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo (also --store)
       --yes                      answer yes to the confirmation without a terminal
 ```
 <!-- /help -->
@@ -1260,6 +1292,29 @@ Flags:
       --yes              answer yes to the confirmation without a terminal
 ```
 <!-- /help -->
+
+Inside a coding tool that names its session (Codex, Claude Code, OpenCode and others), `lore agent start` binds that tool session to the agent: every later command of the session, each one a new shell, writes as the agent without `LORE_ACTOR`, and `lore whoami` says `from: lore agent start in this <tool> session`. Another session of the tool stays `<you> via <tool>`, and `LORE_ACTOR` or `LORE_HUMAN=1` still win. The binding belongs to the person who started the agent: when the same tool session works in a repo where lore answers with another identity (another person, your personal setup, another org), its commands there stay `<that identity> via <tool>`. Started with `LORE_ACTOR` set, or with no stable identity, `lore agent start` binds nothing and prints the prefix instead.
+
+### `lore agent stop`
+
+<!-- help: agent stop -->
+End the agent this coding-tool session was bound to by `lore agent start`: its next commands are yours again
+
+```text
+Usage:
+  lore agent stop
+
+Examples:
+  # inside the coding tool, when the agent's work is done
+  lore agent stop
+
+Flags:
+      --json   print the result (or the error) as JSON
+      --yes    answer yes to the confirmation without a terminal
+```
+<!-- /help -->
+
+The tool's session-end hook (`lore setup --agent-hooks` installs it) ends the binding too.
 
 ### `lore task claim`
 
@@ -1557,7 +1612,7 @@ Flags:
       --reason string            why the detected text is not a secret (with --not-a-secret)
       --secret-ref stringArray   replace detected secrets with this vault reference (<manager>://<locator>; repeat once per finding)
       --secret-unstored          replace every detected secret with ${secret:unstored} and add a store-then-rotate task
-      --store string             store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)
+      --store string             where the row is written: a name from .lore/stores.yaml, me, <store>/<folder>, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo
       --task string              the task it is about (its mission is recorded too)
       --to string                deprecated alias of --for
       --yes                      answer yes to the confirmation without a terminal
@@ -1606,7 +1661,7 @@ Whether a row is live (seen by everyone at once, whatever branch they are on) de
 | Variable | Effect |
 |---|---|
 | `LORE_ORG` | choose the org entry for this shell or one command (rule 1 of org resolution); the only way, with `lore org use`, to select a staging entry |
-| `LORE_ACTOR` | the actor for this session; accepted only for **agent** actors on the org's roster (a human key here is ignored with a warning, and gate approvals never come from it). `lore agent start` prints it |
+| `LORE_ACTOR` | the actor for this session; accepted only for **agent** actors on the org's roster (a human key here is ignored with a warning, and gate approvals never come from it). `lore agent start` prints it; inside a coding tool that names its session it binds the session instead, so the tool's commands need no prefix |
 | `LORE_SESSION` | the agent session id recorded on claims; printed by `lore agent start` |
 | `LORE_LIVE_AUTOPUSH` | `0` = lore never touches the network on its own (same as `live.autopush: false`); live writes wait locally, coordination writes fail with `E_OFFLINE` |
 | `LORE_LIVE` | `0` = no live rows at all in this shell: every row behaves as before live rows existed (an escape hatch for a repo that cannot use them yet) |
@@ -1617,7 +1672,7 @@ Whether a row is live (seen by everyone at once, whatever branch they are on) de
 
 ## Config keys
 
-All keys live in `~/.lore/config.yaml` (mode 0600; `lore config check` validates it and names every problem). Keys under `live`, `lease`, `agents` and `merge_check` may also be set inside one `orgs[]` entry to override the top level for that org. A team can suggest org defaults in its store's `<org_folder>/lore-org.yaml`; for `defaults.client_repos` the store's value wins over a looser personal one.
+All keys live in `~/.lore/config.yaml` (mode 0600; `lore config check` validates it and names every problem). Keys under `live`, `lease`, `agents` and `merge_check` may also be set inside one `orgs[]` entry to override the top level for that org. A team suggests its org entry in its store's `<org_folder>/lore-org.yaml` ([its keys](../reference/config.md#org_folderlore-orgyaml)); where rows go in client repos is the team's `routing.client_repos` policy (`lore policy set --key routing.client_repos --value <kind>=<target> --to <store>/org --yes`), whose value wins over a looser personal `defaults.client_repos`.
 
 <!-- ds:block id=team-config-defaults-amp24fsn -->
 <!-- ds:block id=team-live-kinds-88j26q7s -->
@@ -1650,7 +1705,7 @@ All keys live in `~/.lore/config.yaml` (mode 0600; `lore config check` validates
 | `merge_check.adapter` | `none` | `github` asks `gh` whether a done task's pull request merged |
 | `default_branch` | from `origin/HEAD` | override the default branch |
 | `repo_orgs.<project-id>` | — | written by `lore org use`: this machine's org choice for one project |
-| `link_index.max_age` | `1h` | how old a cached link index may be when the store cannot be read |
+| `link_index.max_age` | `1h` | how old a cached link index may be when the store cannot be read; past it a repo linked only by its remote is not linked, and its reads name the folder as `link unknown ...; not searched` |
 | `untrusted_hosts` | — | hostname patterns of client-owned machines; `lore doctor` warns when stores are configured there |
 | `access` | — | this machine's way to canonical store urls: items of `url` (the prefix shared config uses) and `via` (yours, such as an ssh alias), applied per git call as `-c url.<via>.insteadOf=<url>` |
 

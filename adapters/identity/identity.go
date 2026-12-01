@@ -10,7 +10,9 @@
 // Resolution, first answer wins (CONFIG_GUIDE 5.1):
 //
 //  1. Inputs.FlagActor, then LORE_ACTOR (inside an org only agent:<label>
-//     actors are accepted; a human key there is ignored with a note);
+//     and bot actors, system:/cron:/plugin:<label>, are accepted; any
+//     other key there is ignored with a note every command prints,
+//     Resolved.ActorNote);
 //  2. the resolved org entry's identity (Inputs.Org), then the active
 //     solo setup's identity (Inputs.Setup, ONBOARDING_DESIGN 3.4: between
 //     the org entry and the top-level identity);
@@ -25,6 +27,8 @@
 //	Resolve → resolveChain (the person, steps above)
 //	  ├─ LORE_ACTOR / --actor answered → it wins; detection recorded only
 //	  ├─ LORE_HUMAN=1 → the person, declared_human (+ markers flagged)
+//	  ├─ the detected tool session bound by `lore agent start` → agent:<label>
+//	  │    and its LORE_SESSION (binding.go, devco:D-889)
 //	  ├─ a tool detected → agent:auto/<tool>/<owner short> (OQ8, OQ9)
 //	  ├─ CI, no tool → ci:<provider>/<repo>, kind system (OQ13)
 //	  └─ else the person
@@ -76,9 +80,42 @@ const (
 	KindSystem = "system"
 )
 
+// Bot kinds: a non-coding actor (a scheduled job, a plugin, an
+// integration) that writes on a person's behalf. Inside an org it must be
+// on the roster with an owner (`lore actor register --kind <kind>`), so
+// every row it writes names the person answerable for it (H-116).
+const (
+	KindCron   = "cron"
+	KindPlugin = "plugin"
+)
+
+// KindHook is the actors.kind of a git hook's own writes (schema
+// ActorKindHook): not a person either.
+const KindHook = "hook"
+
+// botKinds are the actors.kind values IsBotKind accepts.
+var botKinds = []string{KindSystem, KindCron, KindPlugin}
+
+// IsBotKind reports whether kind is a bot kind (system, cron, plugin).
+func IsBotKind(kind string) bool { return slices.Contains(botKinds, kind) }
+
+// BotKinds are the bot kinds, in the order help text lists them.
+func BotKinds() []string { return slices.Clone(botKinds) }
+
 // knownKinds are the stable-key prefixes that name an actors.kind value
 // (dbent/schema/enums.go ActorKind); anything else reads as human.
-var knownKinds = []string{KindHuman, KindAgent, "hook", "plugin", "cron", "system"}
+var knownKinds = []string{KindHuman, KindAgent, KindHook, KindPlugin, KindCron, KindSystem}
+
+// NonHuman reports whether kind is an actor kind that is not a person:
+// an agent, a bot (system, cron, plugin) or a hook. It is the one test
+// every agents.* policy and the agent-written trust mark go through
+// (PolicyAgent): a bot is refused and marked like an agent, never let
+// through as a person (H-259: LORE_ACTOR=plugin:<label> wrote into a
+// folder whose agents.no_write was "*", and its rules were not marked
+// agent-written). An anonymous person (auto) is a person.
+func NonHuman(kind string) bool {
+	return kind != KindHuman && slices.Contains(knownKinds, kind)
+}
 
 // kindSep separates a stable key's kind from its value.
 const kindSep = ":"
@@ -176,8 +213,9 @@ type Resolved struct {
 	Handle string
 	// Notes are one-line warnings worth printing (never fatal).
 	Notes []string
-	// Agent is the agent name policy checks see (Caller.Agent): the stable
-	// key of an agent identity, "" for a person or the CI actor.
+	// Agent is the stable key of an agent identity (detected or
+	// LORE_ACTOR=agent:<label>), "" for a person, a bot or the CI actor.
+	// Policy checks read PolicyAgent, which adds the bots.
 	Agent string
 	// Label is the actors.label: the tool slug of a detected agent, the
 	// provider of the CI actor.
@@ -187,8 +225,18 @@ type Resolved struct {
 	// Detection is what agent detection saw (nil when it did not run).
 	// Machine-local: never written into a row (R11, OQ14).
 	Detection *agentdetect.Result
+	// ActorNote says why an explicit --actor/LORE_ACTOR was not used (inside
+	// an org only agent and bot actors are); the open prints it on every
+	// command, so the value is never dropped without a word (H-116).
+	ActorNote string
+	// Session is the LORE_SESSION a tool binding gave (StepBound only):
+	// read it through SessionOf, where an explicit LORE_SESSION wins.
+	Session string
 	// DeclaredHuman is true when LORE_HUMAN=1 decided.
 	DeclaredHuman bool
+	// AgentDisplay is the mode a detected agent's display name was made
+	// with (StepDetected only): HidesTool reads it, ReownAgent keeps it.
+	AgentDisplay AgentDisplay
 	// Aliases are the person's earlier keys, oldest first (a solo setup's
 	// aliases:, or the key_aliases of the actor found at open after an
 	// email change made on another machine). The actor id is derived from
@@ -210,6 +258,21 @@ func (r Resolved) ActorKey() string {
 
 // ActorID is r's actor id: ActorID of ActorKey.
 func (r Resolved) ActorID() (ids.ID[ids.Actor], error) { return ActorID(r.ActorKey()) }
+
+// PolicyAgent is the name the agents.* policies and the agent-written
+// trust mark see for r (op.Caller.Agent): an agent's key, the stable key
+// of any other non-human actor (plugin:helper, cron:nightly; NonHuman),
+// "" for a person. Why: Agent holds agents only, so a bot read as a person
+// and passed agents.no_write (H-259).
+func (r Resolved) PolicyAgent() string {
+	if r.Agent != "" {
+		return r.Agent
+	}
+	if NonHuman(r.Kind) {
+		return r.StableKey
+	}
+	return ""
+}
 
 // Stable reports whether the next run on this machine gets the same key.
 func (r Resolved) Stable() bool { return r.Step != StepEphemeral && r.StableKey != "" }
@@ -243,21 +306,14 @@ func (r Resolved) PersonEmails() []string {
 	return out
 }
 
-// CommitEmailDomain is the non-routable domain of a commit e-mail lore
-// makes for a key that holds no address (an agent or CI key): such an
-// address in a store clone's git identity is never a person's.
-const CommitEmailDomain = commitEmailDomain
-
-// commitEmailDomain is the non-routable domain of a commit e-mail made for
-// a key that holds no address (agent:<label>, a machine key).
-const commitEmailDomain = "lore.invalid"
-
-// CommitSignature is the name and e-mail that sign a store commit as this
+// CommitSignature is the name and e-mail that sign a commit as this
 // identity when git has none of its own (FLAG4): the display name (the
-// key's value when unset) and the key's e-mail for a human:<email> key,
-// else the key made into a non-routable address (agent:ci becomes
-// agent.ci@lore.invalid, as v0.1.17's signatureEmail did). Both are ""
-// for an empty key.
+// key's value when unset) and the key's e-mail for a human:<email> key.
+// Both are "" for a key that holds no address (an agent or machine key,
+// a bare user name): lore never makes one up (devco:D-983; it was
+// agent.ci@lore.invalid, and an agent's "<person> via <tool>"
+// <agent.auto/…@lore.invalid> reached public remotes), so the caller falls
+// back to its next signer (Person() first for a detected agent).
 func (r Resolved) CommitSignature() (name, email string) {
 	if r.StableKey == "" {
 		return "", ""
@@ -270,10 +326,10 @@ func (r Resolved) CommitSignature() (name, email string) {
 	if name == "" {
 		name = value
 	}
-	if kind == KindHuman && strings.Contains(value, "@") {
-		return name, value
+	if kind != KindHuman || !strings.Contains(value, "@") {
+		return "", ""
 	}
-	return name, strings.ReplaceAll(r.StableKey, kindSep, ".") + "@" + commitEmailDomain
+	return name, value
 }
 
 // Inputs is everything Resolve reads; every field is a seam.
@@ -303,6 +359,9 @@ type Inputs struct {
 	// Detect runs agent detection (wire passes the real one); nil means
 	// no detection, so a caller that never asks gets today's chain.
 	Detect func() (agentdetect.Result, error)
+	// AgentDisplay is how a detected agent's display name reads
+	// (agentdisplay.go); zero is the default, "<person> via <tool>".
+	AgentDisplay AgentDisplay
 }
 
 // ErrOrgIdentityMissing is returned when the resolved org entry has no
@@ -386,13 +445,15 @@ func resolveOrg(in Inputs, getenv func(string) string) (Resolved, error) {
 	if actor == "" {
 		actor, step = strings.TrimSpace(getenv(EnvActor)), StepEnv
 	}
+	actorNote := ""
 	if actor != "" {
-		if kindOf(actor) == KindAgent && len(actor) > len(KindAgent+kindSep) {
+		if k := kindOf(actor); (k == KindAgent || IsBotKind(k)) && len(actor) > len(k+kindSep) {
 			r := fromKey(actor, "", step)
 			r.Org = in.Org.Name
 			return r, nil
 		}
-		notes = append(notes, string(step)+" ignored: in "+in.Org.Name+" only agent:<label> actors are accepted; you act as the org identity")
+		actorNote = string(step) + "=" + actor + " ignored: in " + in.Org.Name + " only agent:<label> and bot actors (" + strings.Join(botKinds, ":/") + ":<label>) are accepted; you act as the org identity"
+		notes = append(notes, actorNote)
 	}
 	key := strings.TrimSpace(in.Org.Identity.Key)
 	if key == "" {
@@ -400,7 +461,7 @@ func resolveOrg(in Inputs, getenv func(string) string) (Resolved, error) {
 			WithHint("run `lore identity set --org " + in.Org.Name + " --key human:<your --identity email>`")
 	}
 	r := fromKey(key, in.Org.Identity.Name, StepOrg)
-	r.Kind, r.Org, r.Handle, r.Notes = KindHuman, in.Org.Name, in.Org.Identity.Handle, notes
+	r.Kind, r.Org, r.Handle, r.Notes, r.ActorNote = KindHuman, in.Org.Name, in.Org.Identity.Handle, notes, actorNote
 	return r, nil
 }
 
@@ -529,11 +590,18 @@ func gitConfig(ctx context.Context, dir, key string) string {
 	return string(out)
 }
 
+// OSUserEnv are the variables the OS-user step reads, first non-empty
+// wins: USER (Unix), USERNAME (Windows). Exported so a test binary can drop
+// them and resolve the same identity in every shell (wire, devco:D-908).
+var OSUserEnv = []string{"USER", "USERNAME"}
+
 // osUser is human:$USER@<hostname>.
 func osUser(getenv func(string) string) (Resolved, bool) {
-	user := getenv("USER")
-	if user == "" {
-		user = getenv("USERNAME")
+	var user string
+	for _, k := range OSUserEnv {
+		if user = getenv(k); user != "" {
+			break
+		}
 	}
 	if user == "" {
 		return Resolved{}, false

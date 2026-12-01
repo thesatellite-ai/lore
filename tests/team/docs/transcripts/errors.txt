@@ -47,8 +47,8 @@ ERROR: [E_ORG_AMBIGUOUS] the patterns of 2 org entries match this repo (agency, 
 
 ### link unknown
 bob (work/website)$ lore memory add --body 'the client wants weekly demos'
-ERROR: [E_LINK_UNKNOWN] lore cannot tell whether this repo is a client repo: cannot read agency: github.com/agency/notes (never fetched)
-  hint: retry when the store is reachable, or pass --to repo|<org>|me to choose the target yourself
+ERROR: [E_LINK_UNKNOWN] cannot tell where this write belongs: org store agency, agency/org has no local copy and cannot be reached
+  hint: check which account the key logs in as (`ssh -T git@github.com`); a setup with that store's account (`lore setup`) reaches it through the account's host alias or key, or name the target: --to repo or --to <store>
 (exit 18)
 
 ### offline claim
@@ -62,10 +62,10 @@ lore: wrote ~/.lore/stores/agency/notes/client/memories/mem_162df51b7f78b785c97c
 ✓ mem_162df51b7f78b785c97c26b41ea89666 [agency/client]
   scope: [project]
 alice (work/website)$ lore sync
-lore: pushed store agency (the store clone: folders client, org): commit 601d285 to branch main (5 commits, 5 row files)
+lore: pushed store agency (the store clone: folders client, org): commit 601d285 to branch main (4 commits, 5 row files)
 store me: up to date
 store me/everywhere: up to date
-store agency/client: pushed (sent 5, received 0, merged 0, refused 0); rows: 3 sent
+store agency/client: pushed (sent 4, received 0, merged 0, refused 0); rows: 3 sent
 store agency/org: pushed (sent 2, received 0, merged 0, refused 0)
 
 ### store branch missing

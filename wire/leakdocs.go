@@ -25,14 +25,17 @@ package wire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/live"
+	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/logic/direction"
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
 	"github.com/thesatellite-ai/lore/logic/meta"
@@ -71,6 +74,28 @@ func leakCannotCheckErr(what string, cause error) error {
 // legitimately points at a client row match the client row's own id.
 var leakTextFields = []string{"title", "name", "body", "description", "reason", "notes", "message"}
 
+// leakGitCopyFields are prose fields lore fills by copying git itself, per
+// table: a commit link's message is the linked commit's own message (`lore
+// link add` reads it from git log). Why they are not indexed text: the text
+// came from a code repo, not from an internal note, so it must never block
+// the commit it was copied from. After a rebase or an amend that commit is
+// new to the push and its message equals the link row word for word; the
+// guard refused it as a leak of the link row (issue #127). A row's meta
+// values stay indexed: a person writes those.
+var leakGitCopyFields = map[row.Table]map[string]bool{
+	schema.TableCommitLinks: {leakCommitLinkMessage: true},
+}
+
+// leakCommitLinkMessage is the commit_links field holding the copied commit
+// message (schema linkDefs).
+const leakCommitLinkMessage = "message"
+
+// leakIsGitCopy reports whether field f of table t is a copy of git text
+// (leakGitCopyFields), which the text rule never reads.
+func leakIsGitCopy(t row.Table, f string) bool {
+	return leakGitCopyFields[t][f]
+}
+
 // leakStoreLabelPrefix starts the label a finding names for a row's store.
 const leakStoreLabelPrefix = "store "
 
@@ -95,39 +120,22 @@ func (a *App) LeakCheckDocs(ctx context.Context, res *OrgResolution, where strin
 // each finding's rule, its full detail and the internal row's source
 // (`lore check leaks|pr-body --explain`, v0.1.17 leakBlockedError).
 func (a *App) LeakCheckDocsExplain(ctx context.Context, res *OrgResolution, where string, docs map[string][]byte, explain bool) error {
+	_, err := a.leakCheckDocsAllowed(ctx, res, where, docs, explain)
+	return err
+}
+
+// leakCheckDocsAllowed is LeakCheckDocsExplain that also returns the text
+// findings a text allow covered (#129), which `lore check leaks` names.
+func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, where string, docs map[string][]byte, explain bool) ([]leakcheck.Finding, error) {
+	docs = AddedLinesOnly(ctx, docs) // devco:D-728: a push reads only the lines its commits add
 	if len(docs) == 0 || res == nil {
-		return nil
+		return nil, nil
 	}
-	s, err := res.Situation(ctx)
-	if err != nil {
-		return leakCannotCheckErr("", err)
+	set, err := a.leakDocsSetupOf(ctx, res)
+	if err != nil || set == nil {
+		return nil, err // an own repo with a known link (or no project) is not checked
 	}
-	if s.ResolveErr != nil {
-		return leakCannotCheckErr("the org of this repo", s.ResolveErr)
-	}
-	client := s.Result.Role == orgresolve.RoleClient
-	if (s.Result.Role == orgresolve.RoleOwn && !s.Result.LinkUnknown) || s.ProjectID == "" {
-		return nil // an own repo with a known link (or no project) is not checked
-	}
-	expected, err := res.OrgStores(ctx)
-	if err != nil {
-		return leakCannotCheckErr("", err)
-	}
-	names := make([]store.Source, 0, len(expected))
-	for _, e := range expected {
-		names = append(names, e.Name)
-	}
-	rows, err := a.leakRows(ctx, client, names)
-	if err != nil {
-		return err
-	}
-	if client {
-		keys, kerr := a.List(ctx, store.SourceRepo, schema.TableMetaKeys)
-		if kerr != nil {
-			return leakCannotCheckErr("the repo's key rows", kerr)
-		}
-		rows = withRepoKeys(rows, keys)
-	}
+	s, rows := set.situation, set.rows
 	items := make([]leakcheck.Item, 0, len(docs))
 	for p, b := range docs {
 		label := where + " " + p
@@ -137,15 +145,111 @@ func (a *App) LeakCheckDocsExplain(ctx context.Context, res *OrgResolution, wher
 		items = append(items, leakcheck.Item{Where: label, Path: p, Content: b, LiveRow: liveRowDoc(where, p)})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
-	fs := leakcheck.Blocking(a.leakCheckByProject(ctx, items, leakcheck.NewIndex(rows, nil), leakcheck.Options{RepoProjectID: s.ProjectID, ClientRepo: client})) // per monorepo project folder (leakdocs_projects.go)
-	fs, moved := withoutSelfMatches(where, fs, rows)
+	all := a.leakCheckByProject(ctx, items, set.idx, set.opts) // per monorepo project folder (leakdocs_projects.go)
+	fs, moved := withoutSelfMatches(where, leakcheck.Blocking(all), rows)
 	if len(fs) == 0 {
-		return nil
+		return textAllowed(all), nil
 	}
 	if moved {
-		return leakBlocked(leakWhereMove, fs, explain)
+		return nil, leakBlocked(leakWhereMove, fs, explain)
 	}
-	return leakBlocked(where, fs, explain)
+	return nil, withUnlistedHint(leakBlocked(where, fs, explain), UnlistedOwnStep(UnlistedClientRepo(s.Result.Org, s.Result.Links, s.ClassRemotes())))
+}
+
+// leakDocsSetup is what F16 checks text against in this repo: its
+// situation, the internal rows (with the repo's own key rows in a client
+// repo), their index and the check options (the text allows of #129).
+// The commit check and `lore check leaks --history` (H-262) share it, so
+// a passage the commit hook refuses is refused in an old version too.
+type leakDocsSetup struct {
+	situation *orgcfg.Situation
+	rows      []leakcheck.IndexRow
+	idx       *leakcheck.Index
+	opts      leakcheck.Options
+}
+
+// leakDocsSetupOf builds the leakDocsSetup of the repo res resolves; nil
+// (no error) for a repo F16 does not check (an own repo with a known
+// link, or no project). An unreadable store refuses (fail closed).
+func (a *App) leakDocsSetupOf(ctx context.Context, res *OrgResolution) (*leakDocsSetup, error) {
+	if res == nil {
+		return nil, nil
+	}
+	s, err := res.Situation(ctx)
+	if err != nil {
+		return nil, leakCannotCheckErr("", err)
+	}
+	if s.ResolveErr != nil {
+		return nil, leakCannotCheckErr("the org of this repo", s.ResolveErr)
+	}
+	client := s.Result.Role == orgresolve.RoleClient
+	if (s.Result.Role == orgresolve.RoleOwn && !s.Result.LinkUnknown) || s.ProjectID == "" {
+		return nil, nil // an own repo with a known link (or no project) is not checked
+	}
+	expected, err := res.OrgStores(ctx)
+	if err != nil {
+		return nil, leakCannotCheckErr("", err)
+	}
+	names := make([]store.Source, 0, len(expected))
+	for _, e := range expected {
+		names = append(names, e.Name)
+	}
+	// #133/#135: in a client repo the index reads every folder of the
+	// org's internal stores and none of the stores shared with the
+	// client's team (leakscope.go)
+	scope := a.leakScopeOf(s, client, a.leakAttached(ctx, expected))
+	var rows []leakcheck.IndexRow
+	var allows []leakcheck.TextAllow
+	err = a.withExtra(scope.Extra, func() error {
+		var rerr error
+		rows, rerr = a.leakRows(ctx, client, names, scope.Shared, scope.NoMeta)
+		if rerr != nil {
+			return rerr
+		}
+		allows, rerr = leakTextAllows(ctx, a, rows) // #129, before the repo's own key rows join rows
+		return rerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if client {
+		keys, kerr := a.List(ctx, store.SourceRepo, schema.TableMetaKeys)
+		if kerr != nil {
+			return nil, leakCannotCheckErr("the repo's key rows", kerr)
+		}
+		rows = withRepoKeys(rows, keys)
+	}
+	return &leakDocsSetup{situation: s, rows: rows, idx: leakcheck.NewIndex(rows, nil),
+		opts: leakcheck.Options{RepoProjectID: s.ProjectID, ClientRepo: client, TextAllows: allows}}, nil
+}
+
+// textAllowed are the findings of fs a text allow covered (#129).
+func textAllowed(fs []leakcheck.Finding) []leakcheck.Finding {
+	var out []leakcheck.Finding
+	for _, f := range fs {
+		if f.Allowed.ID != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// withUnlistedHint adds why (UnlistedOwnStep) to a client repo's leak
+// refusal. devco D-706: a commit refused in a repo that is a client repo
+// only by the fail-closed default never said that it was, nor how an own
+// repo of the org stops being one.
+func withUnlistedHint(err error, why string) error {
+	var e *errs.Error
+	if why == "" || !errors.As(err, &e) {
+		return err
+	}
+	out := *e
+	if out.Hint == "" {
+		out.Hint = why
+	} else {
+		out.Hint += "; " + why
+	}
+	return &out
 }
 
 // leakWhereMove names a write that carries an internal row to the client
@@ -203,13 +307,26 @@ func leakBlocked(where string, fs []leakcheck.Finding, explain bool) error {
 	seen := map[string]bool{}
 	for _, f := range fs {
 		detail := f.Describe(explain)
-		fmt.Fprintf(&b, "\n  %-40s %s", f.Where, detail)
+		at := f.Where
+		if f.Line > 0 && f.Path != "" && f.Path != where {
+			at += ":" + strconv.Itoa(f.Line) // devco:D-720: name the line that matched
+		}
+		fmt.Fprintf(&b, "\n  %-40s %s", at, detail)
 		if f.Rule == leakcheck.RuleActor {
 			continue // its detail says what to remove; `lore actor delete` is refused (v0.1.17 leakFix gives none)
 		}
 		h := leakFix(where, f.Path)
 		if f.Detail == leakcheck.DetailOtherProject {
 			h = otherProjectFix // two project rows: re-point, never move or delete the row (b-flow3)
+		}
+		if metaEmailHit(f) {
+			h = metaEmailFix // lore 0.1.18's migrated_by: migrate run rewrites it (devco:D-705)
+		}
+		if f.Rule == leakcheck.RuleText && where != leakWhereMove {
+			h += "; " + textAllowFix(f, where) // #129: approved public text the note quotes
+		}
+		if (f.Rule == leakcheck.RuleExactToken || f.Rule == leakcheck.RuleKeyPair) && where != leakWhereMove {
+			h += "; " + metaAllowFix(f, where) // #138: a metadata value that is public
 		}
 		if !seen[h] {
 			seen[h] = true
@@ -258,6 +375,20 @@ func leakFix(where, path string) string {
 		return fmt.Sprintf("Not moved: %s carries text of an internal note named above, which stays internal. Remove that part from %s, then move it again; nothing written", id, id)
 	}
 	return "move the row to the org (`lore move --id <id> --to <org>`) or delete it; the rows stay on the live ref until then"
+}
+
+// metaEmailFix is the fix of a roster email in lore's own _meta.json: lore
+// 0.1.18's migrate recorded migrated_by as "Name <email>", and this
+// release's migrate run keeps the name only (wire/migratedby.go
+// migrateMigratedByEmail). "Remove the internal text" sent the person to
+// hand-edit a file lore writes (devco:D-705 follow-up).
+const metaEmailFix = rowfs.RepoMetaPath + " names a person's email in migrated_by (lore 0.1.18 wrote it there): run `lore migrate run`, which keeps the name only, then commit again"
+
+// metaEmailHit reports whether f is a roster email found in a project's
+// .lore/data/_meta.json (any folder of a monorepo).
+func metaEmailHit(f leakcheck.Finding) bool {
+	return strings.HasPrefix(f.Detail, leakcheck.DetailRosterEmail) &&
+		(f.Path == rowfs.RepoMetaPath || strings.HasSuffix(f.Path, "/"+rowfs.RepoMetaPath))
 }
 
 // otherProjectFix is the fix of a "row of another project" finding: the
@@ -343,14 +474,18 @@ type leakReader interface {
 var _ leakReader = (*App)(nil)
 
 // leakRows is the index rows of every attached store internal to this repo
-// (see the file comment); expected stores must be attached.
-func (a *App) leakRows(ctx context.Context, client bool, expected []store.Source) ([]leakcheck.IndexRow, error) {
-	return leakRowsFrom(ctx, a, client, expected)
+// (see the file comment); expected stores must be attached. shared names
+// the attached stores shared with a client repo's team (leakScope.Shared):
+// never indexed, whatever their class (#133); noMeta names the attached
+// org stores the repo is not linked to (leakScope.NoMeta): indexed without
+// their metadata values (#138).
+func (a *App) leakRows(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, error) {
+	return leakRowsFrom(ctx, a, client, expected, shared, noMeta)
 }
 
 // leakRowsFrom is leakRows over any leakReader; a read that fails refuses
 // (E_LEAK_BLOCKED "cannot check"), never counts as empty.
-func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []store.Source) ([]leakcheck.IndexRow, error) {
+func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, error) {
 	idents, err := a.StoreIdentities(ctx)
 	if err != nil {
 		return nil, leakCannotCheckErr("", err)
@@ -366,7 +501,7 @@ func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []sto
 	}
 	var out []leakcheck.IndexRow
 	for _, si := range idents {
-		if si.Shareable {
+		if si.Shareable || shared[si.Name] {
 			continue
 		}
 		class, err := a.StoreClass(ctx, si.Name)
@@ -382,12 +517,13 @@ func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []sto
 			return nil, leakCannotCheckErr("store "+string(si.Name), err)
 		}
 		keys := leakKeysOf(keyRows)
+		withMeta := !noMeta[si.Name] // #138: no metadata values of a store the repo is not linked to
 		for _, t := range CoreTables() {
 			rows, err := a.List(ctx, si.Name, t)
 			if err != nil {
 				return nil, leakCannotCheckErr("store "+string(si.Name), err)
 			}
-			out = append(out, leakIndexRows(rows, t, si.Name, label, keys)...)
+			out = append(out, leakIndexRows(rows, t, si.Name, label, keys, withMeta)...)
 		}
 		if !client {
 			// the roster's ids and emails are internal details for a linked
@@ -510,8 +646,11 @@ func fieldBool(r row.Row, f string) bool {
 // leakIndexRows turns live rows of one table into index rows: prose
 // fields and metadata as text, internal or sensitive metadata values as
 // tokens (an unknown key counts as internal), an internal key row's name.
-// Tombstones carry no text and are skipped.
-func leakIndexRows(rows []row.Row, t row.Table, src store.Source, label string, keys map[string]leakKey) []leakcheck.IndexRow {
+// Tombstones carry no text and are skipped. Without withMeta (an org
+// store the repo is not linked to, #138) the rows' metadata values are
+// left out: neither text nor tokens nor internal key names, so only ids
+// and prose are indexed.
+func leakIndexRows(rows []row.Row, t row.Table, src store.Source, label string, keys map[string]leakKey, withMeta bool) []leakcheck.IndexRow {
 	out := make([]leakcheck.IndexRow, 0, len(rows))
 	for _, r := range rows {
 		if r.Deleted {
@@ -519,12 +658,18 @@ func leakIndexRows(rows []row.Row, t row.Table, src store.Source, label string, 
 		}
 		var texts []string
 		for _, f := range leakTextFields {
+			if leakIsGitCopy(t, f) {
+				continue
+			}
 			if s := fieldText(r, f); s != "" {
 				texts = append(texts, s)
 			}
 		}
 		var tokens []leakcheck.Token
 		for kid, j := range r.Meta {
+			if !withMeta {
+				break
+			}
 			en, err := meta.DecodeEntry(j)
 			if err != nil {
 				continue // lint reports an entry that does not decode
@@ -544,7 +689,7 @@ func leakIndexRows(rows []row.Row, t row.Table, src store.Source, label string, 
 		sort.Strings(texts)
 		slices.SortFunc(tokens, func(a, b leakcheck.Token) int { return strings.Compare(a.Key+"\x00"+a.Value, b.Key+"\x00"+b.Value) })
 		ir := leakcheck.IndexRow{ID: r.ID.String(), Table: t.String(), Label: label, Source: string(src), Texts: texts, Tokens: tokens}
-		if t == schema.TableMetaKeys && fieldBool(r, leakKeyInternal) {
+		if withMeta && t == schema.TableMetaKeys && fieldBool(r, leakKeyInternal) {
 			ir.KeyNames = []string{fieldText(r, leakKeyName)}
 		}
 		out = append(out, ir)
