@@ -713,10 +713,16 @@ func (a *App) FindingMatchHash(ctx context.Context, r row.Row, field, rule, fing
 
 var _ opssettings.FileAllower = (*App)(nil)
 
-// RepoFilePath implements opssettings.FileAllower: p (absolute, or
-// relative to the working directory when that is inside the repo, else to
-// the repo top) as a slash path relative to the repo top, the key the
-// commit check compares with. A path outside the repo is refused.
+// RepoFilePath implements opssettings.FileAllower: p as a slash path
+// relative to the repo top, the key the commit check compares with. An
+// absolute p, or one starting with ./ or ../, is read as usual (from the
+// working directory). Any other relative p is the path a refused commit or
+// push printed, which is relative to the repo top (H-310, #231): it is read
+// from the working directory when a file is there and from the repo top when
+// one is there, so the printed allow line works in any folder of the repo,
+// also in a lore project in a subfolder. When both name a file and they
+// differ, the person picks with ./ or the path from the working directory,
+// never a silent guess. A path outside the repo is refused.
 func (a *App) RepoFilePath(ctx context.Context, p string) (string, error) {
 	top := gitTop(ctx, a.opts.RepoDir)
 	if top == "" {
@@ -730,6 +736,19 @@ func (a *App) RepoFilePath(ctx context.Context, p string) (string, error) {
 			base = fspath.Canonical(wd)
 		}
 		abs = filepath.Join(base, p)
+		if base != top && !explicitlyRelative(p) {
+			fromTop := filepath.Join(top, p)
+			hereOK, topOK := repoFileExists(ctx, top, abs), repoFileExists(ctx, top, fromTop)
+			switch {
+			case topOK && !hereOK:
+				abs = fromTop
+			case topOK && hereOK && filepath.Clean(abs) != filepath.Clean(fromTop):
+				here, _ := filepath.Rel(base, abs)
+				up, _ := filepath.Rel(base, fromTop)
+				return "", errs.New(errs.InvalidInput, "--file "+p+" names two files: "+filepath.ToSlash(mustRel(top, abs))+" (from this folder) and "+filepath.ToSlash(p)+" (from the repo top)").
+					WithHint("say which: --file ./" + filepath.ToSlash(here) + " for the one in this folder, --file " + filepath.ToSlash(up) + " for the one a refused commit names")
+			}
+		}
 	}
 	abs = filepath.Join(fspath.Canonical(filepath.Dir(abs)), filepath.Base(abs))
 	rel, err := filepath.Rel(top, abs)
@@ -737,6 +756,36 @@ func (a *App) RepoFilePath(ctx context.Context, p string) (string, error) {
 		return "", errs.New(errs.InvalidInput, "secrets allow --file: "+p+" is not a file in this repo ("+top+")")
 	}
 	return filepath.ToSlash(rel), nil
+}
+
+// explicitlyRelative reports p starts with ./ or ../ (either separator):
+// the person named a path from the working directory on purpose.
+func explicitlyRelative(p string) bool {
+	s := filepath.ToSlash(p)
+	return s == "." || s == ".." || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../")
+}
+
+// repoFileExists reports abs (under top) is a file on disk or in the index
+// of the repo at top: a refused commit's file may be staged but gone from
+// disk, and the allow still names it.
+func repoFileExists(ctx context.Context, top, abs string) bool {
+	if fi, err := os.Lstat(abs); err == nil && !fi.IsDir() {
+		return true
+	}
+	rel, err := filepath.Rel(top, abs)
+	if err != nil || !within(top, abs) {
+		return false
+	}
+	out, err := gitRun{dir: top, args: []string{"ls-files", "--cached", "--", filepath.ToSlash(rel)}}.output(ctx)
+	return err == nil && strings.TrimSpace(string(out)) == filepath.ToSlash(rel)
+}
+
+// mustRel is filepath.Rel(base, p), or p when they share no root.
+func mustRel(base, p string) string {
+	if r, err := filepath.Rel(base, p); err == nil {
+		return r
+	}
+	return p
 }
 
 // FileFindingHash implements opssettings.FileAllower: the match hash of
