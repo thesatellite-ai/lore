@@ -492,14 +492,15 @@ const keepMember = fieldSeverity + ":" + schema.HotfixSeverityLow + "," + schema
 // on company ground (the org folder, a store root, every project folder of
 // the company store): it takes the warning out of what every repo reading
 // it is told, an admin's change like a company must rule (devco D-637,
-// D-681; profilestore.RequireAdminAt). line is
-// the command the admin runs. A bad or missing id passes: edit answers it.
+// D-681), or in a team's own folder a member of that team's (devco
+// D-1039; profilestore.RequireTeamOrAdminAt). line is the command the
+// admin runs. A bad or missing id passes: edit answers it.
 func (o ops) guardCompanyPinned(ctx context.Context, id, does, line string) error {
 	it, err := kn.Show(ctx, o.env, noun, id)
 	if err != nil || !pinnedSeverity(kn.Field(it.Row, fieldSeverity)) {
 		return nil
 	}
-	return profilestore.RequireAdminAt(ctx, o.env, it.Source, does, line)
+	return profilestore.RequireTeamOrAdminAt(ctx, o.env, it.Source, does, line)
 }
 
 // edit patches the given fields.

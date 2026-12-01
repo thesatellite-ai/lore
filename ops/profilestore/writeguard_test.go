@@ -45,6 +45,16 @@ func TestWriteGuardRoleRule(t *testing.T) {
 		"handle":                txt(t, "web"),
 		schema.FieldTeamMembers: txt(t, member.String()),
 	}})
+	// the member is also on a team named org: the org folder is no team's
+	// folder, only an admin writes there (devco D-1039)
+	orgTeam, err := ids.ParseAny("tem_" + strings.TrimPrefix(member.String(), "act_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem.Put(row.Row{Table: schema.TableTeams, ID: orgTeam, Fields: map[string]value.Value{
+		"handle":                txt(t, "org"),
+		schema.FieldTeamMembers: txt(t, member.String()),
+	}})
 	adm := newGroundEnv(t, admin, admin)
 
 	rule := func(sev, body string) row.Row {
@@ -57,11 +67,19 @@ func TestWriteGuardRoleRule(t *testing.T) {
 	gone := must
 	gone.Deleted = true
 	pol := row.Row{Table: schema.TablePolicies, ID: anyID("pol"), Fields: map[string]value.Value{"key": txt(t, "branches.shared")}}
+	hotfix := func(sev string) row.Row {
+		return row.Row{Table: schema.TableHotfixes, ID: anyID("hfx"), Fields: map[string]value.Value{"severity": txt(t, sev), "title": txt(t, "cache poisoned")}}
+	}
+	critical := hotfix("critical")
+	archived := must
+	archived.Fields = map[string]value.Value{"severity": txt(t, "must"), "body": txt(t, "never push"), "archived_at": txt(t, "2026-12-01T00:00:00Z")}
 
 	changes := map[string]engine.GuardedWrite{
 		"must body edit":   {Before: &must, After: edited},
 		"must delete":      {Before: &must, After: gone},
 		"must lowered":     {Before: &must, After: should},
+		"must archived":    {Before: &must, After: archived},
+		"hotfix lowered":   {Before: &critical, After: hotfix("low")},
 		"policy set":       {After: pol},
 		"policy unset":     {Before: &pol, After: func() row.Row { p := pol; p.Deleted = true; return p }()},
 		"add must":         {After: must},
@@ -75,10 +93,14 @@ func TestWriteGuardRoleRule(t *testing.T) {
 		member bool // the member may
 	}
 	var cells []cell
-	for _, c := range []string{"must body edit", "must delete", "must lowered", "policy set", "policy unset"} {
-		for _, src := range []store.Source{"agency/org", "agency/web", "agency"} {
+	for _, c := range []string{"must body edit", "must delete", "must lowered", "must archived", "hotfix lowered", "policy set", "policy unset"} {
+		for _, src := range []store.Source{"agency/org", "agency/app", "agency"} {
 			cells = append(cells, cell{src, c, false})
 		}
+		// devco D-1039: web is the folder of the member's team @web, so
+		// its must rules and critical/high hotfixes are theirs to edit,
+		// archive, lower and delete; a policy there stays an admin's
+		cells = append(cells, cell{"agency/web", c, !strings.HasPrefix(c, "policy")})
 		cells = append(cells, cell{"me", c, true}, cell{"client/app", c, true})
 	}
 	for _, c := range []string{"add must", "add should", "raise to must"} {

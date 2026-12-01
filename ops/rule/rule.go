@@ -659,7 +659,8 @@ const keepMember = fieldSeverity + ":" + schema.RuleSeverityShould + "," + schem
 // company ground (the org folder, a store root, every project folder of
 // the company store: profilestore.CompanyGround) out of what every repo
 // reading it is told: a lower severity, archive, delete (devco D-637,
-// D-681). Only an admin of the org makes it (profilestore.RequireAdminAt);
+// D-681). Only an admin of the org makes it, or in a team's own folder a
+// member of that team (profilestore.RequireTeamOrAdminAt, devco D-1039);
 // line is the command the admin runs. A should/may rule and a rewording
 // pass. A bad or missing id passes: the op answers it.
 func (o ops) guardCompanyMust(ctx context.Context, id, does, line string) error {
@@ -667,7 +668,7 @@ func (o ops) guardCompanyMust(ctx context.Context, id, does, line string) error 
 	if err != nil || kn.Field(it.Row, fieldSeverity) != schema.RuleSeverityMust {
 		return nil
 	}
-	return profilestore.RequireAdminAt(ctx, o.env, it.Source, does, line)
+	return profilestore.RequireTeamOrAdminAt(ctx, o.env, it.Source, does, line)
 }
 
 // search runs the full-text search.

@@ -198,7 +198,10 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 		// H-196: the member's write refreshes the private render over the
 		// budget, and the warning is still only an admin's (D-725)
 		own := wubRuleID.FindString(mo.Lore(mc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "web forms validate on the server", "--yes").OK(t).Never(t, wubWarn).Out())
-		mo.Lore(mc.Dir, "pin", "set", "--id", own, "--context", "line").Refused(t, "E_REFUSED", "only an admin of the org", "lore pin set --id "+own+" --context line")
+		// devco D-1039: web is the folder of Mo's team @web, so how its
+		// must rule shows is his; org/'s stays an admin's
+		mo.Lore(mc.Dir, "pin", "set", "--id", own, "--context", "line").OK(t)
+		mo.Lore(mc.Dir, "pin", "set", "--id", company, "--context", "line").Refused(t, "E_REFUSED", "only an admin of the org", "lore pin set --id "+company+" --context line")
 	})
 
 	s.Step("D-637/member-cannot-demote-company-rows", func() {
@@ -211,9 +214,11 @@ func TestStoryWUBudgetWarn(t *testing.T) {
 		web := wubRuleID.FindString(m.Lore(wc.Dir, "rule", "add", "--to", inWeb, "--severity", "must", "--body", "web releases are tagged", "--yes").OK(t).Out())
 		m.Lore(wc.Dir, "sync").OK(t)
 		mo.Lore(mc.Dir, "sync").OK(t)
-		mo.Lore(mc.Dir, "rule", "edit", "--id", web, "--severity", "should").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name, "nothing was written")
+		// devco D-1039: web is the folder of Mo's team @web, so lowering its
+		// must rule is his; its policy stays an admin's
+		mo.Lore(mc.Dir, "rule", "edit", "--id", web, "--severity", "should").OK(t)
 		mo.Lore(mc.Dir, "policy", "set", "--key", wubKey, "--value", "30000", "--to", inWeb, "--yes").Refused(t, "E_REFUSED", "only an admin of the org", wAdmin.Name)
-		mo.Lore(mc.Dir, "rule", "show", "--id", web).OK(t).Says(t, "must")
+		mo.Lore(mc.Dir, "rule", "show", "--id", web).OK(t).Says(t, "should")
 		// a should rule stays every member's
 		should := wubRuleID.FindString(mo.Lore(mc.Dir, "rule", "add", "--to", inWeb, "--severity", "should", "--body", "web copy uses sentence case", "--yes").OK(t).Out())
 		mo.Lore(mc.Dir, "rule", "edit", "--id", should, "--severity", "may").OK(t)

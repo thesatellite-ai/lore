@@ -8,9 +8,10 @@ package profilestore
 //	a policy of company ground (every key,
 //	  branch share/isolate and their undo)         refused  ok
 //	a company must rule / critical-high hotfix
-//	  (any field, delete, move, archive, pin)      refused  ok
+//	  (any field, delete, move, archive, pin)      only in the folder of a team they are on
 //	a new rule/hotfix/memory/decision, or one
-//	  raised to must, in a company folder          only in a folder of a team they are on
+//	  raised to must, in a company folder          only in the folder of a team they are on
+//	(the org folder and the store root are no team's folder: an admin's)
 //	a team (create, edit, rename, remove, who
 //	  is on it)                                    refused  ok
 //	any other row, the repo, the personal store    ok       ok
@@ -66,7 +67,8 @@ const (
 	ChangeFree = "free"
 	// ChangePolicy writes a policy of the place.
 	ChangePolicy = "policy"
-	// ChangePinned changes a company pinned row (any field, delete, move).
+	// ChangePinned changes a company pinned row (any field, delete, move):
+	// a member does it in the folder of a team they are on (devco D-1039).
 	ChangePinned = "pinned"
 	// ChangeAdd adds a row (or raises one to pinned): a member does it in
 	// a folder of a team they are on.
@@ -205,19 +207,21 @@ func (g WriteGuard) GuardWrite(ctx context.Context, target store.Source, writes 
 	// under the bare org name, which names no folder (devco D-694).
 	place := store.Source(labelOf(g.Env, src))
 	var refused []engine.GuardedWrite
-	var teams []string
-	teamsRead := false
+	owns, ownsRead := false, false
 	for _, w := range held {
-		if Classify(w) == ChangeAdd {
-			if !teamsRead {
-				t, terr := callerTeams(ctx, r)
-				if terr != nil {
-					return terr
+		if k := Classify(w); k == ChangeAdd || k == ChangePinned {
+			// a member of the team whose folder this is adds, edits,
+			// archives and lowers its rows, pinned ones included (devco
+			// D-1039, teamfolder.go); a policy or a team stays an admin's
+			if !ownsRead {
+				o, oerr := ownsFolder(ctx, r, place)
+				if oerr != nil {
+					return oerr
 				}
-				teams, teamsRead = t, true
+				owns, ownsRead = o, true
 			}
-			if slices.Contains(teams, folderOf(place)) {
-				continue // an add in the folder of a team they are on
+			if owns {
+				continue
 			}
 		}
 		refused = append(refused, w)
@@ -298,6 +302,10 @@ func guardWhy(src store.Source, kind string, w engine.GuardedWrite) string {
 	case ChangePolicy:
 		return id + " is a policy of the company folder " + string(src) + admin + "changes it"
 	case ChangePinned:
+		if f := folderOf(src); teamOwnsFolder(f) {
+			// devco D-1039: the folder's own team changes it too
+			return id + " is " + pinnedName(*w.Before) + " of the company folder " + string(src) + "; only an admin of the org or a member of @" + f + " changes it"
+		}
 		return id + " is " + pinnedName(*w.Before) + " of the company folder " + string(src) + admin + "changes it"
 	case ChangeTeam:
 		return id + ": " + TeamDoes(fieldText(w.After, "handle"))
@@ -327,7 +335,7 @@ func guardDoes(src store.Source, kind string, w engine.GuardedWrite) string {
 	case ChangePolicy:
 		return policyDoes + " " + string(src)
 	case ChangePinned:
-		return "change " + id + " (a must rule or a critical/high hotfix of the company folder " + string(src) + ", which every repo reading it is told)"
+		return "change " + id + " (a must rule or a critical/high hotfix of the company folder " + string(src) + ", which every repo reading it is told)" + teamFolderNote
 	case ChangeTeam:
 		return TeamDoes(fieldText(w.After, "handle"))
 	}
