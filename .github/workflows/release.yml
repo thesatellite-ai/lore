@@ -17,8 +17,10 @@ name: Release tag
 #                                 ref it runs on. Releases are built from
 #                                 dev: run it with --ref dev
 #                                 (gh workflow run release.yml --ref dev
-#                                 -f tag=vX.Y.Z); main is no longer part
-#                                 of a release.
+#                                 -f tag=vX.Y.Z). After the release the
+#                                 tag's tree is squashed into main as
+#                                 "lore vX.Y.Z [skip release]" (no tag
+#                                 here) and dev is re-cut from main.
 #
 # No binary is built here and no GitHub Release is created.
 on:

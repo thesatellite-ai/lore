@@ -261,6 +261,10 @@ func TestLeak_TrialF7_RideAlongStillPushesInClientRepo(t *testing.T) {
 	a.storeMem(t, leakNote)
 	a.app.ProtectMain()
 	c := a.aliceApp
+	// devco:D-1046: a client repo lands through branch lore/land unless the
+	// clone opts into direct landing; this test is about the ride-along a
+	// protected main starts, so the clone opts in
+	c.Git("config", "lore.landdirect", "true")
 	c.Git("switch", "-q", "-c", "feat/totals")
 	id := mustID(t, c.MustLore("task", "add", "fix checkout totals for inr", "--to", "repo", "--commitment", "accepted"), "tsk")
 	c.MustLore("task", "done", id)

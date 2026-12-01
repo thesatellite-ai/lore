@@ -82,6 +82,7 @@ var whereGitLore = []struct{ pattern, what string }{
 	{"live-remote-fault", "why the last live push could not reach the remote (no repository there, refused credentials); lore doctor warns with it"},
 	{"compact_stamp", "when lore last compacted the store's history"},
 	{"git-wiring*", "a fingerprint of lore's git wiring (merge driver, hooks), so it is checked only when something changed"},
+	{leakRefusalFile, "the passages the last leak refusal listed (ids and hashes only), for lore leaks allow --from-refusal"},
 	{"live.lock", "the lock of the live ref"},
 	{"live.queue", "the order lore commands waiting for the live lock take it in (one empty file per waiting command)"},
 	{"live.log", "the log of live ref operations"},

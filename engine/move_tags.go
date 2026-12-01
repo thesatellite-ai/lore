@@ -43,6 +43,11 @@ const tagNameField = "name"
 // moved row (the target had no tag of that name).
 const WarnTagCopied WarnCode = "W_TAG_COPIED"
 
+// WarnOverlapShared says a move out of a client repo recorded the text
+// the rows kept there share with the moved rows as already shared (text
+// allows in the target store, #226); an expected line, not a warning.
+const WarnOverlapShared WarnCode = "W_OVERLAP_SHARED"
+
 // WarnTagUnseen names a tag id a moved row carried that no attached store
 // holds; it is kept as it was so the move is not refused for a reference
 // it did not make.

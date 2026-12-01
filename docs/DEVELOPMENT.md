@@ -209,7 +209,11 @@ Changing this module and an importing build together: keep both clones side by s
 
 ## Releases
 
-This repository publishes no binaries. A release of the core is a version tag on `dev`, made by `.github/workflows/release.yml` dispatched on the `dev` ref: `gh workflow run release.yml --ref dev -f tag=vX.Y.Z` tags `dev`'s head at that moment. Releases are built from `dev`; nothing is squashed into `main` any more (`main` stays where it is, and a push to `main` without `[skip release]` in the commit **subject** still makes the next patch tag there).
+This repository publishes no binaries. A release of the core is a version tag on `dev`, made by `.github/workflows/release.yml` dispatched on the `dev` ref: `gh workflow run release.yml --ref dev -f tag=vX.Y.Z` tags `dev`'s head at that moment. Releases are built and tagged on `dev`; `main` is always the latest release.
+
+**After every release, `main` gets the release and `dev` is re-cut from it.** The release tree goes into `main` as one squash commit: a branch `release/vX.Y.Z` at the tag commit, a pull request into `main` titled `lore vX.Y.Z [skip release]`, squash-merged with that subject (the `[skip release]` keeps `release.yml` from making another tag; a push to `main` without it in the commit **subject** still makes the next patch tag there). `git diff vX.Y.Z origin/main` must then be empty. Then `dev` is re-cut from `main`: the old `dev` tip is kept as the tag `archive/dev-<YYYYMMDD>-vX.Y.Z`, the commits that landed on `dev` after the release tag are replayed on top of `main` (`git rebase --onto origin/main vX.Y.Z <old dev tip>`), and `dev` is force-pushed to the result (with a lease on the old tip, so a landing in between is never lost). The version tag stays on its release commit on the old `dev` and is never moved or re-tagged: the Go module version is that commit, and the squash commit on `main` has the same tree.
+
+Contributors branch from `dev` and open pull requests against `dev`. A branch made before a re-cut moves onto the new `dev` with `git fetch origin && git rebase --onto origin/dev <old dev tip> <branch>` (the old tip is the `archive/dev-…` tag of that release), so only its own commits are replayed.
 
 Every fix in the tagged commit landed on `task check:fast` with its own story ("Landing" above), and the release waits for the Actions gate (`gate.yml`, "Where the full gate runs" above) to pass on the exact commit it tags.
 
