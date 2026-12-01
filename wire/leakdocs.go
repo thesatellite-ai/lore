@@ -153,6 +153,7 @@ func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, wher
 	if moved {
 		return nil, leakBlocked(leakWhereMove, fs, explain)
 	}
+	a.noteLeakRefusal(ctx, where, fs) // #226: lore leaks allow --from-refusal approves them all
 	return nil, withUnlistedHint(leakBlocked(where, fs, explain), UnlistedOwnStep(UnlistedClientRepo(s.Result.Org, s.Result.Links, s.ClassRemotes())))
 }
 
@@ -333,11 +334,18 @@ func leakBlocked(where string, fs []leakcheck.Finding, explain bool) error {
 			hints = append(hints, h)
 		}
 	}
+	if where != leakWhereMove && slices.ContainsFunc(fs, leakcheck.Allowable) {
+		hints = append(hints, leakFromRefusalFix) // #226: every passage above in one command
+	}
 	if leakWritesNothing[where] {
 		b.WriteString("\nNothing written.")
 	}
 	return errs.New(errs.LeakBlocked, b.String()).WithHint(strings.Join(hints, "; "))
 }
+
+// leakFromRefusalFix is the way to approve every passage a refusal listed
+// at once (#226), after the per-finding lines.
+const leakFromRefusalFix = `if every passage listed is public text: lore leaks allow --from-refusal --reason "<why it is public>"`
 
 // Leak check actions the hooks and hosts name (the refusal says "this <where>").
 const (
