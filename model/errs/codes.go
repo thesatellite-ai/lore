@@ -411,7 +411,7 @@ var table = map[Code]entry{
 	StoreBackend:          {class: ClassRefused, desc: "a store's filler and backend do not fit"},
 	StoreUnreachable:      {class: ClassCoordination, exit: ExitOffline, desc: "a store with no local copy could not be reached"},
 	StoreReadOnly:         {class: ClassRefused, desc: "a write to a store attached read-only"},
-	StoreLocked:           {class: ClassRefused, desc: "the store lock stayed held past store.lock_timeout"},
+	StoreLocked:           {class: ClassRefused, desc: "the store lock stayed held past store.lock_timeout, or a git lock file in a clone is held or will not be removed"},
 	Unauthorized:          {class: ClassUnauthorized, desc: "the request has no valid token"},
 	ResourceInvalid:       {class: ClassBadInput, desc: "a value or field does not fit the kind"},
 	ResourcePlace:         {class: ClassRefused, desc: "the place is not allowed by resources.allowed_in, or --to me"},

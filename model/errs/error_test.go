@@ -55,3 +55,23 @@ func TestErrorNamesCauseOnce(t *testing.T) {
 		t.Errorf("cause apart: %q", got)
 	}
 }
+
+// TestWrapKeepsAKeptCause (bug hunt H-311): Wrap(Internal, …) over a cause
+// marked KeepOnWrap, joined errors included, keeps its code and hint and
+// puts the step in front; other codes and unmarked causes wrap as before.
+func TestWrapKeepsAKeptCause(t *testing.T) {
+	kept := &Error{Code: StoreLocked, Message: "git's lock file /w/.git/index.lock is in the way", Hint: "rm /w/.git/index.lock", KeepOnWrap: true}
+	w := Wrap(Internal, "git: commit the batch", errors.Join(kept, errors.New("undo")))
+	if w.Code != StoreLocked || w.Message != "git: commit the batch: "+kept.Message || w.Hint != kept.Hint || !errors.Is(w, kept) {
+		t.Fatalf("Wrap = %+v", w)
+	}
+	if again := Wrap(Internal, "wire: commit", w); again.Code != StoreLocked {
+		t.Fatalf("a second wrap lost it: %+v", again)
+	}
+	if other := Wrap(NotFound, "x", kept); other.Code != NotFound {
+		t.Fatalf("a typed wrap was changed: %+v", other)
+	}
+	if plain := Wrap(Internal, "x", New(StoreLocked, "held")); plain.Code != Internal {
+		t.Fatalf("an unmarked cause was kept: %+v", plain)
+	}
+}

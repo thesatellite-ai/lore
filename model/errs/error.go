@@ -51,6 +51,15 @@ type Error struct {
 	// was changed" would make the retry store a duplicate (devco:U-7).
 	// Not part of the JSON shape.
 	Written bool
+	// KeepOnWrap marks a failure whose code, message and hint must reach
+	// the person even when a caller wraps it as E_INTERNAL: a git lock
+	// file in the way (adapters/gitlock, bug hunt H-311) failed deep in a
+	// write whose callers wrap every git error as E_INTERNAL "git: commit
+	// the batch", so the person never read which file was in the way.
+	// Wrap(Internal, msg, err) over such an err keeps its Code, Hint and
+	// Retryable and puts msg in front of its Message. Not part of the
+	// JSON shape.
+	KeepOnWrap bool
 }
 
 // Finding is one masked secret finding of an E_NEEDS_CONFIRM answer
@@ -119,9 +128,38 @@ func Prefix(what string, err error) *Error {
 	return &c
 }
 
-// Wrap builds an Error that keeps cause in the chain.
+// Wrap builds an Error that keeps cause in the chain. Wrapped as
+// Internal, a cause marked KeepOnWrap keeps its code and hint (see the
+// field).
 func Wrap(code Code, msg string, cause error) *Error {
+	if code == Internal {
+		if k := keptOf(cause); k != nil {
+			return &Error{Code: k.Code, Message: msg + ": " + k.Message, Hint: k.Hint, Retryable: k.Retryable, Cause: cause, KeepOnWrap: true}
+		}
+	}
 	return &Error{Code: code, Message: msg, Cause: cause}
+}
+
+// keptOf is the first Error marked KeepOnWrap in err's chain, joined
+// errors included (a write joins its failure with its undo's), or nil.
+func keptOf(err error) *Error {
+	if err == nil {
+		return nil
+	}
+	if e, ok := err.(*Error); ok && e.KeepOnWrap {
+		return e
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		return keptOf(u.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, inner := range u.Unwrap() {
+			if k := keptOf(inner); k != nil {
+				return k
+			}
+		}
+	}
+	return nil
 }
 
 // HintOr joins a needs-person hint's first way (a person runs the command)

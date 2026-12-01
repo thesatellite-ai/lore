@@ -37,6 +37,7 @@ import (
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
+	"github.com/thesatellite-ai/lore/adapters/gitlock"
 	"github.com/thesatellite-ai/lore/logic/gitenv"
 )
 
@@ -131,8 +132,28 @@ type Exec struct {
 	Binary string
 }
 
-// Run implements Git.
+// Run implements Git. A git refused because a lock file was in its way
+// goes to gitlock.Handle (bug hunt H-311): a lock a git left behind is
+// removed and git runs again; one lore leaves in place fails
+// E_STORE_LOCKED naming the file, with git's *Error under it.
 func (x Exec) Run(ctx context.Context, inv Invocation) ([]byte, error) {
+	for try := 1; ; try++ {
+		out, err := x.runOnce(ctx, inv)
+		if err == nil || try >= gitlock.Tries {
+			return out, err
+		}
+		retry, lerr := gitlock.Handle(ctx, inv.Dir, Stderr(err), err)
+		if lerr != nil {
+			return out, lerr
+		}
+		if !retry {
+			return out, err
+		}
+	}
+}
+
+// runOnce is one run of Run.
+func (x Exec) runOnce(ctx context.Context, inv Invocation) ([]byte, error) {
 	bin := x.Binary
 	if bin == "" {
 		bin = gitBinary
