@@ -44,7 +44,11 @@ type historyNotes struct {
 	run func(items []leakcheck.Item) []leakcheck.Finding
 	// asClient names the --as-client reading in the lines and next steps.
 	asClient bool
-	explain  bool
+	// client is a client repo (or --as-client): the next step names the
+	// client as a reader of the history; false in an own repo whose link
+	// is unknown or a personal repo of no org (devco:D-1049).
+	client  bool
+	explain bool
 	// unlisted is why a repo is a client repo only by the fail-closed
 	// default and how an own repo stops being one (UnlistedOwnStep), as
 	// the commit hook's refusal says it; "" otherwise.
@@ -81,7 +85,7 @@ func (a *App) historyNotesOf(ctx context.Context, res *OrgResolution, root strin
 		return nil, skipped, nil
 	}
 	opts, s := set.opts, set.situation
-	return &historyNotes{explain: explain, unlisted: UnlistedOwnStep(UnlistedClientRepo(s.Result.Org, s.Result.Links, s.ClassRemotes())),
+	return &historyNotes{explain: explain, client: leakRepoOf(s) == leakRepoClient, unlisted: UnlistedOwnStep(UnlistedClientRepo(s.Result.Org, s.Result.Links, s.ClassRemotes())),
 		run: func(items []leakcheck.Item) []leakcheck.Finding {
 			return a.leakCheckByProject(ctx, items, set.idx, opts)
 		}}, "", nil
@@ -115,7 +119,7 @@ func (a *App) historyNotesAsClient(ctx context.Context, res *OrgResolution, root
 	}
 	opts := leakcheck.Options{RepoProjectID: pid, ClientRepo: true, DataPrefix: asClientDataPrefix(gitTop(ctx, root), root),
 		SessionIDs: sessions, TextAllows: allows}
-	return &historyNotes{asClient: true, explain: explain, run: func(items []leakcheck.Item) []leakcheck.Finding {
+	return &historyNotes{asClient: true, client: true, explain: explain, run: func(items []leakcheck.Item) []leakcheck.Finding {
 		return leakcheck.Check(items, idx, opts)
 	}}, "", nil
 }
@@ -292,12 +296,17 @@ func historyNoteAllow(f leakcheck.Finding) string {
 
 // historyNoteHint is the refusal's next step for note findings.
 func historyNoteHint(n *historyNotes) string {
-	return joinNonEmpty("; ", historyNoteNext(n.asClient), n.unlisted)
+	return joinNonEmpty("; ", historyNoteNext(n.asClient, n.client), n.unlisted)
 }
 
-// historyNoteNext is what to do about a note in history.
-func historyNoteNext(asClient bool) string {
-	head := "an internal note in history: the client and anyone with a clone can read every commit, so removing it from the files does not remove it from history; " +
+// historyNoteNext is what to do about a note in history; client names the
+// client among the readers (a personal repo has none, devco:D-1049).
+func historyNoteNext(asClient, client bool) string {
+	readers := "anyone with a clone"
+	if client {
+		readers = "the client and anyone with a clone"
+	}
+	head := "an internal note in history: " + readers + " can read every commit, so removing it from the files does not remove it from history; " +
 		"remove it from the current files and commit; rewriting the history without it (git filter-repo, then a force push every clone must follow) is your choice, lore never does it; "
 	if asClient {
 		head = "an internal note in history: the client receives every commit with the repo, so removing it from the files does not remove it from history; " +

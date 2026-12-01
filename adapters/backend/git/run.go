@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
+	"github.com/thesatellite-ai/lore/adapters/gitlock"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/gitremote"
 	"github.com/thesatellite-ai/lore/logic/gitenv"
@@ -113,7 +114,32 @@ type call struct {
 // flaky link made the store "offline" for the whole sync), unless the first
 // try already took a connect timeout (gitremote.RetryAfter); the remote saw
 // nothing, so the retry cannot apply a push twice.
+//
+// A call git refused because a lock file was in its way ("Unable to create
+// '…/index.lock': File exists") goes to gitlock.Handle, which waits for a
+// running git that holds it or removes one a git left behind, and the call
+// runs again (bug hunt H-311): git fails such a call before it changes
+// anything. A lock lore leaves in place fails the call with E_STORE_LOCKED
+// naming the file.
 func (r runner) run(ctx context.Context, c call) ([]byte, error) {
+	for try := 1; ; try++ {
+		out, err := r.runRetried(ctx, c)
+		if err == nil || try >= gitlock.Tries {
+			return out, err
+		}
+		retry, lerr := gitlock.Handle(ctx, c.dir, stderrOf(err), err)
+		if lerr != nil {
+			return out, lerr
+		}
+		if !retry {
+			return out, err
+		}
+	}
+}
+
+// runRetried is run without the lock handling: one call, and its network
+// retry.
+func (r runner) runRetried(ctx context.Context, c call) ([]byte, error) {
 	start := time.Now()
 	out, err := r.runOnce(ctx, c)
 	if err == nil || !retriedSubcommands[subcommand(c.args)] {

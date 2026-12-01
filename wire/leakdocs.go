@@ -52,7 +52,10 @@ const leakCannotCheck = "cannot check: store unreachable and nothing cached"
 
 // leakCannotCheckHint is the way out of every "cannot check" refusal: the
 // check reads stores this machine could not read, and nothing was written.
-const leakCannotCheckHint = "the leak check reads the stores of this repo's org before anything reaches the client, and one could not be read here; nothing was written. Run `lore sync` once the store is reachable (`lore doctor` names it), then run the command again"
+//
+// It names no org and no client (devco:D-1049): the same refusal comes in a
+// personal repo of no org, whose internal notes are the person's own stores.
+const leakCannotCheckHint = "the leak check reads the stores that hold this repo's internal notes before anything is written, and one could not be read here; nothing was written. Run `lore sync` once the store is reachable (`lore doctor` names it), then run the command again"
 
 // leakCannotCheckErr is the E_LEAK_BLOCKED "cannot check" refusal: what
 // could not be read ("" for nothing more specific), the cause's own line
@@ -150,11 +153,12 @@ func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, wher
 	if len(fs) == 0 {
 		return textAllowed(all), nil
 	}
+	repo := leakRepoOf(s) // devco:D-1049: the refusal names the repo by its kind
 	if moved {
-		return nil, leakBlocked(leakWhereMove, fs, explain)
+		return nil, leakBlockedIn(repo, leakWhereMove, fs, explain)
 	}
 	a.noteLeakRefusal(ctx, where, fs) // #226: lore leaks allow --from-refusal approves them all
-	return nil, withUnlistedHint(leakBlocked(where, fs, explain), UnlistedOwnStep(UnlistedClientRepo(s.Result.Org, s.Result.Links, s.ClassRemotes())))
+	return nil, withUnlistedHint(leakBlockedIn(repo, where, fs, explain), UnlistedOwnStep(UnlistedClientRepo(s.Result.Org, s.Result.Links, s.ClassRemotes())))
 }
 
 // leakDocsSetup is what F16 checks text against in this repo: its
@@ -298,12 +302,65 @@ func rosterTable(table string) bool {
 	return table == string(schema.TableActors) || table == string(schema.TableTeams)
 }
 
-// leakBlocked is the F16 refusal: one line per finding, the fix as hint
-// (one per finding, by action). A text finding names the internal note it
-// matched by id, never its text.
+// leakRepo is how a leak refusal names the repo the content would reach and
+// where its fix keeps a row internal, by the repo's kind as the org
+// resolution knows it.
+//
+// Why (devco:D-1049, hunt H-312): every refusal said "with the client repo"
+// and "lore move --to <org>", also in a personal repo of no org, where there
+// is no client and no org to move a row to; the person took the check for a
+// misconfigured org.
+type leakRepo struct {
+	// Name ends the refusal's first line ("would share internal content
+	// with <Name>:").
+	Name string
+	// MoveTo is the --to of `lore move` that keeps a repo row internal (a
+	// placeholder the person fills in).
+	MoveTo string
+	// MoveNoun names that place in prose ("move the row to <MoveNoun>").
+	MoveNoun string
+}
+
+// leakRepoClient is a client repo of an org: the client reads every commit,
+// and the internal notes live in the org's stores. `lore check leaks
+// --as-client` reads an own repo as this kind on purpose.
+var leakRepoClient = leakRepo{Name: "the client repo", MoveTo: "<org>", MoveNoun: "the org"}
+
+// leakRepoPersonal is a repo of no org (orgresolve.RoleNone): the internal
+// notes are the person's own stores (personal class), and nothing in the
+// repo belongs to a client.
+var leakRepoPersonal = leakRepo{Name: "this repo (a personal repo, no org)", MoveTo: "<store>", MoveNoun: "a store of yours"}
+
+// leakRepoOf is the leakRepo of the repo s resolves: a client repo, an own
+// repo of an org (checked only while its link is unknown) or a personal
+// repo of no org. A nil situation is a client repo (fail closed).
+func leakRepoOf(s *orgcfg.Situation) leakRepo {
+	if s == nil {
+		return leakRepoClient
+	}
+	switch r := s.Result; {
+	case r.Role == orgresolve.RoleClient:
+		return leakRepoClient
+	case r.Role == orgresolve.RoleOwn && r.Org != nil:
+		return leakRepo{Name: "this repo (an own repo of " + r.Org.Name + ")", MoveTo: "<org>", MoveNoun: "the org"}
+	case r.Org == nil:
+		return leakRepoPersonal
+	}
+	return leakRepoClient
+}
+
+// leakBlocked is leakBlockedIn for a client repo (the refusal tests and
+// `lore check leaks --as-client`, which reads the repo as the client would).
 func leakBlocked(where string, fs []leakcheck.Finding, explain bool) error {
+	return leakBlockedIn(leakRepoClient, where, fs, explain)
+}
+
+// leakBlockedIn is the F16 refusal in repo: one line per finding, the fix
+// as hint (one per finding, by action). A text finding names the internal
+// note it matched by id, never its text.
+func leakBlockedIn(repo leakRepo, where string, fs []leakcheck.Finding, explain bool) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "blocked, this %s would share internal content with the client repo:", where)
+	fmt.Fprintf(&b, "blocked, this %s would share internal content with %s:", where, repo.Name)
 	var hints []string
 	seen := map[string]bool{}
 	for _, f := range fs {
@@ -316,7 +373,7 @@ func leakBlocked(where string, fs []leakcheck.Finding, explain bool) error {
 		if f.Rule == leakcheck.RuleActor {
 			continue // its detail says what to remove; `lore actor delete` is refused (v0.1.17 leakFix gives none)
 		}
-		h := leakFix(where, f.Path)
+		h := leakFixIn(repo, where, f.Path)
 		if f.Detail == leakcheck.DetailOtherProject {
 			h = otherProjectFix // two project rows: re-point, never move or delete the row (b-flow3)
 		}
@@ -357,17 +414,26 @@ const (
 )
 
 // leakWritesNothing are the actions refused before anything is written.
-var leakWritesNothing = map[string]bool{leakWhereLiveWrite: true, "repo write": true, leakWhereMove: true}
+var leakWritesNothing = map[string]bool{leakWhereLiveWrite: true, leakWhereRepoWrite: true, leakWhereMove: true}
 
-// leakFix is the advice for one finding at path (v0.1.17 check_cmd.go
-// leakFix): a repo row is moved to the org or deleted; a pushed commit is
-// rewritten; any other file has the text removed.
+// leakWhereRepoWrite is a row write into the repo's own .lore/data (`--to
+// repo`), checked before the file is written (wire/host live_hook.go).
+const leakWhereRepoWrite = "repo write"
+
+// leakFix is leakFixIn for a client repo.
 func leakFix(where, path string) string {
+	return leakFixIn(leakRepoClient, where, path)
+}
+
+// leakFixIn is the advice for one finding at path in repo (v0.1.17
+// check_cmd.go leakFix): a repo row is moved to repo.MoveTo or deleted; a
+// pushed commit is rewritten; any other file has the text removed.
+func leakFixIn(repo leakRepo, where, path string) string {
 	id, table, isRow := repoRowOf(path)
 	switch where {
 	case LeakWherePush:
 		if isRow {
-			return fmt.Sprintf("%s (a %s in this repo) is in a commit you are pushing: rewrite that commit without it (git commit --amend, or git rebase), then keep it internal: lore move --id %s --to <org>", id, singularKind(table), id)
+			return fmt.Sprintf("%s (a %s in this repo) is in a commit you are pushing: rewrite that commit without it (git commit --amend, or git rebase), then keep it internal: lore move --id %s --to %s", id, singularKind(table), id, repo.MoveTo)
 		}
 		return "Remove the internal text from " + path + " and rewrite the commit(s) that carry it (git commit --amend, or git rebase) before pushing"
 	case LeakWherePRBody:
@@ -375,14 +441,19 @@ func leakFix(where, path string) string {
 	case LeakWhereCommit:
 		if isRow {
 			k := singularKind(table)
-			return fmt.Sprintf("%s is a %s in this repo. Keep it internal: lore move --id %s --to <org>   or remove it: lore %s delete --id %s --confirm", id, k, id, k, id)
+			return fmt.Sprintf("%s is a %s in this repo. Keep it internal: lore move --id %s --to %s   or remove it: lore %s delete --id %s --confirm", id, k, id, repo.MoveTo, k, id)
 		}
 		return "Remove the internal text from " + path
+	}
+	if where == leakWhereRepoWrite {
+		// devco:D-1049: nothing was written, so there is no row to move or
+		// delete and nothing on the live ref; the way out is the write's --to
+		return "Nothing written: keep it internal by writing it to " + repo.MoveNoun + " instead (--to " + repo.MoveTo + "), or take the internal text out of it"
 	}
 	if where == leakWhereMove && isRow {
 		return fmt.Sprintf("Not moved: %s carries text of an internal note named above, which stays internal. Remove that part from %s, then move it again; nothing written", id, id)
 	}
-	return "move the row to the org (`lore move --id <id> --to <org>`) or delete it; the rows stay on the live ref until then"
+	return "move the row to " + repo.MoveNoun + " (`lore move --id <id> --to " + repo.MoveTo + "`) or delete it; the rows stay on the live ref until then"
 }
 
 // metaEmailFix is the fix of a roster email in lore's own _meta.json: lore

@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
+	"github.com/thesatellite-ai/lore/adapters/gitlock"
 	"github.com/thesatellite-ai/lore/logic/gitenv"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
@@ -38,7 +39,28 @@ type gitRun struct {
 // binary is the absolute path exec.LookPath resolved, every argument is a
 // separate argv entry built by this package (no shell parses them), and
 // runCancellable kills the process when ctx ends.
+//
+// A git refused because a lock file was in its way goes to gitlock.Handle
+// (bug hunt H-311): a lock a git left behind is removed and git runs
+// again; one lore leaves in place fails E_STORE_LOCKED naming the file.
 func (g gitRun) output(ctx context.Context) ([]byte, error) {
+	for try := 1; ; try++ {
+		out, err := g.outputOnce(ctx)
+		if err == nil || try >= gitlock.Tries {
+			return out, err
+		}
+		retry, lerr := gitlock.Handle(ctx, g.dir, err.Error(), err)
+		if lerr != nil {
+			return out, lerr
+		}
+		if !retry {
+			return out, err
+		}
+	}
+}
+
+// outputOnce is one run of output.
+func (g gitRun) outputOnce(ctx context.Context) ([]byte, error) {
 	bin, err := exec.LookPath(git.DefaultBinary)
 	if err != nil {
 		return nil, errs.Wrap(errs.Internal, "wire: git is not installed", err)
