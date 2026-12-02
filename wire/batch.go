@@ -326,6 +326,11 @@ func (a *App) keepPrior(ctx context.Context, at store.Source, was row.Row, w eng
 	if !ok || w.Row.HLC.Compare(was.HLC) == 0 { // a no-op update writes no event
 		return w
 	}
+	if engine.CheckOnly(ctx) {
+		// a dry run, or the check-only pass of a batch undo (devco:D-1051),
+		// stored nothing: its batch never exists, so no before-image file
+		return w
+	}
 	if err := a.recordPrior(b, at, was, w.Row.HLC); err != nil {
 		w.Warnings = append(w.Warnings, engine.Warning{Code: engine.WarnUndoUncovered,
 			Message: "lore batch undo --id " + b.ID.String() + " cannot put " + was.ID.String() + " back: " + err.Error()})
