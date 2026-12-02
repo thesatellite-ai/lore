@@ -210,6 +210,21 @@ func (b *Backend) syncClone(ctx context.Context, o SyncOptions) (rep store.SyncR
 				}
 			}
 		}
+		// devco:D-1057: a row never goes out without the actor that wrote
+		// it; its actors row, when this clone's history holds it, rides
+		// in this push (authorcarry.go)
+		carried, cerr := "", error(nil)
+		if h, carried, cerr = b.carryAuthors(ctx, remote, h); cerr != nil {
+			return rep, cerr
+		} else if carried == "" {
+			// a writer lore could not find here: the rows go out, named
+			if carried, cerr = b.authorNote(ctx, remote, h); cerr != nil {
+				return rep, cerr
+			}
+		}
+		if carried != "" {
+			rep.Repair = strings.TrimPrefix(rep.Repair+"; "+carried, "; ")
+		}
 		if o.Squash && remote != "" {
 			if h, herr = b.squashOnto(ctx, remote, h); herr != nil {
 				return rep, herr
