@@ -207,6 +207,10 @@ type Request struct {
 	// Window is --since / --until (P-9): only rows whose date
 	// (schema.RowDate: valid_at, else created_at) falls in it; zero = all.
 	Window dates.Window
+	// EvidenceRepo is --evidence-repo: the clone hits' fact_evidence is
+	// checked against; "" = the repo the search runs in, else the one
+	// known clone of the repo a hit's store folder is linked to.
+	EvidenceRepo string
 }
 
 // Hit is one cross-table match, the v0.1.17 globalSearchHit JSON shape.
@@ -260,7 +264,7 @@ type Hit struct {
 	Stale string `json:"stale,omitempty" desc:"set when the row states a fact whose evidence files (fact_evidence) changed in git after it was verified (fact_verified_at): stale: evidence changed since <day> (<files>); check it before relying on it, it ranks below a fresh row with the same match"`
 	// Unchecked says why the hit's stale check could not run (bug hunt
 	// H-298), so a row lore could not check never reads as fresh.
-	Unchecked string `json:"unchecked,omitempty" desc:"set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: <paths>)"`
+	Unchecked string `json:"unchecked,omitempty" desc:"set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: <paths>); outside a code repo, when several clones of the repo linked to the row's store folder are known: evidence not checked, with the clones and --evidence-repo"`
 	// Fact is the hit row's evidence claim (nil when it names none), read
 	// by the wire layer to set Stale; never in --json.
 	Fact *factstale.Claim `json:"-"`
@@ -462,8 +466,11 @@ type RunIn struct {
 	// Since / Until keep rows whose date falls in the window (P-9): the
 	// day a memory is about (memory add --at), else when the row was
 	// added; days inclusive.
-	Since string `json:"since,omitempty" flag:"since" desc:"only rows about this day or later: a memory's valid_at (memory add --at), else when the row was added (YYYY-MM-DD or a date phrase)"`
-	Until string `json:"until,omitempty" flag:"until" desc:"only rows about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
+	// EvidenceRepo names the clone fact_evidence is checked against (bug
+	// hunt H-327), as lore ask's.
+	EvidenceRepo string `json:"evidence_repo,omitempty" flag:"evidence-repo" desc:"check each hit's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the search runs in; outside a code repo, lore uses the one clone it knows of the repo linked to a hit's store folder and asks for this flag only when it knows several"`
+	Since        string `json:"since,omitempty" flag:"since" desc:"only rows about this day or later: a memory's valid_at (memory add --at), else when the row was added (YYYY-MM-DD or a date phrase)"`
+	Until        string `json:"until,omitempty" flag:"until" desc:"only rows about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
 }
 
 // RunData is the data of the search.global envelope.
@@ -610,7 +617,7 @@ func run(ctx context.Context, env Env, in RunIn) (RunOut, error) {
 		Query: in.Query, Targets: targets, Limit: in.Limit, PerTable: in.PerTable,
 		IncludeArchived: in.IncludeArchived, IncludeDeleted: in.IncludeDeleted,
 		AllRepos: in.AllRepos, MasterOnly: in.MasterOnly, Repo: in.Repo, Store: in.Store,
-		BornBranch: in.BornBranch, Full: in.Full, Window: win,
+		BornBranch: in.BornBranch, Full: in.Full, Window: win, EvidenceRepo: in.EvidenceRepo,
 	})
 	if err != nil {
 		return RunOut{}, err

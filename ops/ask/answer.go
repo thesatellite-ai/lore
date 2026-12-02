@@ -1675,8 +1675,12 @@ func (o Out) uncheckedText() string {
 	var b strings.Builder
 	for _, why := range reasons {
 		line := why + ": " + strings.Join(ids[why], ", ")
-		if why == factstale.UnfoundLead {
+		switch {
+		case why == factstale.UnfoundLead:
 			line += " (a file their fact_evidence names is not in this repo; lore show --id <id> names it)"
+		case strings.HasPrefix(why, factstale.SeveralLead):
+			// bug hunt H-327: the rows first, then why and the flag that picks a clone
+			line = strings.Join(ids[why], ", ") + ": " + why
 		}
 		b.WriteString(line + "\n")
 	}

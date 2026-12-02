@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesatellite-ai/lore/logic/factstale"
 	"github.com/thesatellite-ai/lore/logic/meta"
+	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/ops/internal/opclock"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -94,15 +95,38 @@ func dayPart(s string) string {
 	return s
 }
 
+// FactElsewhereEnv is the optional part of Env that checks a store
+// folder's rows against a clone of the code repo the folder is linked to
+// when the question is asked outside that repo (bug hunt H-327;
+// *wire.App implements it). EvidenceRepo is the work tree --evidence-repo
+// names, refused when it is no git repo.
+type FactElsewhereEnv interface {
+	FactCheckerFor(ctx context.Context, place, repo string) factstale.Elsewhere
+	EvidenceRepo(ctx context.Context, path string) (string, error)
+}
+
+// evidenceRepo is the work tree in.EvidenceRepo names ("" when unset).
+func evidenceRepo(ctx context.Context, env Env, in RunIn) (string, error) {
+	if in.EvidenceRepo == "" {
+		return "", nil
+	}
+	ee, ok := env.(FactElsewhereEnv)
+	if !ok {
+		return "", errs.New(errs.InvalidInput, factstale.EvidenceRepoFlag+" is not supported here")
+	}
+	return ee.EvidenceRepo(ctx, in.EvidenceRepo)
+}
+
 // markStale sets Stale (and Reverify, devco:D-953) on each row whose evidence changed after it was
-// verified; nothing when env checks no facts.
-func markStale(ctx context.Context, env Env, rows []textRow, facts map[string]factItems) {
+// verified; nothing when env checks no facts. repo is the clone
+// --evidence-repo names ("" for the repo the question is asked in; asked
+// outside one, each row's store folder says which clone, bug hunt H-327).
+func markStale(ctx context.Context, env Env, rows []textRow, facts map[string]factItems, repo string) {
 	fe, ok := env.(FactEnv)
 	if !ok || len(facts) == 0 {
 		return
 	}
 	claims := map[int]factstale.Claim{}
-	list := make([]factstale.Claim, 0, len(rows))
 	for i := range rows {
 		f, ok := facts[rows[i].ID]
 		if !ok {
@@ -113,21 +137,80 @@ func markStale(ctx context.Context, env Env, rows []textRow, facts map[string]fa
 			continue
 		}
 		claims[i] = cl
-		list = append(list, cl)
 	}
-	if len(list) == 0 {
-		return
+	if len(claims) == 0 {
+		return // no row names evidence: no git, no clone lookup
 	}
-	chk := fe.FactChecker(ctx)
-	if chk == nil {
+	var here *factstale.Checker
+	if repo == "" {
+		here = fe.FactChecker(ctx)
+	}
+	ee, _ := env.(FactElsewhereEnv)
+	if here == nil && ee == nil {
 		return // no code repo here: nothing said (lint and doctor count it, bug hunt H-298)
+	}
+	// one answer per store folder (per clone when --evidence-repo names it)
+	where := map[string]factstale.Elsewhere{}
+	away := func(place string) factstale.Elsewhere {
+		key := place
+		if repo != "" {
+			key = ""
+		}
+		e, ok := where[key]
+		if !ok {
+			e = ee.FactCheckerFor(ctx, place, repo)
+			where[key] = e
+		}
+		return e
+	}
+	at := func(place string) factstale.Elsewhere {
+		if here != nil {
+			return factstale.Elsewhere{Checker: here}
+		}
+		return away(place)
 	}
 	// bug hunt H-209: one git log for every row's evidence, not one per
 	// item (every row naming its evidence made each ask take ~15 s)
-	chk.Prime(ctx, list)
-	now := opclock.Now(env)
+	lists := map[*factstale.Checker][]factstale.Claim{}
 	for i, cl := range claims {
-		v := chk.Check(ctx, cl)
-		rows[i].Stale, rows[i].Reverify, rows[i].Unchecked = v.Note(), factstale.Reverify(rows[i].ID, storeFlag(rows[i].Place), v, now), v.Unchecked()
+		if e := at(rows[i].Place); e.Checker != nil {
+			lists[e.Checker] = append(lists[e.Checker], cl)
+		}
+	}
+	for chk, list := range lists {
+		chk.Prime(ctx, list)
+	}
+	now := opclock.Now(env)
+	verdicts := map[int]factstale.Verdict{}
+	used := map[int]factstale.Elsewhere{}
+	again := map[*factstale.Checker][]factstale.Claim{}
+	for i, cl := range claims {
+		e := at(rows[i].Place)
+		if e.Checker == nil {
+			rows[i].Unchecked = e.Unchecked()
+			continue
+		}
+		v := e.Checker.Check(ctx, cl)
+		if v.Unreachable && here != nil && ee != nil {
+			// asked in another repo, holding none of the row's files: the
+			// clone of the repo its folder is linked to (bug hunt H-327)
+			if e = away(rows[i].Place); e.Checker == nil {
+				rows[i].Unchecked = e.Unchecked()
+				continue
+			}
+			again[e.Checker] = append(again[e.Checker], cl)
+			v = factstale.Verdict{}
+		}
+		verdicts[i], used[i] = v, e
+	}
+	for chk, list := range again {
+		chk.Prime(ctx, list) // bug hunt H-209: one git log per clone
+	}
+	for i, e := range used {
+		v := verdicts[i]
+		if e.Checker != here {
+			v = e.Checker.Check(ctx, claims[i])
+		}
+		rows[i].Stale, rows[i].Reverify, rows[i].Unchecked = e.Note(v), factstale.Reverify(rows[i].ID, storeFlag(rows[i].Place), v, now), v.Unchecked()
 	}
 }

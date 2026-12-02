@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -389,12 +390,65 @@ func TestStoryOStaleFactFlagged(t *testing.T) {
 		ada.Lore(pc.Dir, "ask", "--query", "narwhal refunds").OK(t).
 			Says(t, "[stale: evidence changed since 2026-11-02 (billing/refund.go)]", "evidence could not be checked: "+gone)
 		ada.Lore(pc.Dir, "show", "--id", gone).OK(t).Says(t, "  evidence could not be checked (not in this repo: docs/gone.md)")
+		// devco:D-1064 (bug hunt H-327): outside the code repo the notes
+		// are checked in the one clone of the linked repo lore knows on
+		// this machine, and the stale mark names that clone
 		outside := filepath.Dir(pc.Dir)
-		for _, cmd := range [][]string{{"ask", "--query", "narwhal refunds"}, {"search", "--query", "narwhal refunds"}} {
-			out := ada.Lore(outside, cmd...).OK(t).Says(t, written).Stdout
-			if strings.Contains(out, "could not be checked") || strings.Contains(out, "[stale") {
-				t.Fatalf("lore %s outside the code repo prints a line about evidence it cannot check:\n%s", cmd[0], out)
+		asks := [][]string{{"ask", "--query", "narwhal refunds"}, {"search", "--query", "narwhal refunds"}}
+		for _, cmd := range asks {
+			ada.Lore(outside, cmd...).OK(t).Says(t, written, "stale: evidence changed since 2026-11-02 (billing/refund.go), checked in "+pc.Dir)
+		}
+		ada.Lore(outside, "show", "--id", written).OK(t).Says(t, "stale: evidence changed since 2026-11-02 (billing/refund.go), checked in "+pc.Dir)
+		// asked in another repo of the org, which holds none of the note's
+		// files: the same clone is used (it read as fresh, said nothing)
+		tools := ada.CloneTo(s.Seed(s.Remote("github.com/"+oOwner+"/tools"), func(dir string) { PlainRepo(t, dir) }), ada.OrgDir("tools"))
+		ada.Lore(tools.Dir, "ask", "--store", oOrg+"/billing", "--query", "narwhal refunds").OK(t).
+			Says(t, written, "stale: evidence changed since 2026-11-02 (billing/refund.go), checked in "+pc.Dir)
+		ada.Lore(tools.Dir, "search", "--store", oOrg+"/billing", "--query", "narwhal refunds").OK(t).
+			Says(t, "stale: evidence changed since 2026-11-02 (billing/refund.go), checked in "+pc.Dir)
+		if err := os.RemoveAll(tools.Dir); err != nil {
+			t.Fatal(err)
+		}
+		// a second clone can sit at another commit: no guess, the notes
+		// are unchecked and both clones and the flag that picks one are named
+		second := ada.CloneTo(platform, ada.OrgDir("platform-review"))
+		ada.Lore(second.Dir, "memory", "list").OK(t) // lore ran in it, so it is known
+		ada.Lore(outside, "show", "--id", written).OK(t).Says(t, "evidence not checked: several clones of github.com/"+oOwner+"/platform")
+		for _, cmd := range asks {
+			out := ada.Lore(outside, cmd...).OK(t).Says(t, written, "evidence not checked: several clones of github.com/"+oOwner+"/platform are known on this machine",
+				pc.Dir, second.Dir, "--evidence-repo <one of these paths>").Stdout
+			if strings.Contains(out, "[stale: evidence changed") {
+				t.Fatalf("lore %s guessed a clone although two are known:\n%s", cmd[0], out)
 			}
+			ada.Lore(outside, append(slices.Clone(cmd), "--evidence-repo", pc.Dir)...).OK(t).
+				Says(t, "stale: evidence changed since 2026-11-02 (billing/refund.go), checked in "+pc.Dir)
+			ada.Lore(outside, append(slices.Clone(cmd), "--evidence-repo", filepath.Join(outside, "no-such-clone"))...).
+				Fails(t, 20).Says(t, "is not a git repo", "--evidence-repo <path>")
+		}
+		// the second clone holds none of the local commits (cloned from the
+		// remote): asked for by name, the note is not stale there
+		if out := ada.Lore(outside, "ask", "--query", "narwhal refunds", "--evidence-repo", second.Dir).OK(t).Says(t, written).Stdout; strings.Contains(out, "[stale: evidence changed") {
+			t.Fatalf("lore ask --evidence-repo checked another clone than the one named:\n%s", out)
+		}
+		// no clone of the linked repo left on the machine: quiet, as before
+		for _, dir := range []string{pc.Dir, second.Dir} {
+			if err := os.Rename(dir, dir+"-away"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, cmd := range asks {
+			out := ada.Lore(outside, cmd...).OK(t).Says(t, written).Stdout
+			if strings.Contains(out, "not checked") || strings.Contains(out, "could not be checked") || strings.Contains(out, "[stale") {
+				t.Fatalf("lore %s with no clone of the linked repo prints a line about evidence it cannot check:\n%s", cmd[0], out)
+			}
+		}
+		for _, dir := range []string{pc.Dir, second.Dir} {
+			if err := os.Rename(dir+"-away", dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.RemoveAll(second.Dir); err != nil {
+			t.Fatal(err)
 		}
 		ada.Lore(outside, "lint", "--code", "unchecked_fact").OK(t).Says(t, "row(s) name fact_evidence that could not be checked: there is no git repo here")
 		// doctor reads rows only in a project (outside one it skips them):
