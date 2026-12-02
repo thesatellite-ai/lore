@@ -80,7 +80,7 @@ lore: hand changes held: 5 row files were changed by hand in store clone ~/.lore
   or drop them, each row file put back as the last commit holds it: lore sync --drop-hand
 ```
 
-The line lists the first 5 files; `git -C <clone> status --short` shows all of them, and `lore sync --json` carries every one in `hand_held` (the clone, the file, the row's table and id, `edited` or `deleted`, the changed fields, and whether the row is your own).
+The line lists the first 5 files; `git -C <clone> status --short` shows all of them. A `lore sync` that holds hand changes is not a clean sync, so after the held line it exits `E_REFUSED` (exit 23), like a held push; with `--json` the error carries every held file in `details.hand_held` (the clone, the file, the row's table and id, `edited` or `deleted`, the changed fields, and whether the row is your own), and its `next.add_args_one_of` holds `--accept-hand` and `--drop-hand`. Other commands say the held line and carry on.
 
 - `lore sync --accept-hand` adopts them: every edit and delete goes through the same checks as the lore command for that row (the schema, the secret scan, the store's rules on who may edit or delete what), is committed as you and synced. A change the rules refuse is named with its file and stays as you left it.
 - `lore sync --drop-hand` puts every row file edited or deleted by hand in the store clones back as the last commit holds it. No row changes. Files you added by hand stay and are picked up as new rows.

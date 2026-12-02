@@ -303,7 +303,7 @@ func handHeldLine(dir string, held []handHeldChange, foreign int) string {
 		line += "\n  " + what + ": " + h.c.Abs
 	}
 	if n > handListMax {
-		line += "\n  … and " + strconv.Itoa(n-handListMax) + " more (git -C " + dir + " status --short lists them; " + HandListCommand + " carries every one in hand_held)"
+		line += "\n  … and " + strconv.Itoa(n-handListMax) + " more (git -C " + dir + " status --short lists them; " + HandListCommand + " carries every one in " + handListField + ")"
 	}
 	line += "\n  next: accept " + oneOrMany(n, "it", "them") + ", each through lore's own edit and delete rules for that row: " + HandAcceptCommand
 	return line + "\n  or drop " + oneOrMany(n, "it", "them") + ", each row file put back as the last commit holds it: " + HandDropCommand

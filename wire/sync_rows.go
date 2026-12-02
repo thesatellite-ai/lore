@@ -217,8 +217,6 @@ func (s syncRows) SyncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut
 			WithHint("give one: " + HandAcceptCommand + " adopts the hand changes lore holds, " + HandDropCommand + " puts the row files back")
 	}
 	out, err := s.syncRun(ctx, in)
-	// devco:D-1062: every hand change this run's pick-up held, in --json
-	out.Data.HandHeld = HandHeld(ctx)
 	if err == nil {
 		// devco R-7 / R-2: what the stores hold but lore did not take (a
 		// non-admin's change to lore-org.yaml, files lore does not own) is
@@ -227,6 +225,18 @@ func (s syncRows) SyncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut
 			out.Lines = append(out.Lines, line)
 			out.Data.Warnings = append(out.Data.Warnings, line)
 		}
+	}
+	// devco:D-1067 (owner decision 15): hand changes this run's pick-up
+	// held make the sync exit E_REFUSED like a held push, with every held
+	// file in the --json error's details.hand_held
+	if held := HandHeld(ctx); len(held) > 0 {
+		if err == nil {
+			// a failed run has no stdout: its lines go to stderr first
+			for _, l := range out.Lines {
+				s.app.notice(l)
+			}
+		}
+		err = handHeldError(err, held)
 	}
 	return out, err
 }
