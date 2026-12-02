@@ -437,10 +437,11 @@ func (st *state) pickUpCheckout(ctx context.Context, co *handCheckout, say func(
 	rows, moves := pairMoves(rep.Rows)
 	groups := map[store.Source][]gitbackend.HandChange{}
 	var srcs []store.Source
+	var waits []gitbackend.HandChange
 	for _, c := range rows {
 		src, ok := co.places[c.Folder]
 		if !ok {
-			say(handLinePrefix + "hand edit of " + c.Abs + " waits: folder " + c.Folder + " of this store is not open in this command (or is read-only); run any lore command inside it to pick it up (cd " + folderDir(co.dir, c.Folder) + " && lore task list)")
+			waits = append(waits, c)
 			continue
 		}
 		if _, seen := groups[src]; !seen {
@@ -448,12 +449,61 @@ func (st *state) pickUpCheckout(ctx context.Context, co *handCheckout, say func(
 		}
 		groups[src] = append(groups[src], c)
 	}
+	if line := handWaitLine(co.dir, waits); line != "" {
+		say(line)
+	}
 	for _, src := range srcs {
 		st.pickUpFolder(ctx, co, src, groups[src], say)
 	}
 	for _, m := range moves {
 		st.pickUpMove(ctx, co, m, say)
 	}
+}
+
+// handWaitLine is the ONE line for the row files changed by hand in folders
+// this command did not open ("" for none), whatever their number: the
+// count, the folders, one file as the example and where every file is
+// listed. One line per file made a wall of text out of a clone a person
+// had reset by hand (a mixed `git reset` leaves every file of the commits
+// it steps over as changed), with the same sentence on each line (bug hunt
+// H-321, devco:D-1058); `lore doctor` (check store_files) still names each
+// file, so nothing is hidden.
+func handWaitLine(dir string, waits []gitbackend.HandChange) string {
+	if len(waits) == 0 {
+		return ""
+	}
+	first := waits[0]
+	next := "run any lore command inside it to pick it up (cd " + folderDir(dir, first.Folder) + " && lore task list)"
+	if len(waits) == 1 {
+		return handLinePrefix + "hand edit of " + first.Abs + " waits: folder " + first.Folder + " of this store is not open in this command (or is read-only); " + next
+	}
+	var folders []string
+	for _, c := range waits {
+		if !slices.Contains(folders, c.Folder) {
+			folders = append(folders, c.Folder)
+		}
+	}
+	where := "folder " + folders[0] + " of this store is"
+	if len(folders) > 1 {
+		where = "folders " + strings.Join(folders, ", ") + " of this store are"
+		next = "run any lore command inside a folder to pick its files up (cd " + folderDir(dir, first.Folder) + " && lore task list)"
+	}
+	return handLinePrefix + strconv.Itoa(len(waits)) + " row files changed by hand in " + dir + " wait (for example " + first.Abs + "): " + where + " not open in this command (or read-only); " + next + "; `lore doctor` lists every file"
+}
+
+// handUnchangedLine is the ONE line for the row files of a store that
+// differed from the last commit in no field and were put back as lore
+// wrote them ("" for none): the count and one file as the example, never a
+// line per file (bug hunt H-321, devco:D-1058). Nothing waits after it,
+// so there is no list to point at.
+func handUnchangedLine(same []gitbackend.HandChange) string {
+	switch len(same) {
+	case 0:
+		return ""
+	case 1:
+		return handLinePrefix + "no field of " + rowName(same[0]) + " changed in " + same[0].Abs + "; put the file back as lore wrote it"
+	}
+	return handLinePrefix + "no field changed in " + strconv.Itoa(len(same)) + " row files that differed from the last commit (for example " + rowName(same[0]) + " in " + same[0].Abs + "); put each file back as lore wrote it"
 }
 
 // folderDir is the absolute folder of a store folder in the clone at dir.
@@ -503,11 +553,18 @@ type picked struct {
 func (st *state) pickUpFolder(ctx context.Context, co *handCheckout, src store.Source, changes []gitbackend.HandChange, say func(string)) {
 	sctx := engine.Staging(ctx)
 	var done []picked
+	var same []gitbackend.HandChange
 	for _, c := range changes {
 		p, ok := st.pickUpOne(sctx, co, src, c, say)
-		if ok && p.what != "" {
+		switch {
+		case ok && p.what != "":
 			done = append(done, p)
+		case ok:
+			same = append(same, c)
 		}
+	}
+	if line := handUnchangedLine(same); line != "" {
+		say(line)
 	}
 	if len(done) == 0 {
 		engine.Discard(sctx)
@@ -553,7 +610,7 @@ func shortCommit(h string) string {
 
 // pickUpOne stages the write of one changed row file. ok false: refused
 // (said, the file left as it was). A file whose fields did not change is
-// put back as lore wrote it (what "").
+// put back as lore wrote it (what ""; the caller says so, once for all).
 func (st *state) pickUpOne(ctx context.Context, co *handCheckout, src store.Source, c gitbackend.HandChange, say func(string)) (picked, bool) {
 	refuse := func(hand []byte, err error) (picked, bool) {
 		say(handRefusal(co.dir, c, hand, err))
@@ -604,8 +661,7 @@ func (st *state) pickUpOne(ctx context.Context, co *handCheckout, src store.Sour
 			if err := co.gb.RestoreHead(ctx, c); err != nil {
 				return refuse(hand, err)
 			}
-			say(handLinePrefix + "no field of " + rowName(c) + " changed in " + c.Abs + "; put the file back as lore wrote it")
-			return picked{}, true
+			return picked{}, true // pickUpFolder says it, one line for all (handUnchangedLine)
 		}
 		if _, err := st.eng.PickUp(ctx, src, base, h); err != nil {
 			return refuse(hand, err)
