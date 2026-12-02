@@ -15,7 +15,10 @@ package wire
 //	                        person, updated_at)
 //	        new file     ─▶ engine.CreateWithID (the id the file names)
 //	        deleted file ─▶ engine.Delete: lore's delete, into the trash
-//	                        (`lore trash restore <id>` brings it back)
+//	                        (`lore trash restore <id>` brings it back);
+//	                        only the person's own rows, a few at a time,
+//	                        and never what a hand `git reset` left behind
+//	                        (handedit_guard.go)
 //	        file moved to another folder (same id) ─▶ engine.MoveWith
 //	   ─▶ one commit per store folder, "hand edit: <table> <id>" (several:
 //	      "hand edit: N rows", each listed in the body), authored by the
@@ -430,11 +433,28 @@ func (st *state) pickUpCheckout(ctx context.Context, co *handCheckout, say func(
 	if len(rep.Rows) == 0 {
 		return // they were a writer's files, committed while this waited
 	}
+	// bug hunt H-322 (devco:D-1059): what a hand `git reset` left in the
+	// working tree is put as HEAD holds it before anything is read as a
+	// hand edit (handedit_guard.go)
+	changed, ok := st.settleHandReset(ctx, co, say)
+	if !ok {
+		return
+	}
+	if changed {
+		if rep, err = co.gb.HandChanges(ctx); err != nil {
+			say(handLinePrefix + "could not look for hand edits in " + co.dir + ": " + err.Error())
+			return
+		}
+		if len(rep.Rows) == 0 {
+			return
+		}
+	}
 	if err := co.gb.Unstage(ctx); err != nil {
 		say(handLinePrefix + "could not pick up the hand edits in " + co.dir + ": " + err.Error())
 		return
 	}
 	rows, moves := pairMoves(rep.Rows)
+	rows = st.guardHandDeletes(ctx, co, rows, say)
 	groups := map[store.Source][]gitbackend.HandChange{}
 	var srcs []store.Source
 	var waits []gitbackend.HandChange

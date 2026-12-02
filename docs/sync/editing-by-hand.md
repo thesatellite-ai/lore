@@ -33,7 +33,8 @@ alice <alice@agency.example>  hand edit: memories mem_54fe…28f2
 |---|---|
 | changed fields in a row file | writes the changed fields as an edit: a new HLC, `updated_by` = you, `updated_at` = now, so your change wins over older changes when teammates sync |
 | added a new row file (named after its own id) | creates the row with that id |
-| deleted a row file | deletes the row the way `lore task delete` (or the row's own delete) does: it goes to the trash, and `lore trash restore --id <id>` brings it back |
+| deleted the file of a row you wrote (at most 3 files at a time) | deletes the row the way `lore task delete` (or the row's own delete) does: it goes to the trash, and `lore trash restore --id <id>` brings it back |
+| deleted the file of a row someone else wrote, or more than 3 row files at once | deletes nothing: lore names the missing files and both ways on ([below](#a-missing-file-is-not-always-a-delete)) |
 | moved a row file to another folder of the store (same id) | moves the row there, as a move with lore would |
 | changed nothing but spacing, or only fields lore writes itself (`_hlc`, `updated_at`) | puts the file back as lore wrote it; several such files are one line that counts them and names one as the example, never a line per file |
 
@@ -66,6 +67,30 @@ mem_54fe…28f2  memories  "The staging database is reset every Sund…"  2026-1
 1 row in the trash
 ```
 <!-- /example -->
+
+## A missing file is not always a delete
+
+A row file missing from the clone's working tree deletes its row only when the evidence says you meant it: the row is one you wrote (you, or an agent you run, is its `created_by`), and at most 3 row files are missing at once. Otherwise lore deletes nothing, moves nothing to the trash and pushes no delete, and says so on every command until the files are back:
+
+```text
+lore: hand delete refused: 1 row file is missing from store clone ~/.lore/stores/acme/notes (written by someone else); no row was deleted, moved to the trash or pushed. A file deleted by hand deletes its row only for rows you wrote yourself, at most 3 at a time
+  missing memories mem_54fe…28f2: ~/.lore/stores/acme/notes/_store/memories/mem_54fe…28f2.json
+  next: bring the file back: git -C ~/.lore/stores/acme/notes checkout -- _store/memories/mem_54fe…28f2.json
+  or delete a row with lore, which checks who may delete it: lore memory delete --id mem_54fe…28f2
+```
+
+Your other valid edits in the clone still go ahead. To delete a teammate's row, or many rows, use the row's own delete command: it asks the store's rules on who may delete what, which a missing file cannot.
+
+**After a `git reset` by hand.** A plain `git reset <commit>` (mixed or `--soft`) moves the clone to another commit and leaves every file as it was. If that commit is the remote's (`git fetch` then `git reset origin/main`, where `git pull` was meant), every row your teammates added since is missing from your working tree, every row they edited holds its old text, and every row they deleted is still a file. None of that is your edit. The next lore command reads the reset in git's own record of the clone (`git reflog`), compares each such file with the commit you were on and the commit you moved to, and puts the files as the new commit holds them:
+
+```text
+lore: store clone ~/.lore/stores/acme/notes: HEAD was moved by hand (git reset from 86dbae4 to 9b40ce7) and 4 files still held the old commit's state; put back as commit 9b40ce7 holds them (4 restored, 0 removed), no row deleted or edited from them
+  restored _store/memories/mem_54fe…28f2.json
+```
+
+A file you really changed, added or deleted by hand before or after the reset differs from the old commit too, so it is still picked up as your edit (a delete under the rule above), and rows of your own commits that the reset left without a commit are picked up as new rows. A `git reset --hard` or a `git checkout` of another commit changes the files with the commit, so there is nothing to put back. lore marks the reset as handled in the reflog (`lore: hand reset settled`), so a file you delete later is judged as a hand delete.
+
+Rows that an older lore moved to the trash this way are still there: `lore trash list` shows them and `lore trash restore --id <id>` brings each back (`lore sync` then sends the restore to everyone).
 
 ## When a file is refused
 
