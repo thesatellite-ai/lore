@@ -6773,6 +6773,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "evidence_repo": {
+                    "type": "string",
+                    "description": "check each row's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the question is asked in; asked outside a code repo, lore uses the one clone it knows of the repo linked to a row's store folder and asks for this flag only when it knows several"
+                  },
                   "max_chars": {
                     "type": "integer",
                     "description": "cap the answer at this many characters (default 8000); what is left out is counted at the end"
@@ -79479,6 +79483,10 @@
                     "type": "string",
                     "description": "only rows created on this code branch (their origin's git branch; still found after the branch landed)"
                   },
+                  "evidence_repo": {
+                    "type": "string",
+                    "description": "check each hit's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the search runs in; outside a code repo, lore uses the one clone it knows of the repo linked to a hit's store folder and asks for this flag only when it knows several"
+                  },
                   "full": {
                     "type": "boolean",
                     "description": "print the whole text (body) of the best hits under their line instead of the snippet (the top 3, see --full-top); --json adds it as text on those hits"
@@ -79685,7 +79693,7 @@
                               },
                               "unchecked": {
                                 "type": "string",
-                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e)"
+                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e); outside a code repo, when several clones of the repo linked to the row's store folder are known: evidence not checked, with the clones and --evidence-repo"
                               },
                               "via_comment": {
                                 "type": "string",
@@ -79821,7 +79829,7 @@
                               },
                               "unchecked": {
                                 "type": "string",
-                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e)"
+                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e); outside a code repo, when several clones of the repo linked to the row's store folder are known: evidence not checked, with the clones and --evidence-repo"
                               },
                               "via_comment": {
                                 "type": "string",

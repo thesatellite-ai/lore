@@ -22,6 +22,13 @@ func (a *App) FactChecker(ctx context.Context) *factstale.Checker {
 	if err != nil || top == "" {
 		return nil
 	}
+	return a.factCheckerAt(ctx, top)
+}
+
+// factCheckerAt is the checker asking git in the work tree at top (the
+// repo the command runs in, or a clone of the repo a store folder is
+// linked to, bug hunt H-327).
+func (a *App) factCheckerAt(ctx context.Context, top string) *factstale.Checker {
 	run := func(ctx context.Context, args ...string) ([]byte, error) {
 		return gitRun{dir: top, args: args}.output(ctx)
 	}
@@ -96,25 +103,87 @@ func (m factMemo) Save(s factstale.Snapshot) {
 // markStaleHits sets Stale on every hit whose row states a fact about code
 // that changed after it was verified (devco:D-941): search prints the mark
 // and ranks the hit below a fresh one with the same match.
-func (a *App) markStaleHits(ctx context.Context, hits []opssearch.Hit) {
-	var claims []factstale.Claim
+func (a *App) markStaleHits(ctx context.Context, hits []opssearch.Hit, repo string) {
+	claims := false
+	for i := range hits {
+		claims = claims || (hits[i].Fact != nil && !hits[i].InTrash)
+	}
+	if !claims {
+		return // no hit names evidence: no git, no clone lookup
+	}
+	var here *factstale.Checker
+	if repo == "" {
+		here = a.FactChecker(ctx)
+	}
+	// no code repo here (or --evidence-repo): each hit's store folder
+	// says which clone its evidence is checked in (bug hunt H-327)
+	where := map[string]factstale.Elsewhere{}
+	away := func(h opssearch.Hit) factstale.Elsewhere {
+		place := h.Source.Store
+		if h.Source.Folder != "" {
+			place += "/" + h.Source.Folder
+		}
+		key := place
+		if repo != "" {
+			key = ""
+		}
+		e, ok := where[key]
+		if !ok {
+			e = a.FactCheckerFor(ctx, place, repo)
+			where[key] = e
+		}
+		return e
+	}
+	at := func(h opssearch.Hit) factstale.Elsewhere {
+		if here != nil {
+			return factstale.Elsewhere{Checker: here}
+		}
+		return away(h)
+	}
+	lists := map[*factstale.Checker][]factstale.Claim{}
 	for i := range hits {
 		if hits[i].Fact != nil && !hits[i].InTrash {
-			claims = append(claims, *hits[i].Fact)
+			if e := at(hits[i]); e.Checker != nil {
+				lists[e.Checker] = append(lists[e.Checker], *hits[i].Fact)
+			}
 		}
 	}
-	if len(claims) == 0 {
-		return
+	for chk, list := range lists {
+		chk.Prime(ctx, list) // bug hunt H-209: one git log for every hit's evidence
 	}
-	chk := a.FactChecker(ctx)
-	if chk == nil {
-		return // no code repo here: nothing said (lint and doctor count it, bug hunt H-298)
-	}
-	chk.Prime(ctx, claims) // bug hunt H-209: one git log for every hit's evidence
+	verdicts := map[int]factstale.Verdict{}
+	used := map[int]factstale.Elsewhere{}
+	again := map[*factstale.Checker][]factstale.Claim{}
 	for i := range hits {
-		if hits[i].Fact != nil && !hits[i].InTrash {
-			v := chk.Check(ctx, *hits[i].Fact)
-			hits[i].Stale, hits[i].Unchecked = v.Note(), v.Unchecked()
+		if hits[i].Fact == nil || hits[i].InTrash {
+			continue
 		}
+		e := at(hits[i])
+		if e.Checker == nil {
+			hits[i].Unchecked = e.Unchecked()
+			continue
+		}
+		v := e.Checker.Check(ctx, *hits[i].Fact)
+		if v.Unreachable && here != nil {
+			// searched in another repo, holding none of the row's files: the
+			// clone of the repo its folder is linked to (bug hunt H-327)
+			if e = away(hits[i]); e.Checker == nil {
+				hits[i].Unchecked = e.Unchecked()
+				continue
+			}
+			again[e.Checker] = append(again[e.Checker], *hits[i].Fact)
+			v = factstale.Verdict{}
+		}
+		verdicts[i], used[i] = v, e
+	}
+	for chk, list := range again {
+		chk.Prime(ctx, list) // bug hunt H-209: one git log per clone
+	}
+	for i, e := range used {
+		v := verdicts[i]
+		if e.Checker != here {
+			v = e.Checker.Check(ctx, *hits[i].Fact)
+		}
+		hits[i].Stale, hits[i].Unchecked = e.Note(v), v.Unchecked()
 	}
 }
