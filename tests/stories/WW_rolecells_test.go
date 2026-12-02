@@ -353,7 +353,9 @@ func TestStoryWWRoleCellPerOp(t *testing.T) {
 		// him off again so his add there is refused once more
 		admin("team", "member", "remove", "--handle", "@"+wrcOther, "--members", "@mo")
 		admin("sync")
-		mo.Lore(mc.Dir, "sync").OK(t)
+		// Mo's rule there, not pushed yet, is now held: the sync says so on
+		// the store's line and exits E_REFUSED (devco:D-1065), never 0
+		mo.Lore(mc.Dir, "sync").Fails(t, 23, "); held: rules ", "held the push of store").Never(t, "store push:")
 		// a member's add in another team's folder names the admin's exact
 		// add and the roster line that puts the member on that folder's
 		// team; the admin runs both exactly as printed, in the repo the

@@ -455,16 +455,36 @@ func (b *storePush) syncOnce(ctx context.Context, noPush bool) (store.SyncReport
 		if noPush {
 			return store.SyncReport{}, nil // a store lore cannot sync without pushing is left alone
 		}
-		return b.sayHeld(b.inner.Sync(ctx))
+		rep, err := b.inner.Sync(ctx)
+		return b.sayHeld(ctx, rep, err)
 	}
-	return b.sayHeld(gb.SyncWith(ctx, gitbackend.SyncOptions{NoPush: noPush, Squash: squash}))
+	rep, err := gb.SyncWith(ctx, gitbackend.SyncOptions{NoPush: noPush, Squash: squash})
+	return b.sayHeld(ctx, rep, err)
+}
+
+// heldOnLineKey marks a `lore sync` run: its store lines say a held push
+// (opsstores.PushHeldLine), so sayHeld prints nothing beside them.
+type heldOnLineKey struct{}
+
+// withHeldOnStoreLine marks ctx as a `lore sync` whose store lines say a
+// held push: the held reason printed once, on the line, never also as a
+// "lore: store …" note above it (devco:D-1065).
+func withHeldOnStoreLine(ctx context.Context) context.Context {
+	return context.WithValue(ctx, heldOnLineKey{}, true)
+}
+
+// heldOnStoreLine reports whether ctx is such a `lore sync`.
+func heldOnStoreLine(ctx context.Context) bool {
+	on, _ := ctx.Value(heldOnLineKey{}).(bool)
+	return on
 }
 
 // sayHeld prints a held push's reason (store.SyncReport.Held) once per
-// store clone and command: the clone's folders share one push.
-func (b *storePush) sayHeld(rep store.SyncReport, err error) (store.SyncReport, error) {
+// store clone and command: the clone's folders share one push. In `lore
+// sync` the store's line says it instead (withHeldOnStoreLine).
+func (b *storePush) sayHeld(ctx context.Context, rep store.SyncReport, err error) (store.SyncReport, error) {
 	b.sayRepair(rep)
-	if rep.Held == "" {
+	if rep.Held == "" || heldOnStoreLine(ctx) {
 		return rep, err
 	}
 	dir := string(b.name)

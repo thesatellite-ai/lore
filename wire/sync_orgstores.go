@@ -49,8 +49,8 @@ func (a *App) pushWaitingOrgStores(ctx context.Context, done []opsstores.Report)
 	}
 	unreachable := map[string]bool{}
 	for _, r := range done {
-		if !r.Offline && len(r.Problems) == 0 {
-			continue
+		if !r.Offline && len(r.Problems) == 0 && !r.PushHeld {
+			continue // a held push is kept too: pushing the clone again holds it again (devco:D-1065)
 		}
 		if norm, nerr := repourl.NormalizeStore(a.storeURLOf(ctx, r.Store)); nerr == nil && norm != "" {
 			unreachable[norm] = true
@@ -141,6 +141,12 @@ func (a *App) waitingOrgPushes(ctx context.Context, skip map[string]bool, org st
 // D-684, a client repo outside every setup's folders).
 func orgPushReport(name string, res opsstores.PushOut, moved storeNowPush, perr error) opsstores.Report {
 	r := opsstores.Report{Store: name}
+	if moved.held != "" {
+		// devco:D-1065: kept on this machine, said by the line (no "store
+		// push:" refusal printed again under it)
+		r.PushHeld, r.Held = true, opsstores.PushHeldLine(moved.held)
+		return r
+	}
 	if perr != nil {
 		r.Problems = []string{perr.Error()}
 		return r

@@ -188,7 +188,8 @@ type StoreReport struct {
 	// in): the store's url, what happened (StoreStatus*), and for a store
 	// that failed the cause and the next step. Inside a repo only URL and
 	// Error are set, for an offline store (devco L-10: the cause was in no
-	// field).
+	// field), and Status "held" with Held for a push lore kept on this
+	// machine (devco:D-1065).
 	URL    string `json:"url,omitempty"`
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
@@ -203,6 +204,11 @@ const (
 	StoreStatusBoth     = "pulled and pushed"
 	StoreStatusOffline  = "offline"
 	StoreStatusFailed   = "failed"
+	// StoreStatusHeld: lore kept the store's push on this machine (a
+	// roster hold, a writer with no actor row, a leak refusal …); Held
+	// says why and what sends the commits. Set inside a code repo too, and
+	// the sync exits E_REFUSED (devco:D-1065).
+	StoreStatusHeld = "held"
 )
 
 // PassSetup and PassStore name the pass of `lore sync` run outside a code
