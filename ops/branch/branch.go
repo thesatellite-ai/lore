@@ -371,6 +371,10 @@ func PushedText(pushed bool) string {
 type DropIn struct {
 	Branch string `json:"branch" flag:"branch" desc:"the code branch whose notes go to the trash (required)"`
 	DryRun bool   `json:"dry_run,omitempty" flag:"dry-run" desc:"show what would be dropped; change nothing"`
+	// NoPush discards notes that never left this machine without sending
+	// anything (devco D-1054): a drop pushed the trash move every time, so
+	// a person could not throw away a layer on their own clone only.
+	NoPush bool `json:"no_push,omitempty" flag:"no-push" desc:"drop them on this machine only and send nothing to the store's remote (refused once lore sync shared them)"`
 }
 
 // RestoreIn is the input of branch.restore.
@@ -478,8 +482,9 @@ func Ops(env Env) []op.Entry {
 			op.Example{Title: "see what would land", CLI: "lore branch land --branch feat/experiment --dry-run"},
 			op.Example{Title: "land only the tasks and memories", CLI: "lore branch land --branch feat/experiment --kinds tasks,memories"},
 			op.Example{Title: "land a stacked branch into its parent", CLI: "lore branch land --branch feat/b --into feat/a"})), func(ctx context.Context, in LandIn) (LandOut, error) { return env.BranchLand(ctx, in) }),
-		op.Define(w(OpDrop, "Move a code branch's own notes to the trash without landing them; pushes to the store's remote at once",
-			nil, op.Example{Title: "drop the notes of an abandoned branch", CLI: "lore branch drop --branch fix-login"}), func(ctx context.Context, in DropIn) (DoneOut, error) { return env.BranchDrop(ctx, in) }),
+		op.Define(w(OpDrop, "Move a code branch's own notes to the trash without landing them; pushes at once to the store's remote: deletes the branch's layer ref there and adds its trash ref (--no-push: this machine only)",
+			nil, op.Example{Title: "drop the notes of an abandoned branch", CLI: "lore branch drop --branch fix-login"},
+			op.Example{Title: "drop notes never synced, on this machine only", CLI: "lore branch drop --branch fix-login --no-push"}), func(ctx context.Context, in DropIn) (DoneOut, error) { return env.BranchDrop(ctx, in) }),
 		op.Define(w(OpRestore, "Bring a code branch's dropped or landed notes back from the trash; pushes to the store's remote at once",
 			[]errs.Code{errs.NameTaken, errs.LandConflict}, op.Example{Title: "bring dropped notes back", CLI: "lore branch restore --branch fix-login"}), func(ctx context.Context, in RestoreIn) (DoneOut, error) { return env.BranchRestore(ctx, in) }),
 		op.Define(w(OpPurge, "Delete trashed branch notes for good, on the store's remote too (pushes at once)",
