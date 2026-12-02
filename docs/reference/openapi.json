@@ -100386,45 +100386,6 @@
                             "type": "string"
                           }
                         },
-                        "hand_held": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "properties": {
-                              "change": {
-                                "type": "string"
-                              },
-                              "clone": {
-                                "type": "string"
-                              },
-                              "fields": {
-                                "type": "array",
-                                "items": {
-                                  "type": "string"
-                                }
-                              },
-                              "id": {
-                                "type": "string"
-                              },
-                              "own": {
-                                "type": "boolean"
-                              },
-                              "path": {
-                                "type": "string"
-                              },
-                              "table": {
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "clone",
-                              "path",
-                              "table",
-                              "id",
-                              "change"
-                            ]
-                          }
-                        },
                         "imported": {
                           "type": "array",
                           "items": {
@@ -100582,7 +100543,7 @@
             }
           },
           "409": {
-            "description": "E_READ_ONLY, E_UNSUPPORTED",
+            "description": "E_READ_ONLY, E_REFUSED, E_STALE, E_UNSUPPORTED",
             "content": {
               "application/json": {
                 "schema": {
@@ -100603,6 +100564,16 @@
           },
           "500": {
             "description": "E_INTERNAL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "E_STORE_UNREACHABLE",
             "content": {
               "application/json": {
                 "schema": {

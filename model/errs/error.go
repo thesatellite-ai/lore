@@ -44,6 +44,10 @@ type Error struct {
 	// secrets.on_detect ask is about (SECRETS 2.5); empty otherwise.
 	// Invariant: Masked is the masked preview, never the value.
 	Findings []Finding
+	// Details is the structured list behind a refusal that a script needs
+	// whole (the text names only the first few): today the hand changes a
+	// `lore sync` held (devco:D-1067). nil for every other error.
+	Details *Details
 	// Written marks a failure that came AFTER the rows were durably
 	// written (the cache or the audit record failed behind them). A hook
 	// that recodes the error (the disk-full one) keeps Message and Hint:
@@ -71,6 +75,35 @@ type Finding struct {
 	Field  string `json:"field"`
 	Line   int    `json:"line"`
 	Masked string `json:"masked"`
+}
+
+// Details is the `details` object of the --json error contract: the full
+// list a refusal is about, so a held sync still hands a script every item
+// it held although it exits non-zero (owner decision 15, devco:D-1067: a
+// hold exits like every other hold, and its list moved here from the
+// success envelope). Keys are only added, never renamed (OQ5).
+type Details struct {
+	// HandHeld are the row files changed by hand in a store clone that a
+	// `lore sync` held: none was adopted, committed or pushed.
+	HandHeld []HeldFile `json:"hand_held,omitempty"`
+}
+
+// HeldFile is one row file changed by hand in a store clone that a run held
+// (devco:D-1062): `lore sync --accept-hand` adopts it, `lore sync
+// --drop-hand` puts the file back. It lives here, not in ops/sync, because
+// the error envelope carries it and model/errs imports no noun.
+type HeldFile struct {
+	// Clone is the store clone's folder and Path the file inside it.
+	Clone string `json:"clone"`
+	Path  string `json:"path"`
+	Table string `json:"table"`
+	ID    string `json:"id"`
+	// Change is "edited" or "deleted"; Fields are an edit's changed
+	// fields (none for a file lore cannot read as a row).
+	Change string   `json:"change"`
+	Fields []string `json:"fields,omitempty"`
+	// Own is true for a row the person (or an agent of theirs) wrote.
+	Own bool `json:"own"`
 }
 
 // Next is the `next` object of the --json error contract (CLI_REFERENCE
@@ -204,6 +237,19 @@ func (e *Error) WithFindings(fs []Finding) *Error {
 	return &c
 }
 
+// WithDetails returns a copy of e carrying d, the full list a refusal is
+// about (devco:D-1067); a nil d clears it.
+func (e *Error) WithDetails(d *Details) *Error {
+	c := *e
+	if d != nil {
+		cp := *d
+		cp.HandHeld = append([]HeldFile(nil), d.HandHeld...)
+		d = &cp
+	}
+	c.Details = d
+	return &c
+}
+
 // WithQuestion returns a copy of e with the question for the person set
 // (E_NEEDS_CONFIRM only, by convention; not enforced so a test can probe it).
 func (e *Error) WithQuestion(q string) *Error {
@@ -298,6 +344,9 @@ type Body struct {
 	// Findings: the masked secret findings of an on_detect ask answer
 	// (SECRETS 2.5); omitted otherwise.
 	Findings []Finding `json:"findings,omitempty"`
+	// Details: the full list a refusal is about (the hand changes a sync
+	// held, devco:D-1067); omitted otherwise.
+	Details *Details `json:"details,omitempty"`
 }
 
 // classRetryable is the retryable default per class: coordination failures
@@ -328,6 +377,7 @@ func EnvelopeOf(err error) Envelope {
 		Retryable:   e.Retryable || classRetryable(d.Class),
 		NeedsPerson: e.NeedsPerson || classNeedsPerson(d.Class),
 		Next:        e.Next, Question: e.Question, DocURL: e.DocURL, Findings: e.Findings,
+		Details: e.Details,
 	}}
 }
 

@@ -10,15 +10,22 @@ package wire
 //	             none   ─▶ held changes are said and recorded here
 //	             accept ─▶ no hold: every change goes through the engine
 //	             drop   ─▶ edited and deleted row files put back from HEAD
-//	   sync.run ─▶ HandHeld(ctx): what was held, for `lore sync --json`
+//	   sync.run ─▶ HandHeld(ctx): what was held ─▶ handHeldError: the sync
+//	             exits E_REFUSED, every held file in the --json error's
+//	             details.hand_held (owner decision 15, devco:D-1067)
 //
 // Only `lore sync` carries an ask; every other command holds (no context
 // value reads as "none").
 
 import (
 	"context"
+	"errors"
+	"sort"
+	"strconv"
 	"sync"
 
+	"github.com/thesatellite-ai/lore/model/errs"
+	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	opssync "github.com/thesatellite-ai/lore/ops/sync"
 )
 
@@ -28,8 +35,11 @@ const (
 	HandAcceptCommand = "lore sync --accept-hand"
 	// HandDropCommand puts the held row files back as HEAD holds them.
 	HandDropCommand = "lore sync --drop-hand"
-	// HandListCommand lists every held hand change.
+	// HandListCommand lists every held hand change (its error's
+	// details.hand_held, devco:D-1067).
 	HandListCommand = "lore sync --json"
+	// handListField is where HandListCommand carries them.
+	handListField = "details.hand_held"
 )
 
 // handMode is what a run asked for.
@@ -101,4 +111,50 @@ func HandHeld(ctx context.Context) []opssync.HandHeld {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]opssync.HandHeld(nil), a.held...)
+}
+
+// handHeldError is the error of a sync whose pick-up held hand changes
+// (owner decision 15, devco:D-1067): like a held push (D-1065) it is no
+// clean sync, so it exits E_REFUSED (exit 23), and the full list goes into
+// the --json error's details.hand_held, since an error envelope has no
+// data. The held line printed above already names the clone, the first
+// files and both commands, so the message only counts them.
+//
+// err is the sync's own result: nil gives the E_REFUSED error, a lore
+// error keeps its code, message and exit and gains the list (a sync that
+// also failed for another reason must not lose what it held), and held
+// being empty returns err unchanged.
+func handHeldError(err error, held []opssync.HandHeld) error {
+	if len(held) == 0 {
+		return err
+	}
+	details := &errs.Details{HandHeld: held}
+	if err != nil {
+		var e *errs.Error
+		if !errors.As(err, &e) {
+			return err
+		}
+		return e.WithDetails(details)
+	}
+	seen := map[string]bool{}
+	var clones []string
+	for _, h := range held {
+		if !seen[h.Clone] {
+			seen[h.Clone] = true
+			clones = append(clones, h.Clone)
+		}
+	}
+	sort.Strings(clones)
+	files := strconv.Itoa(len(held)) + " row files"
+	if len(held) == 1 {
+		files = "1 row file"
+	}
+	where := "store clone "
+	if len(clones) > 1 {
+		where = "store clones "
+	}
+	return errs.New(errs.Refused, "sync: held "+files+" changed by hand in "+where+opsstores.JoinAnd(clones)+"; none was adopted, committed or pushed").
+		WithHint("the held line above lists them ("+HandListCommand+" carries every one in "+handListField+"); accept them: "+HandAcceptCommand+", or drop them: "+HandDropCommand).
+		WithAddArgs([]string{"--accept-hand"}, []string{"--drop-hand"}).
+		WithDetails(details)
 }
