@@ -155,7 +155,9 @@ type SyncReport struct {
 	Pushed bool
 	// Repair, when not "", is what a sync that was asked to repair the
 	// clone (`lore sync --repair`) did to it, or that it found nothing to
-	// repair: one line for the person (devco:D-1056).
+	// repair: one line for the person (devco:D-1056). A sync that sent a
+	// missing writer's actor row with the rows that name it says so here
+	// too (devco:D-1057).
 	Repair string
 }
 
