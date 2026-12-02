@@ -10,33 +10,48 @@ package wire
 //	   ─▶ settleHandReset: HEAD moved by a hand reset ─▶ the files the reset
 //	      left behind are put as HEAD holds them (gitbackend.SettleHandReset
 //	      decides from the reflog and three commits), said in one line
-//	   ─▶ guardHandDeletes over the files still missing (moves taken out):
+//	   ─▶ guardHandChanges over the row files edited or deleted by hand
+//	      (bug hunt H-325, devco:D-1062: `git checkout <old commit> -- .`
+//	      wrote old contents over many row files and each was adopted as a
+//	      hand edit and pushed):
 //	        every row written by the person (or an agent of theirs) and at
-//	        most handDeleteLimit of them ─▶ lore's delete, as documented
-//	        a row someone else wrote, or more than the limit ─▶ none is
-//	        deleted: one refusal naming the count, the files and both ways
-//	        on (bring them back with git, or lore's own delete command,
-//	        which asks the store's delete rules)
+//	        most handChangeLimit of them, edits and deletes together ─▶
+//	        lore's edit or delete, as documented
+//	        a row someone else wrote, or more than the limit ─▶ nothing of
+//	        the clone is adopted: one line with the count, the files and
+//	        both ways on, and the files stay as the person left them
+//	          lore sync --accept-hand ─▶ the guard steps aside: each change
+//	             goes through the engine's edit and delete rules for its row
+//	          lore sync --drop-hand   ─▶ each edited or deleted row file is
+//	             put back as HEAD holds it
+//	      the same guard runs wherever hand changes are adopted (the open
+//	      of every command, sync, sync --repair, store push)
 //
-// A missing file alone is never enough to delete a row someone else wrote.
+// A changed or missing file alone is never enough to change a row someone
+// else wrote.
 
 import (
 	"context"
+	"os"
 	"strconv"
 	"strings"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
+	opssync "github.com/thesatellite-ai/lore/ops/sync"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
 
 const (
-	// handDeleteLimit is how many row files deleted by hand in one store
-	// clone the pick-up turns into deletes at once; more is a bulk loss of
-	// files (a reset, a checkout, an `rm -r`), never taken for a decision.
-	handDeleteLimit = 3
+	// handChangeLimit is how many row files edited or deleted by hand in
+	// one store clone the pick-up takes at once (edits and deletes counted
+	// together); more is a bulk change of files (a reset, a checkout of an
+	// old commit, an `rm -r`), never taken for a decision (owner decision
+	// 13b, bug hunt H-325).
+	handChangeLimit = 3
 	// handListMax is how many files a line of this file lists by name.
 	handListMax = 5
 )
@@ -93,45 +108,132 @@ func handFileCount(n int) string {
 	return strconv.Itoa(n) + " files"
 }
 
-// guardHandDeletes takes the deleted files out of rows when they must not
-// become deletes (see the file comment) and says why; the other changes
-// are returned as they are. Why: a file missing from the working tree is
-// no proof a person decided to delete someone else's row.
-func (st *state) guardHandDeletes(ctx context.Context, co *handCheckout, rows []gitbackend.HandChange, say func(string)) []gitbackend.HandChange {
-	var deleted []gitbackend.HandChange
-	for _, c := range rows {
-		if c.Kind == gitbackend.HandDeleted {
-			deleted = append(deleted, c)
-		}
+// handHeldChange is one hand edit or hand delete the guard looked at.
+type handHeldChange struct {
+	c gitbackend.HandChange
+	// fields are the changed fields of an edit (nil for a delete, or for a
+	// file lore cannot read as a row).
+	fields []string
+	// own: the row was written by the person or an agent of theirs.
+	own bool
+}
+
+// what is "edited" or "deleted" (opssync.HandEdited / HandDeleted).
+func (h handHeldChange) what() string {
+	if h.c.Kind == gitbackend.HandDeleted {
+		return opssync.HandDeleted
 	}
-	if len(deleted) == 0 {
-		return rows
+	return opssync.HandEdited
+}
+
+// guardHandChanges decides what the pick-up does with the row files of co
+// edited or deleted by hand (see the file comment). ok false: they are
+// held (said, nothing of this clone is adopted in this run). Otherwise the
+// returned changes go on: all of them, or after `lore sync --drop-hand`
+// the ones left once every edit and delete was put back as HEAD holds it.
+// Why: old contents written over many row files (`git checkout <old
+// commit> -- .`) or a change to a row someone else wrote is no proof of a
+// decision, and adopted it is pushed to everyone (bug hunt H-325).
+func (st *state) guardHandChanges(ctx context.Context, co *handCheckout, rows []gitbackend.HandChange, say func(string)) ([]gitbackend.HandChange, bool) {
+	ask := handAskOf(ctx)
+	if ask.mode() == handAccept {
+		return rows, true // asked for: each row still passes the engine's edit and delete rules
 	}
+	var changed []handHeldChange
 	mine := map[store.Source]map[ids.ID[ids.Actor]]bool{}
 	foreign := 0
-	for _, c := range deleted {
+	for _, c := range rows {
+		if c.Kind == gitbackend.HandAdded {
+			continue
+		}
 		src, open := co.places[c.Folder]
 		if !open {
 			continue // not open here: the pick-up says it waits
 		}
+		h := handHeldChange{c: c}
+		if c.Kind != gitbackend.HandDeleted {
+			var is bool
+			if h.fields, is = handEditFields(c); !is {
+				continue // no field changed: put back by the pick-up, no hand change
+			}
+		}
 		if _, read := mine[src]; !read {
 			mine[src] = st.ownActors(ctx, src)
 		}
-		if base, err := row.Decode(c.Base); err != nil || !mine[src][base.CreatedBy] {
+		base, err := row.Decode(c.Base)
+		h.own = err == nil && mine[src][base.CreatedBy]
+		if !h.own {
 			foreign++
 		}
+		changed = append(changed, h)
 	}
-	if foreign == 0 && len(deleted) <= handDeleteLimit {
-		return rows
+	if len(changed) == 0 {
+		return rows, true
 	}
-	say(handDeleteRefusal(co.dir, deleted, foreign))
-	rest := make([]gitbackend.HandChange, 0, len(rows)-len(deleted))
+	if ask.mode() == handDrop {
+		return st.dropHandChanges(ctx, co, rows, changed, say), true
+	}
+	if foreign == 0 && len(changed) <= handChangeLimit {
+		return rows, true
+	}
+	ask.hold(co.dir, changed)
+	say(handHeldLine(co.dir, changed, foreign))
+	return nil, false
+}
+
+// handEditFields names the fields the edited file c changes against the
+// last commit; changed is false only when both read as rows and no field
+// differs (a file that does not read counts as changed).
+func handEditFields(c gitbackend.HandChange) (fields []string, changed bool) {
+	b, err := os.ReadFile(c.Abs)
+	if err != nil {
+		return nil, true
+	}
+	h, err := decodeHand(c, b)
+	if err != nil {
+		return nil, true
+	}
+	base, err := row.Decode(c.Base)
+	if err != nil {
+		return nil, true
+	}
+	fields = engine.PickUpChanged(base, h)
+	return fields, len(fields) > 0
+}
+
+// dropHandChanges puts every edited or deleted row file of changed back as
+// the last commit holds it (`lore sync --drop-hand`) and says so; the
+// changes it did not touch (files added by hand) are returned.
+func (st *state) dropHandChanges(ctx context.Context, co *handCheckout, rows []gitbackend.HandChange, changed []handHeldChange, say func(string)) []gitbackend.HandChange {
+	dropped := map[string]bool{}
+	var failed []string
+	for _, h := range changed {
+		if err := co.gb.RestoreHead(ctx, h.c); err != nil {
+			failed = append(failed, h.c.Abs+": "+err.Error())
+			continue
+		}
+		dropped[h.c.Path] = true
+	}
+	line := handLinePrefix + "dropped " + handChangeCount(len(dropped)) + " made by hand in store clone " + co.dir + ": each row file is as commit " + shortCommit(co.gb.HeadCommit(ctx)) + " holds it again; no row was edited, deleted or pushed from them"
+	for _, f := range failed {
+		line += "\n  could not put back " + f
+	}
+	say(line)
+	rest := make([]gitbackend.HandChange, 0, len(rows))
 	for _, c := range rows {
-		if c.Kind != gitbackend.HandDeleted {
+		if !dropped[c.Path] {
 			rest = append(rest, c)
 		}
 	}
 	return rest
+}
+
+// handChangeCount is "1 change" / "N changes".
+func handChangeCount(n int) string {
+	if n == 1 {
+		return "1 change"
+	}
+	return strconv.Itoa(n) + " changes"
 }
 
 // ownActors is the set of actors whose rows in store src count as the
@@ -169,49 +271,50 @@ func (st *state) ownActors(ctx context.Context, src store.Source) map[ids.ID[ids
 	return own
 }
 
-// handDeleteRefusal is the line of row files missing from the clone at dir
-// that were not taken as deletes: the count, how many are other people's,
-// the files, and both next steps.
-func handDeleteRefusal(dir string, deleted []gitbackend.HandChange, foreign int) string {
-	n := len(deleted)
-	why := "more than " + strconv.Itoa(handDeleteLimit) + " at once"
+// handHeldLine is the line of the hand edits and hand deletes of the clone
+// at dir that were held: the count, why, the first files, where all are
+// listed, and the command that accepts them and the one that drops them.
+func handHeldLine(dir string, held []handHeldChange, foreign int) string {
+	n := len(held)
+	edited := 0
+	for _, h := range held {
+		if h.c.Kind != gitbackend.HandDeleted {
+			edited++
+		}
+	}
+	why := "more than " + strconv.Itoa(handChangeLimit) + " at once"
 	switch {
-	case foreign > 0 && n > handDeleteLimit:
+	case foreign > 0 && n > handChangeLimit:
 		why += ", " + strconv.Itoa(foreign) + " of them written by someone else"
 	case foreign == n && n == 1:
 		why = "written by someone else"
 	case foreign > 0:
 		why = strconv.Itoa(foreign) + " of them written by someone else"
 	}
-	line := handLinePrefix + "hand delete refused: " + handRowFileCount(n) + " missing from store clone " + dir + " (" + why + "); no row was deleted, moved to the trash or pushed. A file deleted by hand deletes its row only for rows you wrote yourself, at most " + strconv.Itoa(handDeleteLimit) + " at a time"
-	paths := make([]string, 0, n)
-	for i, c := range deleted {
-		if i < handListMax {
-			line += "\n  missing " + rowName(c) + ": " + c.Abs
+	line := handLinePrefix + "hand changes held: " + handRowFileCount(n) + " changed by hand in store clone " + dir + " (" + strconv.Itoa(edited) + " edited, " + strconv.Itoa(n-edited) + " deleted; " + why + "); no row was edited, deleted, moved to the trash or pushed, and the files are as you left them. A change made by hand is taken on its own only for rows you wrote yourself, at most " + strconv.Itoa(handChangeLimit) + " at a time"
+	for i, h := range held {
+		if i == handListMax {
+			break
 		}
-		paths = append(paths, c.Path)
+		what := h.what() + " " + rowName(h.c)
+		if len(h.fields) > 0 {
+			what += " (" + strings.Join(h.fields, ", ") + ")"
+		}
+		line += "\n  " + what + ": " + h.c.Abs
 	}
 	if n > handListMax {
-		line += "\n  … and " + strconv.Itoa(n-handListMax) + " more (git -C " + dir + " ls-files --deleted lists them)"
+		line += "\n  … and " + strconv.Itoa(n-handListMax) + " more (git -C " + dir + " status --short lists them; " + HandListCommand + " carries every one in hand_held)"
 	}
-	back := "git -C " + dir + " checkout -- " + strings.Join(paths, " ")
-	if n > handListMax {
-		back = "git -C " + dir + " checkout -- . (that also drops every other change in the clone that is not committed)"
-	}
-	line += "\n  next: bring the " + oneOrMany(n, "file", "files") + " back: " + back
-	del := "the delete command of its kind"
-	if noun := tableNoun(deleted[0].Table); noun != "" {
-		del = "lore " + noun + " delete --id " + deleted[0].ID.String()
-	}
-	return line + "\n  or delete a row with lore, which checks who may delete it: " + del
+	line += "\n  next: accept " + oneOrMany(n, "it", "them") + ", each through lore's own edit and delete rules for that row: " + HandAcceptCommand
+	return line + "\n  or drop " + oneOrMany(n, "it", "them") + ", each row file put back as the last commit holds it: " + HandDropCommand
 }
 
-// handRowFileCount is "1 row file is" / "N row files are".
+// handRowFileCount is "1 row file was" / "N row files were".
 func handRowFileCount(n int) string {
 	if n == 1 {
-		return "1 row file is"
+		return "1 row file was"
 	}
-	return strconv.Itoa(n) + " row files are"
+	return strconv.Itoa(n) + " row files were"
 }
 
 // oneOrMany is one for n == 1, else many.

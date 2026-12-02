@@ -10,7 +10,7 @@ package stories
 // missing from it. The old pick-up took each missing file for a hand
 // delete, moved the admin's notes to the trash and pushed the deletes.
 // Now the files the reset left behind are put back and nothing is
-// deleted; a teammate's row file removed by hand is refused with the way
+// deleted; a teammate's row file removed by hand is held with the way
 // back; one's own row removed by hand still goes to the trash.
 
 import (
@@ -66,7 +66,7 @@ func TestStoryOHandReset(t *testing.T) {
 		}
 		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).OK(t).
 			Says(t, "HEAD was moved by hand (git reset from ", "restored "+theirs[0], "no row deleted or edited from them").
-			Never(t, "moved to the trash", "hand delete refused", "deleted memories")
+			Never(t, "moved to the trash", "hand changes held", "deleted memories")
 		for _, f := range theirs {
 			if !strings.Contains(onRemote(), f) {
 				t.Fatalf("[O D-1059] the admin's note %s is gone from the remote after the teammate's sync", f)
@@ -90,14 +90,14 @@ func TestStoryOHandReset(t *testing.T) {
 		}
 		id := strings.TrimSuffix(filepath.Base(theirs[0]), ".json")
 		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).OK(t).
-			Says(t, "hand delete refused: 1 row file is missing", "written by someone else", "no row was deleted, moved to the trash or pushed", "checkout -- "+theirs[0], "lore memory delete --id "+id).
+			Says(t, "hand changes held: 1 row file was changed by hand", "(0 edited, 1 deleted; written by someone else)", "no row was edited, deleted, moved to the trash or pushed", "deleted memories "+id, "lore sync --accept-hand", "lore sync --drop-hand").
 			Never(t, "moved to the trash;")
 		if tip() != from || !strings.Contains(onRemote(), theirs[0]) {
 			t.Fatal("[O D-1059] a hand delete of the admin's note reached the remote")
 		}
-		// the printed way back
-		s.Git(moStore, "checkout", "--", theirs[0])
-		mo.Lore(mwc.Dir, "memory", "list").OK(t).Never(t, "hand delete refused")
+		// the printed way back (devco:D-1062: lore's own drop)
+		mo.Lore(mwc.Dir, "sync", "--drop-hand").OK(t).Says(t, "dropped 1 change made by hand")
+		mo.Lore(mwc.Dir, "memory", "list").OK(t).Never(t, "hand changes held")
 	})
 
 	s.Step("D-1059/own-row-file-deleted-by-hand-goes-to-the-trash", func() {

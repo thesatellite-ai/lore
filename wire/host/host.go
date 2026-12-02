@@ -230,6 +230,9 @@ func (r *Runner) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller)
 	if repairRun(run) {
 		ctx = gitbackend.WithRepair(ctx) // lore sync --repair: each clone it syncs is repaired first (repair.go)
 	}
+	if accept, drop, isSync := handAskRun(run); isSync {
+		ctx = wire.WithHandAsk(ctx, accept, drop) // lore sync --accept-hand / --drop-hand, and the held list of its --json (wire/handask.go)
+	}
 	// B1-1: a write that ends refused leaves the clone's git set-up as it
 	// was (refusalundo.go)
 	var snap *setupSnapshot

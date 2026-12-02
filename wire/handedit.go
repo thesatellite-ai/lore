@@ -15,10 +15,10 @@ package wire
 //	                        person, updated_at)
 //	        new file     ─▶ engine.CreateWithID (the id the file names)
 //	        deleted file ─▶ engine.Delete: lore's delete, into the trash
-//	                        (`lore trash restore <id>` brings it back);
-//	                        only the person's own rows, a few at a time,
-//	                        and never what a hand `git reset` left behind
-//	                        (handedit_guard.go)
+//	                        (`lore trash restore <id>` brings it back)
+//	        edits and deletes are taken on their own only for the person's
+//	        own rows, at most 3 at a time, and never from what a hand `git
+//	        reset` left behind; else they are held (handedit_guard.go)
 //	        file moved to another folder (same id) ─▶ engine.MoveWith
 //	   ─▶ one commit per store folder, "hand edit: <table> <id>" (several:
 //	      "hand edit: N rows", each listed in the body), authored by the
@@ -453,8 +453,14 @@ func (st *state) pickUpCheckout(ctx context.Context, co *handCheckout, say func(
 		say(handLinePrefix + "could not pick up the hand edits in " + co.dir + ": " + err.Error())
 		return
 	}
-	rows, moves := pairMoves(rep.Rows)
-	rows = st.guardHandDeletes(ctx, co, rows, say)
+	// bug hunt H-325 (devco:D-1062): more than a few rows edited or deleted
+	// by hand at once, or one someone else wrote, are held, never adopted
+	// (handedit_guard.go); a held clone adopts nothing in this run
+	guarded, ok := st.guardHandChanges(ctx, co, rep.Rows, say)
+	if !ok {
+		return
+	}
+	rows, moves := pairMoves(guarded)
 	groups := map[store.Source][]gitbackend.HandChange{}
 	var srcs []store.Source
 	var waits []gitbackend.HandChange
