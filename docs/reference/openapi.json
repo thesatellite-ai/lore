@@ -6773,6 +6773,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "evidence_repo": {
+                    "type": "string",
+                    "description": "check each row's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the question is asked in; asked outside a code repo, lore uses the one clone it knows of the repo linked to a row's store folder and asks for this flag only when it knows several"
+                  },
                   "max_chars": {
                     "type": "integer",
                     "description": "cap the answer at this many characters (default 8000); what is left out is counted at the end"
@@ -79479,6 +79483,10 @@
                     "type": "string",
                     "description": "only rows created on this code branch (their origin's git branch; still found after the branch landed)"
                   },
+                  "evidence_repo": {
+                    "type": "string",
+                    "description": "check each hit's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the search runs in; outside a code repo, lore uses the one clone it knows of the repo linked to a hit's store folder and asks for this flag only when it knows several"
+                  },
                   "full": {
                     "type": "boolean",
                     "description": "print the whole text (body) of the best hits under their line instead of the snippet (the top 3, see --full-top); --json adds it as text on those hits"
@@ -79685,7 +79693,7 @@
                               },
                               "unchecked": {
                                 "type": "string",
-                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e)"
+                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e); outside a code repo, when several clones of the repo linked to the row's store folder are known: evidence not checked, with the clones and --evidence-repo"
                               },
                               "via_comment": {
                                 "type": "string",
@@ -79821,7 +79829,7 @@
                               },
                               "unchecked": {
                                 "type": "string",
-                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e)"
+                                "description": "set when a file the row names in fact_evidence is not in this repo while another one is: evidence could not be checked (not in this repo: \u003cpaths\u003e); outside a code repo, when several clones of the repo linked to the row's store folder are known: evidence not checked, with the clones and --evidence-repo"
                               },
                               "via_comment": {
                                 "type": "string",
@@ -100282,6 +100290,14 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "accept_hand": {
+                    "type": "boolean",
+                    "description": "adopt the row files edited or deleted by hand that lore holds (more than 3 at once, or a row someone else wrote): each change goes through lore's own edit and delete rules for that row, is committed and synced"
+                  },
+                  "drop_hand": {
+                    "type": "boolean",
+                    "description": "put every row file edited or deleted by hand in the store clones back as the last commit holds it: no row is changed (files added by hand stay)"
+                  },
                   "pin_hooks": {
                     "type": "boolean",
                     "description": "pin the clone's git hook blocks to the lore build running this command (with its LORE_HOME), also a build in a tmp folder or a source tree; without it the hooks run the first lore on PATH, and the lore on PATH removes a pin"
@@ -100368,6 +100384,45 @@
                           "type": "array",
                           "items": {
                             "type": "string"
+                          }
+                        },
+                        "hand_held": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "change": {
+                                "type": "string"
+                              },
+                              "clone": {
+                                "type": "string"
+                              },
+                              "fields": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "id": {
+                                "type": "string"
+                              },
+                              "own": {
+                                "type": "boolean"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "table": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "clone",
+                              "path",
+                              "table",
+                              "id",
+                              "change"
+                            ]
                           }
                         },
                         "imported": {

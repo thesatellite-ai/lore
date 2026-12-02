@@ -191,7 +191,21 @@ func putFile(path string, data []byte) {
 		return
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) <= persistKeep {
+	if err != nil {
+		return
+	}
+	trimOldest(dir, entries, persistKeep)
+}
+
+// trimOldest removes the oldest of entries (a listing of dir) until keep
+// are left. Every lore process of a lore home trims this folder after its
+// own write, so a listed file can be gone before it is looked at here:
+// another process trimmed it, or renamed its temporary file into place.
+// Only the files still there are counted (the listing's length says
+// nothing by then: slicing by it panicked, devco:D-1060), and a file
+// already removed is no error.
+func trimOldest(dir string, entries []os.DirEntry, keep int) {
+	if len(entries) <= keep {
 		return
 	}
 	type aged struct {
@@ -204,8 +218,11 @@ func putFile(path string, data []byte) {
 			all = append(all, aged{e.Name(), fi.ModTime().UnixNano()})
 		}
 	}
+	if len(all) <= keep {
+		return // enough went since the listing: nothing left to trim
+	}
 	sort.Slice(all, func(i, j int) bool { return all[i].t < all[j].t })
-	for _, a := range all[:len(all)-persistKeep] {
-		_ = os.Remove(filepath.Join(dir, a.name)) // best effort trim
+	for _, a := range all[:len(all)-keep] {
+		_ = os.Remove(filepath.Join(dir, a.name)) // best effort trim; gone already is fine
 	}
 }

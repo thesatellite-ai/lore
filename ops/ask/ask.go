@@ -92,6 +92,11 @@ type RunIn struct {
 	Store    string `json:"store,omitempty" flag:"store" alias:"to" desc:"read this store alone instead of every attached one: <org> (every folder), <store>/<folder>, a store's name, me (every folder of your personal store), or repo (the repo's own rows); works from any folder; with none outside a code repo, where no setup covers the folder, it reads your personal store"`
 	MaxChars int    `json:"max_chars,omitempty" flag:"max-chars" min:"200" desc:"cap the answer at this many characters (default 8000); what is left out is counted at the end"`
 	Top      int    `json:"top,omitempty" flag:"top" min:"1" desc:"how many best rows to print in full (default 10, within --max-chars); a date question with no other words (what happened yesterday) prints every row of its dates"`
+	// EvidenceRepo names the clone fact_evidence is checked against (bug
+	// hunt H-327): asked outside the code repo, lore uses the one known
+	// clone of the repo a row's store folder is linked to and needs this
+	// only when several are known.
+	EvidenceRepo string `json:"evidence_repo,omitempty" flag:"evidence-repo" desc:"check each row's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the question is asked in; asked outside a code repo, lore uses the one clone it knows of the repo linked to a row's store folder and asks for this flag only when it knows several"`
 }
 
 // Out is the output of ask.run: what answers the question, each item with
@@ -328,6 +333,10 @@ func run(ctx context.Context, env Env, in RunIn) (Out, error) {
 		return Out{}, errs.New(errs.InvalidInput, "ask needs a question").
 			WithHint(`lore ask --query "what is the status of orbit"`)
 	}
+	evRepo, err := evidenceRepo(ctx, env, in)
+	if err != nil {
+		return Out{}, err
+	}
 	q := parseQuestion(in.Query, opclock.Now(env).UTC())
 	if h, ok := env.(HomeEnv); ok {
 		// also with --store <org>, which reads every folder: the repo's
@@ -337,7 +346,7 @@ func run(ctx context.Context, env Env, in RunIn) (Out, error) {
 	}
 	var d data
 	var corp *corpus // every live row the call read (markContradicted)
-	err := env.AskLens(ctx, in.Store == string(store.SourceRepo), func(run Query, keeps bool) error {
+	err = env.AskLens(ctx, in.Store == string(store.SourceRepo), func(run Query, keeps bool) error {
 		var lerr error
 		if d.resources, d.tasks, lerr = loadTyped(ctx, run); lerr != nil {
 			return lerr
@@ -365,7 +374,7 @@ func run(ctx context.Context, env Env, in RunIn) (Out, error) {
 	if err != nil {
 		return Out{}, err
 	}
-	markStale(ctx, env, d.rows, d.facts)
+	markStale(ctx, env, d.rows, d.facts, evRepo)
 	markContradicted(corp, d.view, d.rows, d.facts) // devco:D-1027: a planned claim a newer row says is done
 	markFacts(d.rows, d.facts)
 	maxChars := in.MaxChars

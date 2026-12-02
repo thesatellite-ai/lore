@@ -21,10 +21,12 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -85,6 +87,7 @@ func WithSetupUI(ui setupweb.UI) Option { return func(o *options) { o.ui = ui } 
 // cancelled context, Run over os.Args, and os.Exit with its status. It
 // never returns.
 func Main(opts ...Option) {
+	ownsProcess.Store(true) // panicexit.go: a panic may end this process
 	// devco:D-864 (issue #94): the options are applied before anything
 	// reads the process state they set. The read server's binary stamp
 	// ends in the version, so a client that asked it before Run applied
@@ -145,7 +148,14 @@ func applyOptions(opts []Option) {
 
 // run builds the app and the command tree, executes args and returns the
 // process exit status (never 0 for a failure).
-func run(ctx context.Context, args []string) int {
+func run(ctx context.Context, args []string) (code int) {
+	// panicexit.go (devco:D-1060): a panic anywhere below is reported as
+	// E_INTERNAL and returns; never a hang, never a silent death.
+	defer func() {
+		if p := recover(); p != nil {
+			code = panicExit(args, fmt.Sprint(p), debug.Stack())
+		}
+	}()
 	// One gitfast Session per process (devco:D-418): every git runner asks
 	// it first, so repeated repository reads start no git process.
 	fast := gitfast.New()
@@ -306,8 +316,19 @@ func run(ctx context.Context, args []string) int {
 		}
 	}
 	rend.h = renderhost.New(renderhost.Options{App: app, Home: home, Now: clk.Now, External: renderhost.CoreExternal(app), Decor: renderDecor(flags)})
-	defer wire.RemoveDryScratch()      // wire/dryhome.go: a dry run's scratch caches (deferred before Close, so it runs after it)
-	defer func() { _ = app.Close() }() // a close error after the command finished has no one to report to
+	defer wire.RemoveDryScratch() // wire/dryhome.go: a dry run's scratch caches (deferred before Close, so it runs after it)
+	defer func() {
+		// Recovered here, before Close: a panic under one of the App's
+		// locks left it held, and Close would wait on it for ever
+		// (panicexit.go, devco:D-1060).
+		if p := recover(); p != nil {
+			code = panicExit(args, fmt.Sprint(p), debug.Stack())
+			closeAfterPanic(app.Close)
+			return
+		}
+		_ = app.Close() // a close error after the command finished has no one to report to
+	}()
+	runFault(app) // panicexit.go: a test can raise a panic here; nothing otherwise
 	runner := hosthooks.NewRunner(app, hooks)
 	// setupweb.go: setup.run / join / repair returning a WebStart open the page (ONB 5.1).
 	// devco:D-826: a call whose words name one noun's commands mounts only

@@ -28,7 +28,7 @@ type lockTimeoutDoc struct {
 const maxLockTimeout = 10 * time.Minute
 
 // readLockTimeout is store.lock_timeout from <home>/config.yaml; 0 when
-// unset (the backends' 10 s default). A value that is not a Go duration
+// unset (the backends' default, rowfs.DefaultLockTimeout: 30 s). A value that is not a Go duration
 // in (0, 10m] fails closed with E_CONFIG_INVALID.
 func readLockTimeout(home string) (time.Duration, error) {
 	b, err := readConfigRaw(home)

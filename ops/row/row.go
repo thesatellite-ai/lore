@@ -308,6 +308,13 @@ type FactEnv interface {
 	FactChecker(ctx context.Context) *factstale.Checker
 }
 
+// FactElsewhereEnv is the Env upgrade that checks a store folder's rows in
+// a clone of the code repo the folder is linked to when show runs outside
+// it (bug hunt H-327; *wire.App).
+type FactElsewhereEnv interface {
+	FactCheckerFor(ctx context.Context, place, repo string) factstale.Elsewhere
+}
+
 // markStale sets out.Stale and out.Reverify when r's fact evidence changed
 // after it was verified (devco:D-953).
 func (o ops) markStale(ctx context.Context, src store.Source, r row.Row, out *ShowOut) {
@@ -320,11 +327,36 @@ func (o ops) markStale(ctx context.Context, src store.Source, r row.Row, out *Sh
 		return
 	}
 	chk := fe.FactChecker(ctx)
+	el := factstale.Elsewhere{Checker: chk}
 	if chk == nil {
-		out.Unchecked = factstale.NoRepo
-		return
+		// bug hunt H-327: outside the code repo, the one known clone of the
+		// repo the row's store folder is linked to (several: named, none:
+		// the no-repo line as before)
+		if ee, ok := upgrade.As[FactElsewhereEnv](o.env); ok {
+			el = ee.FactCheckerFor(ctx, out.Place, "")
+		}
+		switch {
+		case el.Checker == nil && el.Unchecked() != "":
+			out.Unchecked = el.Unchecked()
+			return
+		case el.Checker == nil:
+			out.Unchecked = factstale.NoRepo
+			return
+		}
 	}
-	v := chk.Check(ctx, cl)
+	v := el.Checker.Check(ctx, cl)
+	if v.Unreachable && chk != nil {
+		// run in another repo, holding none of the row's files: the clone of
+		// the repo its folder is linked to (bug hunt H-327)
+		if ee, ok := upgrade.As[FactElsewhereEnv](o.env); ok {
+			if away := ee.FactCheckerFor(ctx, out.Place, ""); away.Checker != nil {
+				el, v = away, away.Checker.Check(ctx, cl)
+			} else if away.Unchecked() != "" {
+				out.Unchecked = away.Unchecked()
+				return
+			}
+		}
+	}
 	out.Unchecked = v.Unchecked()
 	if v.Unreachable {
 		out.Unchecked = factstale.UnfoundLead + ": none of its files are in this repo (run the command in the code repo it is about)"
@@ -333,7 +365,7 @@ func (o ops) markStale(ctx context.Context, src store.Source, r row.Row, out *Sh
 	if src != store.SourceRepo {
 		st = string(src)
 	}
-	out.Stale, out.Reverify = v.Note(), factstale.Reverify(out.ID, st, v, opclock.Now(o.env))
+	out.Stale, out.Reverify = el.Note(v), factstale.Reverify(out.ID, st, v, opclock.Now(o.env))
 }
 
 // MoveOut is the output of row.move.
