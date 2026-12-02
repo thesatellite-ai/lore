@@ -155,7 +155,7 @@ func TestMaintainCloneSkipsWhenAnotherPassRuns(t *testing.T) {
 
 // TestMaintainCloneNeverWaitsForTheStoreLock: while a command holds the
 // store lock the pass still packs the objects, skips only the ref and
-// config steps, and never waits the lock timeout (10 s) for the lock.
+// config steps, and never waits the lock timeout (30 s) for the lock.
 func TestMaintainCloneNeverWaitsForTheStoreLock(t *testing.T) {
 	t.Parallel()
 	dir := maintClone(t)

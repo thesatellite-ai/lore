@@ -42,13 +42,15 @@ var behaviourBounds = []behaviourBound{
 	{"tests/stories/O_panic_exits_test.go", "took > 30*time.Second", "a command that panicked under the app's lock exits instead of hanging"},
 	{"adapters/probe/git_test.go", "time.Since(start) > 5*time.Second", "the probe kills git at its 300 ms deadline"},
 	{"adapters/backend/folder/folder_test.go", "time.Since(start) > 2*time.Second", "the store lock timeout is honoured"},
+	{"adapters/backend/rowfs/lockqueue_test.go", "took > 2*time.Second", "an abandoned queue ticket is passed at once, well inside the writer's 5 s lock timeout"},
+	{"adapters/backend/rowfs/lockqueue_test.go", "took > ticketGrace+5*time.Second", "a killed waiter's ticket is passed once its grace is over, well inside the writer's 20 s lock timeout"},
 	{"adapters/secretmgr/manager_test.go", "time.Since(start) > 30*time.Second", "a hanging manager CLI is killed at its timeout"},
 	{"adapters/live/live_cov_test.go", "time.Since(got) > time.Minute", "a signature is stamped with the current time (a clock check)"},
 	{"wire/settings_refresh_test.go", "d > time.Minute", "a refresh is stamped with the current time (a clock check)"},
 	{"tests/teame2e/teamharness/deadline_test.go", "time.Since(start) > 2*time.Second+cmdKillGrace", "runWithDeadline's own kill deadline"},
 	{"adapters/backend/git/maintain_test.go", "time.Since(last) > time.Minute", "a new clone's maintenance stamp is the current time (a clock check)"},
 	{"adapters/backend/git/maintain_test.go", "took > time.Second", "a second maintenance pass skips at once instead of waiting for the running one (a try-lock)"},
-	{"adapters/backend/git/maintain_test.go", "took > 5*time.Second", "the pass never waits the 10 s store lock timeout (a try-lock)"},
+	{"adapters/backend/git/maintain_test.go", "took > 5*time.Second", "the pass never waits the 30 s store lock timeout (a try-lock)"},
 	{"surface/rest/rest_test.go", "took >= shutdownTimeout", "a connection that never sent a request must not hold shutdown for the whole shutdown timeout"},
 }
 

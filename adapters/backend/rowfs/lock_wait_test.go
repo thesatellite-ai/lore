@@ -19,7 +19,7 @@ import (
 
 func TestStoreLockWaitNamesTheHolder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
-	holder, err := acquireFile(context.Background(), path, time.Second)
+	holder, err := acquireFile(context.Background(), path, time.Second, lockQueue{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,14 +32,14 @@ func TestStoreLockWaitNamesTheHolder(t *testing.T) {
 	ctx := lockholder.WithNotice(context.Background(), func(s string) { mu.Lock(); lines = append(lines, s); mu.Unlock() })
 
 	// a wait that runs out names the holder
-	_, err = acquireFile(ctx, path, lockholder.NoticeAfter+300*time.Millisecond)
+	_, err = acquireFile(ctx, path, lockholder.NoticeAfter+300*time.Millisecond, lockQueue{})
 	if !errs.Has(err, errs.StoreLocked) || !strings.Contains(err.Error(), fmt.Sprintf("held by `%s`, pid %d", h.Command, os.Getpid())) {
 		t.Fatalf("the timed-out wait: %v", err)
 	}
 	// a wait that ends says how long it took
 	done := make(chan error, 1)
 	go func() {
-		l, err := acquireFile(ctx, path, 10*time.Second)
+		l, err := acquireFile(ctx, path, 10*time.Second, lockQueue{})
 		if err == nil {
 			err = l.release()
 		}

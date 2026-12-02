@@ -131,6 +131,7 @@ $ lore config check
 | `cache.max_age` | `14d` | a cache file under `~/.lore/cache` that nothing used for this long is removed by the daily cache sweep (rebuilt from the row files if a repo needs it again); at least `1h` |
 | `cache.max_size` | `2GB` | above this size the daily cache sweep removes the least recently used cache files first, never one used in the last day; a number with `KB`, `MB`, `GB` or `TB` (powers of 1024), at least `100MB` |
 | `cache.auto_prune` | `true` | `false` turns the daily cache sweep off; `lore cache prune` still works by hand |
+| `store.lock_timeout` | `30s` | how long a write waits for the store lock while another lore command writes to the same store (writers take it in the order they arrived), then fails with `E_STORE_LOCKED`; a duration up to `10m` |
 | `store.maintenance` | `auto` | `off` stops lore packing its store clones by itself once a day; `lore store maintain --all` still works by hand (see [Lore keeps the clone packed](../sync/store-clones.md#lore-keeps-the-clone-packed)) |
 | `store.maintenance_every` | `24h` | how old a clone's last pass may get before the next command starts one in the background; a duration from `1h` to `720h` |
 | `store.clone_filter` | `none` | `blob:none` makes every new store clone of this machine blobless: every commit and tree, old row versions fetched when a read needs them; existing clones stay as they are (`lore store reclone --store <name> --filter blob:none` remakes one); see [Blobless clones](../sync/store-clones.md#blobless-clones-opt-in) |

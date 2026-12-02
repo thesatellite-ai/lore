@@ -35,6 +35,8 @@ type Root struct {
 	layout Layout
 	// journalDir holds the pending audit journal (journal.go).
 	journalDir string
+	// queueDir orders the writers waiting for the lock (lockQueue).
+	queueDir string
 }
 
 // Option configures a Root.
@@ -115,13 +117,17 @@ func Open(dir string, opts ...Option) (*Root, error) {
 	switch {
 	case r.lockPath != "":
 		r.journalDir = filepath.Join(filepath.Dir(r.lockPath), JournalDir)
+		r.queueDir = r.lockPath + LockQueueSuffix
 	case r.layout == LayoutRepo:
 		r.lockPath = filepath.Join(real, LoreDir, LockFileName)
 		r.journalDir = filepath.Join(real, LoreDir, JournalDir)
+		// not .lore/lock.queue: .lore is committed, .lore/state/ is ignored
+		r.queueDir = filepath.Join(r.journalDir, LockFileName+LockQueueSuffix)
 	default:
 		// a folder store: one plainly named state folder (D-c)
 		r.lockPath = filepath.Join(real, StoreStateDir, LockFileName)
 		r.journalDir = filepath.Join(real, StoreStateDir)
+		r.queueDir = r.lockPath + LockQueueSuffix
 	}
 	return r, nil
 }
@@ -252,6 +258,15 @@ func (r *Root) enterGate(ctx context.Context) error {
 	}
 }
 
+// lockQueue is the queue of the writers waiting for this root's lock
+// (lockqueue.go), in a folder no layout commits: beside an explicit lock
+// file (<clone>/.git/lore/lock.queue, beside live.queue), in the state
+// folder of a code repo (.lore/state/lock.queue, ignored with .lore/state/)
+// and of a folder store (.lore-state/lock.queue).
+func (r *Root) lockQueue() lockQueue {
+	return lockQueue{dir: r.queueDir}
+}
+
 // Lock takes the exclusive store lock, waiting up to the lock timeout, then
 // store.ErrLocked (E_STORE_LOCKED). Reads never need it: every file is
 // replaced by rename (spec 6.2 Locking).
@@ -263,7 +278,7 @@ func (r *Root) Lock(ctx context.Context) (*Lock, error) {
 	if err := r.enterGate(ctx); err != nil {
 		return nil, err
 	}
-	f, err := acquireFile(ctx, r.lockPath, r.lockWait-time.Since(start))
+	f, err := acquireFile(ctx, r.lockPath, r.lockWait-time.Since(start), r.lockQueue())
 	if err != nil {
 		<-r.gate
 		return nil, err

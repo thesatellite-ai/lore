@@ -16,7 +16,7 @@ import (
 // DefaultLockTimeout is how long a writer waits for the store lock before
 // failing with E_STORE_LOCKED (`store.lock_timeout`, spec 6.2).
 // ds:def id=sync-locktimeout-yztbqwrs owner=@khanakia stability=stable desc="how long a write waits for the store lock (store.lock_timeout default)"
-const DefaultLockTimeout = 10 * time.Second
+const DefaultLockTimeout = 30 * time.Second
 
 // lockPoll is how often a waiting writer retries the OS lock. Short,
 // because writers in one process are already queued on the in-process gate
@@ -61,7 +61,12 @@ func writeHolder(f *os.File) error { return lockholder.Write(f, time.Now()) }
 
 // acquireFile takes the OS lock at path, polling until wait has passed or
 // ctx ends. A timeout is store.ErrLocked (E_STORE_LOCKED).
-func acquireFile(ctx context.Context, path string, wait time.Duration) (*fileLock, error) {
+//
+// With a queue (lockqueue.go) the waiters take the lock in arrival order: a
+// writer that finds nobody waiting and the lock free takes it at once, one
+// that has to wait joins the queue and tries the lock only while it is the
+// first in it. Without one (the zero lockQueue) every waiter polls.
+func acquireFile(ctx context.Context, path string, wait time.Duration, q lockQueue) (*fileLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return nil, errs.FileIO("create the lock folder", filepath.Dir(path), err)
 	}
@@ -69,19 +74,48 @@ func acquireFile(ctx context.Context, path string, wait time.Duration) (*fileLoc
 	deadline := start.Add(wait)
 	// a wait past lockholder.NoticeAfter says who holds the lock (devco:D-1043)
 	w := lockholder.Begin(ctx, "the store lock", path, start)
+	ordered := q.usable()
+	// arrival is when this command first came for the lock: now, or the
+	// arrival of its earlier take (a write opens the store under the lock,
+	// then writes under it), so its second take keeps its place
+	arrival := commandArrival(ctx, path, start)
+	// ticket is this waiter's place in the queue once it had to wait; until
+	// then (and for a lock without a queue) it tries the lock directly.
+	var ticket *queueTicket
+	defer func() {
+		if ticket != nil {
+			ticket.leave()
+		}
+	}()
 	for waited := false; ; waited = true {
-		l, err := tryLock(path)
-		if err == nil {
-			l.path = path
-			locktrace.Lock(locktrace.Taken, path)
-			w.Got(time.Now())
-			return l, nil
+		poll := lockPoll
+		// A newcomer goes behind the writers already waiting, also when the
+		// lock happens to be free at this moment: the first of them takes it.
+		try := ticket == nil && (!ordered || q.empty())
+		if ticket != nil {
+			// The first tries the lock; the second polls as often, so it
+			// takes over the moment the first is served; the rest look
+			// less often (nothing can reach them before two releases).
+			ahead := q.ahead(ticket, time.Now(), queueNear)
+			try = ahead == 0
+			if ahead >= queueNear {
+				poll = queuePoll
+			}
 		}
-		if errs.CodeOf(err) == errs.SymlinkDB {
-			return nil, err
-		}
-		if !errors.Is(err, errLockBusy) {
-			return nil, errs.FileIO("take the store lock", path, err)
+		if try {
+			l, err := tryLock(path)
+			if err == nil {
+				l.path = path
+				locktrace.Lock(locktrace.Taken, path)
+				w.Got(time.Now())
+				return l, nil
+			}
+			if errs.CodeOf(err) == errs.SymlinkDB {
+				return nil, err
+			}
+			if !errors.Is(err, errLockBusy) {
+				return nil, errs.FileIO("take the store lock", path, err)
+			}
 		}
 		if !waited {
 			locktrace.Lock(locktrace.Busy, path)
@@ -97,8 +131,21 @@ func acquireFile(ctx context.Context, path string, wait time.Duration) (*fileLoc
 		if !now.Before(deadline) {
 			return nil, heldErr(path, wait, now)
 		}
+		if ordered && ticket == nil {
+			// Queue from the first wait on. A queue that cannot be joined
+			// (its folder cannot be made) only loses the order: the OS
+			// lock decides who writes, so this waiter polls like before.
+			t, err := q.join(arrival)
+			if err != nil {
+				ordered = false
+			} else {
+				ticket = t
+				w.Ahead = func() int { return q.ahead(t, time.Now(), 0) }
+				continue // first in the queue? then try at once, not a poll later
+			}
+		}
 		w.Tick(now)
-		t := time.NewTimer(lockPoll)
+		t := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -112,9 +159,11 @@ func acquireFile(ctx context.Context, path string, wait time.Duration) (*fileLoc
 // LockFileEx on Windows) on any path, waiting up to wait, for a file that
 // several lore processes rewrite (~/.lore/config.yaml). The kernel drops it
 // when the holder dies. The caller makes the folder (with its own mode);
-// a timeout is E_STORE_LOCKED.
+// a timeout is E_STORE_LOCKED. These locks are held for one small rewrite
+// by a few commands, so their waiters are not queued (lockqueue.go orders
+// the store lock's).
 func LockFile(ctx context.Context, path string, wait time.Duration) (release func() error, err error) {
-	l, err := acquireFile(ctx, path, wait)
+	l, err := acquireFile(ctx, path, wait, lockQueue{})
 	if err != nil {
 		return nil, err
 	}
