@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/logic/branchlayer"
 	"github.com/thesatellite-ai/lore/model/errs"
 	opsbranch "github.com/thesatellite-ai/lore/ops/branch"
 	"github.com/thesatellite-ai/lore/store"
@@ -48,6 +50,9 @@ func (a *App) DoctorBranchLayers(ctx context.Context, fix bool) ([]DoctorFinding
 			what += ", " + st
 		}
 		parts = append(parts, what)
+		if f, ok := sharedBranchLayer(lb, name, e); ok {
+			out = append(out, f)
+		}
 		if last, terr := lb.gb.LayerTipTime(ctx, e.Layer); terr == nil && now.Sub(last) > oldLayerDays*24*time.Hour {
 			out = append(out, DoctorFinding{Check: DoctorCheckBranchLayers, Level: DoctorWarning, Store: name,
 				Message: "the notes of " + e.Layer.Key.Branch + " in " + e.Layer.Key.Folder + " were last written " + strconv.Itoa(int(now.Sub(last).Hours()/24)) + " days ago",
@@ -86,4 +91,28 @@ func (a *App) doctorStrayLayerCaches(ctx context.Context, lb *layerBackend, name
 		out = append(out, f)
 	}
 	return out, nil
+}
+
+// sharedBranchLayer is a warning for an open layer of this repo whose
+// branch writes to the shared notes now (a long-lived name such as stag or
+// production, the default branch, or lore branch share): its rows were
+// written while the branch was isolated, and no read on that branch or on
+// the default branch shows them any more. Doctor names the land line that
+// moves them; it never moves them itself (devco:D-1053).
+func sharedBranchLayer(lb *layerBackend, name store.Source, e git.LayerEntry) (DoctorFinding, bool) {
+	b := e.Layer.Key.Branch
+	if lb.decideErr != nil || e.Layer.Key.RepoKey != lb.key.RepoKey {
+		return DoctorFinding{}, false // another repo of the folder: its default branch is not known here
+	}
+	d := branchMode(b, lb.code.Default, lb.settings)
+	if d.Mode != branchlayer.Shared {
+		return DoctorFinding{}, false
+	}
+	why := d.Reason().Label()
+	if d.Rule != "" {
+		why += " " + d.Rule
+	}
+	return DoctorFinding{Check: DoctorCheckBranchLayers, Level: DoctorWarning, Store: name,
+		Message: b + " writes to the shared notes (" + why + "), but its branch layer in " + e.Layer.Key.Folder + " still holds " + opsbranch.RowsText(tableCounts(e.Counts)) + " written there earlier, hidden from every read on " + b + " and on " + lb.code.Default,
+		Fix:     "lore branch land --branch " + b + " moves them to the shared notes (lore branch show --branch " + b + " lists them first)"}, true
 }

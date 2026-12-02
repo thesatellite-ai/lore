@@ -374,7 +374,7 @@ func (a *App) BranchMode(ctx context.Context, in opsbranch.ModeIn) (opsbranch.Mo
 	}
 	out := opsbranch.ModeOut{Branch: branch, Repo: lb.code.Remote, Folder: lb.key.Folder, Store: string(name)}
 	if branch == "" {
-		out.Branch, out.Mode = "(detached HEAD)", string(branchlayer.Shared)
+		out.Branch, out.Mode, out.Rule = "(detached HEAD)", string(branchlayer.Shared), string(branchlayer.ReasonDetached)
 		out.Why = "a detached HEAD has no branch: reads show the shared notes, writes are refused (E_DETACHED) unless LORE_LAYER=off (or --no-layer on an add or edit)"
 		return out, nil
 	}
@@ -384,7 +384,7 @@ func (a *App) BranchMode(ctx context.Context, in opsbranch.ModeIn) (opsbranch.Mo
 		return out, lb.decideErr
 	}
 	d := branchMode(branch, lb.code.Default, lb.settings)
-	out.Mode, out.Step, out.Why = string(d.Mode), int(d.Step), d.Why(lb.code.Default)
+	out.Mode, out.Step, out.Rule, out.Why = string(d.Mode), int(d.Step), string(d.Reason()), d.Why(lb.code.Default)
 	off, err := envLayerSetting()
 	if err != nil {
 		return out, err
@@ -809,7 +809,28 @@ func (a *App) BranchChoose(ctx context.Context, in opsbranch.ChoiceIn, isolate b
 	if in.Undo {
 		line = "✓ removed the " + verb + " choice of " + in.Branch + " in " + lb.key.Folder + " (policy " + string(k) + "; lore sync shares the change)"
 	}
-	return opsbranch.DoneOut{OK: true, Lines: []string{line}}, nil
+	lines := []string{line}
+	if !isolate && !in.Undo {
+		lines = append(lines, leftLayerLines(ctx, lb, in.Branch)...)
+	}
+	return opsbranch.DoneOut{OK: true, Lines: lines}, nil
+}
+
+// leftLayerLines names the rows an open layer of branch still holds once
+// the branch writes to the shared notes: no read shows them any more, so
+// the person learns at once which line moves them (devco:D-1053; doctor
+// names the same layer). Best effort: a layer list that fails says nothing.
+func leftLayerLines(ctx context.Context, lb *layerBackend, branch string) []string {
+	entries, err := lb.gb.LayerList(ctx, lb.key.RepoKey, false)
+	if err != nil {
+		return nil
+	}
+	for _, e := range entries {
+		if e.Layer.Key.Branch == branch && e.Layer.Key.Folder == lb.key.Folder {
+			return []string{"  its branch layer still holds " + opsbranch.RowsText(tableCounts(e.Counts)) + " written while it was isolated, hidden from every read now: lore branch land --branch " + branch + " moves them to the shared notes"}
+		}
+	}
+	return nil
 }
 
 // undoSuffix names the undo form of a branch choice in its commit

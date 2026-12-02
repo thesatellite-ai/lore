@@ -11739,6 +11739,10 @@
                       "type": "string",
                       "description": "the \u003corg\u003e/\u003cfolder\u003e this read answered from when a resource of the org named this unlinked repo (absent otherwise)"
                     },
+                    "rule": {
+                      "type": "string",
+                      "description": "the rule that decided: default_branch, long_lived_name, explicit_isolate, explicit_share, isolate_pattern, layers_off, feature_branch_default or detached_head"
+                    },
                     "step": {
                       "type": "integer"
                     },
@@ -11756,6 +11760,7 @@
                     "store",
                     "mode",
                     "step",
+                    "rule",
                     "why"
                   ]
                 }
