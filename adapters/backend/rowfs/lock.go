@@ -40,6 +40,9 @@ type fileLock struct {
 	// close alone leaves the lock held while a forked child still has a copy
 	// of the descriptor (lock_flock.go).
 	unlock func() error
+	// park, when set, keeps the holder's queue ticket for the command's next
+	// take once the lock is dropped (arrivals.park, devco:D-1066).
+	park func()
 }
 
 // release drops the lock; closing always runs.
@@ -51,7 +54,11 @@ func (l *fileLock) release() error {
 	if l.unlock != nil {
 		unlockErr = l.unlock()
 	}
-	return errors.Join(unlockErr, l.file.Close())
+	err := errors.Join(unlockErr, l.file.Close())
+	if l.park != nil {
+		l.park()
+	}
+	return err
 }
 
 // writeHolder records the holder's pid, time and command in the lock file
@@ -80,10 +87,19 @@ func acquireFile(ctx context.Context, path string, wait time.Duration, q lockQue
 	// then writes under it), so its second take keeps its place
 	arrival := commandArrival(ctx, path, start)
 	// ticket is this waiter's place in the queue once it had to wait; until
-	// then (and for a lock without a queue) it tries the lock directly.
+	// then (and for a lock without a queue) it tries the lock directly. A
+	// command that held the lock a moment ago still has its place: it takes
+	// that ticket back instead of queueing behind the writers that came
+	// after it (devco:D-1066).
 	var ticket *queueTicket
+	cmd := commandArrivals(ctx)
+	if ordered && cmd != nil {
+		ticket = cmd.claim(path)
+		defer cmd.taking(path)()
+	}
+	kept := false
 	defer func() {
-		if ticket != nil {
+		if ticket != nil && !kept {
 			ticket.leave()
 		}
 	}()
@@ -106,6 +122,19 @@ func acquireFile(ctx context.Context, path string, wait time.Duration, q lockQue
 			l, err := tryLock(path)
 			if err == nil {
 				l.path = path
+				if ordered && cmd != nil && cmd.keeps() {
+					// The command keeps its place while it holds the lock
+					// and for its next take: a write takes the lock twice
+					// (open, then write), and between the two the writers
+					// that came after it must not go first.
+					if ticket == nil {
+						ticket, _ = q.join(arrival) // no ticket: only unordered
+					}
+					if ticket != nil {
+						kept = true
+						l.park = cmd.parker(path, ticket)
+					}
+				}
 				locktrace.Lock(locktrace.Taken, path)
 				w.Got(time.Now())
 				return l, nil
