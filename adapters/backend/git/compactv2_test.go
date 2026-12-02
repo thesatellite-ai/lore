@@ -325,7 +325,13 @@ func TestAdoptAndUndoEpoch(t *testing.T) {
 		t.Fatalf("after adoption max reads as %q", role)
 	}
 	after := mustID[ids.Memory](t)
-	write(t, boss, store.Change{Row: newGen(t).row(after, "written after the compaction", hlc.HLC{})})
+	// the boss's own actor writes it: a note whose writer has no actors
+	// row in the store stays on the machine (devco:D-1063)
+	bossActor, err := ids.Parse[ids.Actor](w.o.boss.actor.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, boss, store.Change{Row: (&gen{t: t, clock: hlc.NewClock(bossActor, time.Now)}).row(after, "written after the compaction", hlc.HLC{})})
 	syncOK(t, boss)
 	res, err := boss.UndoEpoch(ctx, UndoRequest{Epoch: 0})
 	if err != nil || res.ToEpoch != 2 || res.Archive != ArchiveRefPrefix+"1" {

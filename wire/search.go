@@ -144,6 +144,12 @@ func (a *App) GlobalSearch(ctx context.Context, r opssearch.Request) (opssearch.
 	if err != nil {
 		return opssearch.Result{}, err
 	}
+	evRepo := ""
+	if r.EvidenceRepo != "" { // bug hunt H-327: refused before any work when it is no git repo
+		if evRepo, err = a.EvidenceRepo(ctx, r.EvidenceRepo); err != nil {
+			return opssearch.Result{}, err
+		}
+	}
 	// METADATA 3.17: key:value / key=value / key? on a visible meta key are
 	// exact conditions; then field:value terms naming a resource field
 	// (RES 3.12); the rest is free text.
@@ -241,7 +247,7 @@ func (a *App) GlobalSearch(ctx context.Context, r opssearch.Request) (opssearch.
 	// past valid_until) comes after every current one (devco D-820): the
 	// first hit is what an agent takes as the answer.
 	// devco:D-941: a stale fact ranks below a fresh hit with the same match
-	a.markStaleHits(ctx, res.Hits)
+	a.markStaleHits(ctx, res.Hits, evRepo)
 	// devco:D-1027: a row saying something is planned that a newer hit on
 	// the same subject says is done is marked stale too, never dropped
 	opssearch.MarkContradicted(res.Hits)
@@ -269,7 +275,7 @@ func (a *App) GlobalSearch(ctx context.Context, r opssearch.Request) (opssearch.
 			// devco:D-941: a row listed for its comment is marked (and
 			// ranked) stale like a row that matched itself
 			one := []opssearch.Hit{h}
-			a.markStaleHits(ctx, one)
+			a.markStaleHits(ctx, one, evRepo)
 			h = one[0]
 		}
 		return h, found, inScope

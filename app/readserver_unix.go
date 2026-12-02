@@ -524,6 +524,9 @@ func (s *readServer) loop() {
 			return // idle, closed by watch, or broken
 		}
 		s.handle(conn)
+		if commandPanicked.Load() {
+			return // panicexit.go: what this server keeps between calls may be half-changed
+		}
 		maxLive, memLimit := serverLimits(readServerBaseLive(), keptBytes())
 		debug.SetMemoryLimit(memLimit)
 		if time.Since(s.started) > readServerMaxLife || overLiveLimit(maxLive, heapLive, runtime.GC) {

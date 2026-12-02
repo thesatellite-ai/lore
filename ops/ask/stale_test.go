@@ -126,7 +126,7 @@ func TestMarkStaleAsksGitOnceForEveryRow(t *testing.T) {
 		facts[id] = factItems{evidence: []string{fmt.Sprintf("svc/f%03d.go:1", i)}, verified: "2026-11-02"}
 	}
 	calls := 0
-	markStale(context.Background(), countingFacts{calls: &calls}, rows, facts)
+	markStale(context.Background(), countingFacts{calls: &calls}, rows, facts, "")
 	if calls != 1 {
 		t.Fatalf("git ran %d times for %d rows, want 1", calls, len(rows))
 	}

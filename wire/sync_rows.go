@@ -212,7 +212,13 @@ func storeOfflineCause(url, detail string) string {
 // report lines are printed first on stderr, since a failed run has no
 // stdout.
 func (s syncRows) SyncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut, error) {
+	if in.AcceptHand && in.DropHand {
+		return opssync.RunOut{}, errs.New(errs.InvalidInput, "--accept-hand and --drop-hand were both given").
+			WithHint("give one: " + HandAcceptCommand + " adopts the hand changes lore holds, " + HandDropCommand + " puts the row files back")
+	}
 	out, err := s.syncRun(ctx, in)
+	// devco:D-1062: every hand change this run's pick-up held, in --json
+	out.Data.HandHeld = HandHeld(ctx)
 	if err == nil {
 		// devco R-7 / R-2: what the stores hold but lore did not take (a
 		// non-admin's change to lore-org.yaml, files lore does not own) is

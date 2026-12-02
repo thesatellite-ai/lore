@@ -27,7 +27,7 @@ type OpenOptions struct {
 	AllowNetworkFS bool
 	// LockTimeout is how long a write waits for the store lock before
 	// E_STORE_LOCKED (`store.lock_timeout` in ~/.lore/config.yaml, F63,
-	// FA-AGENT-8); 0 keeps the backend's default (10 s).
+	// FA-AGENT-8); 0 keeps the backend's default (30 s).
 	LockTimeout time.Duration
 }
 

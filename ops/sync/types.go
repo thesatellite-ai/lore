@@ -14,6 +14,12 @@ type RunIn struct {
 	// again with only this machine's own rows before the sync merges and
 	// pushes: for a clone whose commit holds rows that came from the remote.
 	Repair bool `json:"repair,omitempty" flag:"repair" desc:"first make each store clone's local commits again with only your own rows (for a clone whose push is held because a commit of yours holds rows that came from the remote); nothing is dropped, the old history stays in a backup ref, and a clean clone is left as it is"`
+	// AcceptHand and DropHand (devco:D-1062) settle the hand changes the
+	// pick-up holds (more than 3 row files edited or deleted by hand at
+	// once, or a hand change to a row someone else wrote): adopt them, or
+	// put the files back. At most one of the two.
+	AcceptHand bool `json:"accept_hand,omitempty" flag:"accept-hand" desc:"adopt the row files edited or deleted by hand that lore holds (more than 3 at once, or a row someone else wrote): each change goes through lore's own edit and delete rules for that row, is committed and synced"`
+	DropHand   bool `json:"drop_hand,omitempty" flag:"drop-hand" desc:"put every row file edited or deleted by hand in the store clones back as the last commit holds it: no row is changed (files added by hand stay)"`
 	// PinHooks (devco D-795) is the explicit ask to pin the clone's hook
 	// blocks to the running build; without it they call lore from PATH.
 	PinHooks bool `json:"pin_hooks,omitempty" flag:"pin-hooks" desc:"pin the clone's git hook blocks to the lore build running this command (with its LORE_HOME), also a build in a tmp folder or a source tree; without it the hooks run the first lore on PATH, and the lore on PATH removes a pin"`
@@ -131,6 +137,29 @@ type ConflictNote struct {
 	Why  string `json:"why"`
 }
 
+// What a held hand change did to its row file (HandHeld.Change).
+const (
+	HandEdited  = "edited"
+	HandDeleted = "deleted"
+)
+
+// HandHeld is one row file changed by hand in a store clone that this run
+// did not adopt (devco:D-1062): `lore sync --accept-hand` adopts them,
+// `lore sync --drop-hand` puts the files back.
+type HandHeld struct {
+	// Clone is the store clone's folder and Path the file inside it.
+	Clone string `json:"clone"`
+	Path  string `json:"path"`
+	Table string `json:"table"`
+	ID    string `json:"id"`
+	// Change is HandEdited or HandDeleted; Fields are an edit's changed
+	// fields (none for a file lore cannot read as a row).
+	Change string   `json:"change"`
+	Fields []string `json:"fields,omitempty"`
+	// Own is true for a row the person (or an agent of theirs) wrote.
+	Own bool `json:"own"`
+}
+
 // StoreReport is one attached store's sync result (ops/stores.Report's
 // shape, repeated here so the sync noun imports no other noun).
 type StoreReport struct {
@@ -205,9 +234,12 @@ type RunData struct {
 	// retry of a dropped connection); LiveError names the remote, the git
 	// step and git's own reason, so a script can tell a failed sync from a
 	// clean one without reading the text.
-	LiveOffline bool          `json:"live_offline,omitempty"`
-	LiveError   string        `json:"live_error,omitempty"`
-	Stores      []StoreReport `json:"stores,omitempty"`
+	LiveOffline bool   `json:"live_offline,omitempty"`
+	LiveError   string `json:"live_error,omitempty"`
+	// HandHeld are the row files changed by hand that this run held, every
+	// one of them (the text line lists the first few).
+	HandHeld []HandHeld    `json:"hand_held,omitempty"`
+	Stores   []StoreReport `json:"stores,omitempty"`
 }
 
 // RunOut is the output of sync.run (envelope kind sync.report).

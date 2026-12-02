@@ -81,6 +81,7 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		{DoctorCheckAgentCommits, a.DoctorAgentCommits},                                                                         // doctor_agentcommits.go (devco:D-983)
 		{DoctorCheckConfigStyle, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorConfigStyle(c, fix) }},       // doctor_configstyle.go
 		{DoctorCheckActorRoster, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorActorRoster(c, fix) }},       // doctor_roster.go
+		{DoctorCheckAuthorActor, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorAuthorActors(c, fix) }},      // doctor_authoractor.go (devco:D-1057)
 		{DoctorCheckActorCopies, a.DoctorActorCopies},                                                                           // doctor_actorcopies.go (SOURCE_OF_TRUTH rows 2-3)
 		{DoctorCheckDuplicateActors, a.DoctorDuplicateActors},                                                                   // doctor_dupactors.go
 		{DoctorCheckSharedKeys, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorSharedKeys(c, fix) }},         // actor_merge.go

@@ -553,6 +553,23 @@ func (b *Backend) pushLanding(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		// devco:D-1057: the landing carries a missing writer's actors row
+		// as lore sync does (authorcarry.go)
+		remote, err := b.resolve(ctx, b.work, trackingRefNS+b.branch)
+		if err != nil {
+			return err
+		}
+		if h, _, err = b.carryAuthors(ctx, remote, h); err != nil {
+			return err
+		}
+		// devco:D-1063: a landing is a person's or an agent's own write;
+		// rows whose writer has no actors row stay on this machine
+		if why, _, aerr := b.authorVerdict(ctx, remote, h, h); aerr != nil {
+			return aerr
+		} else if why != "" {
+			return errs.New(errs.Refused, "the landing commit "+short(h)+" is kept on this machine, not pushed: "+why).
+				WithHint("the layer stays open; register the actor as the line says, then run lore sync and lore branch land again")
+		}
 		verdict, msg, err := b.push(ctx, h)
 		if err != nil {
 			return err

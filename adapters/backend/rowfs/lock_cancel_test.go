@@ -16,7 +16,7 @@ import (
 func TestLockCancelledBeatsSpentWait(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), LockFileName)
-	held, err := acquireFile(context.Background(), path, time.Second)
+	held, err := acquireFile(context.Background(), path, time.Second, lockQueue{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestLockCancelledBeatsSpentWait(t *testing.T) {
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, wait := range []time.Duration{0, -time.Millisecond, time.Second} {
-		if _, err := acquireFile(cancelled, path, wait); !errors.Is(err, context.Canceled) {
+		if _, err := acquireFile(cancelled, path, wait, lockQueue{}); !errors.Is(err, context.Canceled) {
 			t.Errorf("busy lock, cancelled ctx, wait %v: err = %v, want context.Canceled", wait, err)
 		}
 	}

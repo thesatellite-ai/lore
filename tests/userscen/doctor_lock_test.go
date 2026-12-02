@@ -56,7 +56,7 @@ func TestDoctorLock_HeldLockIsNamedThenClears(t *testing.T) {
 	lock := p.file(".lore/lock")
 	release := holdLock(t, lock)
 
-	// The write gives up after store.lock_timeout (10s by default) and
+	// The write gives up after store.lock_timeout (30s by default) and
 	// points at doctor.
 	w := p.c.Lore("rule", "add", "--body", "Never push on Fridays")
 	if w.Code == 0 {
