@@ -536,7 +536,10 @@ func TestServeShutdownWithFreshConnection(t *testing.T) {
 	case <-time.After(shutdownTimeout + time.Second):
 		t.Fatal("Serve did not return")
 	}
-	if took := time.Since(start); took > shutdownTimeout/2 {
+	// The bug held shutdown for the whole shutdownTimeout, so that is the
+	// bound: half of it failed a correct shutdown on a slow runner
+	// (devco:D-1055).
+	if took := time.Since(start); took >= shutdownTimeout {
 		t.Fatalf("shutdown took %s: fresh connections held it", took)
 	}
 }
