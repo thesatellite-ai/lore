@@ -7991,6 +7991,10 @@
                     "type": "string",
                     "description": "a JSON-lines file: one write per line, {\"op\": \"memory add\", \"input\": {\u003cthe op's flags\u003e}}; blank and # lines are skipped"
                   },
+                  "no_layer": {
+                    "type": "boolean",
+                    "description": "on a code branch with its own notes (a branch layer), write every line to the shared notes instead"
+                  },
                   "skip_refused": {
                     "type": "boolean",
                     "description": "apply the lines you may write and write the lines only an admin of the org may write to \u003cfile\u003e.refused.jsonl, for an admin to apply"
@@ -8027,6 +8031,9 @@
                     },
                     "lines": {
                       "type": "integer"
+                    },
+                    "no_layer_command": {
+                      "type": "string"
                     },
                     "refused": {
                       "type": "array",
@@ -8072,6 +8079,26 @@
                       "type": "array",
                       "items": {
                         "type": "string"
+                      }
+                    },
+                    "targets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "branch": {
+                            "type": "string"
+                          },
+                          "layer": {
+                            "type": "string"
+                          },
+                          "store": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "store"
+                        ]
                       }
                     },
                     "writes": {
@@ -20686,6 +20713,10 @@
                       "type": "string"
                     }
                   },
+                  "no_layer": {
+                    "type": "boolean",
+                    "description": "on a code branch with its own notes (a branch layer), write the notes to the shared notes instead"
+                  },
                   "to": {
                     "type": "string",
                     "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
@@ -20769,6 +20800,9 @@
                         "type": "string"
                       }
                     },
+                    "no_layer_command": {
+                      "type": "string"
+                    },
                     "notes": {
                       "type": "array",
                       "items": {
@@ -20827,6 +20861,26 @@
                       "type": "array",
                       "items": {
                         "type": "string"
+                      }
+                    },
+                    "targets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "branch": {
+                            "type": "string"
+                          },
+                          "layer": {
+                            "type": "string"
+                          },
+                          "store": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "store"
+                        ]
                       }
                     },
                     "writes": {
