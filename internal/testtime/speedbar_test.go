@@ -38,6 +38,8 @@ var behaviourBounds = []behaviourBound{
 	{"tests/journeys/solo_test.go", "d > 20*time.Second", "no wait on the lock a killed push left"},
 	{"tests/journeys/land7_a_test.go", "d > 25*time.Second", "the end hook is bounded by its 15 s push limit"},
 	{"app/sessionend_test.go", "d > 30*time.Second", "the session-end hook is bounded by its push limit"},
+	{"app/panicexit_test.go", "took > time.Second", "a Close that returns after a panic is not waited out to its 2 s bound"},
+	{"tests/stories/O_panic_exits_test.go", "took > 30*time.Second", "a command that panicked under the app's lock exits instead of hanging"},
 	{"adapters/probe/git_test.go", "time.Since(start) > 5*time.Second", "the probe kills git at its 300 ms deadline"},
 	{"adapters/backend/folder/folder_test.go", "time.Since(start) > 2*time.Second", "the store lock timeout is honoured"},
 	{"adapters/secretmgr/manager_test.go", "time.Since(start) > 30*time.Second", "a hanging manager CLI is killed at its timeout"},
