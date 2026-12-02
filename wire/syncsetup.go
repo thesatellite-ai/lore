@@ -195,9 +195,17 @@ func (a *App) SyncSetup(ctx context.Context) (opssync.RunOut, error) {
 	}
 	var failed []opssync.StoreReport
 	var codes []errs.Code
+	var held []opsstores.Report // devco:D-1065: pushes kept on this machine
 	add := func(r opssync.StoreReport, code errs.Code, name string) {
 		out.Data.Stores = append(out.Data.Stores, r)
 		out.Lines = append(out.Lines, syncStoreLines(r, name)...)
+		if r.Status == opssync.StoreStatusHeld {
+			shownName := name
+			if shownName == "" {
+				shownName = r.Store
+			}
+			held = append(held, opsstores.Report{Store: shownName, PushHeld: true, HeldBy: r.HeldBy})
+		}
 		if r.Status == opssync.StoreStatusFailed || r.Status == opssync.StoreStatusOffline {
 			failed = append(failed, r)
 			codes = append(codes, code)
@@ -248,6 +256,13 @@ func (a *App) SyncSetup(ctx context.Context) (opssync.RunOut, error) {
 	if len(out.Data.Stores) == 0 {
 		out.Lines = append(out.Lines, "no stores to sync: this folder is in no setup with a team or personal store (`lore setup list`, `lore store list`)")
 		return out, nil
+	}
+	if len(failed) == 0 && len(held) > 0 {
+		// a held push prints no stdout either: the lines, then the error
+		for _, l := range out.Lines {
+			a.notice(l)
+		}
+		return out, opsstores.HeldPushError(held)
 	}
 	if len(failed) == 0 {
 		if insideWorkTree(ctx, a.opts.RepoDir) {
@@ -461,7 +476,8 @@ func (a *App) syncOneStore(ctx context.Context, one attach.Store) (opssync.Store
 	}
 	res, err := opsstores.SyncAll(ctx, x, string(one.Name))
 	a.forgetStoreChecks(ctx, res.Stores)
-	detail := "" // git's text of the call that did not reach the remote
+	detail := ""      // git's text of the call that did not reach the remote
+	pushHeld := false // devco:D-1065: the store's push was kept on this machine
 	// this pass syncs the whole store: every folder's rows count for it,
 	// the folder reports SyncAll splits off (Unattached, W-5) included;
 	// the store's own report gives its state
@@ -477,6 +493,7 @@ func (a *App) syncOneStore(ctx context.Context, one attach.Store) (opssync.Store
 			continue
 		}
 		r.Refused, r.Problems, r.Offline, r.HeldBy, r.Held = s.Refused, s.Problems, s.Offline, s.HeldBy, s.Held
+		pushHeld = pushHeld || s.PushHeld
 		if s.Offline && detail == "" {
 			detail = s.OfflineDetail
 		}
@@ -498,6 +515,9 @@ func (a *App) syncOneStore(ctx context.Context, one attach.Store) (opssync.Store
 		r.Error = "its remote could not be reached; local changes are kept and sent on the next sync"
 		r.Next = "check the network and your access to " + r.URL + ", then run `lore sync` again (`lore doctor` explains a store it cannot reach)"
 		return r, errs.StoreUnreachable
+	case pushHeld:
+		r.Status, r.HeldBy = opssync.StoreStatusHeld, "" // the whole store's line: says it once
+		return r, errs.Refused
 	case (r.Sent > 0 || r.Pushed) && r.Received > 0:
 		r.Status = opssync.StoreStatusBoth
 	case r.Sent > 0 || r.Pushed:
@@ -516,6 +536,9 @@ func (a *App) syncOneStore(ctx context.Context, one attach.Store) (opssync.Store
 func waitingPushReport(url string, p opsstores.Report) (opssync.StoreReport, errs.Code) {
 	r := opssync.StoreReport{Store: p.Store, URL: url, Sent: p.Sent, SentCommits: p.SentCommits, Received: p.Received, ReceivedCommits: p.ReceivedCommits, Offline: p.Offline}
 	switch {
+	case p.PushHeld:
+		r.Status, r.Held = opssync.StoreStatusHeld, p.Held // devco:D-1065
+		return r, errs.Refused
 	case p.Offline:
 		r.Status = opssync.StoreStatusOffline
 		r.Error = "its remote could not be reached; local changes are kept and sent on the next sync"
@@ -624,7 +647,11 @@ func syncStoreLines(r opssync.StoreReport, name string) []string {
 	default:
 		line = storeSyncLine(name, r.Status, syncCounts{r.Sent, r.SentCommits, r.Received, r.ReceivedCommits, r.Merged, r.Refused}, r.Pushed)
 	}
-	if r.Held != "" {
+	switch {
+	case r.Status == opssync.StoreStatusHeld:
+		// devco:D-1065: what came in stays on the line beside the hold
+		line = heldStoreLine(storeSyncLine(name, storeStatusOf(0, r.Received, r.Merged, r.Refused, false), syncCounts{0, 0, r.Received, r.ReceivedCommits, r.Merged, r.Refused}, false), name, storeStatusOf(0, r.Received, r.Merged, r.Refused, false), r.Held)
+	case r.Held != "":
 		line = head + r.Held
 	}
 	lines := []string{line}
