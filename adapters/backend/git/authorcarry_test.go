@@ -113,31 +113,36 @@ func TestPushCarriesTheWritersActorRow(t *testing.T) {
 	}
 }
 
-// TestPushWithoutTheWritersActorRowSaysSo (devco:D-1057): when the clone
-// holds no trace of the writer's actors row, the rows still go out (a
-// migration's rows name writers the store never held), and the sync names
-// the actor, the count and how its row is registered again; doctor's view
-// lists it until the row is there.
-func TestPushWithoutTheWritersActorRowSaysSo(t *testing.T) {
+// TestPushWithoutTheWritersActorRowIsKept (devco:D-1063, owner decision
+// 14; it was TestPushWithoutTheWritersActorRowSaysSo of D-1057, which let
+// the rows out with a line): when the clone holds no trace of the actors
+// row of a writer whose rows a person or an agent wrote, nothing is
+// pushed, the commits stay local, and the sync names the actor, the
+// count, the commits kept and how the actor is registered again; doctor's
+// view of the remote stays clean. Once the actors row is there the next
+// sync sends everything.
+func TestPushWithoutTheWritersActorRowIsKept(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	remote, a, g := rebuiltWithoutActor(t, false)
-	rep, err := a.SyncWith(ctx, SyncOptions{Squash: true})
-	if err != nil || rep.Held != "" || !rep.Pushed {
-		t.Fatalf("sync: %+v %v", rep, err)
-	}
-	for _, s := range []string{writerOf(g).String(), AuthorFix, "2 row(s)", "holds no actor row"} {
-		if !strings.Contains(rep.Repair, s) {
-			t.Fatalf("the sync's line lacks %q:\n%s", s, rep.Repair)
+	before := gitT(t, remote, "rev-parse", testBranch)
+	for _, o := range []SyncOptions{{Squash: true}, {}, {Squash: true}} { // a second and third sync answer the same: nothing was folded
+		rep, err := a.SyncWith(ctx, o)
+		if err != nil || rep.Pushed || rep.Repair != "" {
+			t.Fatalf("sync %+v: %+v %v", o, rep, err)
+		}
+		for _, s := range []string{writerOf(g).String(), AuthorFix, "2 row(s) to send", "holds no actor row", "2 local commit(s) kept on this machine, not pushed"} {
+			if !strings.Contains(rep.Held, s) {
+				t.Fatalf("sync %+v: the refusal lacks %q:\n%s", o, s, rep.Held)
+			}
+		}
+		if now := gitT(t, remote, "rev-parse", testBranch); now != before {
+			t.Fatalf("sync %+v: the remote moved from %s to %s: rows went out without their writer's actors row", o, before, now)
 		}
 	}
-	orphans, err := a.OrphanWriters(ctx)
-	if err != nil || len(orphans) != 1 || orphans[0].Actor != writerOf(g).String() || orphans[0].Rows != 2 || orphans[0].InHistory {
-		t.Fatalf("orphan writers: %+v %v", orphans, err)
-	}
-	// the writer's row arrives (the fix the line names): nothing is left
+	// the writer's row arrives (the fix the line names): everything goes
 	write(t, a, store.Change{Row: actorRow(t, g, "Bob via codex")})
-	rep, err = a.SyncWith(ctx, SyncOptions{Squash: true})
+	rep, err := a.SyncWith(ctx, SyncOptions{Squash: true})
 	if err != nil || rep.Held != "" || !rep.Pushed || rep.Repair != "" {
 		t.Fatalf("the sync after the actors row is back: %+v %v", rep, err)
 	}
@@ -146,6 +151,111 @@ func TestPushWithoutTheWritersActorRowSaysSo(t *testing.T) {
 	}
 	if left, err := a.OrphanWriters(ctx); err != nil || len(left) != 0 {
 		t.Fatalf("orphan writers after the row is back: %v %v", left, err)
+	}
+}
+
+// unregistered is a clone of a store with a roster (another writer's
+// actors row is pushed) and a writer g that never registered there.
+func unregistered(t *testing.T) (remote string, a *Backend, g *gen) {
+	t.Helper()
+	remote = newRemote(t, true)
+	a = clone(t, remote, WithMerger(newestMerger{}))
+	write(t, a, store.Change{Row: actorRow(t, newGen(t), "Alice")})
+	if _, err := a.SyncWith(context.Background(), SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return remote, a, newGen(t)
+}
+
+// TestSystemWritersRowsGoOutWithALine (devco:D-1063): rows a migration,
+// an adopt or a row move wrote keep writers this machine cannot register,
+// so their push goes out and the sync names the writer (D-1057's line);
+// the same rows under a person's op are kept back. A person's row beside
+// a migration's holds the whole push and counts only its own row.
+func TestSystemWritersRowsGoOutWithALine(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		op   string
+		kept bool
+	}{
+		{"migrate.run", false}, {"store.adopt", false}, {"row.move", false},
+		{"memory.add", true}, {"rule.edit", true}, {"batch.apply", true}, {"branch.land", true},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			t.Parallel()
+			_, a, g := unregistered(t)
+			for _, body := range []string{"one", "two"} {
+				if err := a.WriteBatch(ctx, Batch{Op: tc.op}, []store.Change{{Row: g.row(newID(t), body, hlc.HLC{})}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, squash := range []bool{false, true} {
+				rep, err := a.SyncWith(ctx, SyncOptions{Squash: squash})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.kept {
+					if rep.Pushed || !strings.Contains(rep.Held, "2 row(s) to send name "+writerOf(g).String()) {
+						t.Fatalf("a person's write whose writer has no actors row went out (squash %v): %+v", squash, rep)
+					}
+					continue
+				}
+				if rep.Held != "" || (!squash && (!rep.Pushed || !strings.Contains(rep.Repair, "2 row(s) sent name "+writerOf(g).String()))) {
+					t.Fatalf("a system writer's rows were kept back or sent without the line (squash %v): %+v", squash, rep)
+				}
+			}
+		})
+	}
+	t.Run("a person's row beside a migration's", func(t *testing.T) {
+		t.Parallel()
+		remote, a, g := unregistered(t)
+		before := gitT(t, remote, "rev-parse", testBranch)
+		for _, op := range []string{"migrate.run", "memory.add"} {
+			if err := a.WriteBatch(ctx, Batch{Op: op}, []store.Change{{Row: g.row(newID(t), op, hlc.HLC{})}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rep, err := a.SyncWith(ctx, SyncOptions{Squash: true})
+		if err != nil || rep.Pushed || !strings.Contains(rep.Held, "1 row(s) to send name ") || !strings.Contains(rep.Held, "2 local commit(s) kept") {
+			t.Fatalf("sync: %+v %v", rep, err)
+		}
+		if now := gitT(t, remote, "rev-parse", testBranch); now != before {
+			t.Fatal("the remote moved")
+		}
+	})
+}
+
+// TestSystemWriteClass (devco:D-1063) pins the one list that says which
+// rows only warn: a change here is a change of owner decision 14.
+func TestSystemWriteClass(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		table, subject string
+		system         bool
+	}{
+		{"memories", "lore: migrate run mem_1 (3 rows)", true},
+		{"memories", "lore: store adopt mem_1", true},
+		{"memories", "lore: row move mem_1", true},
+		{"memories", "lore: move 3 row(s) from kb to team", true},
+		{"memories", "lore: batch 3 rows (memories 3)", true},
+		{"memories", "", true}, // no local commit wrote it: merged in from the remote
+		{projectsTable, "lore: project add prj_1", true},
+		{"machines", "lore: machine register mch_1", true},
+		{"memories", "lore: memory add mem_1", false},
+		{"memories", "lore: memory save mem_1", false},
+		{"rules", "lore: rule edit rul_1", false},
+		{"decisions", "lore: decision add dec_1", false},
+		{"tasks", "lore: task claim tsk_1", false},
+		{"memories", "lore: batch apply: 3 ops from notes.jsonl, batch bat_1 (3 rows)", false},
+		{"memories", "lore: branch promote mem_1", false},
+		{"memories", "lore: land feat into main (app)", false},
+		{"memories", "a commit made by hand", false},
+		{"memories", "lore: migrated by hand", false},
+	} {
+		if got := systemWrite(tc.table, tc.subject); got != tc.system {
+			t.Errorf("systemWrite(%q, %q) = %v, want %v", tc.table, tc.subject, got, tc.system)
+		}
 	}
 }
 

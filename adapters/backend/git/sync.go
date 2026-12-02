@@ -216,14 +216,24 @@ func (b *Backend) syncClone(ctx context.Context, o SyncOptions) (rep store.SyncR
 		carried, cerr := "", error(nil)
 		if h, carried, cerr = b.carryAuthors(ctx, remote, h); cerr != nil {
 			return rep, cerr
-		} else if carried == "" {
-			// a writer lore could not find here: the rows go out, named
-			if carried, cerr = b.authorNote(ctx, remote, h); cerr != nil {
-				return rep, cerr
-			}
+		}
+		// devco:D-1063: a writer lore could not find here. A person's or
+		// an agent's own rows stay on this machine with the fix; a system
+		// writer's rows go out, named. Asked before the squash: a batch
+		// commit no longer says what wrote its rows (systemWrite).
+		kept, note, aerr := b.authorVerdict(ctx, remote, h, h)
+		if aerr != nil {
+			return rep, aerr
+		}
+		if carried == "" {
+			carried = note
 		}
 		if carried != "" {
 			rep.Repair = strings.TrimPrefix(rep.Repair+"; "+carried, "; ")
+		}
+		if kept != "" {
+			rep.Held = kept
+			break
 		}
 		if o.Squash && remote != "" {
 			if h, herr = b.squashOnto(ctx, remote, h); herr != nil {
@@ -635,6 +645,14 @@ func (b *Backend) sendPartial(ctx context.Context, remote, partial string) (sent
 	c, err := b.commitTree(ctx, partial, []string{remote}, b.cfg.withTrailers(ctx, partialSubject), env)
 	if err != nil {
 		return "", "", err
+	}
+	// devco:D-1063: the rows that did not clash wait too when a person's
+	// or an agent's own write among them names a writer with no actors
+	// row (the local branch's commits say what wrote each row)
+	if h, herr := b.head(ctx); herr != nil {
+		return "", "", herr
+	} else if why, _, aerr := b.authorVerdict(ctx, remote, c, h); aerr != nil || why != "" {
+		return "", why, aerr
 	}
 	verdict, msg, err := b.push(ctx, c)
 	if err != nil {

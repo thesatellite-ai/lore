@@ -11,7 +11,9 @@ package stories
 // `lore sync` pushed the notes without the actor, so every reader saw a
 // bare act_ id. Now the sync sends the actor's row with the notes, and a
 // store an older lore already pushed that way is named by `lore doctor`
-// and put right by `lore doctor --fix` and a sync.
+// and put right by `lore doctor --fix` and a sync. When the clone holds
+// no trace of the actor's row at all, the sync keeps the notes on the
+// machine with the fix (devco D-1063, owner decision 14).
 
 import (
 	"path/filepath"
@@ -126,6 +128,36 @@ func TestStoryORowsKeepTheirAuthorActor(t *testing.T) {
 		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).OK(t).Never(t, "kept on this machine")
 		if !onRemote(agent) {
 			t.Fatal("[O D-1057] doctor --fix and a sync did not bring the actor row to the team store")
+		}
+		mo.Lore(mwc.Dir, "doctor", "--setup", oOrg).Never(t, "author_actor")
+	})
+
+	// devco D-1063 (bug hunt H-326, owner decision 14): when the clone no
+	// longer holds the actor's row anywhere in its history, an agent's
+	// notes are not sent: the sync keeps the commits on the machine and
+	// names the fix; once the agent is registered again under its label
+	// the next sync sends everything.
+	s.Step("D-1063/an-agents-notes-wait-until-its-actor-is-registered-again", func() {
+		label := "reviewer"
+		started := mwc.With(codexEnv...).Lore("agent", "start", "--label", label, "--yes").OK(t).Stdout
+		_, actorEnv, ok := strings.Cut(started[strings.LastIndex(started, "LORE_ACTOR="):], "=")
+		if !ok || strings.Fields(actorEnv) == nil {
+			t.Fatalf("[O D-1063] fixture: lore agent start printed no LORE_ACTOR:\n%s", started)
+		}
+		agent, notes := agentNotes("third", "LORE_ACTOR="+strings.Trim(strings.Fields(actorEnv)[0], `"'`))
+		rebuild(notes)
+		// no trace of the registration left in the clone
+		s.Git(moStore, "reflog", "expire", "--expire=now", "--all")
+		s.Git(moStore, "gc", "--quiet", "--prune=now")
+		before := oMrGit(t, team.Dir, "rev-parse", "main")
+		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).Says(t, agent, "holds no actor row", "kept on this machine, not pushed", "lore agent start --label <label> --yes").Never(t, "sent the actor row")
+		if now := oMrGit(t, team.Dir, "rev-parse", "main"); now != before || onRemote(agent) {
+			t.Fatal("[O D-1063] the agent's notes reached the team store without their writer's actor row")
+		}
+		mwc.With(codexEnv...).Lore("agent", "start", "--label", label, "--yes").OK(t)
+		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).OK(t).Never(t, "kept on this machine")
+		if !onRemote(agent) {
+			t.Fatal("[O D-1063] after the agent was registered again its actor row is not on the team store")
 		}
 		mo.Lore(mwc.Dir, "doctor", "--setup", oOrg).Never(t, "author_actor")
 	})

@@ -18,17 +18,30 @@ package git
 //	  │ reflog) and adding it is the author's to do (the roster check
 //	  │ passes: their own row or an agent of theirs)
 //	  ▼                                   else
-//	one commit "lore: actor register …"    ─▶ the push goes out and the
-//	on tip, pushed with the rows               sync says which writer has
-//	                                           no actors row and what to
-//	                                           run (authorNote)
+//	one commit "lore: actor register …"    ─▶ by who wrote the rows
+//	on tip, pushed with the rows               (authorVerdict, below): kept
+//	                                           on the machine with the fix,
+//	                                           or sent with a line
 //
-// Why the else branch is a line and not a refusal: rows legitimately name
-// writers the store never held a row for (rows a migration or an adopt
-// brings in keep their first writers; a roster write by an identity whose
-// own row lives in another store), and a refusal would keep those pushes
-// on the machine for good. `lore doctor` (OrphanWriters) names every such
-// writer with its rows and the repair.
+// The else branch splits by who wrote the row (owner decision 14,
+// devco:D-1063, bug hunt H-326; authorVerdict, decided in systemWrite and
+// nowhere else):
+//
+//	a person's or an agent's own write   ─▶ nothing is pushed, the commits
+//	(a note, rule, decision, task, a         stay local, and the sync names
+//	batch apply, a promote, a landing)       the writer and what to run
+//	                                         (AuthorFix), then lore sync
+//	a system write (a migration, an      ─▶ the push goes out and the sync
+//	adopt, a row move, a roster              says which writer has no
+//	registration's own rows)                 actors row (the line above)
+//
+// Why system writes are a line and not a refusal: their rows legitimately
+// name writers the store never held a row for (rows a migration, an adopt
+// or a row move brings in keep their first writers; a roster write by an
+// identity whose own row lives in another store), nobody at this machine
+// can register those actors, and a refusal would keep those pushes on the
+// machine for good. `lore doctor` (OrphanWriters) names every such writer
+// with its rows and the repair.
 //
 // A store that keeps no actors rows at all (nothing to resolve a writer
 // against) is left alone.
@@ -46,7 +59,8 @@ import (
 
 // AuthorFix is what a person runs when rows name a writer that has no
 // actors row and this clone's history does not hold it either: the actor
-// is registered again, under the same id. (Writing the row for a bare
+// is registered again, under the same id, and the next sync sends the
+// rows a push kept back for it (authorVerdict). (Writing the row for a bare
 // actor id is not it: such a row names no owner, and the roster check
 // holds it back as a person added to the roster.)
 const AuthorFix = "when it is an agent you started with a label, register it again under the same label: lore agent start --label <label> --yes (an agent lore detects by its tool registers itself at its next write to the store), then lore sync"
@@ -59,6 +73,8 @@ type missingWriter struct {
 	// rows counts the changed row files it wrote; first is one of them
 	rows  int
 	first string
+	// paths is every one of those row files, in the diff's order
+	paths []string
 }
 
 // rowWriter is the part of a row file that names who wrote it.
@@ -123,11 +139,13 @@ func (b *Backend) missingWriters(ctx context.Context, remote, tip string) ([]mis
 			continue // not an actor id: no actors row could ever hold it
 		}
 		m := by[id]
+		p := strings.TrimPrefix(n, tip+":")
 		if m == nil {
-			m = &missingWriter{actor: id, first: strings.TrimPrefix(n, tip+":")}
+			m = &missingWriter{actor: id, first: p}
 			by[id] = m
 		}
 		m.rows++
+		m.paths = append(m.paths, p)
 	}
 	if len(by) == 0 {
 		return nil, nil
@@ -319,21 +337,156 @@ func trailersOf(msg string) string {
 	return "\n\n" + block
 }
 
-// authorNote is one line for the person when rows that tip sends over
-// remote name a writer with no actors row in the store (what carryAuthors
-// could not add): the actor, how many rows, and what to run; "" when every
-// writer resolves.
-func (b *Backend) authorNote(ctx context.Context, remote, tip string) (string, error) {
-	missing, err := b.missingWriters(ctx, remote, tip)
-	if err != nil || len(missing) == 0 {
-		return "", err
+// authorNote is one line for the person when rows that a push sends name
+// a writer with no actors row in the store and the rows are a system
+// writer's (missing: what authorVerdict let through): the actor, how many
+// rows, and what to run; "" when missing is empty.
+func authorNote(missing []missingWriter) string {
+	if len(missing) == 0 {
+		return ""
 	}
 	first := missing[0]
 	line := strconv.Itoa(first.rows) + " row(s) sent name " + first.actor + " as their writer (one of them: " + first.first + "), and the store holds no actor row for it, so readers see that id instead of a name"
 	if len(missing) > 1 {
 		line += " (" + strconv.Itoa(len(missing)-1) + " more such writer(s); lore doctor lists them)"
 	}
-	return line + ". To put it back: " + AuthorFix, nil
+	return line + ". To put it back: " + AuthorFix
+}
+
+// Subjects of the commits a system writer makes (systemWrite): the op
+// words subject puts after "lore: " for migrate.run, store.adopt and
+// row.move, and the title of a move of many rows.
+const (
+	migrateSubject = "lore: migrate "
+	adoptSubject   = "lore: store adopt "
+	rowMoveSubject = "lore: row move "
+	// movedSubject leads the title of a move of many rows (engine: "move N
+	// row(s) from <store> to <store>").
+	movedSubject = "lore: move "
+)
+
+// registrationTables are the tables whose rows lore writes for a roster
+// registration, beside the actors rows themselves: the folder's project
+// row made at its first write and the machine's row.
+var registrationTables = map[string]bool{projectsTable: true, "machines": true}
+
+// systemWrite is the one place that says whether a row a push sends was
+// written by a system writer, whose push only warns when the row's writer
+// has no actors row, or by a person or an agent, whose push is kept back
+// until the actor is registered (owner decision 14, devco:D-1063). table
+// is the row's table and subject the subject of the newest local commit
+// that changed the row file ("" when no local commit did: the row is the
+// result of merging the remote in, so its writer came from there).
+//
+// System writers, each because its rows keep writers this machine cannot
+// register:
+//   - a roster registration's own rows (registrationTables), written by an
+//     identity whose own actors row may live in another store;
+//   - a migration (`lore migrate run`), an adopt (`lore store adopt`) and a
+//     row move (`lore row move`): the rows keep their first writers;
+//   - a batch commit of lore's squash: its commits were judged before the
+//     fold (syncClone asks before squashOnto), so a batch a push could not
+//     send is not judged a second time without the subjects that said
+//     what wrote its rows;
+//   - a merge of the remote's rows.
+//
+// Anything else is a person's or an agent's own write: a note, rule,
+// decision or task, a batch apply, a promote, a layer's landing, and a
+// commit made by hand.
+func systemWrite(table, subject string) bool {
+	if registrationTables[table] || subject == "" {
+		return true
+	}
+	for _, p := range []string{migrateSubject, adoptSubject, rowMoveSubject, movedSubject} {
+		if strings.HasPrefix(subject, p) {
+			return true
+		}
+	}
+	// the squash's "lore: batch 3 rows …", never a person's "lore: batch
+	// apply: …"
+	rest, ok := strings.CutPrefix(subject, batchSubject)
+	return ok && rest != "" && rest[0] >= '0' && rest[0] <= '9'
+}
+
+// subjectSep leads each commit's subject in localSubjects' git log.
+const subjectSep = "\x01"
+
+// localSubjects maps every file the commits of tip that are not on remote
+// changed to the subject of the newest of them that did (merges, which
+// list no file, left out); every commit of tip when remote is "".
+func (b *Backend) localSubjects(ctx context.Context, remote, tip string) (map[string]string, error) {
+	args := []string{"-c", "core.quotePath=false", "log", "--no-renames", "--name-only", "--format=" + subjectSep + "%s", tip}
+	if remote != "" {
+		args = append(args, "--not", remote)
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: args})
+	if err != nil {
+		return nil, errs.Wrap(errs.Internal, "git: read the local commits of the rows a push would send", err)
+	}
+	by := map[string]string{}
+	for _, c := range strings.Split(string(out), subjectSep)[1:] { // newest first
+		lines := strings.Split(c, "\n")
+		for _, p := range lines[1:] {
+			if _, seen := by[p]; p != "" && !seen {
+				by[p] = lines[0]
+			}
+		}
+	}
+	return by, nil
+}
+
+// authorVerdict judges the rows tip sends over remote whose writer has no
+// actors row in the store (what carryAuthors could not add). held is why
+// the push must not run, "" to let it go: a person's or an agent's own
+// write names such a writer (systemWrite says which rows are those); it
+// names the writer, the count, the commits kept and the fix. note is the
+// line a push that goes out says about the system writers' rows
+// (authorNote), "" when every writer resolves. local is the tip whose
+// commits made the rows (tip itself, except for a partial send, whose one
+// commit stands for the local branch's).
+func (b *Backend) authorVerdict(ctx context.Context, remote, tip, local string) (held, note string, err error) {
+	missing, err := b.missingWriters(ctx, remote, tip)
+	if err != nil || len(missing) == 0 {
+		return "", "", err
+	}
+	subjects, err := b.localSubjects(ctx, remote, local)
+	if err != nil {
+		return "", "", err
+	}
+	var own, system []missingWriter
+	for _, m := range missing {
+		o := missingWriter{actor: m.actor}
+		for _, p := range m.paths {
+			if systemWrite(tableOfPath(p), subjects[p]) {
+				continue
+			}
+			if o.rows++; o.first == "" {
+				o.first = p
+			}
+		}
+		if o.rows == 0 {
+			system = append(system, m)
+			continue
+		}
+		own = append(own, o)
+	}
+	if len(own) == 0 {
+		return "", authorNote(system), nil
+	}
+	args := []string{"rev-list", "--count", local}
+	if remote != "" {
+		args = append(args, "--not", remote)
+	}
+	n, err := b.git.run(ctx, call{dir: b.work, args: args})
+	if err != nil {
+		return "", "", errs.Wrap(errs.Internal, "git: count the local commits kept back", err)
+	}
+	first := own[0]
+	held = strconv.Itoa(first.rows) + " row(s) to send name " + first.actor + " as their writer (one of them: " + first.first + "), the store holds no actor row for it and this machine's copy of the store has none in its history, so everyone would see that id instead of a name"
+	if len(own) > 1 {
+		held += " (" + strconv.Itoa(len(own)-1) + " more such writer(s))"
+	}
+	return held + "; " + trimmed(n) + " local commit(s) kept on this machine, not pushed. To send them: " + AuthorFix, "", nil
 }
 
 // OrphanWriter is one actor that rows of the store name as their creator
