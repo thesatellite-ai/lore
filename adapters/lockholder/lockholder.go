@@ -2,7 +2,7 @@
 // command about it (devco:D-1043, issue #226 item 4).
 //
 // Why: with several agent sessions in one clone a command could wait up to
-// 30 s on .git/lore/live.lock (or 10 s on a store lock) with no output at
+// 30 s on .git/lore/live.lock (or the store lock's timeout) with no output at
 // all, which looks like a hang. The holder now writes one line into the
 // lock file it holds:
 //

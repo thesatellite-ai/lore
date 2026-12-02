@@ -41,6 +41,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/execfile"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/live"
@@ -234,6 +235,9 @@ func withRun(ctx context.Context, r *liveRun) context.Context {
 	// every lock wait of the run (the live lock, a store lock) says whom it
 	// waits for once it passes a second (devco:D-1043)
 	ctx = lockholder.WithNotice(ctx, r.h.lockNotice)
+	// a store lock taken twice by the run (open, then write) keeps the
+	// run's place in that lock's queue (devco:D-1061)
+	ctx = rowfs.WithArrivals(ctx)
 	return context.WithValue(ctx, liveRunKey{}, r)
 }
 

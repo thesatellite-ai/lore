@@ -65,6 +65,7 @@ var whereRefPrefixes = []struct{ prefix, what string }{
 // whereGitLore describes the files in a .git/lore folder by name.
 var whereGitLore = []struct{ pattern, what string }{
 	{"lock", "the store lock (holds no data)"},
+	{"*.queue", "the order lore commands waiting for that lock take it in (one empty file per waiting command)"},
 	{"state", "the store lock's journal of audit records not yet acknowledged"},
 	{"audit-pending.jsonl", "the journal of audit records not yet acknowledged (a folder store's)"},
 	{"fetch-stamp", "when lore last fetched the remote"},
@@ -84,7 +85,6 @@ var whereGitLore = []struct{ pattern, what string }{
 	{"git-wiring*", "a fingerprint of lore's git wiring (merge driver, hooks), so it is checked only when something changed"},
 	{leakRefusalFile, "the passages the last leak refusal listed (ids and hashes only), for lore leaks allow --from-refusal"},
 	{"live.lock", "the lock of the live ref"},
-	{"live.queue", "the order lore commands waiting for the live lock take it in (one empty file per waiting command)"},
 	{"live.log", "the log of live ref operations"},
 	{"refs-lore-live.*", "live writes not yet confirmed by the remote"},
 	{"held.json", "the claims this machine holds"},

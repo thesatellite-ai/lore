@@ -46,7 +46,7 @@ const (
 	writesPerWriter  = 20
 	maxRetriesPerAdd = 10_000
 	// concurrentLockWait is the store lock wait of the lost-update test's
-	// handle. Why not the product default (10 s): the test proves that no
+	// handle. Why not the product default (30 s; 10 s until devco:D-1061): the test proves that no
 	// write is lost, not how fast a queue of writers drains; on a slow
 	// runner the writers of a git-backed store queued for longer than
 	// 10 s and the run failed with E_STORE_LOCKED and nothing lost
