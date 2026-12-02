@@ -672,6 +672,19 @@ func (b *Backend) layerTrashLocked(ctx context.Context, key branchlayer.Key, sta
 	if !l.Exists() {
 		return "", errs.New(errs.NotFound, "no branch notes for "+key.Branch+" in "+key.Folder).WithHint("lore branch list shows the open ones")
 	}
+	if push && l.Local && l.Remote != "" && l.Remote != l.Tip {
+		// the trash commit sits on the local tip, and the push deletes the
+		// remote's copy: commits only the remote has would be lost from
+		// both, so a teammate's newer notes are merged first (devco D-1054)
+		in, err := b.isAncestor(ctx, l.Remote, l.Tip)
+		if err != nil {
+			return "", err
+		}
+		if !in {
+			return "", errs.New(errs.Contended, "the store's remote has notes of "+key.Branch+" this machine does not have yet (a teammate wrote to them)").
+				WithHint("run lore sync, then run the command again")
+		}
+	}
 	f := l.Facts
 	f.State, f.Landed = state, landed
 	msg := "lore: " + string(state) + " the notes of " + key.Branch + " (" + key.Folder + ")\n\n" + f.Trailers() + TrailerStoreBase + ": " + l.Base + "\n"

@@ -70,7 +70,24 @@ func (b *Backend) authorityHold(ctx context.Context, tip string) (string, error)
 			undo = append(undo, c[:min(len(c), shortCommitLen)])
 		}
 	}
-	return first.Table + " " + first.ID + " (commit " + first.Short() + " by " + first.Author + "): " + first.Reason +
-		"; " + strconv.Itoa(len(local)) + " local commit(s) kept on this machine, not pushed" +
-		" (an admin makes that change with lore; to drop yours run: git -C " + b.work + " revert --no-edit " + strings.Join(undo, " ") + ", then lore sync)", nil
+	line := first.Table + " " + first.ID + " (commit " + first.Short() + " by " + first.Author + "): " + first.Reason +
+		"; " + strconv.Itoa(len(local)) + " local commit(s) kept on this machine, not pushed"
+	// devco:D-1056: a held commit that holds rows of the remote (an older
+	// lore's squash folded a merge into it) also holds the author's own
+	// allowed rows, so a revert would drop those: the way out is the
+	// repair, never the revert.
+	swallowed, err := b.swallowedBy(ctx, tip, remote)
+	if err != nil {
+		return "", err
+	}
+	theirs := 0
+	for c := range commits {
+		theirs += swallowed[c]
+	}
+	if theirs > 0 {
+		return line + " (that commit holds " + strconv.Itoa(theirs) + " file(s) that came from the store's remote, not from you: an older lore folded them into your commit when it merged, so the check reads their changes as yours." +
+			" Your own rows are fine; do not undo the commit. Run: " + RepairCommand +
+			", which makes your local commits again with only your own rows and sends them)", nil
+	}
+	return line + " (an admin makes that change with lore; to drop yours run: git -C " + b.work + " revert --no-edit " + strings.Join(undo, " ") + ", then lore sync)", nil
 }

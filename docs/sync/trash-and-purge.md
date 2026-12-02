@@ -194,6 +194,8 @@ mem_6a86…ed8c [retrieved] Production deploys on Tuesday.
 ```
 <!-- /example -->
 
+An undo is one step: it checks every row of the batch first and refuses with nothing written (`E_STALE`, naming the rows) when someone changed one after the batch, and an undo that moves added rows to the trash asks once, before it writes anything (`--yes` answers; the question names the edited rows it puts back too). A batch that both added and edited rows (`lore batch apply`, an import) is undone in one commit per store, and a second `lore batch undo` of it has nothing left to do.
+
 Preview a bulk delete with `--dry-run`; it writes nothing, so it never asks. A batch's `rows` count is the rows it wrote, each once: the single-row delete restored in Step 4 stays `1 rows (repo 1)`, and its list line adds `; restore 1, trash 1`. `lore batch list` filters with `--kind task|meta|delete|resource|import|secrets|archive|apply`, `--by` and `--since`; `lore batch show --all` lists every row instead of a sample. `lore trash restore --id <bat_id>` also brings back a whole delete batch.
 
 `lore trash add --born-branch <branch>` is the bulk delete for everything a code branch left behind: every note created on that branch (its origin's git branch), also after the branch landed on `main`. `--kind task` (repeatable) narrows it, `--dry-run` prints the count per kind and the rows, and without `--dry-run` it asks first (`--yes` answers) and moves them as one batch; `lore trash restore --id <id>` brings one back, `--id <bat_id>` all of them. See [Branch layers](../team/concepts.md#branch-layers-notes-that-follow-the-code-branch).

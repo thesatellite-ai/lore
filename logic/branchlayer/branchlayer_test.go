@@ -143,3 +143,40 @@ func TestFactsRoundTrip(t *testing.T) {
 		t.Fatalf("a value broke onto two lines: %q", multi)
 	}
 }
+
+// TestLongLivedBranchesShareByDefault (devco:D-1053): the common names of
+// long-lived shared branches write to the shared notes with no setting,
+// also when the detected default branch is another one (a clone without
+// origin/HEAD); an explicit isolate still gives one a layer, and a work
+// branch keeps its own layer. Each decision names its rule.
+func TestLongLivedBranchesShareByDefault(t *testing.T) {
+	t.Parallel()
+	def := DefaultSettings()
+	for _, b := range []string{"main", "master", "develop", "dev", "staging", "stag", "production", "release/2.0"} {
+		d := Classify(b, "trunk", def)
+		if d.Mode != Shared || d.Step != StepMainLike || d.Reason() != ReasonLongLived {
+			t.Errorf("Classify(%q) = %+v reason %s, want shared by a long-lived name", b, d, d.Reason())
+		}
+		if !strings.Contains(d.Why("trunk"), "long-lived branch name") {
+			t.Errorf("Why(%q) = %q does not name the rule", b, d.Why("trunk"))
+		}
+	}
+	for _, b := range []string{"feat/login", "stage-2", "fix/stag", "prod"} {
+		if d := Classify(b, "trunk", def); d.Mode != Isolated || d.Reason() != ReasonFeatureDefault {
+			t.Errorf("Classify(%q) = %+v reason %s, want isolated as a feature branch", b, d, d.Reason())
+		}
+	}
+	pinned := def
+	pinned.IsolatedSet = []string{"stag"}
+	if d := Classify("stag", "trunk", pinned); d.Mode != Isolated || d.Reason() != ReasonExplicitIsolate {
+		t.Errorf("an explicit isolate of stag = %+v reason %s, want isolated", d, d.Reason())
+	}
+	if d := Classify("trunk", "trunk", def); d.Reason() != ReasonDefaultBranch {
+		t.Errorf("the default branch's reason = %s", d.Reason())
+	}
+	for _, r := range []Reason{ReasonLayersOff, ReasonDefaultBranch, ReasonExplicitIsolate, ReasonExplicitShare, ReasonIsolatePattern, ReasonLongLived, ReasonFeatureDefault, ReasonDetached} {
+		if r.Label() == string(r) || r.Label() == "" {
+			t.Errorf("reason %s has no label", r)
+		}
+	}
+}

@@ -374,8 +374,8 @@ func (a *App) BranchMode(ctx context.Context, in opsbranch.ModeIn) (opsbranch.Mo
 	}
 	out := opsbranch.ModeOut{Branch: branch, Repo: lb.code.Remote, Folder: lb.key.Folder, Store: string(name)}
 	if branch == "" {
-		out.Branch, out.Mode = "(detached HEAD)", string(branchlayer.Shared)
-		out.Why = "a detached HEAD has no branch: reads show the shared notes, writes are refused (E_DETACHED) unless LORE_LAYER=off (or --no-layer on an add or edit)"
+		out.Branch, out.Mode, out.Rule = "(detached HEAD)", string(branchlayer.Shared), string(branchlayer.ReasonDetached)
+		out.Why = "a detached HEAD has no branch: reads show the shared notes, writes are refused (E_DETACHED) unless LORE_LAYER=off (or --no-layer on an add, an edit, a batch apply or a docs import)"
 		return out, nil
 	}
 	// the settings this command's reads, writes and cache path follow
@@ -384,7 +384,7 @@ func (a *App) BranchMode(ctx context.Context, in opsbranch.ModeIn) (opsbranch.Mo
 		return out, lb.decideErr
 	}
 	d := branchMode(branch, lb.code.Default, lb.settings)
-	out.Mode, out.Step, out.Why = string(d.Mode), int(d.Step), d.Why(lb.code.Default)
+	out.Mode, out.Step, out.Rule, out.Why = string(d.Mode), int(d.Step), string(d.Reason()), d.Why(lb.code.Default)
 	off, err := envLayerSetting()
 	if err != nil {
 		return out, err
@@ -507,7 +507,10 @@ func (a *App) landWithoutConfig(ctx context.Context, in opsbranch.LandIn) (opsbr
 	return out, err
 }
 
-// BranchDrop implements opsbranch.Env.
+// BranchDrop implements opsbranch.Env. It fetches first, so it knows
+// whether the store's remote holds the layer: a plain drop then deletes
+// that copy too (a teammate's unfetched copy no longer survives the drop),
+// and --no-push refuses a layer lore sync already shared (devco D-1054).
 func (a *App) BranchDrop(ctx context.Context, in opsbranch.DropIn) (opsbranch.DoneOut, error) {
 	if err := requireBranch("drop", in.Branch); err != nil {
 		return opsbranch.DoneOut{}, err
@@ -520,6 +523,10 @@ func (a *App) BranchDrop(ctx context.Context, in opsbranch.DropIn) (opsbranch.Do
 	if err != nil {
 		return opsbranch.DoneOut{}, err
 	}
+	offline, err := lb.gb.LayerFetch(ctx)
+	if err != nil {
+		return opsbranch.DoneOut{}, err
+	}
 	l, err := lb.gb.LayerOpen(ctx, key)
 	if err != nil {
 		return opsbranch.DoneOut{}, err
@@ -527,20 +534,49 @@ func (a *App) BranchDrop(ctx context.Context, in opsbranch.DropIn) (opsbranch.Do
 	if !l.Exists() {
 		return opsbranch.DoneOut{}, errs.New(errs.NotFound, "no notes of "+key.Branch+" in "+key.Folder).WithHint("lore branch list shows the branches that have some")
 	}
+	if in.NoPush && l.Remote != "" {
+		return opsbranch.DoneOut{}, errs.New(errs.Refused, "the store's remote already has the notes of "+key.Branch+" (lore sync shared them), so they cannot be dropped on this machine only: the copy fetched from it would stay open here and for teammates").
+			WithHint("lore branch drop --branch " + key.Branch + " drops them for everyone: it deletes " + key.Ref() + " on the store's remote and adds its trash ref there")
+	}
 	rows, err := lb.gb.LayerRows(ctx, l)
 	if err != nil {
 		return opsbranch.DoneOut{}, err
 	}
 	what := opsbranch.RowsText(rowCounts(rows))
+	push, onRemote := !in.NoPush, l.Remote != ""
 	if in.DryRun {
-		return opsbranch.DoneOut{OK: true, Lines: []string{"would drop the notes of " + key.Branch + " (" + what + ") to the trash; nothing changed"}}, nil
+		return opsbranch.DoneOut{OK: true, Lines: []string{"would drop the notes of " + key.Branch + " (" + what + ") to the trash " + dropWhere(key, push, onRemote, false) + "; nothing changed"}}, nil
 	}
-	trash, err := lb.gb.LayerTrash(ctx, key, branchlayer.StateDropped, "", true)
+	trash, err := lb.gb.LayerTrash(ctx, key, branchlayer.StateDropped, "", push)
 	if err != nil {
 		return opsbranch.DoneOut{}, err
 	}
 	forgetLayerCache(a.opts.Home, lb, key.Branch) // devco:V-17
-	return opsbranch.DoneOut{OK: true, Lines: []string{"✓ dropped the notes of " + key.Branch + " (" + what + ") to the trash (" + trash + "; " + opsbranch.PushedText(true) + "); lore branch restore --branch " + key.Branch + " brings them back"}}, nil
+	lines := []string{"✓ dropped the notes of " + key.Branch + " (" + what + ") to the trash (" + trash + ") " + dropWhere(key, push, onRemote, true) + "; lore branch restore --branch " + key.Branch + " brings them back"}
+	if in.NoPush && offline {
+		lines = append(lines, "  the store's remote did not answer, so lore could not check it has no copy of them; if a teammate shared one, it shows again after lore sync")
+	}
+	return opsbranch.DoneOut{OK: true, Lines: lines}, nil
+}
+
+// dropWhere says what a branch drop sends where (devco D-1054): every
+// ref it changes on the store's remote, or that nothing leaves this
+// machine. done picks the past tense.
+func dropWhere(key branchlayer.Key, push, onRemote, done bool) string {
+	switch {
+	case !push && done:
+		return "on this machine only: nothing was pushed, and lore sync does not send this drop"
+	case !push:
+		return "on this machine only and push nothing"
+	case onRemote && done:
+		return "and pushed it to the store's remote: deleted " + key.Ref() + " there and added the trash ref"
+	case onRemote:
+		return "and push it to the store's remote: delete " + key.Ref() + " there and add the trash ref"
+	case done:
+		return "and pushed the trash ref to the store's remote (it never had these notes)"
+	default:
+		return "and push the trash ref to the store's remote (it never had these notes)"
+	}
 }
 
 // BranchRestore implements opsbranch.Env.
@@ -771,9 +807,30 @@ func (a *App) BranchChoose(ctx context.Context, in opsbranch.ChoiceIn, isolate b
 		line = "✓ " + in.Branch + " now writes to the shared notes for everyone in " + lb.key.Folder + " (policy " + string(k) + "; lore sync shares the choice)"
 	}
 	if in.Undo {
-		line = "✓ removed the " + verb + " choice of " + in.Branch + " in " + lb.key.Folder + " (policy " + string(k) + ")"
+		line = "✓ removed the " + verb + " choice of " + in.Branch + " in " + lb.key.Folder + " (policy " + string(k) + "; lore sync shares the change)"
 	}
-	return opsbranch.DoneOut{OK: true, Lines: []string{line}}, nil
+	lines := []string{line}
+	if !isolate && !in.Undo {
+		lines = append(lines, leftLayerLines(ctx, lb, in.Branch)...)
+	}
+	return opsbranch.DoneOut{OK: true, Lines: lines}, nil
+}
+
+// leftLayerLines names the rows an open layer of branch still holds once
+// the branch writes to the shared notes: no read shows them any more, so
+// the person learns at once which line moves them (devco:D-1053; doctor
+// names the same layer). Best effort: a layer list that fails says nothing.
+func leftLayerLines(ctx context.Context, lb *layerBackend, branch string) []string {
+	entries, err := lb.gb.LayerList(ctx, lb.key.RepoKey, false)
+	if err != nil {
+		return nil
+	}
+	for _, e := range entries {
+		if e.Layer.Key.Branch == branch && e.Layer.Key.Folder == lb.key.Folder {
+			return []string{"  its branch layer still holds " + opsbranch.RowsText(tableCounts(e.Counts)) + " written while it was isolated, hidden from every read now: lore branch land --branch " + branch + " moves them to the shared notes"}
+		}
+	}
+	return nil
 }
 
 // undoSuffix names the undo form of a branch choice in its commit

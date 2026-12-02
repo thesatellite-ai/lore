@@ -15,9 +15,16 @@ import (
 	"github.com/thesatellite-ai/lore/store"
 )
 
+// overlapSafety is how long overlapCache's Apply waits for the read-ahead
+// before it gives up. Not a speed bar: a read-ahead that exists arrives at
+// once, and only an engine that reads one store after another waits it
+// out, so it is long enough for the slowest runner (3 s was not on a
+// loaded one, devco:D-1055).
+const overlapSafety = time.Minute
+
 // overlapCache is fakeCache whose Apply of the first source waits until
 // the next source's cursor was read: it returns only when the engine reads
-// ahead while it applies (RefreshAll), and gives up after a while
+// ahead while it applies (RefreshAll), and gives up after overlapSafety
 // otherwise.
 type overlapCache struct {
 	*fakeCache
@@ -39,7 +46,7 @@ func (c *overlapCache) Apply(ctx context.Context, src store.Source, rows []store
 		select {
 		case <-c.nextRead:
 			c.overlapped = true
-		case <-time.After(3 * time.Second):
+		case <-time.After(overlapSafety):
 		}
 	}
 	return c.fakeCache.Apply(ctx, src, rows, next)

@@ -24,6 +24,7 @@ package batch
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -145,6 +146,9 @@ func (o ops) undo(ctx context.Context, in UndoIn) (UndoOut, error) {
 		return UndoOut{}, errs.New(errs.NotFound, "batch "+id.String()+" is not in this machine's batch log").
 			WithHint("lore batch list shows the batches run on this machine")
 	}
+	if ctx, err = o.undoPlace(ctx, id, mine); err != nil {
+		return UndoOut{}, err
+	}
 	var trashed, created, updated []Event
 	for _, ev := range mine {
 		switch ev.Action {
@@ -167,24 +171,191 @@ func (o ops) undo(ctx context.Context, in UndoIn) (UndoOut, error) {
 	if err = o.companyGuard(ctx, id, updated, created); err != nil {
 		return UndoOut{}, err
 	}
-	out := UndoOut{Batch: id.String(), Restored: []string{}, Trashed: []string{}, Reverted: []string{}, Skipped: []Skip{}}
-	if len(updated) > 0 {
-		// edits first: an import's edited row may point at a row it created
-		if err = o.undoEdits(ctx, id, updated, &out); err != nil {
-			return out, err
-		}
-	}
-	if len(trashed) > 0 {
-		if err = o.undoDelete(ctx, u, id, trashed, &out); err != nil {
-			return out, err
-		}
+	if err = o.refuseStaleEdits(ctx, id, updated); err != nil {
+		return UndoOut{}, err // a later edit refuses the undo before its question
 	}
 	if len(created) > 0 {
-		if err = o.undoCreate(ctx, u, id, created, &out); err != nil {
-			return out, err
+		// asked before anything is written (devco:D-1051): the CLI asks a
+		// terminal on E_NEEDS_CONFIRM and runs the undo again, so a question
+		// asked after the edits were put back left them written behind a
+		// refusal, and the second run found its own put-backs "changed"
+		if err = bulk.Ask(ctx, undoQuestion(id, updated, created)); err != nil {
+			return UndoOut{}, err
 		}
 	}
+	parts := undoParts{updated: updated, trashed: trashed, created: created}
+	if parts.count() > 1 {
+		// an undo of several parts (an import's adds and edits) is several
+		// writes, so the whole undo runs check-only first: a row any part
+		// would refuse stops it before its first row lands (devco:D-1051)
+		if err = engine.CheckFirst(ctx, func(cctx context.Context) error {
+			check := newUndoOut(id)
+			return o.undoAll(cctx, u, id, parts, &check)
+		}); err != nil {
+			return UndoOut{}, err
+		}
+	}
+	out := newUndoOut(id)
+	if err = o.undoAll(ctx, u, id, parts, &out); err != nil {
+		return out, err
+	}
 	return out, nil
+}
+
+// refuseStaleEdits is E_STALE (or E_UNSUPPORTED for an edit with no
+// before-image) when an edited row of the batch changed after it, checked
+// before the undo asks or writes anything (devco:D-1051); undoEdits checks
+// again right before its write.
+func (o ops) refuseStaleEdits(ctx context.Context, id ids.ID[ids.Batch], updated []Event) error {
+	rv, ok := upgrade.As[Reverter](o.env)
+	if !ok || len(updated) == 0 {
+		return nil // undoEdits answers E_UNSUPPORTED
+	}
+	priors, err := rv.BatchPriors(ctx, id)
+	if err != nil {
+		return err
+	}
+	order, err := editOrder(id, updated, priors)
+	if err != nil {
+		return err
+	}
+	_, err = o.refuseChanged(ctx, id, order, priors)
+	return err
+}
+
+// undoParts is the rows of one batch, by what undo does with them.
+type undoParts struct {
+	updated, trashed, created []Event
+}
+
+// count is how many separate writes the undo makes (edits, restores, trash).
+func (p undoParts) count() int {
+	n := 0
+	for _, evs := range [][]Event{p.updated, p.trashed, p.created} {
+		if len(evs) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// newUndoOut is an empty result of undoing batch id (every list non-nil,
+// so --json prints [] rather than null).
+func newUndoOut(id ids.ID[ids.Batch]) UndoOut {
+	return UndoOut{Batch: id.String(), Restored: []string{}, Trashed: []string{}, Reverted: []string{}, Skipped: []Skip{}}
+}
+
+// undoAll runs every part of the undo in order. An undo of one part is
+// one write already. Several parts run in ONE stage (devco:D-1051): the
+// edits' put-backs are staged, and the trash write of the created rows
+// (or the restore of a delete batch) takes the stage's rows of its store
+// into its own backend write, so each store gets one commit for the
+// whole undo; whatever no direct write took is committed at the end. A
+// row both created and then edited by the batch is only moved to the
+// trash (putting its edit back first would be a second write of the same
+// row in that commit). A failure part way never claims "nothing written":
+// it names the command that finishes the undo (rows already put back or
+// gone are skipped by it).
+func (o ops) undoAll(ctx context.Context, u Undoer, id ids.ID[ids.Batch], p undoParts, out *UndoOut) error {
+	if p.count() < 2 {
+		return o.undoEach(ctx, u, id, p, out)
+	}
+	trashing := map[ids.AnyID]bool{}
+	for _, ev := range p.created {
+		trashing[ev.ID] = true
+	}
+	p.updated = slices.DeleteFunc(slices.Clone(p.updated), func(ev Event) bool { return trashing[ev.ID] })
+	sctx := engine.Staging(ctx)
+	if err := o.undoEach(sctx, u, id, p, out); err != nil {
+		engine.Discard(sctx)
+		*out = newUndoOut(id)
+		return partlyUndone(ctx, id, err)
+	}
+	if _, _, err := engine.CommitEach(sctx); err != nil {
+		*out = newUndoOut(id)
+		return partlyUndone(ctx, id, err)
+	}
+	return nil
+}
+
+// undoEach runs the parts in order: edits first (an import's edited row
+// may point at a row it created), then restores, then the trash.
+func (o ops) undoEach(ctx context.Context, u Undoer, id ids.ID[ids.Batch], p undoParts, out *UndoOut) error {
+	if len(p.updated) > 0 {
+		if err := o.undoEdits(ctx, id, p.updated, out); err != nil {
+			return err
+		}
+	}
+	if len(p.trashed) > 0 {
+		if err := o.undoDelete(ctx, u, id, p.trashed, out); err != nil {
+			return err
+		}
+	}
+	if len(p.created) > 0 {
+		if err := o.undoCreate(ctx, u, id, p.created, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// partlyUndone is the error of a several-part undo that failed after its
+// check-only pass (a race with another writer, an I/O fault). A store
+// already written by a direct write of the stage keeps its rows, so the
+// error never says "nothing written": it names how to see what changed
+// and the command that finishes the undo.
+func partlyUndone(ctx context.Context, id ids.ID[ids.Batch], err error) error {
+	if engine.CheckOnly(ctx) {
+		return err // the check-only pass wrote nothing
+	}
+	return errs.Prefix("batch undo: "+id.String()+" may be partly undone (see what changed: lore batch list; finish: lore batch undo --id "+id.String()+" --yes, which skips rows already put back or gone)", err)
+}
+
+// undoQuestion is the one question an undo that trashes created rows asks,
+// before anything is written; it names the edits it puts back too.
+func undoQuestion(id ids.ID[ids.Batch], updated, created []Event) string {
+	edits := map[ids.AnyID]bool{}
+	for _, ev := range updated {
+		edits[ev.ID] = true
+	}
+	also := ""
+	if len(edits) > 0 {
+		also = " puts back the " + plural.Count(len(edits), "row") + " it edited and"
+	}
+	return "undoing " + id.String() + also + " moves the " + plural.Count(len(created), "row") + " it created to the trash; continue?"
+}
+
+// undoPlace puts the undo's writes where the batch wrote its rows
+// (devco:D-1052): a batch whose every row went to the shared notes (run
+// with --no-layer, or on a branch without a layer) is undone in the shared
+// notes, also from a code branch that has a layer; a batch that wrote into
+// a code branch's notes is refused on any other branch (its rows are not
+// there), naming the branch to switch to. A batch logged before D-1052
+// says neither and is undone where this checkout writes.
+func (o ops) undoPlace(ctx context.Context, id ids.ID[ids.Batch], evs []Event) (context.Context, error) {
+	shared, tg := true, o.targeter()
+	for _, ev := range evs {
+		if ev.Notes != NotesShared {
+			shared = false
+		}
+		if ev.Notes != NotesLayer || tg == nil {
+			continue
+		}
+		t, ok := tg.WriteTarget(ctx, ev.Store)
+		if !ok || t.Branch == ev.Branch {
+			continue
+		}
+		here := "the shared notes"
+		if t.Branch != "" {
+			here = "the " + t.Layer
+		}
+		return ctx, errs.New(errs.Refused, "batch undo: "+id.String()+" wrote its rows to the "+ev.Branch+" notes (a branch layer), and this checkout writes to "+here).
+			WithHint("switch to that branch first: git switch " + ev.Branch + ", then run: lore batch undo --id " + id.String())
+	}
+	if shared {
+		ctx = store.WithNoLayer(ctx)
+	}
+	return ctx, nil
 }
 
 // undoEdits puts every row an edit batch changed back to its image before
@@ -228,6 +399,19 @@ func (o ops) undoEdits(ctx context.Context, id ids.ID[ids.Batch], evs []Event, o
 	// Every put-back is staged and written as one store write per store
 	// (engine.CommitEach): one commit for the whole undo, not one per row
 	// (devco:D-1000). The rows are distinct, so no write reads another's.
+	// Inside undoAll's stage (an undo of several parts) the put-backs join
+	// it and undoAll commits them with the rest (devco:D-1051).
+	if engine.InStage(ctx) {
+		for _, rid := range order {
+			p := priors[rid]
+			if _, werr := rv.Revert(bctx, engine.Ref{Store: p.Store, Table: p.Before.Table, ID: rid}, p.After, p.Before); werr != nil {
+				return errs.Prefix("batch undo: "+rid.String()+" could not be put back", werr)
+			}
+			out.Reverted = append(out.Reverted, rid.String())
+		}
+		out.Reverts = into.String()
+		return nil
+	}
 	sctx := engine.Staging(bctx)
 	for _, rid := range order {
 		p := priors[rid]
@@ -381,13 +565,19 @@ func (o ops) refuseChanged(ctx context.Context, id ids.ID[ids.Batch], order []id
 		WithHint("lore batch list shows later bulk edits; undo those first, or set the values back by hand")
 }
 
-// sameValues reports whether cur holds exactly the content of before: the
-// same canonical document once the write stamps (_hlc, updated_at,
-// updated_by) and the on-disk format version are set aside, since every
-// write, a revert included, moves those. A row that cannot be encoded is
-// never "the same" (the caller then treats it as changed: E_STALE).
+// sameValues reports whether cur holds exactly the content a revert to
+// before would write: its fields and metadata (engine.Revert puts back
+// only those). The envelope is set aside: the write stamps, the format
+// version, the origin and the reserved keys, which a revert keeps from the
+// current row or stamps afresh. Why (devco:D-1051): every save stamps `_w`
+// with the writer's lore version and machine, so a row last written by
+// another machine or lore version and put back by this same undo never
+// matched its before-image again, and a second run of the undo called its
+// own put-backs "changed after the batch" (E_STALE). A row that cannot be encoded is never "the same" (the
+// caller then treats it as changed: E_STALE).
 func sameValues(cur, before row.Row) bool {
 	before.HLC, before.UpdatedAt, before.UpdatedBy, before.SourceVersion = cur.HLC, cur.UpdatedAt, cur.UpdatedBy, cur.SourceVersion
+	before.CreatedAt, before.CreatedBy, before.Origin, before.Reserved = cur.CreatedAt, cur.CreatedBy, cur.Origin, cur.Reserved
 	a, aerr := row.Encode(cur)
 	b, berr := row.Encode(before)
 	return aerr == nil && berr == nil && bytes.Equal(a, b)
@@ -437,12 +627,10 @@ func (o ops) undoDelete(ctx context.Context, u Undoer, id ids.ID[ids.Batch], evs
 }
 
 // undoCreate moves every row a create batch added and that is still alive
-// to the trash, as one new delete batch, after asking (--yes): an undo of
-// an import is a delete, and a delete is restorable (DQ8).
+// to the trash, as one new delete batch (undo asked first, --yes, before
+// any part wrote): an undo of an import is a delete, and a delete is
+// restorable (DQ8).
 func (o ops) undoCreate(ctx context.Context, u Undoer, id ids.ID[ids.Batch], evs []Event, out *UndoOut) error {
-	if err := bulk.Ask(ctx, "undoing "+id.String()+" moves the "+plural.Count(len(evs), "row")+" it created to the trash; continue?"); err != nil {
-		return err
-	}
 	dctx, into, err := bulk.Begin(ctx, bulk.KindDelete)
 	if err != nil {
 		return err
@@ -456,7 +644,7 @@ func (o ops) undoCreate(ctx context.Context, u Undoer, id ids.ID[ids.Batch], evs
 	var listed []string
 	for _, ev := range evs {
 		if incidental && rosterTable(ev.Table) {
-			out.Skipped = append(out.Skipped, Skip{ID: ev.ID.String(), Reason: reasonRosterKept})
+			out.Skipped = append(out.Skipped, Skip{ID: ev.ID.String(), Reason: keptReason(ev.Table)})
 			continue
 		}
 		ref := engine.Ref{Store: ev.Store, Table: ev.Table, ID: ev.ID}
@@ -503,10 +691,25 @@ const reasonAlreadyDeleted = "already deleted"
 // reasonRosterKept is the skip reason of a roster row an undo keeps.
 const reasonRosterKept = "kept: the writer's own roster row, made by the batch's first write in that store"
 
-// rosterTable reports the roster tables a write makes for its writer on
-// its first write into a store (the person's actor row, the machine row).
+// reasonProjectKept is the skip reason of a folder's project row an undo
+// keeps (devco:D-1052).
+const reasonProjectKept = "kept: the folder's project row, made by the batch's first write in that folder"
+
+// rosterTable reports the rows a write makes beside its own on its first
+// write into a store or folder: the person's actor row, the machine row,
+// and the folder's project row. Every later note of the folder points at
+// that project row, so trashing it with the batch's notes left the folder
+// refusing every write with E_NOT_FOUND (devco:D-1052).
 func rosterTable(t row.Table) bool {
-	return t == schema.TableActors || t == schema.TableMachines
+	return t == schema.TableActors || t == schema.TableMachines || t == schema.TableProjects
+}
+
+// keptReason is the skip reason of an incidental row of table t.
+func keptReason(t row.Table) string {
+	if t == schema.TableProjects {
+		return reasonProjectKept
+	}
+	return reasonRosterKept
 }
 
 // rosterIncidental reports whether a create batch's roster rows rode along
