@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/logic/branchlayer"
 	"github.com/thesatellite-ai/lore/model/value"
 )
 
@@ -458,8 +459,8 @@ func Keys() []KeyDef {
 		{Key: KeyIdentityAgentDisplay, Shape: ShapeRank, Choices: []string{"person", "agent", "tool"}, Default: mustText("tool"),
 			Doc: "a detected agent's name in written files: person (the person's name), agent (\"<person> (agent)\") or tool (\"<person> via <tool>\"); a lower level may only hide more"},
 		{Key: KeyBranchesIsolate, Shape: ShapeSet, Default: mustList(), Doc: "glob patterns of code branches that always get their own layer"},
-		{Key: KeyBranchesMainLike, Shape: ShapeSet, Default: mustTexts("dev", "staging", "release/*"),
-			Doc: "glob patterns of code branches that write to the shared notes (the default branch always does)"},
+		{Key: KeyBranchesMainLike, Shape: ShapeSet, Default: mustTexts(branchlayer.DefaultMainLike()...),
+			Doc: "glob patterns of long-lived code branches that write to the shared notes (the default branch always does); setting it replaces the built-in list"},
 		{Key: KeyBranchesIsolated, Shape: ShapeSet, Default: mustList(), Doc: "code branches lore branch isolate chose (exact names)"},
 		{Key: KeyBranchesShared, Shape: ShapeSet, Default: mustList(), Doc: "code branches lore branch share chose (exact names)"},
 		{Key: KeyBranchesAutoLand, Shape: ShapeFlag, Strict: false, Default: value.BoolOf(false),

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/logic/branchlayer"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/op"
 )
@@ -268,12 +269,16 @@ type ModeOut struct {
 	Store  string `json:"store"`
 	Mode   string `json:"mode"`
 	Step   int    `json:"step"`
-	Why    string `json:"why"`
+	// Rule names the rule that decided (branchlayer.Reason: default_branch,
+	// long_lived_name, explicit_isolate, feature_branch_default, ...), so a
+	// script need not map step numbers (devco:D-1053).
+	Rule string `json:"rule" desc:"the rule that decided: default_branch, long_lived_name, explicit_isolate, explicit_share, isolate_pattern, layers_off, feature_branch_default or detached_head"`
+	Why  string `json:"why"`
 }
 
-// Text prints the three lines of BRANCH_LAYERS 5.
+// Text prints the lines of BRANCH_LAYERS 5 and the named rule.
 func (o ModeOut) Text() string {
-	return fmt.Sprintf("branch     %s (repo %s, project folder %s in store %s)\nmode       %s\ndecided by %s\n", o.Branch, o.Repo, o.Folder, o.Store, o.Mode, o.Why)
+	return fmt.Sprintf("branch     %s (repo %s, project folder %s in store %s)\nmode       %s\nrule       %s\ndecided by %s\n", o.Branch, o.Repo, o.Folder, o.Store, o.Mode, branchlayer.Reason(o.Rule).Label(), o.Why)
 }
 
 // LandIn is the input of branch.land. Store, Folder and Repo name the
