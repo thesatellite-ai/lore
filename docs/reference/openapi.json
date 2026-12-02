@@ -11030,7 +11030,7 @@
     "/v1/branch/drop": {
       "post": {
         "operationId": "branch.drop",
-        "summary": "Move a code branch's own notes to the trash without landing them; pushes to the store's remote at once",
+        "summary": "Move a code branch's own notes to the trash without landing them; pushes at once to the store's remote: deletes the branch's layer ref there and adds its trash ref (--no-push: this machine only)",
         "tags": [
           "branch"
         ],
@@ -11048,6 +11048,10 @@
                   "dry_run": {
                     "type": "boolean",
                     "description": "show what would be dropped; change nothing"
+                  },
+                  "no_push": {
+                    "type": "boolean",
+                    "description": "drop them on this machine only and send nothing to the store's remote (refused once lore sync shared them)"
                   }
                 },
                 "required": [

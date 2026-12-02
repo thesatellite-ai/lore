@@ -408,3 +408,83 @@ func TestSyncCountsLayerRowsNotTheFolder(t *testing.T) {
 		}
 	}
 }
+
+// TestLayerTrashPushOnlyWhenAsked (devco:D-1054): a drop without push
+// leaves the store's remote as it was (a layer never synced stays off it,
+// no trash ref goes up); a drop with push deletes the remote's copy and
+// adds the trash ref there.
+func TestLayerTrashPushOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newRemote(t, true)
+	b := clone(t, remote)
+	g := newGen(t)
+	write(t, b, store.Change{Row: g.row(newID(t), "seed", hlc.HLC{})})
+	syncOK(t, b)
+	local := layerKey("spike/local")
+	layerWrite(t, b, local, store.Change{Row: g.row(newID(t), "local only", hlc.HLC{})})
+	if _, err := b.LayerTrash(ctx, local, branchlayer.StateDropped, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if out := gitT(t, b.Dir(), "ls-remote", remote, "refs/lore/*"); out != "" {
+		t.Fatalf("a drop without push sent refs to the remote:\n%s", out)
+	}
+	shared := layerKey("feat/shared")
+	layerWrite(t, b, shared, store.Change{Row: g.row(newID(t), "shared", hlc.HLC{})})
+	if _, err := b.LayerPush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	trash, err := b.LayerTrash(ctx, shared, branchlayer.StateDropped, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := gitT(t, b.Dir(), "ls-remote", remote, shared.Ref()); out != "" {
+		t.Fatalf("a pushed drop left the layer on the remote: %s", out)
+	}
+	if out := gitT(t, b.Dir(), "ls-remote", remote, trash); out == "" {
+		t.Fatalf("a pushed drop did not add the trash ref %s on the remote", trash)
+	}
+}
+
+// TestLayerTrashKeepsTeammatesNewerNotes (devco:D-1054): a pushed drop
+// from a clone that lacks a teammate's newer layer commits is refused
+// (E_CONTENDED, run lore sync) instead of deleting the remote's copy,
+// whose newer commits the trash commit would not hold.
+func TestLayerTrashKeepsTeammatesNewerNotes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newRemote(t, true)
+	a := clone(t, remote, WithMerger(newestMerger{}))
+	b := clone(t, remote, WithMerger(newestMerger{}))
+	g := newGen(t)
+	write(t, a, store.Change{Row: g.row(newID(t), "seed", hlc.HLC{})})
+	syncOK(t, a)
+	key := layerKey("feat/x")
+	layerWrite(t, a, key, store.Change{Row: g.row(newID(t), "from a", hlc.HLC{})})
+	if _, err := a.LayerPush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.LayerFetch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	syncOK(t, b)
+	l, _ := b.LayerOpen(ctx, key)
+	if err := b.casRef(ctx, key.Ref(), l.Tip, ""); err != nil {
+		t.Fatal(err)
+	}
+	layerWrite(t, b, key, store.Change{Row: g.row(newID(t), "from b", hlc.HLC{})})
+	if _, err := b.LayerPush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newer := strings.Fields(gitT(t, b.Dir(), "ls-remote", remote, key.Ref()))[0]
+	if _, err := a.LayerFetch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.LayerTrash(ctx, key, branchlayer.StateDropped, "", true)
+	if errs.CodeOf(err) != errs.Contended {
+		t.Fatalf("drop over a teammate's newer notes: %v, want E_CONTENDED", err)
+	}
+	if out := gitT(t, a.Dir(), "ls-remote", remote, key.Ref()); !strings.HasPrefix(out, newer) {
+		t.Fatalf("the teammate's newer layer tip %s is gone from the remote: %q", newer, out)
+	}
+}
