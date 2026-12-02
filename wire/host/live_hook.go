@@ -917,6 +917,38 @@ func repairRun(run *Run) bool {
 	return false
 }
 
+// Flags of lore sync that settle the hand changes the pick-up holds.
+const (
+	acceptHandFlag = "accept-hand"
+	dropHandFlag   = "drop-hand"
+)
+
+// handAskRun reads what a lore sync run asked for the held hand changes
+// (CLI flags or REST body, devco:D-1062); ok false: run is not lore sync.
+// An input it cannot read asks for neither (the side that adopts and
+// drops nothing). wire.WithHandAsk then rides the run's context.
+func handAskRun(run *Run) (accept, drop, ok bool) {
+	if run.Entry == nil || run.Entry.Spec().Name != opssync.OpRun {
+		return false, false, false
+	}
+	if run.Cmd != nil {
+		flag := func(name string) bool {
+			if f, err := run.Cmd.Flags().GetBool(name); err == nil {
+				return f
+			}
+			return slices.Contains(run.Args, "--"+name)
+		}
+		return flag(acceptHandFlag), flag(dropHandFlag), true
+	}
+	if d, isJSON := run.Decoder.(op.JSONDecoder); isJSON && len(strings.TrimSpace(string(d.Body))) > 0 {
+		var in opssync.RunIn
+		if json.Unmarshal(d.Body, &in) == nil {
+			return in.AcceptHand, in.DropHand, true
+		}
+	}
+	return false, false, true
+}
+
 // fixBoolFlag reads one boolean flag of a lore fix run from the command
 // line or the REST body; unreadable answers onBad.
 func fixBoolFlag(run *Run, flag string, field func(opsfix.RunIn) bool, onBad bool) bool {
