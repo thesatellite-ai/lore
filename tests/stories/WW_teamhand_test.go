@@ -173,7 +173,8 @@ func TestStoryWWTeamHandAndOwnStore(t *testing.T) {
 		// the admin's own team change goes through, Mo's commit still waits
 		m.Lore(wc.Dir, "team", "add", "--handle", "@ops", "--members", "@mo").OK(t)
 		m.Lore(wc.Dir, "sync").OK(t).Never(t, "held back")
-		mo.Lore(mc.Dir, "sync").OK(t).Says(t, "1 change(s) held back", "kept on this machine, not pushed")
+		// a held push exits E_REFUSED (devco:D-1065), its reason said once
+		mo.Lore(mc.Dir, "sync").Fails(t, 23, "1 change(s) held back", "kept on this machine, not pushed", "held the push of store")
 		mo.Lore(mc.Dir, "team", "show", "--handle", "@ops").OK(t).Says(t, "@mo")
 
 		// the way out the line names, run exactly as printed: Mo undoes

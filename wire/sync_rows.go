@@ -233,6 +233,7 @@ func (s syncRows) SyncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut
 
 // syncRun is SyncRun before the store trust lines.
 func (s syncRows) syncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut, error) {
+	ctx = withHeldOnStoreLine(ctx) // devco:D-1065: a held push is said by its store's line, once
 	if s.app.setupSyncHere(ctx) {
 		return s.app.SyncSetup(ctx) // no code repo here: every store of the setup (syncsetup.go)
 	}
@@ -273,17 +274,32 @@ func (s syncRows) syncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut
 	res, serr := s.app.SyncStores(ctx, "")
 	var goneNames, goneNexts []string // H-11 / G-16: stores whose address holds no store now
 	goneSaid := map[string]bool{}     // a store's folders share its clone: said once
+	var heldShown []opsstores.Report  // devco:D-1065: held pushes, by the names the lines show
 	cloneSent := storeCloneSent(res.Stores, func(name string) string { return s.app.storeURLOf(ctx, name) })
 	for _, r := range res.Stores {
 		out.Data.Stores = append(out.Data.Stores, opssync.StoreReport{Store: r.Store, Sent: r.Sent, Received: r.Received,
 			SentCommits: r.SentCommits, ReceivedCommits: r.ReceivedCommits, Merged: r.Merged, Refused: r.Refused, Problems: r.Problems, Offline: r.Offline, HeldBy: r.HeldBy, Held: r.Held, Pushed: r.Pushed})
+		if r.PushHeld {
+			out.Data.Stores[len(out.Data.Stores)-1].Status = opssync.StoreStatusHeld // devco:D-1065
+		}
 		shown := s.app.shownStoreName(ctx, r.Store) // B-9: the store's own name (storeshown.go)
 		pushed := folderPushed(r.Pushed, r.Sent, cloneSent[storeCloneKey(r.Store, s.app.storeURLOf(ctx, r.Store))])
-		line := storeSyncLine(shown, storeStatusOf(r.Sent, r.Received, r.Merged, r.Refused, pushed), syncCounts{r.Sent, r.SentCommits, r.Received, r.ReceivedCommits, r.Merged, r.Refused}, pushed)
+		status := storeStatusOf(r.Sent, r.Received, r.Merged, r.Refused, pushed)
+		line := storeSyncLine(shown, status, syncCounts{r.Sent, r.SentCommits, r.Received, r.ReceivedCommits, r.Merged, r.Refused}, pushed)
 		if r.Unattached {
 			line += syncUnattachedFolder
 		}
-		if r.Held != "" {
+		switch {
+		case r.PushHeld:
+			// devco:D-1065: held, named by the folder's shown name
+			held := r.Held
+			if r.HeldBy != "" {
+				held = opsstores.PushHeldSibling(s.app.shownStoreName(ctx, r.HeldBy))
+			} else {
+				heldShown = append(heldShown, opsstores.Report{Store: shown, PushHeld: true})
+			}
+			line = heldStoreLine(line, shown, status, held)
+		case r.Held != "":
 			line = "store " + shown + ": " + r.Held // its push did not run; the refusal is the other folder's line
 		}
 		var next string
@@ -342,6 +358,11 @@ func (s syncRows) syncRun(ctx context.Context, in opssync.RunIn) (opssync.RunOut
 	if serr == nil && len(goneNames) > 0 {
 		serr = errs.New(errs.StoreUnreachable, fmt.Sprintf("sync: %d store(s) answer that there is no repository at their address: %s (the rest synced; local changes are kept)", len(goneNames), strings.Join(goneNames, ", "))).
 			WithHint(strings.Join(goneNexts, "; "))
+	}
+	if serr == nil {
+		// devco:D-1065: a push lore kept on this machine is no clean sync:
+		// the store's line says why, the exit code says it too
+		serr = opsstores.HeldPushError(heldShown)
 	}
 	if serr == nil && stale > 0 {
 		// the sync ran, but row files of this clone wait on a person: say
@@ -1035,6 +1056,17 @@ func storeStatusOf(sent, received, merged, refused int, pushed bool) string {
 		return opssync.StoreStatusPulled
 	}
 	return opssync.StoreStatusUpToDate
+}
+
+// heldStoreLine is the line of a store folder whose push was held
+// (opsstores.PushHeldLine): "store <name>: held: …", or, when the sync
+// still brought commits in, its counts line with the held part after it,
+// so what arrived is not hidden behind the hold (devco:D-1065).
+func heldStoreLine(counts, name, status, held string) string {
+	if status == opssync.StoreStatusUpToDate || status == opssync.StoreStatusPushed {
+		return "store " + name + ": " + held
+	}
+	return counts + "; " + held
 }
 
 // storeStatusRefused is a store line's status when the store refused this

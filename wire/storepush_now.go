@@ -38,6 +38,9 @@ func (a *App) PushStoreNow(ctx context.Context, in opsstores.PushIn) (opsstores.
 // of 2 received).
 type storeNowPush struct {
 	sentCommits, receivedCommits, received int
+	// held is why the push was kept on this machine (store.SyncReport.Held)
+	// when nothing went out; the error is E_REFUSED then too.
+	held string
 }
 
 // pushStoreNow is PushStoreNow that also returns the commits git counted
@@ -114,7 +117,7 @@ func (a *App) pushStoreNow(ctx context.Context, in opsstores.PushIn, notes io.Wr
 	}
 	if rep.Held != "" && rep.Commits == 0 {
 		// nothing went out because the person left the org: say so, not "sent 0"
-		return opsstores.PushOut{}, storeNowPush{}, errs.New(errs.Refused, "store push: "+rep.Held).
+		return opsstores.PushOut{}, storeNowPush{held: rep.Held}, errs.New(errs.Refused, "store push: "+rep.Held).
 			WithHint("lore doctor --all shows your status in each org")
 	}
 	if len(rep.Refused) > 0 {
