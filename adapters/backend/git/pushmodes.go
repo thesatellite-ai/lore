@@ -268,10 +268,27 @@ func (b *Backend) countCommits(ctx context.Context, from, to string) (int, error
 // the process that pushes), the first commit's author date and the last
 // one's committer date: the push hold (commitsAfter, committer time) sees
 // no write as older than it was. Each new commit takes its original's
-// tree, so the result's tree is h's. A local history with a merge in it
-// is squashed only when it is one run with no solo commit (a tree of a
-// commit before the merge would undo the merge); else it is pushed as it
-// is.
+// tree, so the result's tree is h's.
+//
+// A local history with a merge in it (the sync merged the remote before
+// this squash) is folded in two shapes only, and a commit lore makes never
+// holds a row the merge brought in (devco:D-1056):
+//
+//	one run, no solo commit, and every merged-in commit already on the
+//	commit the batch goes onto (wholeFold): one batch with h's tree, so
+//	its change over that commit is the run's own rows
+//	  remote ─ batch(w1,w2,M)
+//	a line of commits that ends in one merge (lineThenMerge): the line is
+//	folded as above and the merge is made again on top with its own
+//	other parents, tree, people and message
+//	  base ─ w1 ─ w2 ─ M(remote)   →   base ─ batch(w1,w2) ─ M'(remote)
+//
+// Any other shape is pushed as it is. The second shape is what a clone
+// whose branch layer names a local commit as its base has after a merge:
+// the batch goes onto that base, which does not hold the remote's commits,
+// so one batch with h's tree would carry every merged-in row as the
+// member's own change (other people's rows, a roster row) and leave the
+// remote tip out of the history.
 
 // handEditKey is the trailer key that marks a person's own change.
 const handEditKey = "Lore-Hand-Edit"
@@ -282,8 +299,10 @@ const handEditTrailer = handEditKey + ": true"
 // localCommit is one commit of remote..h for the squash.
 type localCommit struct {
 	id string
-	// parent is the first parent (a merge's other parents are not kept)
+	// parent is the first parent
 	parent string
+	// others are a merge's other parents (what it merged in)
+	others []string
 	// merge: the commit has more than one parent
 	merge bool
 	// solo: a commit the squash keeps as a commit of its own (a hand edit,
@@ -328,8 +347,21 @@ func (b *Backend) squashOnto(ctx context.Context, remote, h string) (string, err
 	if len(local) <= 1 {
 		return h, nil
 	}
-	if !linear && !squashableMerge(local) {
-		return h, nil // nothing lore may fold without losing a commit the replay judges alone
+	// tail is the merge a line of commits ends in, made again on the
+	// folded line (lineThenMerge); nil when local is folded as a whole
+	var tail *localCommit
+	if !linear {
+		whole, werr := b.wholeFold(ctx, remote, local)
+		if werr != nil {
+			return h, werr
+		}
+		switch {
+		case whole:
+		case lineThenMerge(remote, local):
+			tail, local = &local[len(local)-1], local[:len(local)-1]
+		default:
+			return h, nil // nothing lore may fold without losing a commit the replay judges alone
+		}
 	}
 	next := remote
 	var run []localCommit // the current run of one author's commits
@@ -344,7 +376,10 @@ func (b *Backend) squashOnto(ctx context.Context, remote, h string) (string, err
 			next, err = b.keepCommit(ctx, last, next)
 			return err
 		}
-		msg, err := b.batchMessage(ctx, run[0].id+"^", last.id)
+		// the rows are counted over the commit the batch goes onto (its
+		// tree is the tree before the run): a batch folded over a merge
+		// names the run's own rows, never the merged-in ones
+		msg, err := b.batchMessage(ctx, next, last.id)
 		if err != nil {
 			return err
 		}
@@ -371,6 +406,17 @@ func (b *Backend) squashOnto(ctx context.Context, remote, h string) (string, err
 	}
 	if err := flush(); err != nil {
 		return h, err
+	}
+	if tail != nil && next != tail.parent {
+		m, merr := b.metaOf(ctx, tail.id)
+		if merr != nil {
+			return h, merr
+		}
+		if next, err = b.commitTree(ctx, tail.id+"^{tree}", append([]string{next}, tail.others...), m.msg, m.env); err != nil {
+			return h, err
+		}
+	} else if tail != nil {
+		next = tail.id // the line stayed as it was, so does its merge
 	}
 	if next == h {
 		return h, nil
@@ -421,6 +467,38 @@ func squashableMerge(local []localCommit) bool {
 		}
 	}
 	return true
+}
+
+// wholeFold reports whether local, a history with a merge in it, may
+// become one batch with the tip's tree on base: one author's commits, no
+// solo commit (squashableMerge), and every commit a merge brought in is
+// already on base. Why the last (devco:D-1056): the batch has one parent,
+// base, so whatever a merge brought in that base does not hold would be
+// the batch's own change.
+func (b *Backend) wholeFold(ctx context.Context, base string, local []localCommit) (bool, error) {
+	if !squashableMerge(local) {
+		return false, nil
+	}
+	for _, c := range local {
+		for _, o := range c.others {
+			on, err := b.isAncestor(ctx, o, base)
+			if err != nil || !on {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+// lineThenMerge reports whether local is a line of single-parent commits
+// on base that ends in one merge: the line is folded like any linear
+// history and the merge is made again on top of it.
+func lineThenMerge(base string, local []localCommit) bool {
+	n := len(local)
+	if n < 2 || !local[n-1].merge || local[n-1].parent != local[n-2].id {
+		return false
+	}
+	return linearFrom(base, local[:n-1])
 }
 
 // keepCommit puts c on next unchanged: c itself when it already sits there
@@ -492,7 +570,7 @@ func (b *Backend) localCommits(ctx context.Context, remote, h string) ([]localCo
 		}
 		author, committer := Signature{Name: f[2], Email: f[3]}, Signature{Name: f[5], Email: f[6]}
 		list = append(list, localCommit{
-			id: f[0], parent: first(parents), merge: len(parents) > 1, solo: strings.TrimSpace(f[8]) != "" || squashSolo(paths),
+			id: f[0], parent: first(parents), others: rest(parents), merge: len(parents) > 1, solo: strings.TrimSpace(f[8]) != "" || squashSolo(paths),
 			who:    strings.Join([]string{f[2], f[3], f[5], f[6]}, "\x00"),
 			author: author, committer: committer, authorDate: f[4], committerDate: f[7],
 		})
@@ -502,6 +580,14 @@ func (b *Backend) localCommits(ctx context.Context, remote, h string) ([]localCo
 
 // localCommitFields is the field count of localCommits' log format.
 const localCommitFields = 9
+
+// rest is list after its first element (nil when it has none).
+func rest(list []string) []string {
+	if len(list) < 2 {
+		return nil
+	}
+	return list[1:]
+}
 
 // first is the first of list ("" when empty).
 func first(list []string) string {

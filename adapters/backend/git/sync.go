@@ -134,6 +134,16 @@ func (b *Backend) syncClone(ctx context.Context, o SyncOptions) (rep store.SyncR
 		if rerr != nil {
 			return rep, rerr
 		}
+		if attempt == 0 && RepairAsked(ctx) {
+			// devco:D-1056: commits of this clone that hold rows of the
+			// remote are made again as only its own, then merged as usual
+			if rep.Repair, err = b.repairSwallowed(ctx, remote); err != nil {
+				return rep, err
+			}
+			if before, err = b.head(ctx); err != nil {
+				return rep, err
+			}
+		}
 		adopted, refusedEpoch, aerr := b.adoptEpoch(ctx, remote)
 		if aerr != nil {
 			return rep, aerr
