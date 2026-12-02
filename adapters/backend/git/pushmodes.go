@@ -916,7 +916,7 @@ func (b *Backend) abortThenReset(ctx context.Context, h string) error {
 // worktree; the sync already required it clean). It also ends a merge in
 // progress.
 func (b *Backend) resetTo(ctx context.Context, commit string) error {
-	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"reset", "--hard", "--quiet", commit}}); err != nil {
+	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"reset", "--hard", "--quiet", commit}, env: ownResetEnv}); err != nil {
 		return errs.Wrap(errs.Internal, "git: move the store clone", err)
 	}
 	return nil

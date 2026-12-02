@@ -237,7 +237,7 @@ func (s Snapshots) ResetClone(ctx context.Context, dir, commit string) error {
 	if err := refusePersonGitOpIn(ctx, s.g, dir); err != nil {
 		return err // B2-9: reset --hard ends the person's merge
 	}
-	if _, err := s.g.run(ctx, call{dir: dir, args: []string{"reset", "-q", "--hard", commit}}); err != nil {
+	if _, err := s.g.run(ctx, call{dir: dir, args: []string{"reset", "-q", "--hard", commit}, env: ownResetEnv}); err != nil {
 		return errs.Wrap(errs.Internal, "git: reset the store clone to its backup", err)
 	}
 	return nil

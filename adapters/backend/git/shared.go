@@ -163,7 +163,7 @@ func AdvanceBranch(ctx context.Context, dir, branch, oid, old string) error {
 		}
 		return nil
 	}
-	if _, err = b.git.run(ctx, call{dir: dir, args: []string{"reset", "--quiet", "--keep", oid}}); err != nil {
+	if _, err = b.git.run(ctx, call{dir: dir, args: []string{"reset", "--quiet", "--keep", oid}, env: ownResetEnv}); err != nil {
 		return checkedOutRefusal(dir, branch, err)
 	}
 	return nil
