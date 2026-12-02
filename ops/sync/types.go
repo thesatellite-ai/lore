@@ -1,6 +1,9 @@
 package sync
 
-import "github.com/thesatellite-ai/lore/op"
+import (
+	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/op"
+)
 
 // types.go — the inputs and outputs of the sync, land and explain
 // operations. Field names and JSON keys are v0.1.17's (`lore sync … --json`),
@@ -145,20 +148,10 @@ const (
 
 // HandHeld is one row file changed by hand in a store clone that this run
 // did not adopt (devco:D-1062): `lore sync --accept-hand` adopts them,
-// `lore sync --drop-hand` puts the files back.
-type HandHeld struct {
-	// Clone is the store clone's folder and Path the file inside it.
-	Clone string `json:"clone"`
-	Path  string `json:"path"`
-	Table string `json:"table"`
-	ID    string `json:"id"`
-	// Change is HandEdited or HandDeleted; Fields are an edit's changed
-	// fields (none for a file lore cannot read as a row).
-	Change string   `json:"change"`
-	Fields []string `json:"fields,omitempty"`
-	// Own is true for a row the person (or an agent of theirs) wrote.
-	Own bool `json:"own"`
-}
+// `lore sync --drop-hand` puts the files back. A sync that holds any exits
+// E_REFUSED and its --json error carries every one in details.hand_held
+// (devco:D-1067), so the type is the error envelope's.
+type HandHeld = errs.HeldFile
 
 // StoreReport is one attached store's sync result (ops/stores.Report's
 // shape, repeated here so the sync noun imports no other noun).
@@ -188,7 +181,8 @@ type StoreReport struct {
 	// in): the store's url, what happened (StoreStatus*), and for a store
 	// that failed the cause and the next step. Inside a repo only URL and
 	// Error are set, for an offline store (devco L-10: the cause was in no
-	// field).
+	// field), and Status "held" with Held for a push lore kept on this
+	// machine (devco:D-1065).
 	URL    string `json:"url,omitempty"`
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
@@ -203,6 +197,11 @@ const (
 	StoreStatusBoth     = "pulled and pushed"
 	StoreStatusOffline  = "offline"
 	StoreStatusFailed   = "failed"
+	// StoreStatusHeld: lore kept the store's push on this machine (a
+	// roster hold, a writer with no actor row, a leak refusal …); Held
+	// says why and what sends the commits. Set inside a code repo too, and
+	// the sync exits E_REFUSED (devco:D-1065).
+	StoreStatusHeld = "held"
 )
 
 // PassSetup and PassStore name the pass of `lore sync` run outside a code
@@ -234,12 +233,9 @@ type RunData struct {
 	// retry of a dropped connection); LiveError names the remote, the git
 	// step and git's own reason, so a script can tell a failed sync from a
 	// clean one without reading the text.
-	LiveOffline bool   `json:"live_offline,omitempty"`
-	LiveError   string `json:"live_error,omitempty"`
-	// HandHeld are the row files changed by hand that this run held, every
-	// one of them (the text line lists the first few).
-	HandHeld []HandHeld    `json:"hand_held,omitempty"`
-	Stores   []StoreReport `json:"stores,omitempty"`
+	LiveOffline bool          `json:"live_offline,omitempty"`
+	LiveError   string        `json:"live_error,omitempty"`
+	Stores      []StoreReport `json:"stores,omitempty"`
 }
 
 // RunOut is the output of sync.run (envelope kind sync.report).

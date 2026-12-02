@@ -7,7 +7,8 @@ package stories
 // order they came, so with many agent sessions writing one store a writer
 // could lose every round, and each gave up with E_STORE_LOCKED after 10 s.
 // Now the waiters queue (first come, first served) and the default
-// store.lock_timeout is 30 s.
+// store.lock_timeout is 30 s. devco:D-1066 (H-329): a writer keeps its
+// place between its two takes of the lock, so the order is strict.
 
 import (
 	"fmt"
@@ -124,16 +125,17 @@ func TestStoryOStoreLockQueue(t *testing.T) {
 			}
 		}
 		// A write takes the store lock twice (to open the store, then to
-		// write), each take in arrival order: a writer with more work
-		// between its two takes can fall behind its neighbour, never
-		// further. Served in random order (before), six writers keep that
-		// bound about once in fifty runs.
+		// write) and keeps its place in the queue between the two takes
+		// (devco:D-1066), so the writes are served strictly in arrival
+		// order, also on a loaded machine where a writer is slow between
+		// its takes. Before, a writer had no place between them and the
+		// writers after it could write first (the v0.1.82 gate: [1 2 0 3 4 5]).
 		if len(served) != writers {
 			t.Fatalf("found %d of the %d writers' rows in the store's history: %v", len(served), writers, served)
 		}
 		for pos, i := range served {
-			if pos-i > 1 || i-pos > 1 {
-				t.Fatalf("the writers held the store lock in the order %v: writer %d came %d but was served %d (arrival order, give or take a neighbour)", served, i, i+1, pos+1)
+			if pos != i {
+				t.Fatalf("the writers held the store lock in the order %v: writer %d came %d but was served %d (strict arrival order)", served, i, i+1, pos+1)
 			}
 		}
 		t.Logf("arrival order 0..5, served %v", served)

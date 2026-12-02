@@ -89,7 +89,8 @@ func TestStoryOHandReset(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := strings.TrimSuffix(filepath.Base(theirs[0]), ".json")
-		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).OK(t).
+		// devco:D-1067: a held hand change exits E_REFUSED like every hold
+		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).Fails(t, 23, "E_REFUSED", "held 1 row file changed by hand").
 			Says(t, "hand changes held: 1 row file was changed by hand", "(0 edited, 1 deleted; written by someone else)", "no row was edited, deleted, moved to the trash or pushed", "deleted memories "+id, "lore sync --accept-hand", "lore sync --drop-hand").
 			Never(t, "moved to the trash;")
 		if tip() != from || !strings.Contains(onRemote(), theirs[0]) {

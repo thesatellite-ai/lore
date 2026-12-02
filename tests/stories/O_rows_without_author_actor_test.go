@@ -150,7 +150,19 @@ func TestStoryORowsKeepTheirAuthorActor(t *testing.T) {
 		s.Git(moStore, "reflog", "expire", "--expire=now", "--all")
 		s.Git(moStore, "gc", "--quiet", "--prune=now")
 		before := oMrGit(t, team.Dir, "rev-parse", "main")
-		mo.Lore(mwc.Dir, "sync", "--setup", oOrg).Says(t, agent, "holds no actor row", "kept on this machine, not pushed", "lore agent start --label <label> --yes").Never(t, "sent the actor row")
+		held := mo.Lore(mwc.Dir, "sync", "--setup", oOrg).Fails(t, 23, agent, "holds no actor row", "kept on this machine, not pushed", "lore agent start --label <label> --yes", ": held: ", "held the push of store").Never(t, "sent the actor row", "store push:")
+		// devco:D-1065 (bug hunt H-328): the held push is said once, on
+		// the store's line ("held: …", never "up to date"), and the sync
+		// exits E_REFUSED, in text and in --json
+		if n := strings.Count(held.Out(), "kept on this machine, not pushed"); n != 1 {
+			t.Fatalf("[O D-1065] the held reason printed %d times, want once:\n%s", n, held.Out())
+		}
+		for _, l := range strings.Split(held.Out(), "\n") {
+			if strings.Contains(l, "kept on this machine") && !strings.Contains(l, ": held: ") {
+				t.Fatalf("[O D-1065] the held reason is not on a store line that says held: %q\n%s", l, held.Out())
+			}
+		}
+		mo.Lore(mwc.Dir, "sync", "--setup", oOrg, "--json").Fails(t, 23, `"code": "E_REFUSED"`, "held the push of store")
 		if now := oMrGit(t, team.Dir, "rev-parse", "main"); now != before || onRemote(agent) {
 			t.Fatal("[O D-1063] the agent's notes reached the team store without their writer's actor row")
 		}

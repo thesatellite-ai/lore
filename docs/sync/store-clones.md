@@ -110,6 +110,7 @@ $ ls .git/lore
 fetch-stamp
 identity
 lock
+lock.queue
 maint-stamp
 remote-tip
 state

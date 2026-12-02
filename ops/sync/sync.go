@@ -125,7 +125,7 @@ func Ops(env Env) []op.Entry {
 	// sync.run is read access: v0.1.17 ran `lore sync` under LORE_READ_ONLY
 	// too (the pass then refreshes the cache and writes no files).
 	return []op.Entry{
-		op.Define(mayAsk(liveRef(r(OpRun, "Sync now: exchange every store, reconcile .lore/data, and print what changed", op.Example{Title: "sync now", CLI: "lore sync run"}))), run(o, Env.SyncRun)),
+		op.Define(mayAsk(runRefusals(liveRef(r(OpRun, "Sync now: exchange every store, reconcile .lore/data, and print what changed", op.Example{Title: "sync now", CLI: "lore sync run"})))), run(o, Env.SyncRun)),
 		op.Define(r(OpStatus, "Show sync state: baseline, pending exports, conflicts, broken files, live rows", op.Example{Title: "where sync stands", CLI: "lore sync status"}), run(o, Env.SyncStatus)),
 		op.Define(r(OpConflicts, "List versions kept aside when both sides edited the same row", op.Example{Title: "the versions kept aside", CLI: "lore sync conflicts"}), run(o, Env.SyncConflicts)),
 		op.Define(w(OpResolve, "Close a conflict, keeping the current version or the saved other one", op.Example{Title: "keep the other side of conflict 1", CLI: "lore sync resolve --id 1 --take other"}), run(o, Env.SyncResolve)),
@@ -157,6 +157,20 @@ func confirmed(s op.Spec) op.Spec {
 // answers it on a run without a terminal or a person to type y.
 func mayAsk(s op.Spec) op.Spec {
 	s.Confirm.MayAsk = true
+	return s
+}
+
+// runRefusals adds the codes a `lore sync` ends with although every store
+// was reached: E_REFUSED for a hold (a push kept on this machine,
+// devco:D-1065; hand changes held, D-1067), E_STALE for a row file that
+// holds a conflict, E_STORE_UNREACHABLE for a store whose address holds no
+// repository, so the reference and the REST responses name them.
+func runRefusals(s op.Spec) op.Spec {
+	for _, c := range []errs.Code{errs.Refused, errs.Stale, errs.StoreUnreachable} {
+		if !slices.Contains(s.Errors, c) {
+			s.Errors = append(append([]errs.Code{}, s.Errors...), c)
+		}
+	}
 	return s
 }
 

@@ -14,6 +14,9 @@ package rowfs
 //	       └▶ join: <queue>/<unix nanos>-<pid>-<rand>, OS-locked while waiting
 //	            only the oldest held ticket tries the lock file
 //	            a ticket nobody holds (its process was killed) is removed
+//	writer of a command run (WithArrivals) ─▶ keeps its ticket while it holds
+//	            the lock and until its next take (returnWindow at most);
+//	            its run's end gives it up (LeaveQueues, devco:D-1066)
 //
 // The OS lock on the lock file still decides who writes; the queue only
 // orders the waiters. So anything that goes wrong with the queue folder (it
@@ -56,6 +59,13 @@ const (
 	// ticketStampWidth is the width of the arrival time in a ticket name:
 	// fixed, so the names sort in arrival order.
 	ticketStampWidth = 20
+	// returnWindow is how long a command keeps its place in the queue after
+	// it dropped the lock (arrivals.park). A write takes the lock again
+	// within milliseconds (open, then write), also on a loaded machine; a
+	// command that does not come back holds the writers behind it no longer
+	// than this, and two commands that each wait for a lock the other keeps
+	// a place on wait no longer than this either.
+	returnWindow = 2 * time.Second
 )
 
 // lockQueue is one lock's queue folder. The zero value (no folder) is a
@@ -201,35 +211,86 @@ func ticketTime(name string) int64 {
 // arrivalsKey carries a command's arrivals (WithArrivals) on its context.
 type arrivalsKey struct{}
 
-// arrivals is when one command first came for each lock, by lock path.
+// arrivals is one command's places in the store lock queues: when it first
+// came for each lock, and the tickets it keeps between its takes, by lock
+// path.
 type arrivals struct {
 	mu sync.Mutex
 	at map[string]time.Time
+	// parked is the ticket of each lock the command dropped a moment ago,
+	// kept for its next take (park).
+	parked map[string]*parkedTicket
+	// inTake counts the command's takes of each lock in progress: a ticket
+	// is never parked while another take of the same command waits, which
+	// would then wait behind its own command's place.
+	inTake map[string]int
+	// done: the command ended (LeaveQueues); no ticket is parked any more.
+	done bool
+}
+
+// parkedTicket is a ticket kept after its holder dropped the lock, until
+// the command takes the lock again, returnWindow passes or it ends.
+type parkedTicket struct {
+	t     *queueTicket
+	timer *time.Timer
 }
 
 // WithArrivals returns ctx on which every take of a store lock keeps the
 // place in the queue of the command's first take of that lock. A context
-// that already has them is returned as it is.
+// that already has them is returned as it is. The caller calls LeaveQueues
+// with it when the command ends.
 //
 // Why: a write command takes the store lock twice, to open the store and
 // then to write. Served once, it came back as a newcomer and queued behind
 // every writer that arrived after it, so the writes reached the store out
-// of arrival order. The caller marks one command's run (wire/host withRun);
-// a long-lived process marks each request, never itself, so no caller
-// keeps an old place for ever.
+// of arrival order. Its first arrival alone did not settle it either: in
+// the moment between its two takes it had no ticket, so the writers after
+// it could take the lock first (devco:D-1066); now it keeps its ticket
+// while it holds the lock and for returnWindow after. The caller marks one
+// command's run (wire/host withRun); a long-lived process marks each
+// request, never itself, so no caller keeps an old place for ever.
 func WithArrivals(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(arrivalsKey{}).(*arrivals); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, arrivalsKey{}, &arrivals{at: map[string]time.Time{}})
+	return context.WithValue(ctx, arrivalsKey{}, &arrivals{
+		at:     map[string]time.Time{},
+		parked: map[string]*parkedTicket{},
+		inTake: map[string]int{},
+	})
+}
+
+// LeaveQueues gives up every place the command of ctx (WithArrivals) still
+// keeps in a store lock queue: the command ended, so the writers behind it
+// go on at once and no ticket is left behind. Later takes with ctx queue
+// as a command without kept places does. A ctx without arrivals is a no-op.
+func LeaveQueues(ctx context.Context) {
+	a := commandArrivals(ctx)
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.done = true
+	for path, p := range a.parked {
+		p.timer.Stop()
+		p.t.leave()
+		delete(a.parked, path)
+	}
+}
+
+// commandArrivals is ctx's arrivals, nil without WithArrivals.
+func commandArrivals(ctx context.Context) *arrivals {
+	a, _ := ctx.Value(arrivalsKey{}).(*arrivals)
+	return a
 }
 
 // commandArrival is the arrival a take of the lock at path that starts at
 // now queues with: the first take's of ctx's command, else now (recorded
 // as that first take's).
 func commandArrival(ctx context.Context, path string, now time.Time) time.Time {
-	a, ok := ctx.Value(arrivalsKey{}).(*arrivals)
-	if !ok {
+	a := commandArrivals(ctx)
+	if a == nil {
 		return now
 	}
 	a.mu.Lock()
@@ -239,4 +300,70 @@ func commandArrival(ctx context.Context, path string, now time.Time) time.Time {
 	}
 	a.at[path] = now
 	return now
+}
+
+// claim takes back the ticket the command parked for the lock at path, nil
+// when it has none (its first take, or returnWindow passed).
+func (a *arrivals) claim(path string) *queueTicket {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p := a.parked[path]
+	if p == nil {
+		return nil
+	}
+	delete(a.parked, path)
+	p.timer.Stop() // a fire that already started finds it gone (park)
+	return p.t
+}
+
+// keeps reports whether the command still keeps places (it did not end).
+func (a *arrivals) keeps() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.done
+}
+
+// taking marks a take of the lock at path in progress until the returned
+// func runs.
+func (a *arrivals) taking(path string) func() {
+	a.mu.Lock()
+	a.inTake[path]++
+	a.mu.Unlock()
+	return func() {
+		a.mu.Lock()
+		a.inTake[path]--
+		a.mu.Unlock()
+	}
+}
+
+// parker is the fileLock.park of a take of the lock at path that holds t.
+func (a *arrivals) parker(path string, t *queueTicket) func() {
+	return func() { a.park(path, t) }
+}
+
+// park keeps t, the ticket of the lock at path the command just dropped,
+// for the command's next take, for returnWindow at most. It leaves the
+// queue instead when the command ended or another of its takes of the lock
+// waits already (that take has its own ticket).
+func (a *arrivals) park(path string, t *queueTicket) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done || a.inTake[path] > 0 {
+		t.leave()
+		return
+	}
+	if old := a.parked[path]; old != nil { // one place per lock: keep the newest
+		old.timer.Stop()
+		old.t.leave()
+	}
+	p := &parkedTicket{t: t}
+	p.timer = time.AfterFunc(returnWindow, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.parked[path] == p { // not claimed or left meanwhile
+			delete(a.parked, path)
+			p.t.leave()
+		}
+	})
+	a.parked[path] = p
 }

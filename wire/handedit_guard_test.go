@@ -7,6 +7,7 @@ package wire
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,7 +15,9 @@ import (
 	"testing"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
+	"github.com/thesatellite-ai/lore/op"
 	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	opssync "github.com/thesatellite-ai/lore/ops/sync"
 	"github.com/thesatellite-ai/lore/schema"
@@ -205,7 +208,7 @@ func TestHandHeldLineNamesCountFilesAndBothWays(t *testing.T) {
 		}
 	}
 	many := handHeldLine("/clone", append(mk(5, gitbackend.HandModified), mk(2, gitbackend.HandDeleted)...), 2)
-	for _, want := range []string{"7 row files were changed by hand", "(5 edited, 2 deleted; more than 3 at once, 2 of them written by someone else)", "… and 2 more (git -C /clone status --short lists them; lore sync --json carries every one in hand_held)", "next: accept them", "or drop them"} {
+	for _, want := range []string{"7 row files were changed by hand", "(5 edited, 2 deleted; more than 3 at once, 2 of them written by someone else)", "… and 2 more (git -C /clone status --short lists them; lore sync --json carries every one in details.hand_held)", "next: accept them", "or drop them"} {
 		if !strings.Contains(many, want) {
 			t.Errorf("seven rows: no %q in:\n%s", want, many)
 		}
@@ -263,6 +266,23 @@ func TestHandEditsInBulkOrOfOthersAreHeld(t *testing.T) {
 			t.Fatal(err)
 		}
 		return strings.Join(said, "\n")
+	}
+	// syncWith runs sync.run as `lore sync` does (the host puts the ask on
+	// the command's context): its error and what it said
+	syncWith := func(ctx context.Context) (string, error) {
+		t.Helper()
+		var said []string
+		b := openWith(t, repo, Options{Home: home, Sync: coreStub{}, Notice: func(m string) { said = append(said, m) },
+			RepoIsClient: func(context.Context) (bool, error) { return false, nil }})
+		e, ok := b.Registry().Lookup(opssync.OpRun)
+		if !ok {
+			t.Fatal("no op sync.run")
+		}
+		_, err := b.Run(ctx, e, op.JSONDecoder{Body: []byte(`{}`)}, op.Caller{})
+		if cerr := b.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		return strings.Join(said, "\n"), err
 	}
 	dir := filepath.Dir(firstRowFile(t, clone, schema.TableMemories))
 	entries, err := os.ReadDir(dir)
@@ -333,11 +353,42 @@ func TestHandEditsInBulkOrOfOthersAreHeld(t *testing.T) {
 			t.Fatalf("a held entry reads %+v", h)
 		}
 	}
-	// 3. the accept adopts them through the engine: one commit, clean clone
-	if said = pickUpWith(WithHandAsk(background(), true, false)); !strings.Contains(said, "picked up 4 rows edited by hand") || head() == full || status() != "" {
-		t.Fatalf("the accept (head %s; status %q) said:\n%s", head(), status(), said)
+	// 2b. devco:D-1067 (owner decision 15): the sync that holds them exits
+	// E_REFUSED like a held push, every held file in the --json error's
+	// details.hand_held; the held line is said once, the files stay
+	said, serr := syncWith(WithHandAsk(background(), false, false))
+	if errs.CodeOf(serr) != errs.Refused {
+		t.Fatalf("a sync that held 4 hand changes returned %v, want E_REFUSED (exit 23)\n%s", serr, said)
+	}
+	env := errs.EnvelopeOf(serr)
+	if env.Error.Exit != 23 || env.Error.Details == nil || len(env.Error.Details.HandHeld) != len(mine) {
+		t.Fatalf("the held sync's envelope: %+v", env.Error)
+	}
+	wantIDs := map[string]bool{}
+	for _, p := range mine {
+		wantIDs[strings.TrimSuffix(filepath.Base(p), ".json")] = true
+	}
+	for _, h := range env.Error.Details.HandHeld {
+		if !wantIDs[h.ID] || h.Clone != clone || h.Change != opssync.HandEdited || !h.Own {
+			t.Fatalf("a held entry of the error reads %+v (want one of %v)", h, wantIDs)
+		}
+	}
+	envJSON, jerr := json.Marshal(env)
+	if jerr != nil || !strings.Contains(string(envJSON), `"details":{"hand_held":[`) {
+		t.Fatalf("the --json error carries no details.hand_held: %s (%v)", envJSON, jerr)
+	}
+	if strings.Count(said, "hand changes held: 4 row files were changed by hand") != 1 || !strings.Contains(serr.Error(), "held 4 row files changed by hand in store clone "+clone) || head() != full || status() == "" {
+		t.Fatalf("the held sync (head %s, want %s; status %q) said:\n%s\nerror: %v", head(), full, status(), said, serr)
+	}
+	// 3. the accept adopts them through the engine: one commit, clean
+	// clone, and a sync that holds nothing exits 0
+	if said, serr = syncWith(WithHandAsk(background(), true, false)); serr != nil || !strings.Contains(said, "picked up 4 rows edited by hand") || head() == full || status() != "" {
+		t.Fatalf("the accept (head %s; status %q; error %v) said:\n%s", head(), status(), serr, said)
 	}
 	adopted := head()
+	if said, serr = syncWith(WithHandAsk(background(), false, false)); serr != nil || strings.Contains(said, "held") {
+		t.Fatalf("a clean sync returned %v and said:\n%s", serr, said)
+	}
 
 	// 4. edits and deletes are counted together: 2 + 2 own rows are held
 	rewrite(mine[0], "note number 8 again")
@@ -366,4 +417,40 @@ func mustAnyID(t *testing.T, s string) ids.AnyID {
 		t.Fatal(err)
 	}
 	return id
+}
+
+// TestHandHeldErrorCarriesEveryHeldFile: the error of a sync that held hand
+// changes (owner decision 15, devco:D-1067): E_REFUSED with the list in
+// details, a sync's own lore error keeps its code and gains the list, and
+// nothing held changes nothing.
+func TestHandHeldErrorCarriesEveryHeldFile(t *testing.T) {
+	held := []opssync.HandHeld{
+		{Clone: "/b", Path: "org/memories/mem_2.json", Table: "memories", ID: "mem_2", Change: opssync.HandDeleted},
+		{Clone: "/a", Path: "org/memories/mem_1.json", Table: "memories", ID: "mem_1", Change: opssync.HandEdited, Fields: []string{"body"}, Own: true},
+	}
+	if handHeldError(nil, nil) != nil {
+		t.Fatal("nothing held is no error")
+	}
+	other := errs.New(errs.StoreUnreachable, "sync: 1 store(s) answer that there is no repository")
+	if got := handHeldError(other, nil); got != other {
+		t.Fatalf("nothing held changed the error: %v", got)
+	}
+	err := handHeldError(nil, held)
+	env := errs.EnvelopeOf(err).Error
+	if env.Code != errs.Refused || env.Exit != 23 || env.Details == nil || len(env.Details.HandHeld) != 2 || env.Details.HandHeld[1].ID != "mem_1" {
+		t.Fatalf("the held error: %+v", env)
+	}
+	if !strings.Contains(env.Message, "held 2 row files changed by hand in store clones /a and /b") || !strings.Contains(env.Hint, HandAcceptCommand) || !strings.Contains(env.Hint, HandDropCommand) || !strings.Contains(env.Hint, "details.hand_held") {
+		t.Fatalf("the held error's text: %q / %q", env.Message, env.Hint)
+	}
+	if env.Next == nil || len(env.Next.AddArgsOneOf) != 2 || env.Next.AddArgsOneOf[0][0] != "--accept-hand" || env.Next.AddArgsOneOf[1][0] != "--drop-hand" {
+		t.Fatalf("the held error's next: %+v", env.Next)
+	}
+	if one := errs.EnvelopeOf(handHeldError(nil, held[1:])).Error.Message; !strings.Contains(one, "held 1 row file changed by hand in store clone /a;") {
+		t.Fatalf("one held file: %q", one)
+	}
+	both := errs.EnvelopeOf(handHeldError(other, held)).Error
+	if both.Code != errs.StoreUnreachable || both.Details == nil || len(both.Details.HandHeld) != 2 {
+		t.Fatalf("a failed sync that also held hand changes: %+v", both)
+	}
 }
