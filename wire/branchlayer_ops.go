@@ -375,7 +375,7 @@ func (a *App) BranchMode(ctx context.Context, in opsbranch.ModeIn) (opsbranch.Mo
 	out := opsbranch.ModeOut{Branch: branch, Repo: lb.code.Remote, Folder: lb.key.Folder, Store: string(name)}
 	if branch == "" {
 		out.Branch, out.Mode, out.Rule = "(detached HEAD)", string(branchlayer.Shared), string(branchlayer.ReasonDetached)
-		out.Why = "a detached HEAD has no branch: reads show the shared notes, writes are refused (E_DETACHED) unless LORE_LAYER=off (or --no-layer on an add or edit)"
+		out.Why = "a detached HEAD has no branch: reads show the shared notes, writes are refused (E_DETACHED) unless LORE_LAYER=off (or --no-layer on an add, an edit, a batch apply or a docs import)"
 		return out, nil
 	}
 	// the settings this command's reads, writes and cache path follow

@@ -146,6 +146,9 @@ func (o ops) undo(ctx context.Context, in UndoIn) (UndoOut, error) {
 		return UndoOut{}, errs.New(errs.NotFound, "batch "+id.String()+" is not in this machine's batch log").
 			WithHint("lore batch list shows the batches run on this machine")
 	}
+	if ctx, err = o.undoPlace(ctx, id, mine); err != nil {
+		return UndoOut{}, err
+	}
 	var trashed, created, updated []Event
 	for _, ev := range mine {
 		switch ev.Action {
@@ -320,6 +323,39 @@ func undoQuestion(id ids.ID[ids.Batch], updated, created []Event) string {
 		also = " puts back the " + plural.Count(len(edits), "row") + " it edited and"
 	}
 	return "undoing " + id.String() + also + " moves the " + plural.Count(len(created), "row") + " it created to the trash; continue?"
+}
+
+// undoPlace puts the undo's writes where the batch wrote its rows
+// (devco:D-1052): a batch whose every row went to the shared notes (run
+// with --no-layer, or on a branch without a layer) is undone in the shared
+// notes, also from a code branch that has a layer; a batch that wrote into
+// a code branch's notes is refused on any other branch (its rows are not
+// there), naming the branch to switch to. A batch logged before D-1052
+// says neither and is undone where this checkout writes.
+func (o ops) undoPlace(ctx context.Context, id ids.ID[ids.Batch], evs []Event) (context.Context, error) {
+	shared, tg := true, o.targeter()
+	for _, ev := range evs {
+		if ev.Notes != NotesShared {
+			shared = false
+		}
+		if ev.Notes != NotesLayer || tg == nil {
+			continue
+		}
+		t, ok := tg.WriteTarget(ctx, ev.Store)
+		if !ok || t.Branch == ev.Branch {
+			continue
+		}
+		here := "the shared notes"
+		if t.Branch != "" {
+			here = "the " + t.Layer
+		}
+		return ctx, errs.New(errs.Refused, "batch undo: "+id.String()+" wrote its rows to the "+ev.Branch+" notes (a branch layer), and this checkout writes to "+here).
+			WithHint("switch to that branch first: git switch " + ev.Branch + ", then run: lore batch undo --id " + id.String())
+	}
+	if shared {
+		ctx = store.WithNoLayer(ctx)
+	}
+	return ctx, nil
 }
 
 // undoEdits puts every row an edit batch changed back to its image before
@@ -608,7 +644,7 @@ func (o ops) undoCreate(ctx context.Context, u Undoer, id ids.ID[ids.Batch], evs
 	var listed []string
 	for _, ev := range evs {
 		if incidental && rosterTable(ev.Table) {
-			out.Skipped = append(out.Skipped, Skip{ID: ev.ID.String(), Reason: reasonRosterKept})
+			out.Skipped = append(out.Skipped, Skip{ID: ev.ID.String(), Reason: keptReason(ev.Table)})
 			continue
 		}
 		ref := engine.Ref{Store: ev.Store, Table: ev.Table, ID: ev.ID}
@@ -655,10 +691,25 @@ const reasonAlreadyDeleted = "already deleted"
 // reasonRosterKept is the skip reason of a roster row an undo keeps.
 const reasonRosterKept = "kept: the writer's own roster row, made by the batch's first write in that store"
 
-// rosterTable reports the roster tables a write makes for its writer on
-// its first write into a store (the person's actor row, the machine row).
+// reasonProjectKept is the skip reason of a folder's project row an undo
+// keeps (devco:D-1052).
+const reasonProjectKept = "kept: the folder's project row, made by the batch's first write in that folder"
+
+// rosterTable reports the rows a write makes beside its own on its first
+// write into a store or folder: the person's actor row, the machine row,
+// and the folder's project row. Every later note of the folder points at
+// that project row, so trashing it with the batch's notes left the folder
+// refusing every write with E_NOT_FOUND (devco:D-1052).
 func rosterTable(t row.Table) bool {
-	return t == schema.TableActors || t == schema.TableMachines
+	return t == schema.TableActors || t == schema.TableMachines || t == schema.TableProjects
+}
+
+// keptReason is the skip reason of an incidental row of table t.
+func keptReason(t row.Table) string {
+	if t == schema.TableProjects {
+		return reasonProjectKept
+	}
+	return reasonRosterKept
 }
 
 // rosterIncidental reports whether a create batch's roster rows rode along

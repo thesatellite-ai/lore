@@ -74,7 +74,25 @@ type Event struct {
 	ID     ids.AnyID
 	Actor  ids.ID[ids.Actor]
 	At     time.Time
+	// Notes is where the row went: the shared notes or a code branch's
+	// notes (a branch layer); "" when the log cannot tell (a line older
+	// than devco:D-1052). Branch is the code branch of a NotesLayer row.
+	Notes  Notes
+	Branch string
 }
+
+// Notes is where a batch's row went (devco:D-1052): `lore batch undo`
+// puts shared rows back in the shared notes on any code branch, and
+// refuses a layer row's undo on a branch other than the row's own.
+type Notes string
+
+// The places a batch row goes.
+const (
+	// NotesShared is the folder's shared notes (no branch layer).
+	NotesShared Notes = "shared"
+	// NotesLayer is a code branch's own notes (a branch layer).
+	NotesLayer Notes = "layer"
+)
 
 // Env is what the batch operations read; *wire.App implements it.
 type Env interface {
