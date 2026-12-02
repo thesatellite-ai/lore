@@ -89,7 +89,9 @@ func TestJourneyStaffRemove(t *testing.T) {
 	})
 
 	w.Step("day1/ann-next-write-is-refused", func() {
-		tt.lore(tlAnn, "sync").OK(t)
+		// her commits still wait: the sync says held once and exits
+		// E_REFUSED, never "up to date" with exit 0 (devco:D-1065)
+		tt.lore(tlAnn, "sync").Refused(t, "E_REFUSED", "held the push of store").Never(t, tlOrg+": up to date")
 		tt.lore(tlAnn, "memory", "add", "ann's note after", "--to", orgStore, "--yes").
 			Refused(t, "E_REFUSED", "you are marked as left in "+tlOrg, "lore member add")
 		tt.lore(tlAnn, "memory", "add", "my own note", "--to", "me", "--yes").OK(t)

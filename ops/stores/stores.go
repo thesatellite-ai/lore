@@ -689,6 +689,12 @@ type Report struct {
 	// folder's attached name; Held is the line that says so (HeldLine).
 	HeldBy string `json:"held_by,omitempty"`
 	Held   string `json:"held,omitempty"`
+	// PushHeld marks a folder whose own push lore kept on this machine
+	// (store.SyncReport.Held: a roster hold, a writer with no actor row, a
+	// leak refusal …): Held says why with the commits kept (PushHeldLine);
+	// a sibling folder of the same clone has HeldBy set to the folder that
+	// says it (devco:D-1065: the line said "up to date" with exit 0).
+	PushHeld bool `json:"push_held,omitempty"`
 	// Unattached marks the rows a sync of the clone carried for a folder
 	// no attached store names here (a folder reached by id or written
 	// with --to <org>/<folder>): reported under that folder's name, never
@@ -810,6 +816,7 @@ func SyncAll(ctx context.Context, s Syncer, only string) (SyncOut, error) {
 	// refused, such as a rewritten history this clone cannot verify):
 	// nothing to settle with lore sync conflicts
 	storeRefused, refusals := true, 0
+	heldClone := map[string]string{} // clone -> the folder whose line says its held push
 	for _, d := range done {
 		n, rep := d.name, d.rep
 		r := Report{Store: string(n), Sent: rep.Sent, Received: rep.Received, SentCommits: rep.Commits, ReceivedCommits: rep.CommitsIn, Merged: len(rep.Merged), Offline: rep.Offline, OfflineDetail: rep.OfflineDetail, Pushed: rep.Pushed}
@@ -829,7 +836,18 @@ func SyncAll(ctx context.Context, s Syncer, only string) (SyncOut, error) {
 			r.Problems = append(r.Problems, p)
 			problems = append(problems, string(n)+": "+p)
 		}
-		if r.Refused == 0 && len(held) > 0 {
+		if rep.Held != "" && r.Refused == 0 {
+			// devco:D-1065: the push did not run; the folder says held,
+			// once per clone (its folders share the one push)
+			r.PushHeld = true
+			if first, ok := heldClone[rep.Clone]; ok {
+				r.HeldBy, r.Held = first, PushHeldSibling(first)
+			} else {
+				heldClone[rep.Clone] = string(n)
+				r.Held = PushHeldLine(rep.Held)
+			}
+		}
+		if r.Refused == 0 && len(held) > 0 && !r.PushHeld {
 			r.HeldBy, r.Held = heldReport(held, owner)
 			unreported := false
 			for _, x := range held {
@@ -948,6 +966,39 @@ func HeldLines(on []HeldOn) string {
 		parts = append(parts, p)
 	}
 	return "held: waiting on " + JoinAnd(parts)
+}
+
+// PushHeldLine is the line of a store folder whose push lore kept on this
+// machine: "held: " and why, with the commits kept and what sends them
+// (store.SyncReport.Held). Every hold kind reaches the sync output here.
+func PushHeldLine(why string) string {
+	return "held: " + why
+}
+
+// PushHeldSibling is the line of a folder whose clone's held push another
+// folder's line already names: the push is one per clone, said once.
+func PushHeldSibling(first string) string {
+	return "held: the same push as " + first + " (one store clone): see its line"
+}
+
+// HeldPushError is the error of a sync that kept a store's push on this
+// machine (Report.PushHeld), nil when no push was held. It names each held
+// store once (siblings of the same clone are left out) and points at the
+// store line, which carries the reason: a held push is not a sync that
+// went out, so it exits non-zero (E_REFUSED, exit 23) and --json gets
+// "held" instead of a clean result (devco:D-1065).
+func HeldPushError(reports []Report) error {
+	var names []string
+	for _, r := range reports {
+		if r.PushHeld && r.HeldBy == "" {
+			names = append(names, r.Store)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return errs.New(errs.Refused, "sync: held the push of store "+JoinAnd(names)+"; its local commits stay on this machine, not pushed").
+		WithHint("the store's line above says why and what sends them; then run `lore sync` again")
 }
 
 // JoinAnd is "a", "a and b", "a, b and c".
