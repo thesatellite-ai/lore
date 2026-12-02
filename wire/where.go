@@ -65,7 +65,7 @@ var whereRefPrefixes = []struct{ prefix, what string }{
 // whereGitLore describes the files in a .git/lore folder by name.
 var whereGitLore = []struct{ pattern, what string }{
 	{"lock", "the store lock (holds no data)"},
-	{"*.queue", "the order lore commands waiting for that lock take it in (one empty file per waiting command)"},
+	{"*.queue", "the order lore commands waiting for that lock take it in (one empty file per command in line for it)"},
 	{"state", "the store lock's journal of audit records not yet acknowledged"},
 	{"audit-pending.jsonl", "the journal of audit records not yet acknowledged (a folder store's)"},
 	{"fetch-stamp", "when lore last fetched the remote"},

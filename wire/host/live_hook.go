@@ -272,6 +272,10 @@ type liveRun struct {
 	// ci: a CI-form run (ciRun): no "lore sync sets up …" wiring note.
 	ci       bool
 	sessions map[string]*liveSession
+	// queued is every context withRun marked with the run's store lock
+	// arrivals (rowfs.WithArrivals): finish and release give up the places
+	// the run still keeps in those queues (rowfs.LeaveQueues, devco:D-1066).
+	queued []context.Context
 	// storeWrites counts the store writes this run asked a liveBackend for
 	// (Write, WriteAudited, WritePurge with at least one change or purged
 	// id), counted before any routing or check: staleRowsAnswer reruns an
@@ -384,6 +388,7 @@ func (r *liveRun) dropHeld() {
 
 // finish ends every session of the run, in top-level order.
 func (r *liveRun) finish(ctx context.Context) {
+	defer r.leaveQueues() // last: finish's own pushes take the store locks in the run's place
 	defer r.h.holdLines(ctx)()
 	tops := make([]string, 0, len(r.sessions))
 	for t := range r.sessions {
@@ -406,6 +411,17 @@ func (r *liveRun) release() {
 			s.release()
 		}
 	}
+	r.leaveQueues()
+}
+
+// leaveQueues gives up the places the run keeps in store lock queues
+// between its takes (rowfs.LeaveQueues): the writers behind it go on the
+// moment it ends, and its tickets are not left behind.
+func (r *liveRun) leaveQueues() {
+	for _, ctx := range r.queued {
+		rowfs.LeaveQueues(ctx)
+	}
+	r.queued = nil
 }
 
 // LiveHook is the live-rows hook (see the file comment). The old binary

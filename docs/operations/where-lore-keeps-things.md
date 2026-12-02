@@ -67,6 +67,8 @@ store clones:
       the user.email lore wrote into this clone's .git/config, so lore keeps only its own value current and never changes one you set
   ~/.lore/stores/acme/notes/.git/lore/lock (store git@github.com:acme/notes)
       the store lock (holds no data)
+  ~/.lore/stores/acme/notes/.git/lore/lock.queue (store git@github.com:acme/notes)
+      the order lore commands waiting for that lock take it in (one empty file per command in line for it)
   ~/.lore/stores/acme/notes/.git/lore/maint-stamp (store git@github.com:acme/notes)
       when lore last packed this clone (lore store maintain; at most once a day by itself)
   ~/.lore/stores/acme/notes/.git/lore/remote-tip (store git@github.com:acme/notes)
