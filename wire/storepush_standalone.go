@@ -463,6 +463,7 @@ func (b *storePush) syncOnce(ctx context.Context, noPush bool) (store.SyncReport
 // sayHeld prints a held push's reason (store.SyncReport.Held) once per
 // store clone and command: the clone's folders share one push.
 func (b *storePush) sayHeld(rep store.SyncReport, err error) (store.SyncReport, error) {
+	b.sayRepair(rep)
 	if rep.Held == "" {
 		return rep, err
 	}
@@ -474,6 +475,22 @@ func (b *storePush) sayHeld(rep store.SyncReport, err error) (store.SyncReport, 
 		_, _ = fmt.Fprintln(b.notes, "lore: store "+string(b.name)+": "+rep.Held)
 	}
 	return rep, err
+}
+
+// sayRepair prints what `lore sync --repair` did to the store's clone
+// (store.SyncReport.Repair), once per clone and command: the first sync
+// of the clone repairs it, its other folders find nothing left.
+func (b *storePush) sayRepair(rep store.SyncReport) {
+	if rep.Repair == "" {
+		return
+	}
+	dir := string(b.name)
+	if gb := gitOf(b.inner); gb != nil {
+		dir = gb.Dir()
+	}
+	if b.res == nil || b.res.repairSaid.first(dir, b.req) {
+		_, _ = fmt.Fprintln(b.notes, "lore: store "+string(b.name)+": "+rep.Repair)
+	}
 }
 
 // pushNow pushes what the clone holds (a batch commit for a held store);

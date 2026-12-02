@@ -153,6 +153,10 @@ type SyncReport struct {
 	// counts rows only, so without it a sync that sent such a commit
 	// reported "up to date" under its own push line (devco J-4).
 	Pushed bool
+	// Repair, when not "", is what a sync that was asked to repair the
+	// clone (`lore sync --repair`) did to it, or that it found nothing to
+	// repair: one line for the person (devco:D-1056).
+	Repair string
 }
 
 // FolderCount is what one sync sent and received for one data folder.

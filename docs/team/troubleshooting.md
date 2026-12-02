@@ -205,6 +205,10 @@ A task a teammate added after your clone's last fetch is not missing for long. W
 
 A write printed `lore live: landed on main; this checkout is on <branch>, so those rows show here after you merge main`. The row landed on `main` and left live. Lore reads landed rows from `origin/main` only while the checkout is on the default branch, so on `<branch>` the row shows again once you merge main (`git merge origin/main`). See [How it works › Landing](how-it-works.md#landing).
 
+## `lore sync` keeps my commits and names a roster change I did not make
+
+`lore sync` says `adds a person … to the roster and <you> is not an admin; N local commit(s) kept on this machine, not pushed`, and you added nobody. lore 0.1.80 and earlier could fold a merge of the remote into one of your commits when your clone was behind and a branch kept its own notes, so that commit holds your rows and rows other people pushed. The line then says the commit holds files that came from the store's remote and names the fix: run `lore sync --repair`. It makes your local commits again with only your own rows (nothing of yours is dropped; what it takes out is on the remote already), keeps the old history in the backup ref `refs/lore/backup/repair-<commit>` of the store clone, then merges and pushes as usual. Do not revert the commit: that would drop your own rows. On a clone with nothing to repair it prints `nothing to repair` and syncs as always.
+
 ## `E_LEAK_BLOCKED`
 
 A **leak** is internal or personal content reaching something the client can read. A commit, a live write to a client repo or a pull request text contains internal content: a row id of another project, a pointer to an internal row, or a run of 8 or more words that also appears in an internal or personal note (a text finding says so: `matches internal note mem_… (12 words in a row; the check blocks a verbatim copy of 8 or more words)`, so a shorter copy that passed is below the line, not missed; `--explain` adds the rule and the note's store, named once). The message names the file and line, the matching note, and the two ways out:

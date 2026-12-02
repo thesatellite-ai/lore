@@ -894,6 +894,29 @@ func pinHooksRun(run *Run) bool {
 	return false
 }
 
+// repairFlag is the flag of lore sync that repairs each store clone first.
+const repairFlag = "repair"
+
+// repairRun reports whether run is lore sync with --repair (CLI flag or
+// REST body, devco:D-1056); an input it cannot read is not (the side that
+// rewrites nothing). gitbackend.WithRepair then rides its context.
+func repairRun(run *Run) bool {
+	if run.Entry == nil || run.Entry.Spec().Name != opssync.OpRun {
+		return false
+	}
+	if run.Cmd != nil {
+		if f, err := run.Cmd.Flags().GetBool(repairFlag); err == nil {
+			return f
+		}
+		return slices.Contains(run.Args, "--"+repairFlag)
+	}
+	if d, ok := run.Decoder.(op.JSONDecoder); ok && len(strings.TrimSpace(string(d.Body))) > 0 {
+		var in opssync.RunIn
+		return json.Unmarshal(d.Body, &in) == nil && in.Repair
+	}
+	return false
+}
+
 // fixBoolFlag reads one boolean flag of a lore fix run from the command
 // line or the REST body; unreadable answers onBad.
 func fixBoolFlag(run *Run, flag string, field func(opsfix.RunIn) bool, onBad bool) bool {

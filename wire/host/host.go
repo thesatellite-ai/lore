@@ -227,6 +227,9 @@ func (r *Runner) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller)
 	if setUpRun(run) {
 		ctx = gitbackend.WithGitSetUp(ctx) // an explicit setup or sync may set store clones up for plain git (handgit.go)
 	}
+	if repairRun(run) {
+		ctx = gitbackend.WithRepair(ctx) // lore sync --repair: each clone it syncs is repaired first (repair.go)
+	}
 	// B1-1: a write that ends refused leaves the clone's git set-up as it
 	// was (refusalundo.go)
 	var snap *setupSnapshot

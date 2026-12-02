@@ -419,7 +419,7 @@ The values `lore store set` takes:
 |---|---|---|
 | `push` | `manual`, `batch`, `now` | `manual` |
 | `push_every` | how long a batch may wait, at least `1m` (such as `10m`, `1h`) | `5m` |
-| `squash` | `on`: a push folds the waiting commits into one commit per author (a hand edit, a roster change, `lore-org.yaml` and `lore-store.yaml` keep their own); `off`: one remote commit per write | `on` |
+| `squash` | `on`: a push folds the waiting commits into one commit per author (a hand edit, a roster change, `lore-org.yaml` and `lore-store.yaml` keep their own; when the push first merged the remote, your commits still hold only your own rows); `off`: one remote commit per write | `on` |
 | `compact` | `on` or `off`: fold old history by itself (below) | `off` |
 | `compact_after` | how old history must be to be folded, at least `1d` (such as `30d`); `compact=on` needs it | none |
 | `compact_archive` | `on`: compaction keeps the replaced history in an archive and every copy checks the rewrite (below); while this is new, a compaction needs it on and the run `LORE_COMPACT_V2=1` | `off` |
