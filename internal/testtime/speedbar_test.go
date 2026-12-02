@@ -11,9 +11,13 @@ import (
 )
 
 // rawWallBar is a test comparing a measured wall time with a literal
-// duration or a named budget: `d > 5*time.Second`, `took > jMergeBudget`,
-// `time.Since(start) > 2*time.Second`.
-var rawWallBar = regexp.MustCompile(`(\btook|\bd|\belapsed|time\.Since\([^)]*\))\s*>\s*([0-9.]+\s*\*\s*time\.(Millisecond|Second|Minute)|time\.(Second|Minute)\b|[A-Za-z]\w*Budget\b)`)
+// duration, a multiple of a named one, or a named budget, delay or
+// timeout: `d > 5*time.Second`, `took > jMergeBudget`,
+// `time.Since(start) > 2*time.Second`, `took >= 2*slowRemoteDelay`,
+// `took >= shutdownTimeout`. The last two shapes (>=, a named delay) are
+// seen since devco:D-1055: two tests bounded concurrent work by
+// `took >= 2*<delay>` past this guard and failed on a slow runner.
+var rawWallBar = regexp.MustCompile(`(\btook|\bd|\belapsed|time\.Since\([^)]*\))\s*>=?\s*([0-9.]+\s*\*\s*time\.(Millisecond|Second|Minute)|time\.(Second|Minute)\b|[0-9.]+\s*\*\s*[A-Za-z_]\w*|[A-Za-z]\w*(Budget|Delay|Timeout)\b)`)
 
 // behaviourBound is one raw wall-time bar that is NOT a speed bar: it
 // bounds a timeout, a kill or a lock wait that is itself the behaviour
@@ -43,6 +47,7 @@ var behaviourBounds = []behaviourBound{
 	{"adapters/backend/git/maintain_test.go", "time.Since(last) > time.Minute", "a new clone's maintenance stamp is the current time (a clock check)"},
 	{"adapters/backend/git/maintain_test.go", "took > time.Second", "a second maintenance pass skips at once instead of waiting for the running one (a try-lock)"},
 	{"adapters/backend/git/maintain_test.go", "took > 5*time.Second", "the pass never waits the 10 s store lock timeout (a try-lock)"},
+	{"surface/rest/rest_test.go", "took >= shutdownTimeout", "a connection that never sent a request must not hold shutdown for the whole shutdown timeout"},
 }
 
 // isBehaviourBound reports whether code (a line of file rel) is listed.
@@ -122,12 +127,13 @@ func TestSpeedBarGuardSeesRawBars(t *testing.T) {
 		`if d := time.Since(start); d > 5*time.Second {`, `if took > jMergeBudget {`, `if took > 15*time.Second {`,
 		`if time.Since(start) > 2*time.Second {`, `if took := time.Since(start); took > land7bDoctorBudget {`,
 		`if d := time.Since(start); d > time.Second {`, `if took > 1500*time.Millisecond {`,
+		`if took >= 2*slowRemoteDelay {`, `if took := time.Since(start); took >= shutdownTimeout {`, `if elapsed > fetchDelay {`,
 	} {
 		if !rawWallBar.MatchString(raw) {
 			t.Errorf("not seen as a raw bar: %s", raw)
 		}
 	}
-	for _, ok := range []string{`if len(rows) > 3000 {`, `if n > gManyAgentsBusy {`, `if p95.took > gManyAgentsFairness*p50.took {`} {
+	for _, ok := range []string{`if len(rows) > 3000 {`, `if n > gManyAgentsBusy {`, `if p95.took > gManyAgentsFairness*p50.took {`, `if d >= 0 {`, `if took > 3 {`} {
 		if rawWallBar.MatchString(ok) {
 			t.Errorf("seen as a raw bar: %s", ok)
 		}

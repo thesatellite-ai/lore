@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,9 +13,10 @@ import (
 // TestReadsFetchEveryOrgInParallel (devco:D-1026, H-290): the first read of
 // a session fetched the stores of one org at the same time (M-4) but the
 // orgs one after another, so a person in two orgs (one store each) paid two
-// network round trips before lore answered. With a remote that takes 1 s
-// per call, a due read of two orgs takes about one call, still one fetch
-// per store; an org the read does not look at (Only) is not fetched.
+// network round trips before lore answered. A due read of two orgs has
+// both fetches in flight together (overlapRoute holds each until the other
+// arrived; no wall-time bound, devco:D-1055), still one fetch per store;
+// an org the read does not look at (Only) is not fetched.
 func TestReadsFetchEveryOrgInParallel(t *testing.T) {
 	root := t.TempDir()
 	hosts := filepath.Join(root, "hosts")
@@ -45,14 +45,10 @@ func TestReadsFetchEveryOrgInParallel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var calls atomic.Int32
-	slow := func(context.Context, string) ([]string, []string) {
-		calls.Add(1)
-		time.Sleep(slowRemoteDelay)
-		return nil, nil
-	}
+	remote := &overlapRoute{}
+	calls := &remote.calls
 	now := time.Now()
-	g := &GitLinks{Home: filepath.Join(root, "home"), Config: cfg, Route: slow, Now: func() time.Time { return now },
+	g := &GitLinks{Home: filepath.Join(root, "home"), Config: cfg, Route: remote.route, Now: func() time.Time { return now },
 		Only: map[string]bool{"acme": true, "widgets": true}}
 	ctx := context.Background()
 	const project = "prj_01a1a5aca7f57659be7320c5f4b70099"
@@ -66,15 +62,14 @@ func TestReadsFetchEveryOrgInParallel(t *testing.T) {
 
 	// the first read of the next session: every fetch is due
 	now = now.Add(orgconf.DefaultFetchTTL + time.Second)
-	start := time.Now()
+	remote.expect(2)
 	if _, err := g.Links(ctx, project, remotes); err != nil {
 		t.Fatal(err)
 	}
-	took := time.Since(start)
 	if n := calls.Load(); n != 2 {
 		t.Errorf("a due read of two orgs made %d network calls, want 2 (one fetch per store of the orgs it reads, none of globex)", n)
 	}
-	if took >= 2*slowRemoteDelay {
-		t.Errorf("a due read of two orgs (one store each) took %s, want about one call (%s): the orgs were fetched one after another", took, slowRemoteDelay)
+	if got := remote.peak(); got != 2 {
+		t.Errorf("a due read of two orgs (one store each) had at most %d fetches in flight together, want 2: the orgs were fetched one after another", got)
 	}
 }

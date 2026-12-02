@@ -36,12 +36,22 @@ package batch
 // rows back): what is staged is written first, then that line starts the
 // next stage, so the file still ends as the lines say, with one more
 // commit per such split.
+//
+// Branch layers (devco:D-1052): on a code branch with its own notes every
+// line goes into that branch's notes, as a single add or edit does. The
+// dry run and the apply name that target (Targets) and the command that
+// sends the file to the shared notes instead; the apply says so on stderr
+// before its first store write. --no-layer sends every line to the shared
+// notes (the flag of every add and edit, read by engine.Run like theirs);
+// a line's own "no_layer" is refused, since a stage writes each store in
+// one place.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -93,7 +103,32 @@ type ApplyIn struct {
 	// SkipRefused applies the lines the role rule lets the caller write
 	// and writes the rest to <file>.refused.jsonl (devco:D-1038).
 	SkipRefused bool `json:"skip_refused,omitempty" flag:"skip-refused" desc:"apply the lines you may write and write the lines only an admin of the org may write to <file>.refused.jsonl, for an admin to apply"`
+	// NoLayer is the --no-layer of every add and edit, for the whole
+	// file (devco:D-1052); engine.Run binds it to the context by name.
+	NoLayer bool `json:"no_layer,omitempty" flag:"no-layer" desc:"on a code branch with its own notes (a branch layer), write every line to the shared notes instead"`
 }
+
+// Target is where a batch apply writes one store's lines (devco:D-1052).
+type Target struct {
+	// Store is the store as the output names it.
+	Store string `json:"store"`
+	// Layer is the code branch's notes the lines go to ("feat/x notes of
+	// app"); "" for the folder's shared notes.
+	Layer string `json:"layer,omitempty"`
+	// Branch is the code branch of Layer.
+	Branch string `json:"branch,omitempty"`
+}
+
+// LayerTargeter is the Env upgrade that says where a write goes (*wire.App
+// has it): ok is false for a store with no branch layers, which needs no
+// target line.
+type LayerTargeter interface {
+	WriteTarget(ctx context.Context, src store.Source) (t Target, ok bool)
+}
+
+// noticeOut is where the apply names a branch-layer target before its
+// first store write (a var so a test reads it).
+var noticeOut io.Writer = os.Stderr
 
 // RefusedLine is a line of the file the role rule refuses the caller
 // (devco:D-1038): its rows, each with why.
@@ -131,6 +166,12 @@ type ApplyOut struct {
 	RefusedFile string `json:"refused_file,omitempty"`
 	// Ask is who may write the refused lines ("an admin of acme (Ada)").
 	Ask string `json:"ask,omitempty"`
+	// Targets are where the lines go, per store with branch layers
+	// (devco:D-1052): a code branch's notes or the shared notes.
+	Targets []Target `json:"targets,omitempty"`
+	// NoLayerCommand sends the same file to the shared notes; set when a
+	// target is a branch layer.
+	NoLayerCommand string `json:"no_layer_command,omitempty"`
 }
 
 // Text implements op.Texter.
@@ -145,10 +186,45 @@ func (o ApplyOut) Text() string {
 			would = strconv.Itoa(o.Lines-len(o.Refused)) + " line(s) would be written"
 		}
 		return "checked " + strconv.Itoa(o.Lines) + " line(s): " + would + " (stores: " + stores +
-			"); nothing written (--dry-run)\n" + o.refusedText()
+			"); nothing written (--dry-run)\n" + o.targetText() + o.refusedText()
 	}
 	return "applied " + strconv.Itoa(o.Lines-len(o.Refused)) + " line(s) in " + strconv.Itoa(o.Writes) + " store write(s) (stores: " + stores +
-		"); batch " + o.Batch + " (undo: lore batch undo --id " + o.Batch + ")\n" + o.refusedText()
+		"); batch " + o.Batch + " (undo: lore batch undo --id " + o.Batch + ")\n" + o.targetText() + o.refusedText()
+}
+
+// targetText is one line per target: where the lines go and, for a code
+// branch's notes, the command that sends them to the shared notes.
+func (o ApplyOut) targetText() string {
+	var b strings.Builder
+	for _, t := range o.Targets {
+		b.WriteString(targetLine(t, o.DryRun, o.NoLayerCommand) + "\n")
+	}
+	return b.String()
+}
+
+// targetLine says where a batch's lines for t.Store go (would go, for a
+// dry run) and, for a branch layer, how to send them to the shared notes.
+func targetLine(t Target, dry bool, noLayer string) string {
+	verb := "written to"
+	if dry {
+		verb = "would go to"
+	}
+	if t.Layer == "" {
+		return "target: " + verb + " the shared notes" + storeSuffix(t.Store)
+	}
+	line := "target: " + verb + " the " + t.Layer + storeSuffix(t.Store) + ", a branch layer: not shared with the default branch until the branch lands"
+	if noLayer != "" {
+		line += "; for the shared notes instead run: " + noLayer
+	}
+	return line
+}
+
+// storeSuffix names a store after a target (" (store acme)").
+func storeSuffix(s string) string {
+	if s == "" {
+		return ""
+	}
+	return " (store " + s + ")"
 }
 
 // refusedText lists the lines --skip-refused left out and the line an
@@ -238,7 +314,7 @@ func (o ops) apply(ctx context.Context, in ApplyIn) (ApplyOut, error) {
 	if err != nil {
 		return ApplyOut{}, err
 	}
-	lines, err := parseApply(r.Registry(), raw)
+	lines, err := parseApply(r.Registry(), raw, applyLineRule{file: in.File, noLayer: in.NoLayer})
 	if err != nil {
 		return ApplyOut{}, err
 	}
@@ -268,7 +344,8 @@ func (o ops) apply(ctx context.Context, in ApplyIn) (ApplyOut, error) {
 		}
 		skip, ask = c.refused, c.ask
 	}
-	a := applier{run: r, ctx: bctx, dry: in.DryRun, out: &out, what: "batch apply", unit: "line"}
+	a := applier{run: r, ctx: bctx, dry: in.DryRun, out: &out, what: "batch apply", unit: "line",
+		noLayerCmd: "lore batch apply --file " + shellQuote(in.File) + " --no-layer", targeter: o.targeter()}
 	if err = a.all(lines, skip); err != nil {
 		return out, err
 	}
@@ -336,6 +413,44 @@ type applier struct {
 	// who may write them.
 	refused []RefusedLine
 	ask     string
+	// noLayerCmd is the same command with --no-layer (devco:D-1052);
+	// targeter says where each store's lines go (nil: no target lines).
+	noLayerCmd string
+	targeter   LayerTargeter
+}
+
+// targeter is the Env's LayerTargeter, nil without one.
+func (o ops) targeter() LayerTargeter {
+	t, _ := upgrade.As[LayerTargeter](o.env)
+	return t
+}
+
+// target notes where the staged stores not seen yet go (devco:D-1052),
+// asked with the stage's context (its --no-layer); before a real apply
+// writes into a code branch's notes it says so on stderr, with the
+// --no-layer command.
+func (a *applier) target(staged []store.Source) {
+	if a.targeter == nil {
+		return
+	}
+	for _, src := range staged {
+		if slices.ContainsFunc(a.out.Targets, func(t Target) bool { return t.Store == string(src) }) {
+			continue
+		}
+		t, ok := a.targeter.WriteTarget(a.stage, src)
+		if !ok {
+			continue
+		}
+		t.Store = string(src)
+		a.out.Targets = append(a.out.Targets, t)
+		if t.Layer == "" {
+			continue
+		}
+		a.out.NoLayerCommand = a.noLayerCmd
+		if !a.dry {
+			_, _ = fmt.Fprintln(noticeOut, "lore: "+targetLine(t, true, a.out.NoLayerCommand)) // a notice: a closed stderr loses nothing
+		}
+	}
 }
 
 // open starts a fresh stage.
@@ -378,6 +493,7 @@ func (a *applier) line(l applyLine) (op.Result, error) {
 		return res, err
 	}
 	a.staged++
+	a.target(engine.StagedStores(a.stage))
 	return res, nil
 }
 
@@ -487,7 +603,7 @@ func readApplyFile(path string) ([]byte, error) {
 // parseApply checks every line before anything runs: the JSON shape, a
 // known op that may run in a batch, and an input the op decodes. Every bad
 // line (up to maxApplyErrors) is listed in one E_INVALID_INPUT.
-func parseApply(reg *op.Registry, raw []byte) ([]applyLine, error) {
+func parseApply(reg *op.Registry, raw []byte, rule applyLineRule) ([]applyLine, error) {
 	var out []applyLine
 	var bad []string
 	for i, text := range bytes.Split(raw, []byte("\n")) {
@@ -495,7 +611,7 @@ func parseApply(reg *op.Registry, raw []byte) ([]applyLine, error) {
 		if len(t) == 0 || bytes.HasPrefix(t, []byte(commentMark)) {
 			continue
 		}
-		l, err := parseApplyLine(reg, i+1, t)
+		l, err := parseApplyLine(reg, i+1, t, rule)
 		if err != nil {
 			bad = append(bad, "  line "+strconv.Itoa(i+1)+": "+err.Error())
 			continue
@@ -513,8 +629,15 @@ func parseApply(reg *op.Registry, raw []byte) ([]applyLine, error) {
 		WithHint(`fix each line as it says, then apply again; a line is {"op": "memory add", "input": {"body": "…"}}`)
 }
 
+// applyLineRule is what a line's input is checked against beyond its op:
+// the apply's own file and --no-layer (devco:D-1052).
+type applyLineRule struct {
+	file    string
+	noLayer bool
+}
+
 // parseApplyLine checks one line.
-func parseApplyLine(reg *op.Registry, n int, t []byte) (applyLine, error) {
+func parseApplyLine(reg *op.Registry, n int, t []byte, rule applyLineRule) (applyLine, error) {
 	var rl rawLine
 	dec := json.NewDecoder(bytes.NewReader(t))
 	dec.DisallowUnknownFields()
@@ -532,7 +655,7 @@ func parseApplyLine(reg *op.Registry, n int, t []byte) (applyLine, error) {
 	if why := notApplicable(e.Spec()); why != "" {
 		return applyLine{}, errors.New(strconv.Quote(rl.Op) + " cannot run in a batch apply: " + why)
 	}
-	body, err := inputBody(rl.Input)
+	body, err := inputBody(rl.Input, rule)
 	if err != nil {
 		return applyLine{}, err
 	}
@@ -541,6 +664,9 @@ func parseApplyLine(reg *op.Registry, n int, t []byte) (applyLine, error) {
 	}
 	return applyLine{n: n, name: strings.ReplaceAll(name, ".", " "), entry: e, body: body}, nil
 }
+
+// inputNoLayer is the JSON name of every add and edit's --no-layer.
+const inputNoLayer = "no_layer"
 
 // opName is the registry name of a line's op: "memory add", "memory.add"
 // and "lore memory add" all name memory.add.
@@ -576,7 +702,7 @@ func notApplicable(s op.Spec) string {
 // inputBody is a line's input as the op's JSON body, with flag spellings
 // (dry-run) turned into JSON names (dry_run). A line cannot ask a preview
 // of its own: --dry-run of the apply covers the file.
-func inputBody(in json.RawMessage) ([]byte, error) {
+func inputBody(in json.RawMessage, rule applyLineRule) ([]byte, error) {
 	if len(bytes.TrimSpace(in)) == 0 {
 		return []byte("{}"), nil
 	}
@@ -589,6 +715,12 @@ func inputBody(in json.RawMessage) ([]byte, error) {
 		k = strings.ReplaceAll(strings.TrimPrefix(k, "--"), "-", "_")
 		if k == op.InputDryRun {
 			return nil, errors.New(`"dry_run" in a line: run the whole file with lore batch apply --dry-run instead`)
+		}
+		if k == inputNoLayer && !rule.noLayer && string(bytes.TrimSpace(v)) != "false" {
+			// devco:D-1052: the lines are written in one stage per store,
+			// so one line cannot go to another place than the rest
+			return nil, errors.New(`"no_layer" in a line: a batch writes every line to one place; send the whole file to the shared notes with lore batch apply --file ` +
+				shellQuote(rule.file) + " --no-layer")
 		}
 		fixed[k] = v
 	}

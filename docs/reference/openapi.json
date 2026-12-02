@@ -7991,6 +7991,10 @@
                     "type": "string",
                     "description": "a JSON-lines file: one write per line, {\"op\": \"memory add\", \"input\": {\u003cthe op's flags\u003e}}; blank and # lines are skipped"
                   },
+                  "no_layer": {
+                    "type": "boolean",
+                    "description": "on a code branch with its own notes (a branch layer), write every line to the shared notes instead"
+                  },
                   "skip_refused": {
                     "type": "boolean",
                     "description": "apply the lines you may write and write the lines only an admin of the org may write to \u003cfile\u003e.refused.jsonl, for an admin to apply"
@@ -8027,6 +8031,9 @@
                     },
                     "lines": {
                       "type": "integer"
+                    },
+                    "no_layer_command": {
+                      "type": "string"
                     },
                     "refused": {
                       "type": "array",
@@ -8072,6 +8079,26 @@
                       "type": "array",
                       "items": {
                         "type": "string"
+                      }
+                    },
+                    "targets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "branch": {
+                            "type": "string"
+                          },
+                          "layer": {
+                            "type": "string"
+                          },
+                          "store": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "store"
+                        ]
                       }
                     },
                     "writes": {
@@ -11030,7 +11057,7 @@
     "/v1/branch/drop": {
       "post": {
         "operationId": "branch.drop",
-        "summary": "Move a code branch's own notes to the trash without landing them; pushes to the store's remote at once",
+        "summary": "Move a code branch's own notes to the trash without landing them; pushes at once to the store's remote: deletes the branch's layer ref there and adds its trash ref (--no-push: this machine only)",
         "tags": [
           "branch"
         ],
@@ -11048,6 +11075,10 @@
                   "dry_run": {
                     "type": "boolean",
                     "description": "show what would be dropped; change nothing"
+                  },
+                  "no_push": {
+                    "type": "boolean",
+                    "description": "drop them on this machine only and send nothing to the store's remote (refused once lore sync shared them)"
                   }
                 },
                 "required": [
@@ -11735,6 +11766,10 @@
                       "type": "string",
                       "description": "the \u003corg\u003e/\u003cfolder\u003e this read answered from when a resource of the org named this unlinked repo (absent otherwise)"
                     },
+                    "rule": {
+                      "type": "string",
+                      "description": "the rule that decided: default_branch, long_lived_name, explicit_isolate, explicit_share, isolate_pattern, layers_off, feature_branch_default or detached_head"
+                    },
                     "step": {
                       "type": "integer"
                     },
@@ -11752,6 +11787,7 @@
                     "store",
                     "mode",
                     "step",
+                    "rule",
                     "why"
                   ]
                 }
@@ -20677,6 +20713,10 @@
                       "type": "string"
                     }
                   },
+                  "no_layer": {
+                    "type": "boolean",
+                    "description": "on a code branch with its own notes (a branch layer), write the notes to the shared notes instead"
+                  },
                   "to": {
                     "type": "string",
                     "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
@@ -20760,6 +20800,9 @@
                         "type": "string"
                       }
                     },
+                    "no_layer_command": {
+                      "type": "string"
+                    },
                     "notes": {
                       "type": "array",
                       "items": {
@@ -20818,6 +20861,26 @@
                       "type": "array",
                       "items": {
                         "type": "string"
+                      }
+                    },
+                    "targets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "branch": {
+                            "type": "string"
+                          },
+                          "layer": {
+                            "type": "string"
+                          },
+                          "store": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "store"
+                        ]
                       }
                     },
                     "writes": {
@@ -100222,6 +100285,10 @@
                   "pin_hooks": {
                     "type": "boolean",
                     "description": "pin the clone's git hook blocks to the lore build running this command (with its LORE_HOME), also a build in a tmp folder or a source tree; without it the hooks run the first lore on PATH, and the lore on PATH removes a pin"
+                  },
+                  "repair": {
+                    "type": "boolean",
+                    "description": "first make each store clone's local commits again with only your own rows (for a clone whose push is held because a commit of yours holds rows that came from the remote); nothing is dropped, the old history stays in a backup ref, and a clean clone is left as it is"
                   },
                   "yes": {
                     "type": "boolean",

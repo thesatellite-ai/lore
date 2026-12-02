@@ -52,6 +52,12 @@ type batchLine struct {
 	ID     string `json:"id"`
 	Actor  string `json:"actor,omitempty"`
 	At     string `json:"at"`
+	// Notes is where the row went ("shared", "layer"; "" when the writer
+	// could not tell, and in a log line older than devco:D-1052) and Branch
+	// the code branch of a "layer" row: `lore batch undo` puts the rows
+	// back in the same place, whatever branch it runs on.
+	Notes  string `json:"notes,omitempty"`
+	Branch string `json:"branch,omitempty"`
 }
 
 // batchDirOf is the batch log folder beside the store audit folder: both
@@ -66,15 +72,40 @@ func recordBatch(ctx context.Context, dir string, ev engine.Event) error {
 	if ev.Batch.IsZero() {
 		return nil
 	}
+	notes, branch := batchNotes(ctx, ev)
 	line, err := json.Marshal(batchLine{
 		Batch: ev.Batch.ID.String(), Kind: ev.Batch.Kind, Op: ev.Op, Action: string(ev.Action), Store: string(ev.Store),
 		Table: ev.Table.String(), ID: ev.ID.String(), Actor: ev.Actor.String(), At: ev.HLC.Wall.UTC().Format(time.RFC3339Nano),
+		Notes: string(notes), Branch: branch,
 	})
 	if err != nil {
 		return errs.Wrap(errs.Internal, "wire: encode a batch event", err)
 	}
 	// The file name is the parsed bat_ id (prefix + hex), never row data.
 	return appendAuditLineCtx(ctx, filepath.Join(dir, ev.Batch.ID.String()+batchExt), batchDirMode, line)
+}
+
+// batchNotes is where the row of ev went (devco:D-1052): the shared
+// notes when the write was told so (--no-layer, LORE_LAYER=off, a layer
+// guard), a branch layer when the layer wrapper noted the row in the
+// command's write log (it records after the write, so the note is there),
+// the shared notes for any other row of a command with a write log, and
+// unknown ("") without one.
+func batchNotes(ctx context.Context, ev engine.Event) (opsbatch.Notes, string) {
+	if store.NoLayer(ctx) || layersOff(ctx) || envLayerIsOff() {
+		return opsbatch.NotesShared, ""
+	}
+	l := writeLogOf(ctx)
+	if l == nil {
+		return "", ""
+	}
+	l.mu.Lock()
+	lw, ok := l.layer[ev.Table.String()+"/"+ev.ID.String()]
+	l.mu.Unlock()
+	if ok {
+		return opsbatch.NotesLayer, lw.branch
+	}
+	return opsbatch.NotesShared, ""
 }
 
 // BatchEvents implements opsbatch.Env: every event of every batch file
@@ -163,7 +194,7 @@ func parseBatchLine(b []byte) (opsbatch.Event, error) {
 		return opsbatch.Event{}, err
 	}
 	return opsbatch.Event{Batch: bid, Kind: opsbatch.Kind(l.Kind), Op: l.Op, Action: l.Action, Store: store.Source(l.Store),
-		Table: table, ID: rid, Actor: actor, At: at}, nil
+		Table: table, ID: rid, Actor: actor, At: at, Notes: opsbatch.Notes(l.Notes), Branch: l.Branch}, nil
 }
 
 // Policy is the effective policy set a write to target sees (the
@@ -324,6 +355,11 @@ func priorOf(ctx context.Context, eng *engine.Engine, ref engine.Ref) (store.Sou
 func (a *App) keepPrior(ctx context.Context, at store.Source, was row.Row, w engine.Written) engine.Written {
 	b, ok := engine.BatchOf(ctx)
 	if !ok || w.Row.HLC.Compare(was.HLC) == 0 { // a no-op update writes no event
+		return w
+	}
+	if engine.CheckOnly(ctx) {
+		// a dry run, or the check-only pass of a batch undo (devco:D-1051),
+		// stored nothing: its batch never exists, so no before-image file
 		return w
 	}
 	if err := a.recordPrior(b, at, was, w.Row.HLC); err != nil {

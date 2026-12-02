@@ -27,6 +27,7 @@ Features: **live** (live rows on the hidden live ref), **layers** (branch layers
 | layers x moves (single) | `lore row move` of a branch-layer note moves it out of the branch's notes (the branch keeps a tombstone file); the note is read once, from the target | `TestStoryGRIDLayersSingleMove` |
 | layers x moves (bulk) | a bulk move run on a feature branch moves only what it lists and never leaves a branch note in two places | `TestStoryGRIDLayersBulkMove` |
 | layers x moves (adopt) | `lore branch adopt` moves a shared note into the branch's notes; landing brings it back | `TestStoryBL14Adopt` |
+| layers x batch | `lore batch apply` on a branch with a layer names its target (the branch's notes or the shared notes) and the `--no-layer` command before it writes; `--no-layer` sends the whole file to the shared notes; a line's own `"no_layer"` is refused; `lore batch undo` puts the rows back where the batch wrote them, whatever branch it runs on (devco:D-1052) | `TestStoryBL27BatchApplyNoLayer` |
 | layers x org links | linking a repo keeps its branch mode and its open branch notes | `TestStoryOOwnerShape` |
 | layers x migrate | migrating on main never drops notes of an unpushed branch | `TestStoryEMixedFormats` (branch crosses the migration) |
 | linked x guards | a client repo linked to a folder keeps its guards (commit-msg and pre-push hooks), `whoami` says guards on | `TestJourneyClientRepoPrePushGuard`, `TestJourneyAdminOnlyStore` |

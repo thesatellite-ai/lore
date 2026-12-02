@@ -89,13 +89,64 @@ type Settings struct {
 	SharedSet   []string // exact names (lore branch share)
 }
 
-// DefaultMainLike are the main_like patterns of a folder that sets none.
-func DefaultMainLike() []string { return []string{"dev", "staging", "release/*"} }
+// DefaultMainLike are the main_like patterns of a folder that sets none:
+// the common names of long-lived shared branches. A note written on one of
+// them is meant for the whole team, so it goes to the shared notes; giving
+// such a branch a layer by default hid every member's writes there from
+// the default branch until someone landed it (devco:D-1053). main and
+// master are listed beside the detected default branch because a clone
+// without origin/HEAD falls back to init.defaultBranch, which may name the
+// other one. A folder that sets branches.main_like replaces this list;
+// `lore branch isolate --branch <b>` still isolates one of them.
+func DefaultMainLike() []string {
+	return []string{"main", "master", "develop", "dev", "staging", "stag", "production", "release/*"}
+}
 
 // DefaultSettings are the built-in branches.* values (BRANCH_LAYERS 14,
 // owner decisions of 2026-11-14).
 func DefaultSettings() Settings {
 	return Settings{Layers: true, DefaultMode: Isolated, MainLike: DefaultMainLike()}
+}
+
+// Reason names, for a person and for --json, the rule that decided a
+// Mode: `lore branch mode` prints it so nobody has to map step numbers to
+// rules (devco:D-1053).
+type Reason string
+
+// Reasons, one per Step (StepExact has one per Mode).
+const (
+	ReasonLayersOff       Reason = "layers_off"             // branches.layers is false
+	ReasonDefaultBranch   Reason = "default_branch"         // the code repo's default branch
+	ReasonExplicitIsolate Reason = "explicit_isolate"       // lore branch isolate (branches.isolated)
+	ReasonExplicitShare   Reason = "explicit_share"         // lore branch share (branches.shared)
+	ReasonIsolatePattern  Reason = "isolate_pattern"        // a branches.isolate pattern
+	ReasonLongLived       Reason = "long_lived_name"        // a branches.main_like pattern
+	ReasonFeatureDefault  Reason = "feature_branch_default" // branches.default_mode
+	// ReasonDetached is no Step: a detached HEAD has no branch to classify.
+	ReasonDetached Reason = "detached_head"
+)
+
+// Label is the Reason in words ("long-lived branch name").
+func (r Reason) Label() string {
+	switch r {
+	case ReasonLayersOff:
+		return "branch layers off"
+	case ReasonDefaultBranch:
+		return "default branch"
+	case ReasonExplicitIsolate:
+		return "explicit isolate"
+	case ReasonExplicitShare:
+		return "explicit share"
+	case ReasonIsolatePattern:
+		return "isolate pattern"
+	case ReasonLongLived:
+		return "long-lived branch name"
+	case ReasonFeatureDefault:
+		return "feature branch default"
+	case ReasonDetached:
+		return "detached HEAD"
+	}
+	return string(r)
 }
 
 // Decision is Classify's answer.
@@ -105,6 +156,26 @@ type Decision struct {
 	// Rule is the policy value that decided ("release/*", "dev-pat"), "" for
 	// the default branch, default_mode and a folder with layers off.
 	Rule string
+}
+
+// Reason is the named rule behind d.
+func (d Decision) Reason() Reason {
+	switch d.Step {
+	case StepOff:
+		return ReasonLayersOff
+	case StepDefault:
+		return ReasonDefaultBranch
+	case StepExact:
+		if d.Mode == Isolated {
+			return ReasonExplicitIsolate
+		}
+		return ReasonExplicitShare
+	case StepIsolateGlob:
+		return ReasonIsolatePattern
+	case StepMainLike:
+		return ReasonLongLived
+	}
+	return ReasonFeatureDefault
 }
 
 // Why is the human line `lore branch mode` prints after "decided by".
@@ -122,9 +193,9 @@ func (d Decision) Why(defaultBranch string) string {
 	case StepIsolateGlob:
 		return "step 2: it matches the branches.isolate pattern " + d.Rule
 	case StepMainLike:
-		return "step 3: it matches the branches.main_like pattern " + d.Rule
+		return "step 3: a long-lived branch name: it matches the branches.main_like pattern " + d.Rule
 	case StepDefaultMode:
-		return "step 4: branches.default_mode is " + d.Rule + " (no exact choice, no isolate or main_like pattern matched)"
+		return "step 4: a feature branch: branches.default_mode is " + d.Rule + " (no exact choice, no isolate or main_like pattern matched)"
 	}
 	return ""
 }

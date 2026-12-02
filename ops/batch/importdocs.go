@@ -102,6 +102,9 @@ type ImportDocsIn struct {
 	From   []string `json:"from" flag:"from" desc:"a markdown doc to draft notes from, such as TECHNICAL.md or README.md (repeatable)"`
 	To     string   `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 	DryRun bool     `json:"dry_run,omitempty" flag:"dry-run" desc:"run every note's checks, list the notes it would write and the repeats it skips; write nothing"`
+	// NoLayer is the --no-layer of every add (devco:D-1052): engine.Run
+	// binds it to the context by name.
+	NoLayer bool `json:"no_layer,omitempty" flag:"no-layer" desc:"on a code branch with its own notes (a branch layer), write the notes to the shared notes instead"`
 }
 
 // DocNote is one note docs.import drafted (or would draft).
@@ -202,6 +205,10 @@ type ImportDocsOut struct {
 	Stores  []string   `json:"stores"`
 	Writes  int        `json:"writes"`
 	DryRun  bool       `json:"dry_run"`
+	// Targets and NoLayerCommand are batch apply's (devco:D-1052): where
+	// the notes go, and the command that sends them to the shared notes.
+	Targets        []Target `json:"targets,omitempty"`
+	NoLayerCommand string   `json:"no_layer_command,omitempty"`
 }
 
 // Text implements op.Texter.
@@ -224,6 +231,7 @@ func (o ImportDocsOut) Text() string {
 	if o.DryRun {
 		b.WriteString("would draft " + plural.Count(len(o.Notes), "unverified note") + " from " + files + ", skip " +
 			strconv.Itoa(len(o.Skipped)) + "; nothing written (--dry-run)\n")
+		b.WriteString(o.applied().targetText())
 		return b.String()
 	}
 	b.WriteString("drafted " + plural.Count(len(o.Notes), "unverified note") + " from " + files + " in " +
@@ -236,7 +244,25 @@ func (o ImportDocsOut) Text() string {
 	} else {
 		b.WriteString("\n")
 	}
+	b.WriteString(o.applied().targetText())
 	return b.String()
+}
+
+// applied is the part of o a batch apply's output shares (its targets).
+func (o ImportDocsOut) applied() ApplyOut {
+	return ApplyOut{DryRun: o.DryRun, Targets: o.Targets, NoLayerCommand: o.NoLayerCommand}
+}
+
+// noLayerCommand is in's command with --no-layer (devco:D-1052).
+func (in ImportDocsIn) noLayerCommand() string {
+	c := "lore docs import"
+	for _, f := range in.From {
+		c += " --from " + shellQuote(f)
+	}
+	if in.To != "" {
+		c += " --to " + shellQuote(in.To)
+	}
+	return c + " --no-layer"
 }
 
 // RowReader is the Env upgrade docs.import reads existing notes through
@@ -311,7 +337,7 @@ func (o ops) importDocs(ctx context.Context, in ImportDocsIn) (ImportDocsOut, er
 	if !in.DryRun {
 		ao.Batch = id.String()
 	}
-	a := applier{run: r, ctx: bctx, dry: in.DryRun, out: &ao, what: "docs import", unit: "note"}
+	a := applier{run: r, ctx: bctx, dry: in.DryRun, out: &ao, what: "docs import", unit: "note", noLayerCmd: in.noLayerCommand(), targeter: o.targeter()}
 	a.open()
 	ids := make([]string, len(lines))
 	for i, l := range lines {
@@ -334,6 +360,7 @@ func (o ops) importDocs(ctx context.Context, in ImportDocsIn) (ImportDocsOut, er
 		return out, a.failed(applyLine{}, err)
 	}
 	out.Batch, out.Stores, out.Writes = ao.Batch, ao.Stores, ao.Writes
+	out.Targets, out.NoLayerCommand = ao.Targets, ao.NoLayerCommand
 	for i, d := range keep {
 		n := DocNote{Kind: noteKind(d.piece), Evidence: d.evidence, Title: shortTitle(d.piece)}
 		if !in.DryRun {

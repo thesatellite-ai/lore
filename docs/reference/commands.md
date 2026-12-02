@@ -118,7 +118,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 |---|---|---|
 | `lore branch` … | Notes a code branch keeps to itself until it merges (branch layers): list, land, drop, restore | — |
 | `lore branch adopt` | Move the shared rows born on a code branch (before branch layers) into that branch's own notes | — |
-| `lore branch drop` | Move a code branch's own notes to the trash without landing them; pushes to the store's remote at once | — |
+| `lore branch drop` | Move a code branch's own notes to the trash without landing them; pushes at once to the store's remote: deletes the branch's layer ref there and adds its trash ref (--no-push: this machine only) | — |
 | `lore branch install-action` | Add the GitHub workflow that lands a branch's notes when its pull request merges (asks first) | — |
 | `lore branch isolate` | Make a code branch keep its own notes, for everyone in this project folder | — |
 | `lore branch land` | Squash a code branch's own notes into the shared notes as one commit and push it to the store's remote (after the branch merged) | — |

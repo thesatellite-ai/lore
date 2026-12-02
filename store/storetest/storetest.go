@@ -45,6 +45,13 @@ const (
 	writers          = 8
 	writesPerWriter  = 20
 	maxRetriesPerAdd = 10_000
+	// concurrentLockWait is the store lock wait of the lost-update test's
+	// handle. Why not the product default (10 s): the test proves that no
+	// write is lost, not how fast a queue of writers drains; on a slow
+	// runner the writers of a git-backed store queued for longer than
+	// 10 s and the run failed with E_STORE_LOCKED and nothing lost
+	// (devco:D-1055). The lock timeout itself is tested per backend.
+	concurrentLockWait = 10 * time.Minute
 )
 
 // Run runs the whole contract against the backend that newFixture builds.
@@ -339,9 +346,10 @@ func testReadOnly(t *testing.T, f Fixture) {
 
 // testConcurrent runs writers that each read-modify-write one counter row
 // with Expect, retrying on ErrStale. If any update were lost, the final
-// counter would be below the number of successful writes.
+// counter would be below the number of successful writes. The handle waits
+// for the store lock as long as the writers need (concurrentLockWait).
 func testConcurrent(t *testing.T, f Fixture) {
-	b, ctx := open(t, f, store.OpenOptions{}), context.Background()
+	b, ctx := open(t, f, store.OpenOptions{LockTimeout: concurrentLockWait}), context.Background()
 	id := newID(t)
 	write(t, b, store.Change{Row: newGen(t).row(id, 0, hlc.HLC{})})
 	var wg sync.WaitGroup

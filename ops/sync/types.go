@@ -10,6 +10,10 @@ import "github.com/thesatellite-ai/lore/op"
 
 // RunIn is the input of sync.run (`lore sync`).
 type RunIn struct {
+	// Repair (devco:D-1056) makes the local commits of each store clone
+	// again with only this machine's own rows before the sync merges and
+	// pushes: for a clone whose commit holds rows that came from the remote.
+	Repair bool `json:"repair,omitempty" flag:"repair" desc:"first make each store clone's local commits again with only your own rows (for a clone whose push is held because a commit of yours holds rows that came from the remote); nothing is dropped, the old history stays in a backup ref, and a clean clone is left as it is"`
 	// PinHooks (devco D-795) is the explicit ask to pin the clone's hook
 	// blocks to the running build; without it they call lore from PATH.
 	PinHooks bool `json:"pin_hooks,omitempty" flag:"pin-hooks" desc:"pin the clone's git hook blocks to the lore build running this command (with its LORE_HOME), also a build in a tmp folder or a source tree; without it the hooks run the first lore on PATH, and the lore on PATH removes a pin"`
