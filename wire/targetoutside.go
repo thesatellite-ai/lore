@@ -204,6 +204,13 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 	if err != nil {
 		return op.Result{}, true, err
 	}
+	if write && !byRow {
+		// devco:D-1068: `--to <org store>` (no folder) wrote into the store
+		// root, which no read here covers (orgroottarget.go)
+		if err := a.refuseOrgRootWrite(ctx, e, in, to, target); err != nil {
+			return op.Result{}, true, err
+		}
+	}
 	// the operations call back into a (its Env), so a itself is opened on
 	// the target, which answers for the repo store (its project, its rows);
 	// the org's company folder of the same store is attached beside it, as
