@@ -106,11 +106,21 @@ func syncMemoryStore(t *testing.T, c *th.Clone, id string) (store string, found 
 	return "", false
 }
 
-// syncFolderHolds reports whether any file under dir contains needle.
+// syncFolderHolds reports whether any checked-out file under dir contains
+// needle ("" = dir holds at least one file). The clone's .git folder is
+// left out: a store clone fetches every branch of the store, so its object
+// database holds another branch's rows too, and git sometimes keeps a small
+// tree object as a stored (uncompressed) zlib block, which shows that row's
+// file name in plain bytes. Reading .git made "the main folder holds no
+// staging row" fail about once in 200 runs (bug hunt H-336, devco:D-1072);
+// the checkout is what a person browses and what the test asks about.
 func syncFolderHolds(t *testing.T, dir, needle string) bool {
 	t.Helper()
 	hit := false
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
 		if err != nil || d.IsDir() || hit {
 			return err
 		}
