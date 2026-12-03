@@ -97,14 +97,56 @@ func (r Report) Failed() bool {
 type result struct {
 	state   State
 	pending string // the PENDING line, for the "missing" column
-	// failure is the first assertion line ("x_test.go:12: …") the test or
-	// one of its subtests printed, shown under a FAIL row so the reader sees
-	// why without re-running (a flaky failure leaves its evidence).
-	failure string
+	// failure is the first assertion the test or one of its subtests
+	// printed: its "x_test.go:12: …" line plus the deeper-indented lines go
+	// test prints for the rest of a multi-line t.Errorf message, shown under
+	// a FAIL row so the reader sees why without re-running (a flaky failure
+	// leaves its evidence). Why the continuation lines: an assertion such as
+	// "start … failed:\n<command, exit code, stdout, stderr>" printed only
+	// its first line, and the gate showed an error ending in a bare colon
+	// with the cause thrown away (devco:D-1074).
+	failure []string
+	// failIndent is the indent of the failure's first line; -1 once a
+	// shallower line ended the message, so later output is not appended.
+	failIndent int
 }
 
-// maxFailureLine caps the failure text shown under a FAIL row.
-const maxFailureLine = 300
+// maxFailureLine caps each failure line shown under a FAIL row, and
+// maxFailureLines how many lines of one failure message are shown.
+const (
+	maxFailureLine  = 300
+	maxFailureLines = 40
+)
+
+// indentOf counts the leading spaces and tabs of an output line.
+func indentOf(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
+}
+
+// addOutput records one output line of a test: the PENDING reason, the
+// first assertion line, and the continuation lines of that assertion
+// (indented deeper than its first line, as go test prints a multi-line
+// message).
+func (res *result) addOutput(out string) {
+	if i := strings.Index(out, pendingMarker); i >= 0 && res.pending == "" {
+		res.pending = strings.TrimSpace(out[i+len(pendingMarker):])
+	}
+	line := strings.TrimRight(out, "\n")
+	switch {
+	case len(res.failure) == 0:
+		if strings.Contains(line, "_test.go:") && !strings.Contains(line, pendingMarker) {
+			res.failure = []string{strings.TrimSpace(line)}
+			res.failIndent = indentOf(line)
+		}
+	case res.failIndent < 0:
+	case strings.TrimSpace(line) != "" && indentOf(line) <= res.failIndent, strings.HasPrefix(strings.TrimSpace(line), "--- "), strings.HasPrefix(line, "=== "):
+		res.failIndent = -1 // the message ended: the next assertion, a result or a status line
+	case len(res.failure) < maxFailureLines:
+		res.failure = append(res.failure, strings.TrimSpace(line))
+	case len(res.failure) == maxFailureLines:
+		res.failure = append(res.failure, "…")
+	}
+}
 
 // Collect folds a test2json stream into one State per top-level test (plus
 // the first PENDING reason seen for it) and records build and package
@@ -147,12 +189,7 @@ func Collect(r io.Reader) (Report, error) {
 		}
 		switch ev.Action {
 		case "output":
-			if i := strings.Index(ev.Output, pendingMarker); i >= 0 && res.pending == "" {
-				res.pending = strings.TrimSpace(ev.Output[i+len(pendingMarker):])
-			}
-			if res.failure == "" && strings.Contains(ev.Output, "_test.go:") && !strings.Contains(ev.Output, pendingMarker) {
-				res.failure = strings.TrimSpace(ev.Output)
-			}
+			res.addOutput(ev.Output)
 		case "pass":
 			res.state = Pass
 		case "fail":
@@ -193,7 +230,7 @@ func fold(all map[string]*result) map[string]result {
 		own     State
 		subs    []State
 		pending string
-		failure string
+		failure []string
 	}
 	tops := map[string]*acc{}
 	for name, r := range all {
@@ -211,7 +248,7 @@ func fold(all map[string]*result) map[string]result {
 		if a.pending == "" {
 			a.pending = r.pending
 		}
-		if a.failure == "" && r.state == Fail {
+		if len(a.failure) == 0 && r.state == Fail {
 			a.failure = r.failure
 		}
 	}
@@ -314,12 +351,17 @@ func printMatrix(w *strings.Builder, res map[string]result) {
 			line += "   (" + r.pending + ")"
 		}
 		fmt.Fprintln(w, line)
-		if r.state == Fail && r.failure != "" {
-			f := r.failure
-			if len(f) > maxFailureLine {
-				f = f[:maxFailureLine] + "…"
+		if r.state == Fail {
+			for i, f := range r.failure {
+				if len(f) > maxFailureLine {
+					f = f[:maxFailureLine] + "…"
+				}
+				indent := "                          "
+				if i > 0 {
+					indent += "    " // the rest of the message, under its first line
+				}
+				fmt.Fprintln(w, indent+f)
 			}
-			fmt.Fprintln(w, "                          "+f)
 		}
 	}
 	fmt.Fprintf(w, "\n%d pass · %d FAIL · %d pending · %d total\n", counts[Pass], counts[Fail], counts[Pending], len(names))
