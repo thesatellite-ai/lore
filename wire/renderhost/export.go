@@ -78,6 +78,12 @@ func DescribeReason(r toolprofile.Reason) string { return describeReason(r) }
 func (h *Host) Render(ctx context.Context, in opsrender.RunIn) (_ opsrender.Answer, err error) {
 	defer func() { err = h.hostError(err) }()
 	var text strings.Builder
+	if in.Store != "" { // devco D-1073: one store folder into one file
+		if err = h.renderStoreOut(ctx, in, &text); err != nil {
+			return opsrender.Answer{}, err
+		}
+		return opsrender.Answer{Text: text.String() + h.app.MaskedReadLines(ctx)}, nil
+	}
 	if err = h.runRender(ctx, flagsOf(in, &text, false)); err != nil {
 		return opsrender.Answer{}, err
 	}
