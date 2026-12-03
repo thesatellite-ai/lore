@@ -1228,7 +1228,7 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 			return op.Result{}, err
 		}
 	}
-	if e.Spec().Local && !storeRoutedLocal(e, d) && !contextOutsideRepo(ctx, a.opts.RepoDir, e) {
+	if e.Spec().Local && !storeRoutedLocal(e, d) && !a.contextOutsideRepo(ctx, e) {
 		// context in an unlinked own repo a resource of its org names
 		// answers from that resource's folder (resourcefolder.go, D-556)
 		if f, ok := a.resourceRoutedRead(ctx, e, d); ok {
@@ -1283,7 +1283,9 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// devco:D-666); the repo open here would refuse with E_NOT_A_STORE
 	// hold claim / release on an org store (--store, or no code repo here)
 	// opens that store itself too (coord_store_hold.go, devco:D-672)
-	if (!inCodeRepo(ctx, a.opts.RepoDir) && a.storeQueueRun(ctx, e, d)) || a.storeHeartbeatRun(ctx, e, d) || a.holdStoreRun(ctx, e, d) {
+	// (a code repo --setup's setup does not cover counts as no code repo:
+	// devco:D-1071, setupwins.go)
+	if ((!inCodeRepo(ctx, a.opts.RepoDir) || a.setupWinsOverRepo(ctx)) && a.storeQueueRun(ctx, e, d)) || a.storeHeartbeatRun(ctx, e, d) || a.holdStoreRun(ctx, e, d) {
 		return a.runDirectAs(ctx, e, d, c)
 	}
 	// a write naming its store (--to acme/org) outside any repo runs on
