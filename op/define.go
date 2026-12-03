@@ -50,6 +50,9 @@ type Op[In, Out any] struct {
 	ask func(context.Context, In) (string, error)
 	// check refuses a bad input before anything opens (Checks); nil = none.
 	check func(In) error
+	// gather merges one answer per place of an --everywhere read
+	// (Gathers, everywhere.go); nil = the operation cannot run so.
+	gather func([]Placed[Out]) Out
 	// page cuts a list's rows to --limit / --page (page.go); nil when In
 	// does not embed PageFlags. Read with in (inShape).
 	page *pageShape

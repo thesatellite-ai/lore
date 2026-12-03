@@ -1031,19 +1031,20 @@ Examples:
 Flags:
       --all                   show everything: done/cancelled + proposed/someday + deferred
       --all-repos             every repo of the project (the default)
-      --assignee string       filter by assignee: actor_id (act_*)
+      --assignee string       only tasks assigned to this person: @handle, email or act_ id (also @me, a stable key or a name); a team's @handle lists the tasks assigned to that team
       --born-branch string    only rows created on this code branch (their origin's git branch; still found after the branch landed)
-      --claimed-by string     only tasks claimed right now by @handle (or actor id)
+      --claimed-by string     only tasks claimed right now by this person: @handle, email or act_ id
       --columns stringArray   columns of a table: id,title,estimate,tracked,… (any --where key, time|tracked, elapsed, progress, store); +time / +elapsed alone extend the usual line
       --commitment string     filter: accepted | proposed | someday
       --created-by string     only rows this actor created (act_ id, or unknown for rows from before audit fields)
       --deleted-only          list only rows in the trash
+      --everywhere            read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped
       --include-deferred      also include deferred (deferred_until in the future)
       --include-deleted       also list rows in the trash (marked in the trash)
       --include-proposed      also include commitment=proposed
       --include-someday       also include commitment=someday
       --json                  print the result (or the error) as JSON
-      --lead string           only tasks led by this actor (@me, act_ id, stable key or name)
+      --lead string           only tasks led by this person: @handle, email or act_ id (also @me, a stable key or a name)
       --leaves                only tasks with no open sub-tasks (what can be worked on)
       --limit int             at most this many rows (default: all; 50 when --page is given)
       --max-time string       only tasks with at most this effort (e.g. 30m)
@@ -1638,6 +1639,7 @@ Available Commands:
 
 Flags:
       --ack              mark everything shown as seen
+      --everywhere       read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped
       --json             print the result (or the error) as JSON
       --since duration   only items newer than this (e.g. 2h)
 ```

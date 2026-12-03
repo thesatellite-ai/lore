@@ -28575,6 +28575,16 @@
               "type": "boolean",
               "description": "mark everything shown as seen"
             }
+          },
+          {
+            "name": "everywhere",
+            "in": "query",
+            "required": false,
+            "description": "read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped",
+            "schema": {
+              "type": "boolean",
+              "description": "read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped"
+            }
           }
         ],
         "responses": {
@@ -28602,6 +28612,9 @@
                           "mission": {
                             "type": "string"
                           },
+                          "place": {
+                            "type": "string"
+                          },
                           "text": {
                             "type": "string"
                           },
@@ -28626,6 +28639,10 @@
                     },
                     "schema_version": {
                       "type": "integer"
+                    },
+                    "skipped": {
+                      "type": "string",
+                      "description": "with --everywhere: the places (a personal store, an org setup's stores) that could not be read, each with its place, setup, error code and why; absent when every place was read"
                     }
                   },
                   "required": [
@@ -44293,6 +44310,9 @@
                                 "parent_id": {
                                   "type": "string"
                                 },
+                                "place": {
+                                  "type": "string"
+                                },
                                 "priority": {
                                   "type": "string"
                                 },
@@ -44776,6 +44796,9 @@
                                 "type": "string"
                               },
                               "parent_id": {
+                                "type": "string"
+                              },
+                              "place": {
                                 "type": "string"
                               },
                               "priority": {
@@ -46150,6 +46173,9 @@
                                 "type": "string"
                               },
                               "parent_id": {
+                                "type": "string"
+                              },
+                              "place": {
                                 "type": "string"
                               },
                               "priority": {
@@ -79483,6 +79509,10 @@
                     "type": "string",
                     "description": "only rows created on this code branch (their origin's git branch; still found after the branch landed)"
                   },
+                  "everywhere": {
+                    "type": "boolean",
+                    "description": "read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped"
+                  },
                   "evidence_repo": {
                     "type": "string",
                     "description": "check each hit's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the search runs in; outside a code repo, lore uses the one clone it knows of the repo linked to a hit's store folder and asks for this flag only when it knows several"
@@ -79665,6 +79695,10 @@
                                 "type": "boolean",
                                 "description": "the row holds only some of the query's words"
                               },
+                              "place": {
+                                "type": "string",
+                                "description": "with --everywhere: where the row lives, \u003cstore\u003e/\u003cfolder\u003e (me/\u003cfolder\u003e for your personal store)"
+                              },
                               "pretty": {
                                 "type": "string"
                               },
@@ -79800,6 +79834,10 @@
                               "partial": {
                                 "type": "boolean",
                                 "description": "the row holds only some of the query's words"
+                              },
+                              "place": {
+                                "type": "string",
+                                "description": "with --everywhere: where the row lives, \u003cstore\u003e/\u003cfolder\u003e (me/\u003cfolder\u003e for your personal store)"
                               },
                               "pretty": {
                                 "type": "string"
@@ -79952,6 +79990,10 @@
                         "kinds",
                         "words"
                       ]
+                    },
+                    "skipped": {
+                      "type": "string",
+                      "description": "with --everywhere: the places (a personal store, an org setup's stores) that could not be read, each with its place, setup, error code and why; absent when every place was read"
                     },
                     "try": {
                       "type": "array",
@@ -110585,10 +110627,10 @@
             "name": "assignee",
             "in": "query",
             "required": false,
-            "description": "filter by assignee: actor_id (act_*)",
+            "description": "only tasks assigned to this person: @handle, email or act_ id (also @me, a stable key or a name); a team's @handle lists the tasks assigned to that team",
             "schema": {
               "type": "string",
-              "description": "filter by assignee: actor_id (act_*)"
+              "description": "only tasks assigned to this person: @handle, email or act_ id (also @me, a stable key or a name); a team's @handle lists the tasks assigned to that team"
             }
           },
           {
@@ -110685,10 +110727,10 @@
             "name": "claimed_by",
             "in": "query",
             "required": false,
-            "description": "only tasks claimed right now by @handle (or actor id)",
+            "description": "only tasks claimed right now by this person: @handle, email or act_ id",
             "schema": {
               "type": "string",
-              "description": "only tasks claimed right now by @handle (or actor id)"
+              "description": "only tasks claimed right now by this person: @handle, email or act_ id"
             }
           },
           {
@@ -110761,10 +110803,10 @@
             "name": "lead",
             "in": "query",
             "required": false,
-            "description": "only tasks led by this actor (@me, act_ id, stable key or name)",
+            "description": "only tasks led by this person: @handle, email or act_ id (also @me, a stable key or a name)",
             "schema": {
               "type": "string",
-              "description": "only tasks led by this actor (@me, act_ id, stable key or name)"
+              "description": "only tasks led by this person: @handle, email or act_ id (also @me, a stable key or a name)"
             }
           },
           {
@@ -110942,6 +110984,16 @@
               "type": "integer",
               "description": "page number, from 1 (with --limit)"
             }
+          },
+          {
+            "name": "everywhere",
+            "in": "query",
+            "required": false,
+            "description": "read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped",
+            "schema": {
+              "type": "boolean",
+              "description": "read every store this machine knows, from any folder: your personal store and every org setup's stores; each row names its place, a store that cannot be read is named and skipped"
+            }
           }
         ],
         "responses": {
@@ -111040,6 +111092,9 @@
                           "parent_id": {
                             "type": "string"
                           },
+                          "place": {
+                            "type": "string"
+                          },
                           "priority": {
                             "type": "string"
                           },
@@ -111132,6 +111187,10 @@
                     },
                     "schema_version": {
                       "type": "integer"
+                    },
+                    "skipped": {
+                      "type": "string",
+                      "description": "with --everywhere: the places (a personal store, an org setup's stores) that could not be read, each with its place, setup, error code and why; absent when every place was read"
                     }
                   },
                   "required": [
@@ -112645,7 +112704,7 @@
                   },
                   "assignee": {
                     "type": "string",
-                    "description": "filter by assignee: actor_id (act_*)"
+                    "description": "only tasks assigned to this person: @handle, email or act_ id (also @me, a stable key or a name); a team's @handle lists the tasks assigned to that team"
                   },
                   "born_branch": {
                     "type": "string",
@@ -112653,7 +112712,7 @@
                   },
                   "claimed_by": {
                     "type": "string",
-                    "description": "only tasks claimed right now by @handle (or actor id)"
+                    "description": "only tasks claimed right now by this person: @handle, email or act_ id"
                   },
                   "columns": {
                     "type": "array",
@@ -112696,7 +112755,7 @@
                   },
                   "lead": {
                     "type": "string",
-                    "description": "only tasks led by this actor (@me, act_ id, stable key or name)"
+                    "description": "only tasks led by this person: @handle, email or act_ id (also @me, a stable key or a name)"
                   },
                   "leaves": {
                     "type": "boolean",
@@ -112908,6 +112967,9 @@
                                   "type": "string"
                                 },
                                 "parent_id": {
+                                  "type": "string"
+                                },
+                                "place": {
                                   "type": "string"
                                 },
                                 "priority": {
@@ -113203,6 +113265,9 @@
                             "type": "string"
                           },
                           "parent_id": {
+                            "type": "string"
+                          },
+                          "place": {
                             "type": "string"
                           },
                           "priority": {
@@ -114793,6 +114858,9 @@
                           "parent_id": {
                             "type": "string"
                           },
+                          "place": {
+                            "type": "string"
+                          },
                           "priority": {
                             "type": "string"
                           },
@@ -115101,6 +115169,9 @@
                           "parent_id": {
                             "type": "string"
                           },
+                          "place": {
+                            "type": "string"
+                          },
                           "priority": {
                             "type": "string"
                           },
@@ -115392,6 +115463,9 @@
                             "type": "string"
                           },
                           "parent_id": {
+                            "type": "string"
+                          },
+                          "place": {
                             "type": "string"
                           },
                           "priority": {
@@ -118672,6 +118746,10 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "skipped": {
+                      "type": "string",
+                      "description": "with --everywhere: the places (a personal store, an org setup's stores) that could not be read, each with its place, setup, error code and why; absent when every place was read"
                     }
                   },
                   "required": [

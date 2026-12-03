@@ -107,7 +107,38 @@ func localPath(tok string) bool {
 // (MinIDLen or longer) replaced by Redacted. Longer ids are replaced
 // first, so an id that contains another is masked whole. A plain local
 // path (localPath) is left as it is, whatever it holds.
+//
+// It works one line at a time (devco:D-1070): over a whole multi-megabyte
+// output (`lore task list --everywhere --json`, 9000 rows, 4 MB) Go's
+// regexp falls back to its slowest engine and the mask took 0.7 s, more
+// than the read itself; per line it uses the fast one, and a line with no
+// slash, backslash or dash skips the patterns. The answer is the same: no
+// path token, UUID or guard character spans a newline (each pattern stops
+// at whitespace or needs hex around it, and a line start stands where the
+// newline before it was, which both guards accept). A known id holding a
+// line break keeps the whole-text pass.
 func Mask(text string, known []string) string {
+	if !strings.Contains(text, "\n") || slices.ContainsFunc(known, func(id string) bool { return strings.ContainsAny(id, "\r\n") }) {
+		return maskText(text, known)
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i, line := range strings.Split(text, "\n") {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(maskText(line, known))
+	}
+	return b.String()
+}
+
+// maskText is Mask over one piece of text: protect the local paths, mask
+// the ids, put the paths back. A text with no slash or backslash holds
+// no path, and one with no dash no UUID: those passes are skipped.
+func maskText(text string, known []string) string {
+	if !strings.ContainsAny(text, "/\\") {
+		return maskIDs(text, known)
+	}
 	var paths []string
 	text = pathToken.ReplaceAllStringFunc(text, func(m string) string {
 		sub := pathToken.FindStringSubmatch(m)
@@ -138,7 +169,8 @@ func maskIDs(text string, known []string) string {
 	}
 	// Two adjacent UUIDs share one guard character, so one pass can skip
 	// the second; repeat until nothing matches (each pass shrinks text).
-	for uuidShape.MatchString(text) {
+	// A UUID has dashes: a text with none skips the pattern.
+	for strings.Contains(text, "-") && uuidShape.MatchString(text) {
 		text = uuidShape.ReplaceAllString(text, "${1}"+Redacted+"${3}")
 	}
 	return text
