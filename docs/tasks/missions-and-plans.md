@@ -289,7 +289,7 @@ $ lore inbox
 ```
 <!-- /example -->
 
-`lore inbox` is the one place that shows what needs you: handoffs, tasks assigned to you, gates waiting for your approval, and more when you work in a team. `lore handoff ack` marks a handoff as read, and it leaves the inbox. `lore handoff search` still finds it.
+`lore inbox` is the one place that shows what needs you: handoffs, tasks assigned to you, gates waiting for your approval, and more when you work in a team. `lore handoff ack` marks a handoff as read, and it leaves the inbox. `lore handoff search` still finds it. `lore inbox --everywhere` shows the inbox of every org you work in from any folder, each line naming its org ([See every task, from any folder](everyones-tasks.md)).
 
 <!-- example: missions#handoff-ack -->
 ```console

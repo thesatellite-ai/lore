@@ -293,6 +293,15 @@ func run(ctx context.Context, args []string) (code int) {
 	hooks = append(hooks, syncRenderHook(rend, wd))
 	// after any other write: stale private render files refreshed (writerender.go, devco:D-921).
 	hooks = append(hooks, writeRenderHook(rend, wd))
+	// devco:D-1070: an --everywhere read opens one App per place in a
+	// folder no repo or setup covers; it gets that folder's own org
+	// resolution, on the same clock (wire/everywhere.go)
+	base.ForFolder = func(dir string) wire.Options {
+		o, r := wire.StandaloneOptionsOrg(dir, home, dir, version)
+		o.HomeSource, o.Wall = base.HomeSource, clk.Now
+		r.Now = clk.Now
+		return o
+	}
 	base.Context.Render, base.Context.RenderHistory, base.Context.Fetch, base.Context.Setup = rend, rend, rend, &lateSetup{r: rend}
 	repoInit := &lateInit{} // init.go: repo.init gets the command host once it is built
 	base.Context.RepoInit = repoInit

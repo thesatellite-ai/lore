@@ -22,8 +22,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -432,6 +430,9 @@ type inboxMarker struct {
 // the last ack (or --since); --ack records now as seen. Expired claims,
 // gates and blocked tasks always show.
 func (h standaloneCoord) Inbox(ctx context.Context, in opscoord.InboxIn) (opscoord.InboxOut, error) {
+	if h.storeInboxAsked(ctx) {
+		return h.storeInbox(ctx, in) // an --everywhere place (coord_store_inbox.go, devco:D-1070)
+	}
 	cv, err := h.openView(ctx)
 	if err != nil {
 		return opscoord.InboxOut{}, err
@@ -443,27 +444,7 @@ func (h standaloneCoord) Inbox(ctx context.Context, in opscoord.InboxIn) (opscoo
 	}
 	items = append(items, forced...)
 	items = append(items, cv.a.storeConflictInbox(ctx)...) // I-1 (doctor_store_conflicts.go)
-	marker := filepath.Join(cv.w.stateDir, "inbox-"+cv.w.actorID+".json")
-	var m inboxMarker
-	if b, rerr := os.ReadFile(filepath.Clean(marker)); rerr == nil {
-		_ = json.Unmarshal(b, &m) // a corrupt marker reads as never acked: the safe direction
-	}
-	cut := m.Acked
-	if in.Since > 0 {
-		cut = cv.now().Add(-in.Since)
-	}
-	shown := []opscoord.InboxItem{}
-	for _, it := range items {
-		if it.At.IsZero() || it.At.After(cut) || it.Kind == inboxExpired || it.Kind == inboxGate || it.Kind == inboxBlocked || it.Kind == inboxConflict || it.Kind == inboxReview {
-			shown = append(shown, it)
-		}
-	}
-	if in.Ack {
-		// Best effort: a failed write only shows the same items next time.
-		if b, merr := json.Marshal(inboxMarker{Acked: cv.now()}); merr == nil && os.MkdirAll(cv.w.stateDir, inboxDirMode) == nil {
-			_ = os.WriteFile(marker, b, inboxFileMode)
-		}
-	}
+	shown := cv.shownInbox(items, in)                      // coord_store_inbox.go
 	return opscoord.InboxOut{SchemaVersion: coordSchemaV, Kind: kindTaskList, Count: len(shown), Data: shown}, nil
 }
 

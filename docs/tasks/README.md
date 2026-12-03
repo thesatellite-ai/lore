@@ -12,6 +12,7 @@
 | [Reminders](reminders.md) | dates you must not forget, once or on repeat |
 | [Link commits](link-commits.md) | record which commit did a task, find the task behind a commit, and see when the change reached `main` |
 | [Run log](run-log.md) | one timed try at a piece of work, the time it adds to its task, and time logged, fixed or stopped by hand |
+| [See every task, from any folder](everyones-tasks.md) | one list of the tasks of your personal store and every org you work in (`--everywhere`), from any folder, with the same filters; the inbox and search too |
 | [Task tools](task-tools.md) | a board view, checklists inside a task, splitting a task, the sub-task tree check, relations, watching, history, templates, repeating tasks and the stale-task sweep |
 
 ## Where to start
@@ -21,6 +22,7 @@ New to lore? Set up a repo with [Your first project](../knowledge/first-project.
 ## Which page for which job
 
 - **"What do I do today?"** `lore task list`, or `lore task board` for columns: [Tasks](tasks.md), [Task tools › Step 1](task-tools.md#step-1--see-the-tasks-as-a-board).
+- **"What is on my plate in every org?"** `lore task list --everywhere --mine` from any folder: [See every task, from any folder](everyones-tasks.md).
 - **"This task is too big."** Split it into sub-tasks, or keep small steps as a checklist: [Task tools › Step 2](task-tools.md#step-2--keep-a-checklist-inside-a-task) and [Step 3](task-tools.md#step-3--split-a-task-into-sub-tasks).
 - **"We do this every release."** Save it as a template: [Task tools › Step 8](task-tools.md#step-8--save-work-you-repeat-as-a-template).
 - **"This comes back every week."** A repeating task: [Task tools › Step 9](task-tools.md#step-9--make-a-task-repeat). For a date that only needs to tell you, use a [reminder](reminders.md).

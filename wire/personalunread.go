@@ -74,7 +74,8 @@ func topFieldsOf(entries []op.Entry) func(op.Spec) []op.FieldInfo {
 		if orgReadOp(spec) && personalUnreadSpec(spec, withStore(spec.Name)) {
 			out = append(out, personalUnreadInfo)
 		}
-		out = append(out, emptySearchFields(spec)...) // emptysearch.go (devco:D-821)
+		out = append(out, everywhereTopFields(byName[spec.Name])...) // everywhere.go (devco:D-1070)
+		out = append(out, emptySearchFields(spec)...)                // emptysearch.go (devco:D-821)
 		if emptySearchSpec(spec) {
 			out = append(out, staleCopyInfo, linkUnknownInfo) // stalecopy.go (devco:D-853), linkunknown.go (devco:D-860)
 		}

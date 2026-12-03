@@ -142,3 +142,32 @@ func errText(r any) string {
 	}
 	return ""
 }
+
+// pageInWrapped is an input built from another input that embeds
+// op.PageFlags (task.list's ListRunIn around ListIn).
+type pageInWrapped struct {
+	pageIn
+	op.EverywhereFlag
+}
+
+// TestPageFlagsOneLevelDownD1070: an input embedding another input that
+// embeds op.PageFlags is paged too (devco:D-1070: task list's --limit was
+// ignored once ListIn moved inside ListRunIn).
+func TestPageFlagsOneLevelDownD1070(t *testing.T) {
+	list := op.Define(op.Spec{Name: "thing.list"}, func(context.Context, pageInWrapped) (pageOut, error) {
+		r := rows(5)
+		return pageOut{Count: len(r), Data: r}, nil
+	})
+	in, err := list.Decode(op.JSONDecoder{Body: []byte(`{"limit":2,"page":2}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := list.Invoke(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := res.Value().Interface().(pageOut)
+	if !ok || strings.Join(got.Data, ",") != "c,d" {
+		t.Errorf("rows = %v, want c,d (--limit 2 --page 2)", got.Data)
+	}
+}

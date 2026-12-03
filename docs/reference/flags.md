@@ -8,7 +8,7 @@
 |---|---|
 | `--color auto\|always\|never` | colours in the output; `auto` (the default) uses colour only on a terminal and follows `NO_COLOR` and `FORCE_COLOR` |
 | `--trace` | print every git command lore runs for live rows, with timing (same as `LORE_TRACE=1`) |
-| `--setup <name>` | run this command under the named setup (a name under `setups:` in `~/.lore/config.yaml`; same as `LORE_SETUP`, and `X-Lore-Setup` on `lore api`); a name that is no setup is refused with `E_SETUP_NOT_FOUND`, even when the machine has no setups; without it lore picks the setup from the folder, the repo's org or the default one |
+| `--setup <name>` | run this command under the named setup (a name under `setups:` in `~/.lore/config.yaml`; same as `LORE_SETUP`, and `X-Lore-Setup` on `lore api`); a name that is no setup is refused with `E_SETUP_NOT_FOUND`, even when the machine has no setups; inside a repo the setup does not cover it reads the setup's org stores as from a plain folder ([Guided setup](../team/guided-setup.md)); without it lore picks the setup from the folder, the repo's org or the default one |
 | `-h`, `--help` | show the command's help and stop |
 | `-v`, `--version` | only on `lore` itself: print the version (`lore version` prints more) |
 
