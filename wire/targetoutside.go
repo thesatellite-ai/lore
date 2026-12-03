@@ -64,12 +64,18 @@ const projectField = "project"
 // setup's default store, the org store holding this folder's org roster.
 func (a *App) runOutsideRepo(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (res op.Result, handled bool, err error) {
 	spec := e.Spec()
-	if spec.Local && !storeRoutedLocal(e, d) && !contextOutsideRepo(ctx, a.opts.RepoDir, e) {
+	// devco:D-1071: --setup naming a setup that does not cover this repo
+	// wins over it: the command runs as from a plain folder (setupwins.go)
+	setupWins := a.setupWinsOverRepo(ctx)
+	if spec.Local && !storeRoutedLocal(e, d) && !a.contextOutsideRepo(ctx, e) {
 		return op.Result{}, false, nil
 	}
 	write := spec.Access == op.AccessWrite
 	if !write && !rowRead(spec.Name) {
 		return op.Result{}, false, nil
+	}
+	if setupWins {
+		return a.runStoreOnly(ctx, e, d, c)
 	}
 	if inStore(a.opts.RepoDir) {
 		// devco D-640: the store-here open attaches the clone's folder (and
@@ -568,8 +574,15 @@ func storeRoutedLocal(e op.Entry, d op.Decoder) bool {
 // --topics --setup <setup>` from the home folder still failed "not inside
 // a git work tree", because the Local op only took the store path with
 // --store.
-func contextOutsideRepo(ctx context.Context, dir string, e op.Entry) bool {
-	return e.Spec().Name == contextop.OpFetch && !inStore(dir) && !insideWorkTree(ctx, dir)
+//
+// devco:D-1071: in a repo that --setup's setup does not cover, the setup
+// wins (setupWinsOverRepo): context reads its stores as from a plain folder.
+func (a *App) contextOutsideRepo(ctx context.Context, e op.Entry) bool {
+	if e.Spec().Name != contextop.OpFetch {
+		return false
+	}
+	dir := a.opts.RepoDir
+	return (!inStore(dir) && !insideWorkTree(ctx, dir)) || a.setupWinsOverRepo(ctx)
 }
 
 // namesHeldRow reports whether e's input names a row by id that a folder

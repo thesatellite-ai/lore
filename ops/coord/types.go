@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesatellite-ai/lore/logic/textwidth"
 	"github.com/thesatellite-ai/lore/logic/urgency"
+	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -234,6 +235,9 @@ type GateIn struct {
 type InboxIn struct {
 	Since time.Duration `json:"since,omitempty" flag:"since" desc:"only items newer than this (e.g. 2h)"`
 	Ack   bool          `json:"ack,omitempty" flag:"ack" desc:"mark everything shown as seen"`
+	// --everywhere: every store of this machine, from any folder
+	// (devco:D-1070, gatherInbox).
+	op.EverywhereFlag
 }
 
 // InboxOut is the output of inbox.show: v0.1.17's JSON envelope
@@ -252,6 +256,9 @@ type InboxItem struct {
 	Who     string    `json:"who,omitempty"`
 	Text    string    `json:"text"`
 	At      time.Time `json:"at"`
+	// Place is the store the item comes from, set by an --everywhere
+	// inbox (devco:D-1070).
+	Place string `json:"place,omitempty"`
 }
 
 // Inbox display constants (v0.1.17 text, kept as is).
@@ -271,7 +278,11 @@ func (o InboxOut) Text() string {
 		if m == "" {
 			m = inboxNoMission
 		}
-		b.WriteString(m + "  " + padRight(it.Kind, inboxKindWidth) + " " + padRight(it.Who, inboxWhoWidth) + " " + it.Text + "\n")
+		line := m + "  " + padRight(it.Kind, inboxKindWidth) + " " + padRight(it.Who, inboxWhoWidth) + " " + it.Text
+		if it.Place != "" {
+			line += "  [" + it.Place + "]"
+		}
+		b.WriteString(line + "\n")
 	}
 	return b.String()
 }

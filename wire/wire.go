@@ -299,6 +299,12 @@ type Options struct {
 	// CLI prints them on stderr; nil drops them). Today: LiveNote, when the
 	// v0.1.17 live ref holds rows the core cannot see yet.
 	Notice func(msg string)
+	// ForFolder returns the Options a command run in dir would get (the
+	// binary builds the org resolution and its hooks per working folder).
+	// An --everywhere read opens one App per place in a folder no repo or
+	// setup covers with it (everywhere.go, devco:D-1070); nil: these
+	// Options with RepoDir and WorkDir set to dir.
+	ForFolder func(dir string) Options
 	// ProjectHint names the project the running command works in when the
 	// repo store holds several live projects (App.Project): the CLI passes
 	// v0.1.17's resolution (the project of the checkout's lore.db). Why: a
@@ -1132,6 +1138,11 @@ func (a *App) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 		}
 	}
 	a.refreshMovedStores() // servestale.go: a serving App follows a store set-url made since it opened
+	// devco:D-1070: --everywhere runs the read once per place of this
+	// machine and merges the answers (everywhere.go)
+	if res, handled, err := a.runEverywhere(ctx, e, d, c); handled {
+		return res, err
+	}
 	// devco:D-683, D-692: task next and the roster ops where no org applies
 	// run on the only org setup of this machine (solesetup.go), decided
 	// before anything resolves the folder's org (that answer is kept)
@@ -1223,12 +1234,12 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// (mission status, inbox, migrate status, session list, why-context)
 	// refuses outside one with the one repo-only refusal (repoonly.go),
 	// before the Local and store-only paths answer in their own words
-	if !fleetFix(e, d) && !a.storeQueueRun(ctx, e, d) {
+	if !fleetFix(e, d) && !a.storeQueueRun(ctx, e, d) && !everywhereStoreRead(ctx, e) {
 		if err := repoOnlyRefusal(ctx, e.Spec().Name, a.opts.RepoDir); err != nil {
 			return op.Result{}, err
 		}
 	}
-	if e.Spec().Local && !storeRoutedLocal(e, d) && !contextOutsideRepo(ctx, a.opts.RepoDir, e) {
+	if e.Spec().Local && !storeRoutedLocal(e, d) && !a.contextOutsideRepo(ctx, e) {
 		// context in an unlinked own repo a resource of its org names
 		// answers from that resource's folder (resourcefolder.go, D-556)
 		if f, ok := a.resourceRoutedRead(ctx, e, d); ok {
@@ -1283,7 +1294,9 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// devco:D-666); the repo open here would refuse with E_NOT_A_STORE
 	// hold claim / release on an org store (--store, or no code repo here)
 	// opens that store itself too (coord_store_hold.go, devco:D-672)
-	if (!inCodeRepo(ctx, a.opts.RepoDir) && a.storeQueueRun(ctx, e, d)) || a.storeHeartbeatRun(ctx, e, d) || a.holdStoreRun(ctx, e, d) {
+	// (a code repo --setup's setup does not cover counts as no code repo:
+	// devco:D-1071, setupwins.go)
+	if ((!inCodeRepo(ctx, a.opts.RepoDir) || a.setupWinsOverRepo(ctx)) && a.storeQueueRun(ctx, e, d)) || a.storeHeartbeatRun(ctx, e, d) || a.holdStoreRun(ctx, e, d) {
 		return a.runDirectAs(ctx, e, d, c)
 	}
 	// a write naming its store (--to acme/org) outside any repo runs on

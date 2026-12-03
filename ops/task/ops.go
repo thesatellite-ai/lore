@@ -160,7 +160,7 @@ func Ops(env work.Env) []op.Entry {
 			Name: OpList, Summary: "List tasks",
 			Permission: op.PermRead, Access: op.AccessRead, Errors: append(slices.Clone(work.ReadErrors), errs.Unsupported),
 			Examples: []op.Example{{Title: "list as JSON", CLI: "lore task list --json", Want: `"data"`}},
-		}, o.list),
+		}, func(ctx context.Context, in ListRunIn) (ListOut, error) { return o.list(ctx, in.ListIn) }).Gathers(gatherList),
 		op.Define(op.Spec{
 			Name: OpShow, Examples: []op.Example{{Title: "show as JSON", CLI: "lore task show --id tsk_<id> --json", Want: `"task.show"`}}, Summary: "Show task details",
 			Permission: op.PermRead, Access: op.AccessRead, Errors: work.ReadErrors,
@@ -949,8 +949,9 @@ func (o ops) list(ctx context.Context, in ListIn) (ListOut, error) {
 	if err != nil {
 		return ListOut{}, err
 	}
+	assigneeTeam := "" // --assignee @team: that team's tasks (devco:D-1070)
 	if in.Assignee != "" {
-		if in.Assignee, err = o.actorRef(ctx, in.Assignee); err != nil {
+		if in.Assignee, assigneeTeam, err = o.listAssignee(ctx, in.Assignee); err != nil {
 			return ListOut{}, err
 		}
 	}
@@ -1055,6 +1056,7 @@ func (o ops) list(ctx context.Context, in ListIn) (ListOut, error) {
 			in.Status != "" && status != in.Status,
 			in.Mission != "" && work.Field(r, work.FieldMission) != in.Mission,
 			in.Assignee != "" && !assignedTo(r, in.Assignee),
+			assigneeTeam != "" && work.Field(r, fieldTeam) != assigneeTeam,
 			in.Lead != "" && !leadIs(r, in.Lead),
 			in.Series != "" && !inSeries(r, in.Series),
 			team.keep != nil && !team.keep(r),

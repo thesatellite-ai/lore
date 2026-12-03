@@ -82,3 +82,54 @@ func TestEnvIDs(t *testing.T) {
 		t.Fatal("EnvIDs read a variable outside the allowlist")
 	}
 }
+
+// TestMaskByLineSameAsWholeD1070: Mask works line by line (devco:D-1070:
+// over a 4 MB --json list the whole-text pass took 0.7 s); every line
+// shape gives the answer of one pass over the whole text: UUIDs at a line
+// start, end and alone, two on neighbouring lines, a path at a line start
+// and one holding a UUID, lore ids, a known id, CRLF lines, text with no
+// newline and an empty line.
+func TestMaskByLineSameAsWholeD1070(t *testing.T) {
+	t.Parallel()
+	upper := strings.ToUpper(uuid)
+	lines := []string{
+		uuid + " started",
+		"ended " + uuid,
+		uuid,
+		upper,
+		"",
+		"/home/alice/sessions/" + uuid + "/log.txt",
+		"see ~/notes/" + uuid + "/a and T-" + uuid,
+		`  "session": "` + uuid + `",`,
+		"tsk_01a23c201b24700189a23960f93cd435 acme/org task",
+		"a known secret-session-value here\r",
+		"2026-12-03 dates-and-dashes 1/2",
+		uuid + uuid,
+	}
+	known := []string{"secret-session-value"}
+	text := strings.Join(lines, "\n")
+	if got, want := Mask(text, known), maskText(text, known); got != want {
+		t.Errorf("by line:\n%s\nwhole text:\n%s", got, want)
+	}
+	one := "only " + uuid + " /a/b/" + uuid
+	if got, want := Mask(one, nil), maskText(one, nil); got != want {
+		t.Errorf("one line = %q, want %q", got, want)
+	}
+	if got := Mask(text, []string{"multi\nline-id"}); got != maskText(text, []string{"multi\nline-id"}) {
+		t.Error("a known id with a line break did not keep the whole-text pass")
+	}
+}
+
+// BenchmarkMaskBigJSON is the mask over a 9000-row indented task list
+// (devco:D-1070).
+func BenchmarkMaskBigJSON(b *testing.B) {
+	var sb strings.Builder
+	for i := range 9000 {
+		sb.WriteString("    {\n      \"id\": \"tsk_01a23c201b24700189a23960f93c" + strings.Repeat("0", 4) + "\",\n      \"title\": \"acme/org task " + strings.Repeat("x", i%7) + "\",\n      \"_label\": \"[acme/org]\",\n      \"created_at\": \"2026-12-03T13:45:40Z\"\n    },\n")
+	}
+	text := sb.String()
+	b.ResetTimer()
+	for range b.N {
+		_ = Mask(text, nil)
+	}
+}

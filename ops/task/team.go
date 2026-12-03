@@ -277,3 +277,31 @@ func (o ops) refuseClientTeam(ctx context.Context, a work.Assignee, target store
 type createClassifier interface {
 	CreateClass(ctx context.Context, target store.Source, table row.Table, fields map[string]value.Value) (direction.Class, error)
 }
+
+// listAssignee resolves task list --assignee: a person (@handle or email
+// on the org roster, an act_ id, @me, a stable key or a name: actorRef)
+// or, for an @handle no person holds, a team, whose tasks the list shows
+// (assigned_team; devco:D-1070: `--assignee @frontend` was refused as no
+// actor although `task add --assign @frontend` takes it). Exactly one of
+// actor and teamID is set when err is nil.
+func (o ops) listAssignee(ctx context.Context, raw string) (actor, teamID string, err error) {
+	ref := strings.TrimSpace(raw)
+	actor, err = o.actorRef(ctx, ref)
+	if err == nil || !work.IsHandle(ref) {
+		return actor, "", err
+	}
+	t, ok := work.TeamFrom(ctx)
+	if !ok {
+		return "", "", err
+	}
+	a, terr := t.ResolveHandle(ctx, ref, true)
+	switch {
+	case terr != nil:
+		return "", "", err // the person lookup's own refusal names the roster
+	case a.TeamID != "":
+		return "", a.TeamID, nil
+	case a.ActorID != "":
+		return a.ActorID, "", nil
+	}
+	return "", "", err
+}

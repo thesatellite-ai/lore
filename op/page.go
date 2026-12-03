@@ -3,6 +3,7 @@ package op
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -82,7 +83,11 @@ func pageShapeOf(op string, in, out reflect.Type) *pageShape {
 	return s
 }
 
-// embeddedIndex is the index of t's anonymous field of type want.
+// embeddedIndex is the index path of t's anonymous field of type want, at
+// the top level or inside an embedded struct (an input built from another,
+// such as task.list's ListRunIn embedding ListIn, devco:D-1070: the list's
+// --limit was silently ignored once its PageFlags sat one level down). The
+// shallowest match wins, as Go's own field promotion picks it.
 func embeddedIndex(t reflect.Type, want reflect.Type) ([]int, bool) {
 	if t.Kind() != reflect.Struct {
 		return nil, false
@@ -90,6 +95,15 @@ func embeddedIndex(t reflect.Type, want reflect.Type) ([]int, bool) {
 	for i := range t.NumField() {
 		if sf := t.Field(i); sf.Anonymous && sf.Type == want {
 			return sf.Index, true
+		}
+	}
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		if !sf.Anonymous || sf.Type.Kind() != reflect.Struct {
+			continue
+		}
+		if sub, ok := embeddedIndex(sf.Type, want); ok {
+			return append(slices.Clone(sf.Index), sub...), true
 		}
 	}
 	return nil, false
