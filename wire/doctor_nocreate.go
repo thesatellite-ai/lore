@@ -176,8 +176,9 @@ const noProjectHint = "lore init sets this repo up (or the This folder step of `
 // D-1069, issue #256): an org link names the repo by its remote, so the
 // `lore org link` that noProjectHint names is refused there; this hint
 // names only steps that run in such a repo (a local-only repo, or one made
-// by git init in a folder that reads an org store folder).
-const noRemoteHint = "lore init sets this repo up (or the This folder step of `lore setup`); this repo has no hosted remote, so it cannot be linked to an org store folder (a link names the repo by its remote): add one first (git remote add origin <url>), or read a store folder here with --store <org>/<folder> (lore store folder list --store <org> lists the folders; personal notes, --to me, are listed and searched here without either)"
+// by git init in a folder that reads an org store folder), the store
+// render into a file among them (devco D-1073).
+const noRemoteHint = "lore init sets this repo up (or the This folder step of `lore setup`); this repo has no hosted remote, so it cannot be linked to an org store folder (a link names the repo by its remote): add one first (git remote add origin <url>), or read a store folder here with --store <org>/<folder> (lore store folder list --store <org> lists the folders; lore render --store <org>/<folder> --out <file> renders one into a file; personal notes, --to me, are listed and searched here without either)"
 
 // noProjectHintAt is the next step of a command refused in the git repo
 // top with no lore data: noRemoteHint when top has no hosted remote,

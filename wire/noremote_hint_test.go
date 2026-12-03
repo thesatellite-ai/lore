@@ -24,7 +24,7 @@ func TestNoProjectHintNoRemote(t *testing.T) {
 		name, top string
 		says, not []string
 	}{
-		{"no remote", local, []string{"lore init sets this repo up", "has no hosted remote", "git remote add origin <url>", "--store <org>/<folder>", "lore store folder list --store <org>"}, []string{"lore org link"}},
+		{"no remote", local, []string{"lore init sets this repo up", "has no hosted remote", "git remote add origin <url>", "--store <org>/<folder>", "lore store folder list --store <org>", "lore render --store <org>/<folder> --out <file>"}, []string{"lore org link"}},
 		{"hosted remote", hosted, []string{"lore org link --org <org> --project <folder>"}, []string{"has no hosted remote"}},
 	}
 	for _, c := range cases {

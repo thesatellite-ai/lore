@@ -43,7 +43,7 @@ func TestPlanLinkRefusalTexts(t *testing.T) {
 			next: "link it without --own (as a client repo), or add a matching pattern to own: in northwind's lore-org.yaml and run lore org refresh --org northwind"},
 		{name: "no remote", mod: func(r *LinkRequest) { r.Remotes = nil },
 			msg:  "this repo has no hosted remote; a link names a project id and a remote",
-			next: "add the repo's remote first: git remote add origin <url>; with no remote, read northwind's store folders here with --store northwind/<folder> instead (lore store folder list --store northwind lists them)"}, // devco D-1069
+			next: "add the repo's remote first: git remote add origin <url>; with no remote, read northwind's store folders here with --store northwind/<folder> instead (lore store folder list --store northwind lists them; lore render --store northwind/<folder> --out <file> renders one into a file)"}, // devco D-1069, D-1073
 		{name: "two remotes", mod: func(r *LinkRequest) { r.Remotes = []string{"github.com/acme/app", "github.com/me/fork"} },
 			msg:  "this repo has 2 remotes (github.com/acme/app, github.com/me/fork)",
 			next: "choose one with --remote <url>"},
