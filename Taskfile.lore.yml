@@ -516,12 +516,16 @@ tasks:
       # -timeout 40m (times the machine factor, tests/lib/testtime.sh): go test's default 10 min is a wall-clock limit on the whole
       # package; beside the other e2e steps of lore:check (load above 70) the suite
       # took 630 s and the default killed a passing test mid-run.
+      # The raw -json stream is kept in {{.GATE_LOG_DIR}}/teame2e-<part>.json (the gate uploads
+      # that folder when a step fails): the matrix shows only the first assertion of each failing test, and
+      # a flaky failure on a runner left no other trace of its cause (devco:D-1074).
+      - mkdir -p "{{.GATE_LOG_DIR}}"
       - |
         set -o pipefail
         # -parallel: how many team tests run at once (the gate passes its share of the load
         # budget; a manual run uses 24).
         LORE_TEAM_BIN={{.TEAM_BIN}} go test -tags teame2e -count=1 -parallel {{.PARALLEL | default 24}} -timeout $({{.TEST_TIME}} 40m) -json {{.FILTER}} ./tests/teame2e/ \
-          | go run ./tests/teame2e/teamharness/matrix
+          | tee "{{.GATE_LOG_DIR}}/teame2e-{{.PART}}.json" | go run ./tests/teame2e/teamharness/matrix
 
   test:team:core:
     desc: "tests/teame2e, the spec scenarios: F*, E*, recipes, side effects, leaks, next, worked examples, API parity"
