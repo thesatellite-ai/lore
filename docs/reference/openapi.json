@@ -62781,6 +62781,10 @@
                     "type": "boolean",
                     "description": "print the generated body instead of writing it"
                   },
+                  "force": {
+                    "type": "boolean",
+                    "description": "with --store: overwrite an --out file that lore render --store did not write"
+                  },
                   "no_pointer": {
                     "type": "boolean",
                     "description": "do not stitch the pointer into the agent file"
@@ -62796,6 +62800,10 @@
                   "scopes": {
                     "type": "boolean",
                     "description": "with --report: one row per generated file per tool, plus the Codex and Claude Code chain sums"
+                  },
+                  "store": {
+                    "type": "string",
+                    "description": "render this store folder alone, \u003corg\u003e/\u003cfolder\u003e, into the file --out names (no repo, link or .lore folder needed; nothing else is written)"
                   },
                   "target": {
                     "type": "array",

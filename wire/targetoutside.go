@@ -37,6 +37,7 @@ import (
 	opsinfra "github.com/thesatellite-ai/lore/ops/infra"
 	opslive "github.com/thesatellite-ai/lore/ops/live"
 	opsmigrate "github.com/thesatellite-ai/lore/ops/migrate"
+	opsrender "github.com/thesatellite-ai/lore/ops/render"
 	opssetup "github.com/thesatellite-ai/lore/ops/setup"
 	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	opssync "github.com/thesatellite-ai/lore/ops/sync"
@@ -83,7 +84,7 @@ func (a *App) runOutsideRepo(ctx context.Context, e op.Entry, d op.Decoder, c op
 		// `--store me` there answered "no store named me is attached; your
 		// personal store is not set up" while whoami showed it. A command
 		// naming the personal store runs on it alone, as from a plain folder.
-		if namesPersonalStore(e, d) {
+		if namesPersonalStore(e, d) || storeRender(e, d) {
 			return a.runStoreOnly(ctx, e, d, c)
 		}
 		// a store clone's top, or a read naming its scope there (scope.go)
@@ -108,7 +109,8 @@ func (a *App) runOutsideRepo(ctx context.Context, e op.Entry, d op.Decoder, c op
 		// it alone too (devco D-756): the repo's open attaches the personal
 		// store's root only, so `lore search --store me` and `lore sql run
 		// --store me` found none of the notes kept in its folders.
-		orgRead := !write && (a.namesOrgRead(ctx, e, d) || routedStoreRead(e, d) || a.personalRead(e, d))
+		// A store render (D-1073) reads the store it names alone too.
+		orgRead := !write && (a.namesOrgRead(ctx, e, d) || routedStoreRead(e, d) || a.personalRead(e, d) || storeRender(e, d))
 		// A read by id in a repo lore is not set up in reads the org
 		// folder holding the row, as an edit by id there writes it
 		// (devco D-551: memory edit --id worked, memory show --id refused).
@@ -564,7 +566,29 @@ func plainFolder(ctx context.Context, dir string) bool {
 // the store-only open every other store read gets, from the home folder or
 // a repo not linked to a folder, instead of the repo-only local path.
 func storeRoutedLocal(e op.Entry, d op.Decoder) bool {
-	return e.Spec().Name == contextop.OpFetch && routedStoreRead(e, d)
+	return (e.Spec().Name == contextop.OpFetch && routedStoreRead(e, d)) || storeRender(e, d)
+}
+
+// storeRender reports `lore render --store <org>/<folder>` (devco
+// D-1073): render is a Local write of the checkout's files, but with
+// --store it reads that one store and writes only the --out file, so it
+// runs on a store-only open of the named store from any folder (a plain
+// folder, a repo with no remote, an unrelated repo), never on the repo's
+// own stores and never needing a link or a .lore folder.
+func storeRender(e op.Entry, d op.Decoder) bool {
+	if e.Spec().Name != opsrender.OpRun {
+		return false
+	}
+	in, err := e.Decode(d)
+	if err != nil {
+		return false
+	}
+	name, ok := in.RoutedStore()
+	if !ok {
+		return false
+	}
+	base, _, _ := strings.Cut(name, targetSep)
+	return base != string(store.SourceRepo)
 }
 
 // contextOutsideRepo reports `lore context` run in a plain folder (no git
