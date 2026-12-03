@@ -121,6 +121,13 @@ func PlanLink(cfg *orgconf.Config, req LinkRequest) (LinkPlan, error) {
 			"pick another folder name: letters, digits, '.', '_' or '-'")
 	}
 	remote, err := pickRemote(req.Remote, req.Remotes)
+	if errors.Is(err, ErrLinkNoRemote) {
+		// devco D-1069 (issue #256): a folder with no remote (an ops folder
+		// that must never have one) reads the org's store folders with
+		// --store; the refusal names that too, not only "add a remote".
+		return LinkPlan{}, &LinkRefusal{Msg: ErrLinkNoRemote.Error(), Is: ErrLinkNoRemote,
+			Next: "add the repo's remote first: git remote add origin <url>; with no remote, read " + o.Name + "'s store folders here with --store " + o.Name + "/<folder> instead (lore store folder list --store " + o.Name + " lists them)"}
+	}
 	if err != nil {
 		return LinkPlan{}, err
 	}

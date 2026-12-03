@@ -35,7 +35,7 @@ func testInput(t *testing.T, name, body string) op.Input {
 // error is left as it is.
 func TestNoProjectHintNamesOwnOrg(t *testing.T) {
 	ctx := context.Background()
-	base := noProjectErr(ctx, t.TempDir())
+	base := noProjectErr(ctx, hostedRepo(t)) // an own repo has a hosted remote (D-1069: none gets noRemoteHint)
 	got := errs.EnvelopeOf(withOwnOrgLink(base, "acme")).Error.Hint
 	for _, want := range []string{"lore org link --org acme --project <folder> --own", "lore store folder list --store acme", "--store acme"} {
 		if !strings.Contains(got, want) {

@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
 
@@ -161,7 +162,7 @@ func noProjectErr(ctx context.Context, top string) error {
 		return UntouchedError(ctx, top)
 	}
 	return orBeforeLore(ctx, top, errs.New(errs.NotAStore, "lore isn't set up in "+top+" (no .lore folder); a read creates nothing there").
-		WithHint(noProjectHint))
+		WithHint(noProjectHintAt(ctx, top)))
 }
 
 // noProjectHint is the next step of a command refused in a git repo
@@ -170,6 +171,23 @@ func noProjectErr(ctx context.Context, top string) error {
 // published as is) cannot take; linking it to an org store folder keeps
 // it clean, and personal notes read there with neither (devco P-4).
 const noProjectHint = "lore init sets this repo up (or the This folder step of `lore setup`); to keep it free of lore files, link it to an org store folder instead: lore org link --org <org> --project <folder> (personal notes, --to me, are listed and searched here without either)"
+
+// noRemoteHint is noProjectHint for a repo with no hosted remote (devco
+// D-1069, issue #256): an org link names the repo by its remote, so the
+// `lore org link` that noProjectHint names is refused there; this hint
+// names only steps that run in such a repo (a local-only repo, or one made
+// by git init in a folder that reads an org store folder).
+const noRemoteHint = "lore init sets this repo up (or the This folder step of `lore setup`); this repo has no hosted remote, so it cannot be linked to an org store folder (a link names the repo by its remote): add one first (git remote add origin <url>), or read a store folder here with --store <org>/<folder> (lore store folder list --store <org> lists the folders; personal notes, --to me, are listed and searched here without either)"
+
+// noProjectHintAt is the next step of a command refused in the git repo
+// top with no lore data: noRemoteHint when top has no hosted remote,
+// noProjectHint otherwise.
+func noProjectHintAt(ctx context.Context, top string) string {
+	if norm, _ := orgcfg.Remotes(ctx, top); len(norm) == 0 {
+		return noRemoteHint
+	}
+	return noProjectHint
+}
 
 // ownOrgOf is the org whose own repo the checkout is (the org's stores
 // attach to it and it is no client repo of that org), "" otherwise.
@@ -276,5 +294,5 @@ func UntouchedRepo(ctx context.Context, dir string) string {
 // lore, a sparse cone) gets beforeLoreErr's line instead of "lore init".
 func UntouchedError(ctx context.Context, top string) error {
 	return orBeforeLore(ctx, top, errs.New(errs.NotAStore, "lore isn't set up in "+top+" (no .lore folder); lore changes nothing in a repo it isn't set up in").
-		WithHint(noProjectHint))
+		WithHint(noProjectHintAt(ctx, top)))
 }
