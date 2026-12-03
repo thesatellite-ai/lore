@@ -91,6 +91,8 @@ created 2026-11-02T10:00:10Z by alice · updated 2026-11-02T10:00:25Z by alice
 
 Every task read names its store from any folder (a code repo, a store clone, the home folder) as `lore task list --store` does: `task show --store <org>` (also spelled `--from`), `task checklist list`, `task history`, `task recur show`, `task time show`, `task triage`, `task someday`, `task deferred`, `task export`, `task template list|show` and `task view list|show` all take `--store <org>` (every folder of the org) or `--store <org>/<folder>` (one folder); a name no store answers to is refused with `E_NOT_FOUND`, never ignored.
 
+`lore task list --everywhere` reads every store this machine knows at once, your personal store and every org setup's stores, from any folder, each line naming its place; a store that cannot be read is named and skipped ([See every task, from any folder](everyones-tasks.md)). `--assignee`, `--claimed-by` and `--lead` take a person as `@handle`, email or actor id (`act_…`), and `--assignee` with a team's `@handle` lists the tasks assigned to that team.
+
 ## Step 5 — Change a task
 
 `lore task edit` changes only the fields you pass. Everything else stays as it was. To remove a value, use the matching `--clear-…` flag, such as `--clear-due`.

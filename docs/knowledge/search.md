@@ -95,6 +95,8 @@ memory  mem_2ad3…f891  Old payments page is gone  (score=0.850)
 ```
 <!-- /example -->
 
+`lore search --everywhere --query "<words>"` searches every store this machine knows at once, your personal store and every org setup's stores, from any folder: the hits are ranked together, best first, each naming its place (`place` in `--json`), and a store that cannot be read is named and skipped ([See every task, from any folder](../tasks/everyones-tasks.md)).
+
 ## Step 5 — Search one repo or all repos
 
 A project can have several repos (see [Multi-repo projects](../sync/multi-repo-projects.md)). A row is either project-wide or belongs to one repo. These flags pick which rows you see, and they work on `list` and `search` alike:

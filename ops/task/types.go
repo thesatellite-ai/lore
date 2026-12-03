@@ -180,6 +180,9 @@ type Brief struct {
 	Store store.SourceRef `json:"_source,omitempty,omitzero"`
 	// Label is v0.1.17's `_label`: "[<store label>]" (opsmemory.Label).
 	Label string `json:"_label,omitempty"`
+	// Place is where the task lives, <store>/<folder> (me/<folder> for
+	// the personal store), set by an --everywhere list (devco:D-1070).
+	Place string `json:"place,omitempty"`
 	// Meta / MetaMasked are the task's metadata, sensitive values masked
 	// (METADATA 3.17 "metadata on every read", MQ13; metashow.Row): absent
 	// for a task without metadata, so v0.1.17's brief is unchanged.
@@ -307,7 +310,7 @@ type ListIn struct {
 	Status          string `json:"status,omitempty" flag:"status" desc:"filter: todo | in_progress | done | cancelled | blocked (empty = default active set, see --all)"`
 	Commitment      string `json:"commitment,omitempty" flag:"commitment" desc:"filter: accepted | proposed | someday"`
 	Mission         string `json:"mission,omitempty" flag:"mission" desc:"filter by mission_id"`
-	Assignee        string `json:"assignee,omitempty" flag:"assignee" desc:"filter by assignee: actor_id (act_*)"`
+	Assignee        string `json:"assignee,omitempty" flag:"assignee" desc:"only tasks assigned to this person: @handle, email or act_ id (also @me, a stable key or a name); a team's @handle lists the tasks assigned to that team"`
 	All             bool   `json:"all,omitempty" flag:"all" desc:"show everything: done/cancelled + proposed/someday + deferred"`
 	IncludeProposed bool   `json:"include_proposed,omitempty" flag:"include-proposed" desc:"also include commitment=proposed"`
 	IncludeSomeday  bool   `json:"include_someday,omitempty" flag:"include-someday" desc:"also include commitment=someday"`
@@ -321,7 +324,7 @@ type ListIn struct {
 	// Mine and ClaimedBy read claims on the signals ref through the
 	// host's work.Team (team.go).
 	Mine      bool   `json:"mine,omitempty" flag:"mine" desc:"assigned to me or my team, and unclaimed or claimed by me"`
-	ClaimedBy string `json:"claimed_by,omitempty" flag:"claimed-by" desc:"only tasks claimed right now by @handle (or actor id)"`
+	ClaimedBy string `json:"claimed_by,omitempty" flag:"claimed-by" desc:"only tasks claimed right now by this person: @handle, email or act_ id"`
 	// Where is the one filter grammar (XQ7, logic/filter): its terms AND
 	// with every flag above, and --all/--include-* still pick the base set.
 	Where []string `json:"where,omitempty" flag:"where" desc:"filter on a task field: status:todo,in_progress priority>=high due_at<2026-12-01 (= != ~= > >= < <= ? !?; repeatable, all must match)"`
@@ -333,7 +336,7 @@ type ListIn struct {
 	Top    bool   `json:"top,omitempty" flag:"top" desc:"only top-level tasks"`
 	Leaves bool   `json:"leaves,omitempty" flag:"leaves" desc:"only tasks with no open sub-tasks (what can be worked on)"`
 	// Lead filters by the one lead (14.3); --assignee matches any assignee.
-	Lead string `json:"lead,omitempty" flag:"lead" desc:"only tasks led by this actor (@me, act_ id, stable key or name)"`
+	Lead string `json:"lead,omitempty" flag:"lead" desc:"only tasks led by this person: @handle, email or act_ id (also @me, a stable key or a name)"`
 	// Series lists one recurrence series (TASK 10.3).
 	Series string `json:"series,omitempty" flag:"series" desc:"only the instances of this recurrence series (rcs_…); add --all for closed ones"`
 	// Meta and Place are work.MetaFlags without its sort (METADATA 3.7):
@@ -358,6 +361,15 @@ type ListIn struct {
 	metalist.Audit
 	// --limit / --page: the shared paging flags of every list (op.PageFlags, T-4).
 	op.PageFlags
+}
+
+// ListRunIn is the input of task.list: ListIn plus --everywhere, which
+// only the list takes (devco:D-1070, gatherList); the board, which embeds
+// ListIn, has no merge for it.
+type ListRunIn struct {
+	ListIn
+	// --everywhere: every store of this machine, from any folder.
+	op.EverywhereFlag
 }
 
 // ViewIn is the input of the triage, someday and deferred views.

@@ -234,6 +234,9 @@ type Hit struct {
 	// a natural-language query lists rows with every word first, then the
 	// rows with most of them.
 	Partial bool `json:"partial,omitempty" desc:"the row holds only some of the query's words"`
+	// Place is where the row lives, <store>/<folder>, set by an
+	// --everywhere search (devco:D-1070).
+	Place string `json:"place,omitempty" desc:"with --everywhere: where the row lives, <store>/<folder> (me/<folder> for your personal store)"`
 	// Source is the `_source` of a hit from an attached store (FLAG1);
 	// zero for a repo hit, so repo hits' bytes stay v0.1.17's.
 	Source store.SourceRef `json:"_source,omitzero"`
@@ -469,8 +472,11 @@ type RunIn struct {
 	// EvidenceRepo names the clone fact_evidence is checked against (bug
 	// hunt H-327), as lore ask's.
 	EvidenceRepo string `json:"evidence_repo,omitempty" flag:"evidence-repo" desc:"check each hit's fact_evidence for stale facts against the code repo clone at this path, instead of the repo the search runs in; outside a code repo, lore uses the one clone it knows of the repo linked to a hit's store folder and asks for this flag only when it knows several"`
-	Since        string `json:"since,omitempty" flag:"since" desc:"only rows about this day or later: a memory's valid_at (memory add --at), else when the row was added (YYYY-MM-DD or a date phrase)"`
-	Until        string `json:"until,omitempty" flag:"until" desc:"only rows about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
+	// --everywhere: every store of this machine, from any folder
+	// (devco:D-1070, gatherRun).
+	op.EverywhereFlag
+	Since string `json:"since,omitempty" flag:"since" desc:"only rows about this day or later: a memory's valid_at (memory add --at), else when the row was added (YYYY-MM-DD or a date phrase)"`
+	Until string `json:"until,omitempty" flag:"until" desc:"only rows about this day or earlier: valid_at, else when added (YYYY-MM-DD or a date phrase)"`
 }
 
 // RunData is the data of the search.global envelope.
@@ -558,7 +564,7 @@ func Ops(env Env) []op.Entry {
 				{Title: "deploy, but not the rows that mention friday", CLI: `lore search --query "deploy -friday"`, Want: "hit"},
 				{Title: "only rules and memories", CLI: `lore search --query deploy --tables rule,memory --json`, Want: "search.global"},
 			},
-		}, func(ctx context.Context, in RunIn) (RunOut, error) { return run(ctx, env, in) }),
+		}, func(ctx context.Context, in RunIn) (RunOut, error) { return run(ctx, env, in) }).Gathers(gatherRun),
 		op.Define(op.Spec{
 			Name: OpStatus, Summary: "Per-entity full-text index row counts and drift of the core cache",
 			Permission: op.PermRead, Access: op.AccessRead, RESTNoun: restNoun, Errors: readErrs,

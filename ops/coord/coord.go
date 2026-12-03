@@ -116,7 +116,7 @@ func Ops(env Env) []op.Entry {
 		op.Define(with(write, OpGateApprove, "Approve a gate (a person on the roster, from the identity file, never an agent)",
 			op.Example{Title: "approve", CLI: "lore gate approve --id tsk_<id>", Want: "approved"}), o.gateApprove),
 		op.Define(with(read, OpInbox, "What needs you: assignments, handoffs, gates, expired claims, blocked tasks, findings",
-			op.Example{Title: "recent items", CLI: "lore inbox --since 2h", Want: ""}), o.inbox),
+			op.Example{Title: "recent items", CLI: "lore inbox --since 2h", Want: ""}), o.inbox).Gathers(gatherInbox),
 		op.Define(with(read, OpMissionStatus, "The whole mission at a glance: ready / waiting / gated / claimed / expired / blocked / done",
 			op.Example{Title: "as JSON", CLI: "lore mission status --id msn_<id> --json", Want: `"counts"`}), o.missionStatus),
 	}
@@ -341,4 +341,24 @@ func checkID(raw string, kinds ...ids.Prefix) error {
 		want[i] = string(k) + "_…"
 	}
 	return lookup.BadID("coordination: "+work.Quote(raw)+" is not a "+strings.Join(want, " or ")+" id", err)
+}
+
+// gatherInbox merges the per-place answers of `lore inbox --everywhere`
+// (devco:D-1070): every place's items in place order, each naming its
+// place.
+func gatherInbox(parts []op.Placed[InboxOut]) InboxOut {
+	out := InboxOut{Data: []InboxItem{}}
+	for _, p := range parts {
+		if out.Kind == "" {
+			out.SchemaVersion, out.Kind = p.Out.SchemaVersion, p.Out.Kind
+		}
+		for _, it := range p.Out.Data {
+			if it.Place == "" {
+				it.Place = p.Place
+			}
+			out.Data = append(out.Data, it)
+		}
+	}
+	out.Count = len(out.Data)
+	return out
 }

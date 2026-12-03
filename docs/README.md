@@ -84,6 +84,7 @@ Each step builds on the one before, from your first rule in one repo to a team w
 
 - [Tasks, missions and plans](tasks/README.md): the overview of this section.
 - [Tasks](tasks/tasks.md): add, list, start, finish, search and group tasks; one task waiting for another; saved filters.
+- [See every task, from any folder](tasks/everyones-tasks.md): one list of your personal store's and every org's tasks (`--everywhere`), from any folder; the inbox and search too.
 - [Task tools](tasks/task-tools.md): board, checklists, split, relations, watch, history, templates, repeating tasks, stale sweep.
 - [Commitment and snooze](tasks/commitment-and-snooze.md): ideas, suggestions and tasks for later, kept out of your normal list.
 - [Reminders](tasks/reminders.md): notes with a date, including ones that repeat.
