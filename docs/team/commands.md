@@ -859,6 +859,8 @@ Examples:
   lore render --add-target claude_code
   # CI: fail when LORE.md is over its budget
   lore render --check
+  # render an org store folder into a file, from any folder
+  lore render --store acme/infra --out ops-notes.md
 
 Available Commands:
   run         Render .lore/LORE.md from scoped knowledge and point your AI tools at it
@@ -867,11 +869,13 @@ Flags:
       --add-target stringArray   add tool profiles to the repo's context.targets (keeping the ones it has) and wire them (repeatable, comma-separated)
       --check                    CI check: write nothing, fail when LORE.md would be over the budget or a rendered file is stale (over the warn level: a warning)
       --dry-run                  print the generated body instead of writing it
+      --force                    with --store: overwrite an --out file that lore render --store did not write
       --json                     print the result (or the error) as JSON
       --no-pointer               do not stitch the pointer into the agent file
       --out string               generated knowledge file path (default .lore/LORE.md)
       --report                   print the budget report (what is full, what is a line, what moved out) and write nothing
       --scopes                   with --report: one row per generated file per tool, plus the Codex and Claude Code chain sums
+      --store string             render this store folder alone, <org>/<folder>, into the file --out names (no repo, link or .lore folder needed; nothing else is written)
       --target stringArray       tool profile name or pointer file to wire (repeatable, comma-separated; default: the repo's tool files, else AGENTS.md)
       --trend                    bytes per render over the last 14 days, growth per day and when LORE.md reaches its budget; writes nothing
       --yes                      answer yes to the confirmation without a terminal

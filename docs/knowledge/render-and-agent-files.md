@@ -302,6 +302,20 @@ dir:src/payments                     1        0     0  (none)                   
 ```
 <!-- /example -->
 
+## Render an org store folder into a file
+
+A folder that is no repo, or a repo that must never have a hosted remote (an operations folder, say), cannot hold a `.lore` folder or be linked to an org store folder, since a link names the repo by its remote. To give a tool there the folder's notes, render that one store folder into a file you name:
+
+```bash
+lore render --store acme/infra --out ops-notes.md
+```
+
+It works from any folder, inside a repo or not, and reads the folder as `lore rule list --store acme/infra` would: with your access, so a store whose audience you are not in is refused as every read of it is. The file holds what the private render of a repo linked to that folder holds: the folder's `must` rules and `critical`/`high` hotfixes in full, then its other rules, decisions, memories, patterns and open tasks one line each, with the org's company folder beside it, fitted to `context.budget.internal`. Nothing else is written: no link, no project, no `.lore` folder, no render record, no tool file; run the same command again to refresh it (`lore store folder list --store acme` lists the folders).
+
+- `--out` is required: there is no default file outside a repo. Its folder must exist; lore creates no folders.
+- A file at `--out` is replaced only when `lore render --store` wrote it (its first line says so); any other file is refused and left as it is, unless you add `--force`.
+- `--dry-run` prints the file instead of writing it. `--check`, `--report`, `--trend`, `--target`, `--add-target` and `--no-pointer` are about a repo's render and are refused with `--store`.
+
 ## Build a skill file
 
 `lore skill compile` joins a folder of markdown files (default `./skill`) into one short skill file. It sends the text to an outside model service to shorten it, so it needs network access and an account with that service, and every run gives slightly different output. Treat the result as a draft: it is written to `SKILL-<target>-draft.md` and never replaces your hand-made file unless you pass `--output`. `--dry-run` prints it instead.

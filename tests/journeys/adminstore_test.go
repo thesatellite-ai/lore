@@ -98,6 +98,21 @@ func TestJourneyAdminOnlyStore(t *testing.T) {
 		ann.LoreIn(portal, "check", "leaks").OK(t).Never(t, "lore-ops", "cannot")
 	})
 
+	// devco D-1073: a store render reads as every read does, so the
+	// admins' store reaches only its audience
+	w.Step("day1/store-render-keeps-the-audience", func() {
+		out := filepath.Join(ann.Home, "ops-notes.md")
+		ann.Lore(ann.Home, "render", "--store", "lore-ops/infra", "--out", out).Refused(t).Never(t, "box-17")
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("a refused store render wrote %s (%v)", out, err)
+		}
+		leeOut := filepath.Join(lee.Home, "ops-notes.md")
+		lee.Lore(lee.Home, "render", "--store", "lore-ops/infra", "--out", leeOut).OK(t).Says(t, leeOut)
+		if b, err := os.ReadFile(leeOut); err != nil || !strings.Contains(string(b), asOpsBody) {
+			t.Fatalf("the admin's store render lacks the ops note: %v\n%s", err, b)
+		}
+	})
+
 	w.Step("day1/no-repo-links-to-the-admins-store", func() {
 		tt.lore(tlLee, "org", "link", tlOrg, "--project", "infra", "--store", ops.SSHURL(), "--own", "--yes").
 			Refused(t, "admins-only", "--audience everyone")
