@@ -18,9 +18,19 @@ import (
 // `--store repo`: the repo's own rows alone (lensScope, devco D-799); any
 // other --store is routed before the op runs (RunIn.RoutedStore). The lens
 // exposes only the tables ask reads (opsask.LensTables, devco D-813).
+//
+// In a client repo the lens reads the internal stores too (lensScope
+// Internal): ask answers from the stores search and context read there,
+// the repo's linked folder first among them. Why (bug hunt H-339, devco
+// D-1076): the lens is `lore sql`'s, which leaves a client repo's internal
+// stores out unless --internal (CFG4), and a client repo's linked folder is
+// internal, so `lore ask` answered "(no answer)" for a note `lore search`
+// found, under a searched: line naming the folder's store. The leak guard
+// of the repo's commits and pushes is what keeps those notes out of it, as
+// for search.
 func (a *App) AskLens(ctx context.Context, repoOnly bool, fn func(q opsask.Query, keeps bool) error) error {
 	return a.withExtra(a.lensFolders(ctx), func() error {
-		l, _, err := a.lensFor(ctx, sqlite.LensOptions{MaskSensitive: true, Now: a.Now(), Tables: opsask.LensTables}, lensScope{RepoOnly: repoOnly}, "")
+		l, _, err := a.lensFor(ctx, sqlite.LensOptions{MaskSensitive: true, Now: a.Now(), Tables: opsask.LensTables}, lensScope{RepoOnly: repoOnly, Internal: true}, "")
 		if err != nil {
 			return err
 		}
