@@ -14,6 +14,9 @@ package stories
 //	       write the same row); an old id repeated in two folders is
 //	       refused by `show --id` naming both places, and each printed read
 //	       works where it was printed
+//	D-1076: `lore ask` answers from the folder and its empty answer names
+//	       it `<org>/<folder>` in every placement, the client repos
+//	       without --internal (bug hunt H-339)
 //	D-690: `--to me` with no personal store: every `--to` the refusal
 //	       offers works where it was printed; the placeholder form's
 //	       `lore setup list` names the folders
@@ -94,6 +97,25 @@ func TestStoryWWLabelCells(t *testing.T) {
 			}
 			if !slices.Contains(labels, p.label) {
 				t.Errorf("devco:D-685 @%s: sql source does not name %s (got %v):\n%s", p.name, p.label, labels, out)
+			}
+		}
+	})
+
+	s.Step("D-1076/ask-reads-and-names-the-folder-in-every-placement", func() {
+		// ask reads what search reads: the linked folder of a client repo
+		// too (internal there), with no --internal; an empty ask names
+		// the folder it read as <org>/<folder>, never the bare org
+		bare := regexp.MustCompile(`searched: .*\b` + regexp.QuoteMeta(wOrg) + `,`)
+		for _, p := range places {
+			extra := slices.DeleteFunc(slices.Clone(p.extra), func(f string) bool { return f == "--internal" })
+			word, body := "sessions", "the web app keeps sessions for a day"
+			if p.label == clientLabel {
+				word, body = "bills", "the shop bills monthly"
+			}
+			m.Lore(p.dir, append([]string{"ask", "--query", word}, extra...)...).OK(t).Says(t, body)
+			out := m.Lore(p.dir, append([]string{"ask", "--query", "zzqqnothinghere"}, extra...)...).OK(t).Says(t, "(no answer)", p.label).Out()
+			if bare.MatchString(out) {
+				t.Errorf("devco:D-1076 @%s: the searched: line names the bare org, not the folder it read:\n%s", p.name, out)
 			}
 		}
 	})

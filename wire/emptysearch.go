@@ -200,7 +200,7 @@ func (a *App) searchedOf(ctx context.Context, q emptySearchInput) emptySearched 
 	only := store.Source(q.store)
 	for _, src := range a.readStores() {
 		if opsmemory.FromStore(only, src) {
-			s.Stores = append(s.Stores, string(src))
+			s.Stores = append(s.Stores, a.searchedName(src))
 		}
 	}
 	if len(s.Stores) == 0 && q.store != "" {
@@ -234,6 +234,21 @@ func (a *App) searchedOf(ctx context.Context, q emptySearchInput) emptySearched 
 		s.Dates = "until " + q.until
 	}
 	return s
+}
+
+// searchedName is src as a searched: line names it: the place it reads
+// when src is a bare store name attached at one of the store's folders
+// (the org entry's attach of a linked repo: "acme" reading acme/web), the
+// name itself otherwise. Why (bug hunt H-339, devco D-1076): the line said
+// "repo, acme, acme/org" in a repo linked to acme/web, so it never showed
+// that the linked folder was read; hits already carry "[acme/web]". The
+// repo, the personal store and a <store>/<folder> name keep their names
+// (personalUnread and the stale-copy lines match on them).
+func (a *App) searchedName(src store.Source) string {
+	if src == store.SourceRepo || src == attach.ReservedMe || strings.Contains(string(src), targetSep) {
+		return string(src)
+	}
+	return a.lensLabel(src)
 }
 
 // namedStoreReads is what a read naming --store name reads: the store
