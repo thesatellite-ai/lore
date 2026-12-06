@@ -282,14 +282,19 @@ func historyNoteLines(found []historyNoteFinding, msgs []historyNoteMsg, explain
 }
 
 // historyNoteAllow is the `not internal?` line of a text or metadata
-// finding: the `lore leaks allow` entry (with the file) the history check
-// honours; "" for a rule no allow covers (an id, a row file).
+// finding, or of a row id named in a file (#261): the `lore leaks allow`
+// entry (with the file) the history check honours; "" for a finding no
+// allow covers (a person's roster id, a row file).
 func historyNoteAllow(f leakcheck.Finding) string {
 	switch f.Rule {
 	case leakcheck.RuleText:
 		return "approved public text the note quotes? " + leakAllowCmd(f, LeakWhereCommit)
 	case leakcheck.RuleExactToken, leakcheck.RuleKeyPair:
 		return "a public metadata value of " + f.RowID + "? " + leakAllowCmd(f, LeakWhereCommit)
+	case leakcheck.RuleID:
+		if rowNameAllowable(f) { // #261: a row id named on purpose
+			return "naming " + f.RowID + " there on purpose? " + leakAllowCmd(f, LeakWhereCommit)
+		}
 	}
 	return ""
 }

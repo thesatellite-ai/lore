@@ -109,6 +109,15 @@ func pushBasesOf(ctx context.Context) []string {
 // runs on its own App, whose notice sink the command hooks never set, so
 // it prints that line as its result.
 func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[string][]byte) (inHistory []historyHit, err error) {
+	defer func() {
+		if err != nil {
+			// #261: this refusal (a credential) has nothing `lore leaks
+			// allow` approves, and it is now the last one: the kept leak
+			// refusal of an earlier action must not be what --from-refusal
+			// approves next (best effort, as noteLeakRefusal is)
+			_ = a.ForgetLeakRefusal(ctx)
+		}
+	}()
 	if len(docs) == 0 {
 		return nil, nil
 	}
