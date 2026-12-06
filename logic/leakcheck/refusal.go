@@ -42,9 +42,11 @@ type RefusedPassage struct {
 }
 
 // Allowable reports whether `lore leaks allow` can approve f: a text,
-// exact-token or key-pair finding naming its row and hash.
+// exact-token or key-pair finding naming its row and hash, or a row id
+// named in a file (id rule with RowNameHash, #261; a person's roster id
+// and a row file carry no hash, so they never are).
 func Allowable(f Finding) bool {
-	return f.RowID != "" && f.Hash != 0 && (f.Rule == RuleText || f.Rule == RuleExactToken || f.Rule == RuleKeyPair)
+	return f.RowID != "" && f.Hash != 0 && (f.Rule == RuleText || f.Rule == RuleExactToken || f.Rule == RuleKeyPair || f.Rule == RuleID)
 }
 
 // NewRefusal is the Refusal of the blocking findings fs of the action

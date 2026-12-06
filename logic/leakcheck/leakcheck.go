@@ -597,7 +597,7 @@ func checkItem(it Item, idx *Index, o Options, secrets SecretScan, projected map
 	if m := rowPathRe.FindStringSubmatch(it.Path); m != nil {
 		out = append(out, checkRowFile(it, m[1], m[2], idx, o)...)
 	} else if idx != nil {
-		out = append(out, idHits(it, content, idx, projected)...)
+		out = append(out, idHits(it, content, idx, projected, o.TextAllows)...)
 		out = append(out, emailHits(it, content, idx)...)
 	}
 	if idx != nil {
@@ -802,13 +802,19 @@ func projectRefsIn(doc canonjson.Object) []string {
 }
 
 // idHits finds internal ids named in any other content (source, message);
-// a roster actor id in projected (projectedActors) is not one.
-func idHits(it Item, content string, idx *Index, projected map[string]bool) []Finding {
+// a roster actor id in projected (projectedActors) is not one. A row id
+// (not a person's) carries RowNameHash, so an allow in that row's own
+// store (`lore leaks allow --note <id> --match-hash <n>`) clears it where
+// the id is named on purpose (#261: a provenance line citing the row a
+// file was built from); such a finding is reported as Warn. A roster id
+// never gets a hash: a person on the roster is not allowed out by a note.
+func idHits(it Item, content string, idx *Index, projected map[string]bool, allows []TextAllow) []Finding {
 	var out []Finding
 	seen := map[string]bool{}
 	for _, loc := range idRe.FindAllStringIndex(content, -1) {
 		id := content[loc[0]:loc[1]]
 		label, ok := idx.IDs[id]
+		isRow := ok
 		detail := "names a row of " + label
 		if !ok && !it.LiveRow && !projected[id] {
 			// F-4: a roster actor id outside a row file (the projection
@@ -821,9 +827,30 @@ func idHits(it Item, content string, idx *Index, projected map[string]bool) []Fi
 			continue
 		}
 		seen[id] = true
-		out = append(out, Finding{Rule: RuleID, Where: it.Where, Line: lineOf(content, loc[0]), RowID: id, Label: label, Detail: detail})
+		f := Finding{Rule: RuleID, Where: it.Where, Path: it.Path, Line: lineOf(content, loc[0]), RowID: id, Label: label, Detail: detail}
+		if isRow {
+			f.Hash = RowNameHash(id)
+			if a, aok := matchTextAllow(allows, id, f.Hash, it.Path); aok {
+				f.Warn, f.Allowed = true, a
+				f.Detail = detail + ", allowed by " + a.ID + allowedWhy(a)
+			}
+		}
+		out = append(out, f)
 	}
 	return out
+}
+
+// RowNameHash is the hash an allow for a row id named in a file keys it by
+// (#261): PassageHash of the id's words, the same number `lore leaks allow
+// --phrase <id>` computes, so the printed --match-hash and the phrase
+// spelling write one allow.
+func RowNameHash(id string) uint32 { return PassageHashText(id) }
+
+// IsRowID reports whether s is one whole row id as the id rule finds it
+// (a three-letter prefix and 32 hex digits).
+func IsRowID(s string) bool {
+	loc := idRe.FindStringIndex(s)
+	return loc != nil && loc[0] == 0 && loc[1] == len(s)
 }
 
 // emailRe finds email addresses in text (loose: the roster decides).

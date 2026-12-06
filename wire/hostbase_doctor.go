@@ -377,6 +377,10 @@ func textAllowDoctorLine(al opssettings.Allow) string {
 		where = "in " + al.Path
 	}
 	line := "text allow " + al.ID + ": a passage of internal note " + al.RowID + " may ship " + where + " (" + al.Reason
+	if strings.TrimSpace(al.MatchHash) == strconv.FormatUint(uint64(leakcheck.RowNameHash(al.RowID)), 10) {
+		// #261: an allow for the row's own id named in a file
+		line = "text allow " + al.ID + ": the id " + al.RowID + " may be named " + where + " (" + al.Reason
+	}
 	if al.CreatedBy != "" {
 		line += "; by " + al.CreatedBy
 	}

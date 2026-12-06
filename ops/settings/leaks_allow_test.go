@@ -52,3 +52,29 @@ func TestLeaksAllow(t *testing.T) {
 		}
 	}
 }
+
+// TestLeaksAllowRowName (#261, devco:D-1075): `--phrase <the --note id>`
+// allows that row id named in a file on purpose (a provenance line): it is
+// not refused as "too few words", the note need not quote its own id, and
+// the allow stores RowNameHash, the number the refusal prints. A --phrase
+// that is another row's id is refused, naming both.
+func TestLeaksAllowRowName(t *testing.T) {
+	t.Parallel()
+	h := opstest.New(t)
+	note := h.ID(h.Must("decision.add", `{"title":"Weekly review prompt","body":"Summarise the open pull requests."}`))
+	other := h.ID(h.Must("decision.add", `{"title":"Monthly review prompt","body":"Summarise the month."}`))
+	checkRefusals(t, h, []refusal{
+		{settings.OpLeaksAllow, `{"note":"` + note + `","phrase":"` + other + `","reason":"x"}`, errs.InvalidInput, "is a row id but --note is " + note},
+	})
+	res := h.Must(settings.OpLeaksAllow, `{"note":"`+note+`","phrase":"`+note+`","reason":"provenance"}`)
+	if got := opstest.Text(res); !strings.Contains(got, "the id "+note+" may be named anywhere (provenance)") {
+		t.Errorf("allow text %q", got)
+	}
+	_, r, err := h.App.Get(context.Background(), engine.Ref{Store: store.SourceRepo, Table: schema.TableSecretAllows, ID: mustID(t, h.ID(res))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.Fields["match_hash"].String(), leakcheck.RowNameHash(note); got != strconv.FormatUint(uint64(want), 10) || r.Fields["row_id"].String() != note {
+		t.Errorf("allow row %+v, want match_hash %d of row %s", r.Fields, want, note)
+	}
+}

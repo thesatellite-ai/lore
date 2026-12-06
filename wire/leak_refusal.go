@@ -47,10 +47,13 @@ func (a *App) leakRefusalPath(ctx context.Context) string {
 }
 
 // noteLeakRefusal saves the allowable findings of a refusal of where
-// (best effort; nothing to save leaves the last one as it is).
+// (best effort). A refusal with nothing allowable removes the one kept
+// before (#261): --from-refusal approves what the LAST refusal listed,
+// never an older refusal's passages the person no longer sees.
 func (a *App) noteLeakRefusal(ctx context.Context, where string, fs []leakcheck.Finding) {
 	r := leakcheck.NewRefusal(where, fs, where == LeakWhereCommit || where == LeakWherePush, time.Now().UTC())
 	if len(r.Passages) == 0 {
+		_ = a.ForgetLeakRefusal(ctx) // best effort, as the save is
 		return
 	}
 	file := a.leakRefusalPath(ctx)
