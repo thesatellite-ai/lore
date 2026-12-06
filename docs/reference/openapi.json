@@ -31225,7 +31225,7 @@
     "/v1/leaks/allow": {
       "post": {
         "operationId": "leaks.allow",
-        "summary": "Allow one public passage an internal note quotes verbatim, or one public metadata value of a row (a text, exact-token or key-pair finding)",
+        "summary": "Allow one public passage an internal note quotes verbatim, one public metadata value of a row, or a row id named in a file on purpose (a text, exact-token, key-pair or row-id finding)",
         "tags": [
           "leaks"
         ],
@@ -31254,7 +31254,7 @@
                   },
                   "phrase": {
                     "type": "string",
-                    "description": "the exact public passage (only its hash is stored)"
+                    "description": "the exact public passage (only its hash is stored), or the --note id itself to allow that row id named in a file"
                   },
                   "reason": {
                     "type": "string",

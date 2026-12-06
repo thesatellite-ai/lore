@@ -123,6 +123,21 @@ func metaAllowFix(f leakcheck.Finding, where string) string {
 	return "if that metadata value of " + f.RowID + " is public: " + leakAllowCmd(f, where)
 }
 
+// rowNameAllowable reports whether f is a row id named in a file that an
+// allow can clear (#261): the id rule with the row's RowNameHash; a
+// person's roster id and a row file carry no hash.
+func rowNameAllowable(f leakcheck.Finding) bool {
+	return f.Rule == leakcheck.RuleID && leakcheck.Allowable(f)
+}
+
+// rowNameAllowFix is the second way out of a row id named in a file
+// (#261): when the id is there on purpose (a provenance line, a doc citing
+// the decision it implements), the command that allows that id in this
+// file, recorded in the row's own store like a text allow.
+func rowNameAllowFix(f leakcheck.Finding, where string) string {
+	return "if naming " + f.RowID + " there is on purpose: " + leakAllowCmd(f, where)
+}
+
 // leakAllowCmd is the `lore leaks allow` line for f: its row, the file
 // when the action has one, its hash and a reason to fill in.
 func leakAllowCmd(f leakcheck.Finding, where string) string {

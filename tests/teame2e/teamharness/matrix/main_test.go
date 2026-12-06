@@ -206,3 +206,61 @@ func TestPrint_FailRowShowsTheAssertion(t *testing.T) {
 		t.Fatalf("a PENDING line is not a failure line:\n%s", out.String())
 	}
 }
+
+// A multi-line assertion (t.Errorf("… failed:\n%s", result)) keeps every
+// line under its FAIL row: the gate once showed "w-3: start … during the
+// migration failed:" and nothing after the colon, because only the first
+// line was kept and the command's exit code and stderr were thrown away
+// (devco:D-1074). Output after the message (a later log line, the result
+// line) is not part of it.
+func TestPrint_FailRowShowsTheWholeMultiLineAssertion(t *testing.T) {
+	in := stream(
+		[3]string{"TestMigrateLive", "output", "=== CONT  TestMigrateLive\n"},
+		[3]string{"TestMigrateLive", "output", "    team_e2e_migrate_live_test.go:165: w-3: start tsk_1 during the migration failed:\n"},
+		[3]string{"TestMigrateLive", "output", "        lore task start tsk_1 → exit 1\n"},
+		[3]string{"TestMigrateLive", "output", "        stdout: \n"},
+		[3]string{"TestMigrateLive", "output", "        \n"},
+		[3]string{"TestMigrateLive", "output", "        stderr: E_WIDGET: the widget lock timed out\n"},
+		[3]string{"TestMigrateLive", "output", "    team_e2e_migrate_live_test.go:270: 28 successful loop writes\n"},
+		[3]string{"TestMigrateLive", "output", "        not part of the first message\n"},
+		[3]string{"TestMigrateLive", "output", "--- FAIL: TestMigrateLive (27.07s)\n"},
+		[3]string{"TestMigrateLive", "fail", ""},
+	)
+	rep, err := Collect(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	Print(&out, rep)
+	for _, want := range []string{"during the migration failed:", "lore task start tsk_1 → exit 1", "stderr: E_WIDGET: the widget lock timed out"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("FAIL row must show %q of the multi-line assertion:\n%s", want, out.String())
+		}
+	}
+	for _, never := range []string{"28 successful loop writes", "not part of the first message", "--- FAIL"} {
+		if strings.Contains(out.String(), never) {
+			t.Errorf("FAIL row shows %q, which is not part of the first assertion:\n%s", never, out.String())
+		}
+	}
+}
+
+// A runaway multi-line message is cut at maxFailureLines lines.
+func TestPrint_FailRowCapsALongMessage(t *testing.T) {
+	ev := [][3]string{{"TestLong", "output", "    x_test.go:1: boom:\n"}}
+	for i := range 3 * maxFailureLines {
+		ev = append(ev, [3]string{"TestLong", "output", "        line #" + strings.Repeat("x", i%3) + "\n"})
+	}
+	ev = append(ev, [3]string{"TestLong", "fail", ""})
+	rep, err := Collect(strings.NewReader(stream(ev...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	Print(&out, rep)
+	if n := strings.Count(out.String(), "line #"); n != maxFailureLines-1 {
+		t.Errorf("want %d continuation lines (the cap), got %d:\n%s", maxFailureLines-1, n, out.String())
+	}
+	if !strings.Contains(out.String(), "…") {
+		t.Errorf("a cut message must say it was cut:\n%s", out.String())
+	}
+}

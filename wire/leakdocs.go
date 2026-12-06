@@ -386,6 +386,9 @@ func leakBlockedIn(repo leakRepo, where string, fs []leakcheck.Finding, explain 
 		if (f.Rule == leakcheck.RuleExactToken || f.Rule == leakcheck.RuleKeyPair) && where != leakWhereMove {
 			h += "; " + metaAllowFix(f, where) // #138: a metadata value that is public
 		}
+		if rowNameAllowable(f) && where != leakWhereMove {
+			h += "; " + rowNameAllowFix(f, where) // #261: a row id named on purpose
+		}
 		if !seen[h] {
 			seen[h] = true
 			hints = append(hints, h)

@@ -2,7 +2,8 @@ package settings
 
 // leaks_allow.go — `lore leaks allow` (#129): an allow for a text-rule
 // finding, for public text (approved product wording) that an internal
-// note quotes verbatim. The entry is a secret_allows row with rule_id
+// note quotes verbatim; also for a metadata value (#138) and for a row id
+// a file names on purpose (#261, --phrase <the --note id>). The entry is a secret_allows row with rule_id
 // internal-note (leakcheck.TextAllowRule), written in the note's OWN store
 // (never the client repo): row_id the note, match_hash the PassageHash of
 // the exact passage, path the one repo file when narrowed, reason required,
@@ -40,7 +41,7 @@ type LeaksAllowIn struct {
 	Note string `json:"note,omitempty" flag:"note" desc:"the internal note the passage is quoted from, or the row whose metadata value it is (the id the refusal names)"`
 	// Phrase or MatchHash names the one passage: the exact text, or the
 	// hash a refused commit prints. Only the hash is stored.
-	Phrase    string `json:"phrase,omitempty" flag:"phrase" desc:"the exact public passage (only its hash is stored)"`
+	Phrase    string `json:"phrase,omitempty" flag:"phrase" desc:"the exact public passage (only its hash is stored), or the --note id itself to allow that row id named in a file"`
 	MatchHash string `json:"match_hash,omitempty" flag:"match-hash" desc:"the passage hash a refused commit or push prints, instead of --phrase"`
 	File      string `json:"file,omitempty" flag:"file" desc:"allow the passage only in this repo file (default: anywhere)"`
 	Reason    string `json:"reason" flag:"reason" desc:"why the passage is public (required; lore doctor and lore check leaks show it)"`
@@ -59,9 +60,10 @@ type RefusalKeeper interface {
 
 func (o ops) leaksOps() []op.Entry {
 	return []op.Entry{
-		op.Define(op.Spec{Name: OpLeaksAllow, Summary: "Allow one public passage an internal note quotes verbatim, or one public metadata value of a row (a text, exact-token or key-pair finding)", Permission: op.PermWrite,
+		op.Define(op.Spec{Name: OpLeaksAllow, Summary: "Allow one public passage an internal note quotes verbatim, one public metadata value of a row, or a row id named in a file on purpose (a text, exact-token, key-pair or row-id finding)", Permission: op.PermWrite,
 			Access: op.AccessWrite, Errors: writeErrors, Examples: []op.Example{{Title: "ship approved banner wording a decision quotes",
 				CLI: `lore leaks allow --note dec_0c3a --file copy.txt --phrase "Your order has been received and a support agent will contact you soon." --reason "approved public copy"`},
+				{Title: "keep a provenance line that names its own row", CLI: `lore leaks allow --note prm_7d21 --phrase prm_7d21 --file docs/weekly-review.md --reason "provenance: the prompt row this file was built from"`},
 				{Title: "allow every passage the last refusal listed", CLI: `lore leaks allow --from-refusal --reason "kept rows of this client repo; the text was already here"`}}}, o.leaksAllow),
 	}
 }
@@ -88,7 +90,17 @@ func (o ops) leaksAllow(ctx context.Context, in LeaksAllowIn) (RowOut, error) {
 		return RowOut{}, lookup.BadID("leaks allow: "+quote(in.Note)+" is not a row id (--note takes the id the refusal names)", err)
 	}
 	var hash uint32
-	if phrase != "" {
+	rowName := phrase != "" && leakcheck.IsRowID(phrase)
+	if rowName && phrase != noteID.String() {
+		return RowOut{}, errs.New(errs.InvalidInput, "leaks allow: --phrase "+phrase+" is a row id but --note is "+noteID.String()+"; to allow a row id named in a file, give that id to both").
+			WithHint("lore leaks allow --note " + phrase + " --phrase " + phrase + " --file <path> --reason \"<why it is named there>\"")
+	}
+	if rowName {
+		// #261: the passage is the id of --note itself, named in a file on
+		// purpose (a provenance line); the id rule blocks it whatever its
+		// length, so it is allowed by its RowNameHash, not as words
+		hash = leakcheck.RowNameHash(phrase)
+	} else if phrase != "" {
 		words := leakcheck.Words(phrase)
 		if len(words) < leakcheck.MinRunWords {
 			return RowOut{}, errs.New(errs.InvalidInput, fmt.Sprintf("leaks allow: the passage has %d words; the check only blocks %d or more in a row, so it needs no allow", len(words), leakcheck.MinRunWords))
@@ -108,7 +120,7 @@ func (o ops) leaksAllow(ctx context.Context, in LeaksAllowIn) (RowOut, error) {
 	if r.Deleted {
 		return RowOut{}, errs.New(errs.NotFound, noteID.String()+" is deleted")
 	}
-	if phrase != "" && !noteQuotes(r, leakcheck.Words(phrase)) {
+	if phrase != "" && !rowName && !noteQuotes(r, leakcheck.Words(phrase)) {
 		return RowOut{}, errs.New(errs.InvalidInput, "leaks allow: "+noteID.String()+" does not hold that passage word for word, so it cannot block it").
 			WithHint("copy the passage as the note has it, or use the --match-hash the refusal prints")
 	}
@@ -129,6 +141,11 @@ func (o ops) leaksAllow(ctx context.Context, in LeaksAllowIn) (RowOut, error) {
 	where := "anywhere"
 	if path != "" {
 		where = "in " + path
+	}
+	if rowName {
+		return RowOut{ID: w.Row.ID.String(), Store: string(src),
+			Human: fmt.Sprintf("✓ %s: the id %s may be named %s (%s), saved in %s with the row; lore sync shares it, lore secrets allow rm --id %s removes it\n",
+				short(w.Row.ID), noteID.String(), where, strings.TrimSpace(in.Reason), o.place(src), w.Row.ID.String())}, nil
 	}
 	return RowOut{ID: w.Row.ID.String(), Store: string(src),
 		Human: fmt.Sprintf("✓ %s: this passage of %s may ship %s (%s), saved in %s with the note; lore sync shares it, lore secrets allow rm --id %s removes it\n",
@@ -276,7 +293,10 @@ func (o ops) leaksAllowRefusal(ctx context.Context, in LeaksAllowIn) (RowOut, er
 // refusedLabel is one passage of a refusal as --from-refusal lists it.
 func refusedLabel(p leakcheck.RefusedPassage) string {
 	what := "a passage of " + p.Note
-	if p.Words > 0 {
+	switch {
+	case p.Rule == leakcheck.RuleID:
+		what = "the id " + p.Note // #261: a row id named on purpose
+	case p.Words > 0:
 		what = fmt.Sprintf("%d words of %s", p.Words, p.Note)
 	}
 	where := "anywhere"
