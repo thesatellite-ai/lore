@@ -38,7 +38,14 @@ const OpLeaksAllow = "leaks.allow"
 
 // LeaksAllowIn is the input of leaks.allow.
 type LeaksAllowIn struct {
-	Note string `json:"note,omitempty" flag:"note" desc:"the internal note the passage is quoted from, or the row whose metadata value it is (the id the refusal names)"`
+	// Note is arg 0 (a quiet positional, shown as --note everywhere) so
+	// the by-id lookup finds a note in a folder of the org's stores this
+	// repo does not attach, as `lore show <id>` does (#265): the leak guard
+	// indexes every folder of the org and names such notes. It takes a
+	// typed row id only, never a name, so it needs no --store: the id finds
+	// its store (WW by-name rule, devco:D-615), and the allow is always
+	// written in the note's own store.
+	Note string `json:"note,omitempty" arg:"0" flag:"note" desc:"the row id the refusal prints: the internal note the passage is quoted from, or the row whose metadata value it is (found by id in any folder of the org's stores, as lore show finds it; the allow is kept in that row's store)"`
 	// Phrase or MatchHash names the one passage: the exact text, or the
 	// hash a refused commit prints. Only the hash is stored.
 	Phrase    string `json:"phrase,omitempty" flag:"phrase" desc:"the exact public passage (only its hash is stored), or the --note id itself to allow that row id named in a file"`
