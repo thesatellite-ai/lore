@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -46,6 +47,43 @@ import (
 // phrases ("send the estimate before the call") are common English.
 // ds:def id=team-leak-words-jpw3kpv4 owner=@khanakia stability=stable desc="words in a run the leak text rule matches"
 const MinRunWords = 8
+
+// MinContentWords is how many tokens of a MinRunWords-word window must be
+// content words (ContentWord) for the window to count as a copy of a
+// note (#265). Why: Words splits regex character classes and minified
+// code into one- and two-rune fragments (`[A-Za-z0-9_]` is "a za z0 9"),
+// so any two regexes that share a class, one in code and one quoted in a
+// note, made 8 "words in a row" and refused a commit no allow could fix.
+// A window of such fragments is no verbatim copy of anyone's text.
+const MinContentWords = MinRunWords / 2
+
+// minContentRunes is the length from which a token holding a letter is a
+// content word.
+const minContentRunes = 3
+
+// ContentWord reports whether w (one token of Words) is a content word:
+// at least minContentRunes runes, one of them a letter. "za", "z0", "9"
+// and "127" are not; "the", "order" and "2fa" are.
+func ContentWord(w string) bool {
+	if utf8.RuneCountInString(w) < minContentRunes {
+		return false
+	}
+	return strings.IndexFunc(w, unicode.IsLetter) >= 0
+}
+
+// contentWindow reports whether the window words holds at least
+// MinContentWords content words: only such windows are matched (#265).
+func contentWindow(words []string) bool {
+	n := 0
+	for _, w := range words {
+		if ContentWord(w) {
+			if n++; n >= MinContentWords {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // Rule names a finding's rule.
 type Rule string
@@ -182,6 +220,9 @@ func NewIndex(rows []IndexRow, projectIDs map[string]string) *Index {
 		for _, t := range r.Texts {
 			words := Words(t)
 			for i := 0; i+MinRunWords <= len(words); i++ {
+				if !contentWindow(words[i : i+MinRunWords]) {
+					continue // #265: regex or code fragments, no words of the note
+				}
 				k := strings.Join(words[i:i+MinRunWords], " ")
 				if !containsID(idx.shingles[k], r.ID) {
 					idx.shingles[k] = append(idx.shingles[k], r.ID)
