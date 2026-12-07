@@ -202,3 +202,36 @@ func fakeSecrets(it Item) []SecretHit {
 	}
 	return nil
 }
+
+// #265 (devco:D-1077): a regex in code that shares character classes with
+// a regex an internal note quotes is no copy of the note. Words splits a
+// class into one- and two-rune fragments ("a za z0 9"), so the two shared
+// 8 "words in a row" and the commit was refused; a window needs
+// MinContentWords content words. Prose around the regex still matches.
+func TestTextRuleSkipsRegexFragments(t *testing.T) {
+	const prose = "the support team reviews every new topic name before release"
+	idx := NewIndex([]IndexRow{{ID: memID, Table: "decisions", Label: "[acme/other]",
+		Texts: []string{"Topic = [A-Za-z0-9_][A-Za-z0-9_.:/@-]*, max 200. Topic names: " + prose + "."}}}, nil)
+	for _, tc := range []struct {
+		name, content string
+		want          bool
+	}{
+		{"regex in Go code", "var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$`)", false},
+		{"email regex in JS", `const re=/^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]{2,}$/;`, false},
+		{"the note's own regex", "Topic = [A-Za-z0-9_][A-Za-z0-9_.:/@-]*", false},
+		{"prose of the note", "// " + prose, true},
+		{"the regex then the prose", "Topic = [A-Za-z0-9_][A-Za-z0-9_.:/@-]*, max 200. Topic names: the support team reviews", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := Check([]Item{{Where: "main.go", Path: "main.go", Content: []byte(tc.content)}}, idx, Options{ClientRepo: true})
+			if got := len(fs) > 0; got != tc.want {
+				t.Fatalf("finding = %v, want %v: %v", got, tc.want, rules(fs))
+			}
+		})
+	}
+	for w, want := range map[string]bool{"a": false, "za": false, "z0": false, "127": false, "the": true, "2fa": true, "order": true} {
+		if ContentWord(w) != want {
+			t.Errorf("ContentWord(%q) = %v, want %v", w, !want, want)
+		}
+	}
+}

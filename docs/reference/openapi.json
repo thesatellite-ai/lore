@@ -31250,7 +31250,7 @@
                   },
                   "note": {
                     "type": "string",
-                    "description": "the internal note the passage is quoted from, or the row whose metadata value it is (the id the refusal names)"
+                    "description": "the row id the refusal prints: the internal note the passage is quoted from, or the row whose metadata value it is (found by id in any folder of the org's stores, as lore show finds it; the allow is kept in that row's store)"
                   },
                   "phrase": {
                     "type": "string",
