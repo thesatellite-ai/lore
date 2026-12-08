@@ -148,6 +148,25 @@ func coveringAllow(allows []TextAllow, row string, run []string, h uint32, path 
 	return allows[first], true
 }
 
+// AllowCoversRun reports whether a text allow of any note lets run (a
+// normalised run of words) through in the item at path: the check that a
+// copy of a passage in that file may be one an allow let in, not text the
+// repo holds on its own (#267).
+func AllowCoversRun(allows []TextAllow, run []string, path string) bool {
+	h := PassageHash(run)
+	seen := map[string]bool{}
+	for _, a := range allows {
+		if seen[a.RowID] {
+			continue
+		}
+		seen[a.RowID] = true
+		if _, ok := coveringAllow(allows, a.RowID, run, h, path); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // PassageHash is the hash a text allow keys a passage by: the normalised
 // words (Words) joined by one space, hashed as secret matches are
 // (scan.HashMatch), so reflowing, case and punctuation do not change it.

@@ -637,11 +637,9 @@ func writeState(path string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), stateDirMode); err != nil {
 		return fmt.Errorf("live: state dir: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, stateFileMode); err != nil {
-		return fmt.Errorf("live: write %s: %w", filepath.Base(path), err)
-	}
-	if err := osrename.Rename(tmp, path); err != nil {
+	// a temp file of its own (devco:D-1079): two commands writing one
+	// stamp at once never rename each other's half-written temp file
+	if err := osrename.WriteFile(path, b, stateFileMode); err != nil {
 		return fmt.Errorf("live: write %s: %w", filepath.Base(path), err)
 	}
 	return nil

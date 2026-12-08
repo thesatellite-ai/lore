@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/logic/formatgate"
 )
 
@@ -215,9 +216,5 @@ func recordCheck(path string, c upgradeCheck) {
 	if os.MkdirAll(filepath.Dir(path), noticeStateDirMode) != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if os.WriteFile(tmp, b, noticeStateMode) != nil {
-		return
-	}
-	_ = os.Rename(tmp, path) // best effort; a stale file only means one more check
+	_ = osrename.WriteFile(path, b, noticeStateMode) // best effort; a stale file only means one more check (temp file of its own: devco:D-1079)
 }
