@@ -266,12 +266,7 @@ func writeMoveEntry(home, base string, e MoveEntry) error {
 	if err = os.MkdirAll(filepath.Dir(p), cloneDirMode); err != nil {
 		return errs.FileIO("create the state folder", filepath.Dir(p), err)
 	}
-	tmp := p + ".tmp"
-	if err = os.WriteFile(tmp, append(b, '\n'), 0o600); err == nil {
-		err = osrename.Rename(tmp, p)
-	}
-	if err != nil {
-		_ = os.Remove(tmp) // best effort cleanup of a failed write
+	if err = osrename.WriteFile(p, append(b, '\n'), 0o600); err != nil { // a temp file of its own (devco:D-1079)
 		return errs.FileIO("write", p, err)
 	}
 	return nil

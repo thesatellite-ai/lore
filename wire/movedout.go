@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
 
@@ -93,12 +94,8 @@ func writeMovedOut(p string, doc movedOutDoc) error {
 	if err != nil {
 		return errs.Wrap(errs.Internal, "encode "+movedOutFile, err)
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return errs.Wrap(errs.Internal, "write "+tmp, err)
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		return errs.Wrap(errs.Internal, "write "+p, errors.Join(err, os.Remove(tmp)))
+	if err := osrename.WriteFile(p, append(b, '\n'), 0o600); err != nil { // a temp file of its own (devco:D-1079)
+		return errs.Wrap(errs.Internal, "write "+p, err)
 	}
 	return nil
 }

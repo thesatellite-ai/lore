@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -39,9 +40,13 @@ func (b *Backend) stampFetch(ctx context.Context, dir string) {
 		return
 	}
 	defer func() { _ = root.Close() }()
-	_ = root.MkdirAll(StateDirName, cloneDirMode)                                                                               // best effort, see doc
-	_ = root.WriteFile(filepath.Join(StateDirName, FetchStampFile), []byte(b.cfg.now().UTC().Format(time.RFC3339)+"\n"), 0o600) // best effort, see doc
-	_ = root.Remove(filepath.Join(StateDirName, NoAccessFile))                                                                  // best effort: absent is the usual case
+	_ = root.MkdirAll(StateDirName, cloneDirMode) // best effort, see doc
+	// devco:D-1079 (H-342): replaced, never rewritten in place: the org
+	// link reader of a concurrent command reads this stamp, and one it
+	// caught empty read as never fetched (E_LINK_UNKNOWN on a live write)
+	stamp := filepath.Join(root.Name(), StateDirName, FetchStampFile)
+	_ = osrename.WriteFile(stamp, []byte(b.cfg.now().UTC().Format(time.RFC3339)+"\n"), 0o600) // best effort, see doc
+	_ = root.Remove(filepath.Join(StateDirName, NoAccessFile))                                // best effort: absent is the usual case
 }
 
 // stampRoot opens the git common directory of the clone dir belongs to;

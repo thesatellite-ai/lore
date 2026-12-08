@@ -1,4 +1,5 @@
-// Package osrename is os.Rename that survives Windows' transient refusals.
+// Package osrename is os.Rename that survives Windows' transient refusals,
+// and WriteFile, the atomic "temp file of its own, then rename" built on it.
 //
 // Why: lore writes every row and state file as "write a temp file, rename
 // it over the old one". On Windows that rename (MoveFileEx with
@@ -16,7 +17,9 @@
 package osrename
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -65,4 +68,35 @@ func ReadFile(name string) ([]byte, error) {
 		return rerr
 	}, transient, time.Sleep, time.Now)
 	return b, err
+}
+
+// WriteFile replaces name with data the way every reader may rely on: the
+// bytes go to a temp file of its own beside name (a unique name per call),
+// which is then renamed over name, so a concurrent reader sees the old
+// content or the new one, never an empty or half-written file, and two
+// writers at once never rename each other's temp file away. devco:D-1079
+// (hunt H-342): the store clone's fetch stamp was rewritten in place
+// (truncate, then write); a link read in another command that caught it
+// empty took the clone for one never fetched and, with the store lock
+// busy for its fetch, refused a live write with E_LINK_UNKNOWN. The
+// folder must exist; a failure leaves name as it was and no temp file.
+func WriteFile(name string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if err = errors.Join(werr, cerr); err == nil {
+		err = os.Chmod(tmp, perm)
+	}
+	if err == nil {
+		err = Rename(tmp, name)
+	}
+	if err != nil {
+		_ = os.Remove(tmp) // best effort: the write already failed
+		return err
+	}
+	return nil
 }
