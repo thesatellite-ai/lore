@@ -16,9 +16,12 @@ package wire
 //	   bases) ─▶ per passage, `git grep -l --all-match` of a few of its
 //	   words for candidate files ─▶ `cat-file --batch` of them
 //	─▶ a finding whose whole run of words is in one of those files is
-//	   let through, named as "already in <file> at <commit>", when that
-//	   file is not the finding's own (its old lines are the line rule's,
-//	   D-720/#128) and no text allow lets the passage into it (D-906)
+//	   let through, named as "already in <file> at <commit>", when no
+//	   text allow lets the passage into that file (D-906); the finding's
+//	   own file counts only for the line itself (#268, WithReplacedLines):
+//	   the passage was in the text the diff replaced at that line, so a
+//	   changed line keeps it, while a new line or a line that gains it
+//	   repeating the file's old text is refused (D-720, D-728)
 //	─▶ every other finding still refuses.
 //
 // Only the text rule: a metadata value marked internal or sensitive stays
@@ -103,9 +106,12 @@ func headPushed(ctx context.Context, top string) bool {
 // Warn with a detail naming the file and commit that hold the passage.
 // allows are the check's text allows: a file only an allow let the
 // passage into (D-906: the allow covers that file only) is not a place
-// the repo holds it on its own, and neither is the finding's own file,
-// whose old lines the line rule already reads (D-720, #128): a line
-// repeating a note in the file that holds it is still refused.
+// the repo holds it on its own. The finding's own file is such a place
+// only when the passage was on the finding's line before the change
+// (#268, devco:D-1080, onItsOldLine): the commit check reads a changed
+// line whole (D-720), so editing other words of a line that already held
+// the passage on the remote used to refuse the unchanged passage, while a
+// new line repeating the file's text is still refused (D-720, D-728).
 func splitKnownPassages(ctx context.Context, fs []leakcheck.Finding, allows []leakcheck.TextAllow) (block, known []leakcheck.Finding) {
 	src, ok := ctx.Value(knownTextKey{}).(knownTextSource)
 	if !ok {
@@ -128,7 +134,7 @@ func splitKnownPassages(ctx context.Context, fs []leakcheck.Finding, allows []le
 		var at knownPlace
 		ok := false
 		if f.Rule == leakcheck.RuleText {
-			at, ok = independentPlace(have[f.Passage], f, allows)
+			at, ok = independentPlace(have[f.Passage], f, allows, onItsOldLine(ctx, f))
 		}
 		if !ok {
 			block = append(block, f)
@@ -142,15 +148,34 @@ func splitKnownPassages(ctx context.Context, fs []leakcheck.Finding, allows []le
 }
 
 // independentPlace is the first of places that holds f's passage on its
-// own: another file than f's, and one no text allow lets the passage into.
-func independentPlace(places []knownPlace, f leakcheck.Finding, allows []leakcheck.TextAllow) (knownPlace, bool) {
+// own: a file no text allow lets the passage into, and not f's own file
+// unless oldLine (the passage was on f's line before the change, #268).
+func independentPlace(places []knownPlace, f leakcheck.Finding, allows []leakcheck.TextAllow, oldLine bool) (knownPlace, bool) {
 	run := strings.Fields(f.Passage)
 	for _, at := range places {
-		if at.path != f.Path && !leakcheck.AllowCoversRun(allows, run, at.path) {
+		if (at.path != f.Path || oldLine) && !leakcheck.AllowCoversRun(allows, run, at.path) {
 			return at, true
 		}
 	}
 	return knownPlace{}, false
+}
+
+// onItsOldLine reports whether f's passage was on f's line before the
+// change: every text the diffs replaced at that line (WithReplacedLines)
+// holds the whole passage. False with no such text, for a line a hunk
+// only adds, and for a passage that runs past the replaced lines.
+func onItsOldLine(ctx context.Context, f leakcheck.Finding) bool {
+	olds := replacedLinesOf(ctx)[f.Path][f.Line]
+	if len(olds) == 0 || f.Passage == "" {
+		return false
+	}
+	for _, old := range olds {
+		words := " " + strings.Join(leakcheck.Words(old), " ") + " "
+		if !strings.Contains(words, " "+f.Passage+" ") {
+			return false
+		}
+	}
+	return true
 }
 
 // knownPlace is a file version that holds a passage: the commit and path.
