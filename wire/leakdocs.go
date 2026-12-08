@@ -89,6 +89,18 @@ var leakGitCopyFields = map[row.Table]map[string]bool{
 	schema.TableCommitLinks: {leakCommitLinkMessage: true},
 }
 
+// leakApprovalTables are tables whose rows approve text instead of noting
+// it, so their prose is never indexed as a note (public issue #268,
+// devco:D-1080). An allow's reason says which text is public, and naturally
+// repeats it ("the setting names X and Y are public"); indexed as a note,
+// the allow matched the very passage it allowed, the next commit was
+// refused again naming the allow, and every allow asked for another one.
+// The row's id and meta values stay indexed (the id rule still blocks a
+// client repo that names the allow, and a person writes meta values).
+var leakApprovalTables = map[row.Table]bool{
+	schema.TableSecretAllows: true,
+}
+
 // leakCommitLinkMessage is the commit_links field holding the copied commit
 // message (schema linkDefs).
 const leakCommitLinkMessage = "message"
@@ -746,7 +758,7 @@ func leakIndexRows(rows []row.Row, t row.Table, src store.Source, label string, 
 		}
 		var texts []string
 		for _, f := range leakTextFields {
-			if leakIsGitCopy(t, f) {
+			if leakIsGitCopy(t, f) || leakApprovalTables[t] {
 				continue
 			}
 			if s := fieldText(r, f); s != "" {

@@ -164,17 +164,19 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 		// devco:D-720: F16 reads only the lines this commit adds, so an
 		// edit to an already-committed file is not refused for its old text.
 		leakDocs := docs
+		var was map[string]map[int][]string
 		if in.Staged || in.CommitMsg == "" {
-			added, aerr := stagedAddedLines(ctx, root)
+			ch, aerr := stagedChanges(ctx, root)
 			if aerr != nil {
 				serr = aerr
 			}
-			leakDocs = addedLinesOnly(docs, added)
+			leakDocs, was = addedLinesOnly(docs, ch.added), ch.was
 		}
 		if serr == nil {
-			// #267: a passage already in a commit the remote has is not new
+			// #267: a passage already in a commit the remote has is not new;
+			// #268: in the changed file itself, only on the line it was on
 			top := gitTop(ctx, root)
-			known := WithKnownText(ctx, top, func() []string { return commitKnownCommits(ctx, top) })
+			known := WithKnownText(WithReplacedLines(ctx, was), top, func() []string { return commitKnownCommits(ctx, top) })
 			allowed, serr = a.leakCheckDocsAllowed(known, l.res, checkWhereCommit, leakDocs, in.Explain)
 		}
 	}
