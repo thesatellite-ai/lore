@@ -71,7 +71,10 @@ func (h *liveHost) prePushLeakCheck(ctx context.Context, repo *gitref.Repo, remo
 		return errs.Wrap(errs.LeakBlocked, "cannot check: could not list what this push sends", err).
 			WithHint("bypassing the check is your deliberate `git push --no-verify`")
 	}
-	return checkPushDocs(wire.WithPushBases(ctx, pushBases(ctx, repo, remote, updates)), h.cfg.LeakCheck, sets, pushAddedLines(ctx, repo, remote, updates), pushKnown(ctx, repo, remote, updates))
+	bases := pushBases(ctx, repo, remote, updates)
+	// #267: a passage already in a commit the remote has, in any file, is not new
+	known := wire.WithKnownText(wire.WithPushBases(ctx, bases), repo.Dir(), func() []string { return bases })
+	return checkPushDocs(known, h.cfg.LeakCheck, sets, pushAddedLines(ctx, repo, remote, updates), pushKnown(ctx, repo, remote, updates))
 }
 
 // pushSet is one doc set of a push (pushDocs): path → content, and the
@@ -85,24 +88,31 @@ type pushSet struct {
 // newest file versions first, and returns the first refusal. added (blob
 // id → the lines the pushed commits add, pushAddedLines) narrows F16 to
 // those lines (devco:D-728, wire.WithAddedLines); a file version it does
-// not describe, and every file when added is nil, is checked whole.
+// not describe, and every file when added is nil, is checked whole. The
+// text those lines replaced (added.Was) tells F16 a passage that was on
+// the same line before (#268, wire.WithReplacedLines).
 // When a set is refused and known is set, the set is checked once more
 // without the lines (and commit messages) the remote already has
 // (prepush_known.go, issue #128): known runs at most once per push and
 // only after a refusal, so a clean push reads nothing more.
-func checkPushDocs(ctx context.Context, check func(context.Context, string, map[string][]byte) error, sets []pushSet, added map[string]map[int]bool, known knownFunc) error {
+func checkPushDocs(ctx context.Context, check func(context.Context, string, map[string][]byte) error, sets []pushSet, added *wire.PushLines, known knownFunc) error {
 	var have *remoteKnown
 	for _, set := range sets {
-		setCtx := ctx
+		setCtx, wasCtx := ctx, ctx
 		var lines map[string]map[int]bool
 		if added != nil {
 			lines = map[string]map[int]bool{}
+			was := map[string]map[int][]string{}
 			for p, blob := range set.blobs {
-				if l, ok := added[blob]; ok {
+				if l, ok := added.Added[blob]; ok {
 					lines[p] = l
 				}
+				if w, ok := added.Was[blob]; ok {
+					was[p] = w
+				}
 			}
-			setCtx = wire.WithAddedLines(ctx, lines)
+			wasCtx = wire.WithReplacedLines(ctx, was)
+			setCtx = wire.WithAddedLines(wasCtx, lines)
 		}
 		err := check(setCtx, wire.LeakWherePush, set.docs)
 		if err == nil || lines == nil || known == nil || !errs.Has(err, errs.LeakBlocked) {
@@ -118,7 +128,7 @@ func checkPushDocs(ctx context.Context, check func(context.Context, string, map[
 		if have.empty() {
 			return err
 		}
-		if err := check(wire.WithAddedLines(ctx, dropKnownLines(lines, set.docs, *have)), wire.LeakWherePush, set.docs); err != nil {
+		if err := check(wire.WithAddedLines(wasCtx, dropKnownLines(lines, set.docs, *have)), wire.LeakWherePush, set.docs); err != nil {
 			return err
 		}
 	}
@@ -177,10 +187,11 @@ func notOnRemote(ctx context.Context, repo *gitref.Repo, remote string) []string
 }
 
 // pushAddedLines is, per blob id, the line numbers the commits this push
-// sends add to it (wire.PushAddedLines over one `git diff-tree --stdin`
-// of every pushed commit against each parent). Nil on any git error:
-// then every pushed file version is checked whole (fails closed).
-func pushAddedLines(ctx context.Context, repo *gitref.Repo, remote string, updates []pushUpdate) map[string]map[int]bool {
+// sends add to it and the text each replaced (wire.PushChanges over one
+// `git diff-tree --stdin` of every pushed commit against each parent).
+// Nil on any git error: then every pushed file version is checked whole
+// (fails closed).
+func pushAddedLines(ctx context.Context, repo *gitref.Repo, remote string, updates []pushUpdate) *wire.PushLines {
 	rng, ok := pushRange(ctx, repo, remote, updates)
 	if !ok {
 		return nil
@@ -196,7 +207,7 @@ func pushAddedLines(ctx context.Context, repo *gitref.Repo, remote string, updat
 		}
 	}
 	if len(parents) == 0 {
-		return map[string]map[int]bool{}
+		return &wire.PushLines{Added: map[string]map[int]bool{}}
 	}
 	patch, err := repo.Run(ctx, gitref.Invocation{
 		Args:  []string{"-c", "core.quotePath=false", "diff-tree", "--stdin", "-p", "-U0", "--full-index", "-m", "--root", "-r", "--find-renames", "--diff-filter=ACMR", "--no-color", "--no-ext-diff", "--no-textconv"},
@@ -205,7 +216,8 @@ func pushAddedLines(ctx context.Context, repo *gitref.Repo, remote string, updat
 	if err != nil {
 		return nil
 	}
-	return wire.PushAddedLines(string(patch), parents)
+	ch := wire.PushChanges(string(patch), parents)
+	return &ch
 }
 
 // maxPushBases caps the remote commits a push check compares with (as the

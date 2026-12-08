@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/logic/storeaddr"
@@ -79,11 +80,7 @@ func recordDroppedStores(home string, ds []droppedStore) {
 	if os.MkdirAll(filepath.Dir(p), 0o700) != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if os.WriteFile(tmp, append(b, '\n'), 0o600) != nil {
-		return
-	}
-	_ = os.Rename(tmp, p) // best effort, see above
+	_ = osrename.WriteFile(p, append(b, '\n'), 0o600) // best effort, see above; a temp file of its own (devco:D-1079)
 }
 
 // readDroppedStores reads the record; missing or unreadable is empty.

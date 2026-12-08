@@ -33,6 +33,7 @@ import (
 	"time"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/logic/gitfault"
 	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/repourl"
@@ -78,7 +79,9 @@ func markNoAccess(dir string, k gitfault.Kind, now time.Time) {
 	if err := os.MkdirAll(filepath.Dir(p), cloneDirMode); err != nil {
 		return
 	}
-	_ = os.WriteFile(p, []byte(string(k)+" "+now.UTC().Format(time.RFC3339)+"\n"), cloneFileMode)
+	// replaced, never rewritten in place: noAccessAt in a concurrent
+	// command must not catch it empty (devco:D-1079)
+	_ = osrename.WriteFile(p, []byte(string(k)+" "+now.UTC().Format(time.RFC3339)+"\n"), cloneFileMode)
 }
 
 // clearNoAccess removes the record after a fetch that worked.

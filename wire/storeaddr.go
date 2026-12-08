@@ -28,6 +28,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/fileuri"
 	"github.com/thesatellite-ai/lore/logic/onboard"
@@ -99,11 +100,7 @@ func writeStoreAddrRecord(home string, r storeAddrRecord) error {
 	if err = os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return errs.FileIO("create the state folder", filepath.Dir(p), err)
 	}
-	tmp := p + ".tmp"
-	if err = os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return errs.FileIO("write", tmp, err)
-	}
-	if err = os.Rename(tmp, p); err != nil {
+	if err = osrename.WriteFile(p, append(b, '\n'), 0o600); err != nil { // a temp file of its own (devco:D-1079)
 		return errs.FileIO("write", p, err)
 	}
 	return nil

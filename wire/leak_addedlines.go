@@ -38,9 +38,25 @@ import (
 // stagedFiles reads (an amend counts the lines of the commit it
 // replaces). A path missing from the map was not described by the diff.
 func stagedAddedLines(ctx context.Context, root string) (map[string]map[int]bool, error) {
+	ch, err := stagedChanges(ctx, root)
+	return ch.added, err
+}
+
+// lineChanges is what a commit's diff says of each path: the lines it adds
+// (stagedAddedLines) and, per added line, the text each base's hunk
+// replaced there (WithReplacedLines; "" for a line the hunk only adds).
+type lineChanges struct {
+	added map[string]map[int]bool
+	was   map[string]map[int][]string
+}
+
+// stagedChanges is stagedAddedLines with the replaced text of each added
+// line, read from the same `git diff --cached -U0` per history base (no
+// extra git process).
+func stagedChanges(ctx context.Context, root string) (lineChanges, error) {
 	top := gitTop(ctx, root)
 	if top == "" {
-		return nil, nil
+		return lineChanges{}, nil
 	}
 	env := hookIndexEnv(top)
 	against := historyBases(ctx, top)
@@ -48,6 +64,7 @@ func stagedAddedLines(ctx context.Context, root string) (map[string]map[int]bool
 		against = []string{""}
 	}
 	added := map[string]map[int]bool{}
+	was := map[string]map[int][]string{}
 	for _, base := range against {
 		args := []string{"-c", "core.quotePath=false", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--diff-filter=ACMR"}
 		if base != "" {
@@ -55,13 +72,28 @@ func stagedAddedLines(ctx context.Context, root string) (map[string]map[int]bool
 		}
 		out, err := gitRun{dir: top, env: env, args: args}.output(ctx)
 		if err != nil {
-			return nil, errs.Wrap(errs.Internal, "list the lines the commit adds", err)
+			return lineChanges{}, errs.Wrap(errs.Internal, "list the lines the commit adds", err)
 		}
-		for p, lines := range parseAddedLines(string(out)) {
-			addLines(added, p, lines)
+		for _, f := range parseAddedFiles(string(out)) {
+			addLines(added, f.path, f.lines)
+			addWas(was, f.path, f.lines, f.was)
 		}
 	}
-	return added, nil
+	return lineChanges{added: added, was: was}, nil
+}
+
+// addWas appends, for each of lines, the text its hunk replaced (from
+// was; "" when the hunk only adds) to m[key].
+func addWas(m map[string]map[int][]string, key string, lines map[int]bool, was map[int]string) {
+	if len(lines) == 0 {
+		return
+	}
+	if m[key] == nil {
+		m[key] = map[int][]string{}
+	}
+	for n := range lines {
+		m[key][n] = append(m[key][n], was[n])
+	}
 }
 
 // parseAddedLines reads a `git diff -U0` patch: per new-side path (the
@@ -85,6 +117,9 @@ func parseAddedLines(patch string) map[string]map[int]bool {
 type addedFile struct {
 	path, blob string
 	lines      map[int]bool
+	// was is, per added line, the old lines its hunk removed, joined by
+	// "\n" ("" for a hunk that only adds): what the line replaced (#268).
+	was map[int]string
 }
 
 // parseAddedFiles is the one hunk reader of both leak hooks: the commit
@@ -100,9 +135,26 @@ func parseAddedFiles(patch string) []addedFile {
 	var cur *addedFile
 	blob, header, gitLine := "", "", ""
 	plus, binary, hunk := false, false, false
+	// the hunk being read: its old and new lines still to come, the old
+	// lines it removed so far and the new line numbers it adds (#268)
+	oldLeft, newLeft := 0, 0
+	var removed []string
+	var hunkNew []int
+	endHunk := func() {
+		if cur != nil && len(hunkNew) > 0 {
+			if cur.was == nil {
+				cur.was = map[int]string{}
+			}
+			for _, n := range hunkNew {
+				cur.was[n] = strings.Join(removed, "\n")
+			}
+		}
+		oldLeft, newLeft, removed, hunkNew = 0, 0, nil, nil
+	}
 	// flush ends one "diff --git" section: a file with no "+++" line and
 	// no binary marker whose header names its path adds nothing.
 	flush := func() {
+		endHunk()
 		if !plus && !binary && header != "" {
 			out = append(out, addedFile{path: header, blob: blob, lines: map[int]bool{}})
 		}
@@ -113,6 +165,27 @@ func parseAddedFiles(patch string) []addedFile {
 		plus, binary, hunk = false, false, false
 	}
 	for _, ln := range strings.Split(patch, "\n") {
+		if oldLeft > 0 || newLeft > 0 {
+			// a hunk's content line: never a header, whatever follows its
+			// first character ("-old", "+new", "\\ No newline at end of file")
+			switch {
+			case strings.HasPrefix(ln, "-") && oldLeft > 0:
+				removed = append(removed, ln[1:])
+				oldLeft--
+			case strings.HasPrefix(ln, "+") && newLeft > 0:
+				newLeft--
+			case strings.HasPrefix(ln, "\\"):
+			default:
+				endHunk() // a hunk shorter than its header: read the line as usual
+			}
+			if oldLeft > 0 || newLeft > 0 {
+				continue
+			}
+			if len(hunkNew) > 0 || removed != nil {
+				endHunk()
+				continue
+			}
+		}
 		switch {
 		case strings.HasPrefix(ln, "diff --git "):
 			flush()
@@ -140,10 +213,13 @@ func parseAddedFiles(patch string) []addedFile {
 			if !ok {
 				continue
 			}
+			endHunk()
 			hunk = true
 			for n := start; n < start+count; n++ {
 				cur.lines[n] = true
+				hunkNew = append(hunkNew, n)
 			}
+			oldLeft, newLeft = hunkOldCount(ln), count
 		}
 	}
 	flush()
@@ -193,6 +269,21 @@ func addLines(m map[string]map[int]bool, key string, lines map[int]bool) {
 // (fails closed). A mode-only change or a pure rename names no new blob:
 // its blob is the parent's, which the remote already has.
 func PushAddedLines(patch string, parents map[string]int) map[string]map[int]bool {
+	return PushChanges(patch, parents).Added
+}
+
+// PushLines is what the commits of a push change, per new blob id: the
+// lines they add (PushAddedLines) and, per added line, the text each
+// pushed commit's hunk replaced there against each parent ("" for a line
+// the hunk only adds; #268, WithReplacedLines).
+type PushLines struct {
+	Added map[string]map[int]bool
+	Was   map[string]map[int][]string
+}
+
+// PushChanges is PushAddedLines with the replaced text of every added
+// line, from the same patch.
+func PushChanges(patch string, parents map[string]int) PushLines {
 	type section struct {
 		commit string
 		body   strings.Builder
@@ -207,38 +298,41 @@ func PushAddedLines(patch string, parents map[string]int) map[string]map[int]boo
 			secs[len(secs)-1].body.WriteString(ln + "\n")
 		}
 	}
-	// per commit: per blob, the lines of each parent's diff that add it
-	perCommit := map[string]map[string][]map[int]bool{}
+	// per commit: per blob, each parent's diff that adds it
+	perCommit := map[string]map[string][]addedFile{}
 	for _, sec := range secs {
 		if perCommit[sec.commit] == nil {
-			perCommit[sec.commit] = map[string][]map[int]bool{}
+			perCommit[sec.commit] = map[string][]addedFile{}
 		}
 		for _, f := range parseAddedFiles(sec.body.String()) {
 			if f.blob == "" {
 				continue // no new blob (mode-only, pure rename)
 			}
-			perCommit[sec.commit][f.blob] = append(perCommit[sec.commit][f.blob], f.lines)
+			perCommit[sec.commit][f.blob] = append(perCommit[sec.commit][f.blob], f)
 		}
 	}
-	out := map[string]map[int]bool{}
+	out := PushLines{Added: map[string]map[int]bool{}, Was: map[string]map[int][]string{}}
 	for commit, blobs := range perCommit {
 		need := max(parents[commit], 1)
 		for blob, sets := range blobs {
 			if len(sets) < need {
-				addLines(out, blob, nil) // unchanged against a parent: known, adds nothing
+				addLines(out.Added, blob, nil) // unchanged against a parent: known, adds nothing
 				continue
 			}
 			lines := map[int]bool{}
-			for n := range sets[0] {
+			for n := range sets[0].lines {
 				every := true
 				for _, s := range sets[1:] {
-					every = every && s[n]
+					every = every && s.lines[n]
 				}
 				if every {
 					lines[n] = true
 				}
 			}
-			addLines(out, blob, lines)
+			addLines(out.Added, blob, lines)
+			for _, s := range sets {
+				addWas(out.Was, blob, lines, s.was)
+			}
 		}
 	}
 	return out
@@ -253,6 +347,26 @@ type addedLinesKey struct{}
 // (devco:D-728); the secret check never reads it and sees whole files.
 func WithAddedLines(ctx context.Context, lines map[string]map[int]bool) context.Context {
 	return context.WithValue(ctx, addedLinesKey{}, lines)
+}
+
+// replacedLinesKey carries WithReplacedLines' map.
+type replacedLinesKey struct{}
+
+// WithReplacedLines returns ctx whose F16 check knows, per path and added
+// line, the text each diff's hunk replaced there ("" for a line a hunk
+// only adds): a text finding in a file the remote already holds the
+// passage in passes only when every such text held the passage, that is
+// when the passage was on that line before the change (#268,
+// splitKnownPassages). The commit hook sets it from its staged diff, the
+// pre-push hook per doc set from the pushed commits' diffs.
+func WithReplacedLines(ctx context.Context, was map[string]map[int][]string) context.Context {
+	return context.WithValue(ctx, replacedLinesKey{}, was)
+}
+
+// replacedLinesOf is the map WithReplacedLines set (nil when none).
+func replacedLinesOf(ctx context.Context) map[string]map[int][]string {
+	m, _ := ctx.Value(replacedLinesKey{}).(map[string]map[int][]string)
+	return m
 }
 
 // AddedLinesOnly is docs narrowed to the lines WithAddedLines set on ctx
@@ -290,6 +404,25 @@ func hunkNewRange(h string) (start, count int, ok bool) {
 		}
 	}
 	return start, count, true
+}
+
+// hunkOldCount is the old line count of a "@@ -a[,b] +c[,d] @@" header
+// (0 when it does not parse: the hunk's removed lines are then not read,
+// and its added lines replaced nothing).
+func hunkOldCount(h string) int {
+	fields := strings.Fields(h)
+	if len(fields) < 2 || !strings.HasPrefix(fields[1], "-") {
+		return 0
+	}
+	_, c, hasCount := strings.Cut(strings.TrimPrefix(fields[1], "-"), ",")
+	if !hasCount {
+		return 1
+	}
+	n, err := strconv.Atoi(c)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // addedLinesOnly is docs with every line the commit does not add blanked

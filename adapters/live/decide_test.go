@@ -1,6 +1,7 @@
 package live
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -112,6 +113,36 @@ func TestFetchStampRoundTrip(t *testing.T) {
 	}
 	if !FetchStamp(dir).Equal(t0) {
 		t.Fatalf("stamp %v", FetchStamp(dir))
+	}
+}
+
+// TestFetchStampConcurrentWriters (devco:D-1079, the class of H-342):
+// two commands stamping one clone at once both succeed and the stamp is
+// always a whole time: a shared "<stamp>.tmp" let one writer rename the
+// other's half-written temp file over the stamp, and the other's rename
+// then failed.
+func TestFetchStampConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	errc := make(chan error, 400)
+	for w := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 100 {
+				if err := WriteFetchStamp(dir, t0.Add(time.Duration(w*100+i)*time.Second)); err != nil {
+					errc <- err
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errc)
+	for err := range errc {
+		t.Fatalf("a concurrent stamp failed: %v", err)
+	}
+	if FetchStamp(dir).IsZero() {
+		t.Fatal("the stamp does not parse after concurrent writers")
 	}
 }
 
