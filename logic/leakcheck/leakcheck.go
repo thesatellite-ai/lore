@@ -284,6 +284,10 @@ type Finding struct {
 	// Hash is a text finding's PassageHash (the matched run of words): what
 	// a `lore leaks allow --match-hash` entry for it names (#129).
 	Hash uint32
+	// Passage is a text finding's matched run of words, normalised (Words)
+	// and joined by one space: the commit and push checks look for it in
+	// the commits the remote already has (#267), in any file.
+	Passage string
 	// Allowed is the text allow that covered this finding (ID set); such a
 	// finding is Warn, so it never blocks, and `lore check leaks` names it.
 	Allowed TextAllow
@@ -977,7 +981,7 @@ func textHits(it Item, content string, idx *Index, allowed map[string]bool, allo
 			}
 			h := PassageHash(run)
 			f := Finding{Rule: RuleText, Where: it.Where, Line: words[i].line, RowID: row, Label: idx.IDs[row], Words: n,
-				Detail: TextDetail(row, n), Hash: h}
+				Detail: TextDetail(row, n), Hash: h, Passage: strings.Join(run, " ")}
 			if a, ok := coveringAllow(allows, row, run, h, it.Path); ok {
 				f.Warn, f.Allowed, f.Detail = true, a, AllowedDetail(row, n, a)
 				covered = append(covered, f)

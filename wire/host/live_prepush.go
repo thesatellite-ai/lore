@@ -71,7 +71,10 @@ func (h *liveHost) prePushLeakCheck(ctx context.Context, repo *gitref.Repo, remo
 		return errs.Wrap(errs.LeakBlocked, "cannot check: could not list what this push sends", err).
 			WithHint("bypassing the check is your deliberate `git push --no-verify`")
 	}
-	return checkPushDocs(wire.WithPushBases(ctx, pushBases(ctx, repo, remote, updates)), h.cfg.LeakCheck, sets, pushAddedLines(ctx, repo, remote, updates), pushKnown(ctx, repo, remote, updates))
+	bases := pushBases(ctx, repo, remote, updates)
+	// #267: a passage already in a commit the remote has, in any file, is not new
+	known := wire.WithKnownText(wire.WithPushBases(ctx, bases), repo.Dir(), func() []string { return bases })
+	return checkPushDocs(known, h.cfg.LeakCheck, sets, pushAddedLines(ctx, repo, remote, updates), pushKnown(ctx, repo, remote, updates))
 }
 
 // pushSet is one doc set of a push (pushDocs): path → content, and the

@@ -172,7 +172,10 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 			leakDocs = addedLinesOnly(docs, added)
 		}
 		if serr == nil {
-			allowed, serr = a.leakCheckDocsAllowed(ctx, l.res, checkWhereCommit, leakDocs, in.Explain)
+			// #267: a passage already in a commit the remote has is not new
+			top := gitTop(ctx, root)
+			known := WithKnownText(ctx, top, func() []string { return commitKnownCommits(ctx, top) })
+			allowed, serr = a.leakCheckDocsAllowed(known, l.res, checkWhereCommit, leakDocs, in.Explain)
 		}
 	}
 	if serr != nil {

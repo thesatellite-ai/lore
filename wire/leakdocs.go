@@ -128,7 +128,8 @@ func (a *App) LeakCheckDocsExplain(ctx context.Context, res *OrgResolution, wher
 }
 
 // leakCheckDocsAllowed is LeakCheckDocsExplain that also returns the text
-// findings a text allow covered (#129), which `lore check leaks` names.
+// findings a text allow covered (#129), and those whose passage the remote
+// already has (#267, WithKnownText), which `lore check leaks` names.
 func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, where string, docs map[string][]byte, explain bool) ([]leakcheck.Finding, error) {
 	docs = AddedLinesOnly(ctx, docs) // devco:D-728: a push reads only the lines its commits add
 	if len(docs) == 0 || res == nil {
@@ -150,8 +151,13 @@ func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, wher
 	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
 	all := a.leakCheckByProject(ctx, items, set.idx, set.opts) // per monorepo project folder (leakdocs_projects.go)
 	fs, moved := withoutSelfMatches(where, leakcheck.Blocking(all), rows)
+	var known []leakcheck.Finding
+	if !moved {
+		// #267: a passage the remote already has, in any file, is not new
+		fs, known = splitKnownPassages(ctx, fs, set.opts.TextAllows)
+	}
 	if len(fs) == 0 {
-		return textAllowed(all), nil
+		return append(textAllowed(all), known...), nil
 	}
 	repo := leakRepoOf(s) // devco:D-1049: the refusal names the repo by its kind
 	if moved {
