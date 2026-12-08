@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/adapters/osrename"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
 
@@ -342,7 +343,9 @@ func readStamp(path string) (time.Time, bool) {
 // written only makes the next command start another pass, which skips
 // or finds nothing to do.
 func writeStamp(path string, t time.Time) {
-	_ = os.WriteFile(path, []byte(t.UTC().Format(time.RFC3339Nano)+"\n"), 0o600) // best effort, see doc
+	// replaced, never rewritten in place: readStamp in a concurrent
+	// command must not catch it empty (devco:D-1079)
+	_ = osrename.WriteFile(path, []byte(t.UTC().Format(time.RFC3339Nano)+"\n"), 0o600) // best effort, see doc
 }
 
 // MarkMaintained stamps a clone with nothing to tidy as maintained at now:

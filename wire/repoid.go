@@ -309,12 +309,8 @@ func (a *App) WriteRepoProjectID(ctx context.Context, pid ids.ID[ids.Project]) e
 	if err != nil {
 		return errs.Wrap(errs.Internal, "wire: encode "+rowfs.RepoMetaPath, err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, doc, repoMetaMode); err != nil {
+	if err := osrename.WriteFile(path, doc, repoMetaMode); err != nil { // a temp file of its own (devco:D-1079)
 		return errs.Wrap(errs.Internal, "wire: write "+rowfs.RepoMetaPath, err)
-	}
-	if err := osrename.Rename(tmp, path); err != nil {
-		return errs.Wrap(errs.Internal, "wire: write "+rowfs.RepoMetaPath, errors.Join(err, os.Remove(tmp)))
 	}
 	return nil
 }
