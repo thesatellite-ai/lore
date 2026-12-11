@@ -1360,7 +1360,7 @@ func ApplyJoinMember(ctx context.Context, d JoinDeps, req MemberJoinRequest) (Ro
 	}
 	actor, matched := findMember(ctx, r, emails)
 	if matched == "" {
-		return RosterResult{}, notMember(ctx, req.Org, r.Label(), emails)
+		return RosterResult{}, notMember(ctx, r, req.Org, r.Label(), emails)
 	}
 	res.Actor = actor.ID.String()
 	w := &writer{r: r, actor: actor, today: r.Today()}
@@ -1416,7 +1416,7 @@ func CheckMember(ctx context.Context, profiles profilestore.Store, org string, e
 		if err := leftMember(ctx, r, org, r.Label(), emails); err != nil {
 			return err
 		}
-		return notMember(ctx, org, r.Label(), emails)
+		return notMember(ctx, r, org, r.Label(), emails)
 	}
 	return addressClash(ctx, r, emails, a.ID.String())
 }
@@ -1429,7 +1429,7 @@ func leftMember(ctx context.Context, r profilestore.Roster, org, label string, e
 	for _, e := range emails[:min(1, len(emails))] {
 		for _, ref := range []string{"email:" + e, humanKeyPrefix + e} {
 			a, err := r.ResolveActor(ctx, ref)
-			if err != nil || isMember(ctx, r, a) {
+			if err != nil || isMember(ctx, r, a) || !hasLeft(ctx, r, a) {
 				continue
 			}
 			since := ""
@@ -1441,10 +1441,33 @@ func leftMember(ctx context.Context, r profilestore.Roster, org, label string, e
 				handle = "@" + h
 			}
 			return errs.New(errs.Refused, e+" is on the roster of "+label+" but marked as left"+since+"; nothing was written").
-				WithHint("ask an admin of " + org + " to run: lore actor rejoin --actor " + handle + " --type employee (or contractor, intern, client_contact), then run the join line again")
+				WithHint("ask an admin of " + org + " to run: lore actor rejoin --actor " + handle + " --type employee (or contractor, intern, client_contact), then lore sync (their rejoin reaches you only with it); then run the join line again")
 		}
 	}
 	return nil
+}
+
+// hasLeft reports whether a is out of the org: status left or archived,
+// or stints that all ended. A person with no stint at all never left
+// (devco D-1082: the own registration `lore org import` writes before an
+// admin's member add arrives has no stint, and its join was refused as
+// "marked as left" with a rejoin line); the store authority's left rule
+// and the push hold agree.
+func hasLeft(ctx context.Context, r profilestore.Roster, a row.Row) bool {
+	if !teamprofile.Pickable(teamprofile.StatusOf(a.Fields)) {
+		return true
+	}
+	rows, err := r.List(ctx, schema.TableActorPeriods)
+	if err != nil {
+		return false
+	}
+	stints := 0
+	for _, p := range rows {
+		if fieldText(p, schema.FieldPeriodActor) == a.ID.String() {
+			stints++
+		}
+	}
+	return stints > 0
 }
 
 // memberEmails are the normalized, distinct addresses of emails.
@@ -1480,10 +1503,28 @@ func findMember(ctx context.Context, r profilestore.Roster, emails []string) (ro
 // in each) needs nothing more, the identity step is answered again with
 // that address (devco N-4: the hint only asked the admin to add the
 // address given, which for a second org was the first org's address).
-func notMember(ctx context.Context, org, label string, emails []string) error {
+func notMember(ctx context.Context, r profilestore.Roster, org, label string, emails []string) error {
 	setup := cmp.Or(joinSetupOf(ctx), op.SetupOf(ctx), org)
+	// devco D-1082: member add commits in the admin's clone; the person
+	// sees it only after the admin's lore sync, so every hint names both.
+	admin := "ask an admin of " + org + " to run: lore member add --email " + emails[0] + ", then lore sync (an add they already made reaches you only with their lore sync); then run the join line again"
+	if registeredWithoutStint(ctx, r, emails[0]) {
+		return errs.New(errs.NotFound, emails[0]+" is not a member of "+label+" yet: the roster read here has your own registration (lore org import) but no stint, which only an admin's lore member add gives; nothing was written").
+			WithHint(admin)
+	}
 	return errs.New(errs.NotFound, strings.Join(emails, ", ")+" is not a member of "+label+"; nothing was written").
-		WithHint("if the admin of " + org + " added you under another email, answer the identity step with it: lore setup apply --setup " + setup + " --step identity --answers '{\"email\":\"<that email>\"}', then run the join line again; else ask an admin to run: lore member add --email " + emails[0] + ", then lore setup join again (an outsider joins with an invite line instead)")
+		WithHint("if the admin of " + org + " added you under another email, answer the identity step with it: lore setup apply --setup " + setup + " --step identity --answers '{\"email\":\"<that email>\"}', then run the join line again; else " + admin + " (an outsider joins with an invite line instead)")
+}
+
+// registeredWithoutStint reports whether email names an actor on r that
+// is neither a member nor left: registered, never given a stint.
+func registeredWithoutStint(ctx context.Context, r profilestore.Roster, email string) bool {
+	for _, ref := range []string{"email:" + email, humanKeyPrefix + email} {
+		if a, err := r.ResolveActor(ctx, ref); err == nil && !isMember(ctx, r, a) && !hasLeft(ctx, r, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // joinSetupKey carries the setup a join step saves for (WithJoinSetup).
