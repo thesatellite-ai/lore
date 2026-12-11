@@ -1075,8 +1075,32 @@ func TestJoinOfALeaverNamesLeft(t *testing.T) {
 	wantCode(t, "join of a leaver", err, errs.Refused)
 	var e *errs.Error
 	if !errors.As(err, &e) || !strings.Contains(e.Message, "marked as left since 2026-11-05") || strings.Contains(e.Message, "not a member") ||
-		!strings.Contains(e.Hint, "lore actor rejoin --actor @ann --type employee") {
+		!strings.Contains(e.Hint, "lore actor rejoin --actor @ann --type employee") || !strings.Contains(e.Hint, "then lore sync") {
 		t.Errorf("refusal = %v; want the left cause and the admin's rejoin line", err)
+	}
+}
+
+// TestJoinOfARegisteredNonMemberIsNotLeft: devco D-1082. A person who ran
+// lore org import before the admin's member add reached the store has
+// their own actor row and no stint; their join was refused "on the roster
+// but marked as left" with an admin's rejoin line. They never left: the
+// refusal says they are not a member yet and names member add and the
+// admin's lore sync. Nothing is written.
+func TestJoinOfARegisteredNonMemberIsNotLeft(t *testing.T) {
+	x := newFixture(t)
+	delete(x.e.origins, "agency")
+	x.joiner()
+	x.e.ensureActor(humanKeyPrefix+"ann@agency.example", "ann") // her own lore org import, no stint
+	rows, pushes := len(x.e.All(schema.TableActorPeriods)), x.e.Pushes
+	_, err := ApplyJoinMember(context.Background(), x.joinDeps(), MemberJoinRequest{Org: "agency", Store: storeURL, Emails: []string{"ann@agency.example"}, Name: "Ann", Handle: "ann"})
+	wantCode(t, "join of a registered non-member", err, errs.NotFound)
+	var e *errs.Error
+	if !errors.As(err, &e) || strings.Contains(e.Message, "left") || !strings.Contains(e.Message, "is not a member of agency") || !strings.Contains(e.Message, "no stint") ||
+		!strings.Contains(e.Hint, "lore member add --email ann@agency.example, then lore sync") || strings.Contains(e.Hint, "rejoin") {
+		t.Errorf("refusal = %v; want not a member yet, member add and the admin's lore sync, no left and no rejoin", err)
+	}
+	if got := len(x.e.All(schema.TableActorPeriods)); got != rows || x.e.Pushes != pushes {
+		t.Errorf("a refused join wrote: stints %d -> %d, pushes %d -> %d", rows, got, pushes, x.e.Pushes)
 	}
 }
 
