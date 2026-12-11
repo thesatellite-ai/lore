@@ -10,16 +10,20 @@ import (
 	"github.com/thesatellite-ai/lore/model/errs"
 )
 
-// dataIgnoreRepo is a git checkout with a lore project at its top.
+// dataIgnoreTask is the one task row file dataIgnoreRepo holds.
+const dataIgnoreTask = ".lore/data/tasks/tsk_0001.json"
+
+// dataIgnoreRepo is a git checkout with a lore project at its top that
+// holds real row files (_meta.json and one task): only files that exist
+// are ever reported (devco:D-1081).
 func dataIgnoreRepo(t *testing.T) string {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	root := t.TempDir()
 	gitT(t, root, "init", "-q")
-	if err := os.MkdirAll(filepath.Join(root, ".lore", "data", "tasks"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	writeIgnore(t, root, ".lore/data/_meta.json", "{}\n")
+	writeIgnore(t, root, dataIgnoreTask, "{}\n")
 	return root
 }
 
@@ -53,7 +57,7 @@ func TestEnsureDataNotIgnored(t *testing.T) {
 		{name: "rule only in info/exclude: .gitignore created", files: map[string]string{".git/info/exclude": "*.json\n"}, changed: true, gitignore: "!.lore/data/**"},
 		{name: "whole .lore/ excluded: edit undone", files: map[string]string{".gitignore": "# mine\n.lore/\n"}, stillHas: ".gitignore:2:.lore/"},
 		{name: "whole .lore/ in exclude: no .gitignore made", files: map[string]string{".git/info/exclude": ".lore/\n"}, stillHas: "exclude:1:.lore/"},
-		{name: "nested rule wins over the block: edit undone", files: map[string]string{".lore/data/tasks/.gitignore": "*.json\n"}, stillHas: "tasks/sample.json (ignored by .lore/data/tasks/.gitignore:1:*.json)"},
+		{name: "nested rule wins over the block: edit undone", files: map[string]string{".lore/data/tasks/.gitignore": "*.json\n"}, stillHas: dataIgnoreTask + " (ignored by .lore/data/tasks/.gitignore:1:*.json)"},
 		{name: "negation already there", files: map[string]string{".gitignore": "*.json\n!.lore/data/**\n"}},
 	}
 	for _, c := range cases {
@@ -122,5 +126,54 @@ func TestSyncRefusesIgnoredData(t *testing.T) {
 	// Not a lore project: nothing to check.
 	if err := (liveSync{h: &liveHost{cfg: LiveConfig{WorkDir: t.TempDir()}}}).refuseIgnoredData(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestSyncLinkedRepoIgnoredLoreDir (devco:D-1081, issue #271): in a repo
+// linked to a store, whose .lore/ holds only stores.yaml and whose
+// .gitignore excludes /.lore/ on purpose, `lore sync` refused with
+// E_SYNC_DATA_IGNORED naming .lore/data files that did not exist, and
+// pushed not even the store, while the commit hook's wiring called the
+// same repo private and carried on. Now both ask one rule over real
+// files: nothing is ignored there, the sync goes on, the re-include step
+// leaves .gitignore alone. A repo whose rows do live in its ignored
+// .lore/data is still refused, naming exactly its real files.
+// Break-verified: with ignoredData/stillIgnoredData on the probes again
+// the linked case fails (every probe path) and the own-rows case lists
+// _purged.json and <table>/sample.json, which do not exist.
+func TestSyncLinkedRepoIgnoredLoreDir(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	linked := t.TempDir()
+	gitT(t, linked, "init", "-q")
+	writeIgnore(t, linked, ".lore/stores.yaml", "stores: []\n")
+	writeIgnore(t, linked, ".gitignore", "/.lore/\n")
+	l := liveSync{h: &liveHost{cfg: LiveConfig{WorkDir: linked}}}
+	if err := l.refuseIgnoredData(ctx); err != nil {
+		t.Fatalf("linked repo: sync refused: %v", err)
+	}
+	for _, fix := range []bool{false, true} { // the wiring's read and install look
+		if still, err := stillIgnoredData(ctx, linked, fix); err != nil || len(still) != 0 {
+			t.Fatalf("linked repo, fix=%v: still ignored %v, %v; want none", fix, still, err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(linked, ".gitignore")); string(b) != "/.lore/\n" {
+		t.Fatalf("linked repo: .gitignore changed to %q", b)
+	}
+
+	own := dataIgnoreRepo(t)
+	writeIgnore(t, own, ".gitignore", "/.lore/\n")
+	err := (liveSync{h: &liveHost{cfg: LiveConfig{WorkDir: own}}}).refuseIgnoredData(ctx)
+	if errs.CodeOf(err) != errs.SyncDataIgnored {
+		t.Fatalf("own rows ignored: got %v, want E_SYNC_DATA_IGNORED", err)
+	}
+	want := "nothing was pushed:\n  .lore/data/_meta.json (ignored by .gitignore:1:/.lore/)\n  " + dataIgnoreTask + " (ignored by .gitignore:1:/.lore/)"
+	if msg := err.Error(); !strings.Contains(msg, want) || strings.Contains(msg, "sample.json") || strings.Contains(msg, "_purged.json") || strings.Contains(msg, "more") {
+		t.Fatalf("own rows ignored: refusal must name exactly the real files:\n%s", msg)
+	}
+	hook, herr := stillIgnoredData(ctx, own, false)
+	if herr != nil || len(hook) != 2 {
+		t.Fatalf("own rows ignored: the wiring's look = %v, %v; want the same 2 real files as sync", hook, herr)
 	}
 }
