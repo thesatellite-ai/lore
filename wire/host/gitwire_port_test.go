@@ -372,10 +372,14 @@ func TestGitWireHooksDirHonoursHooksPath(t *testing.T) {
 
 // TestGitWireDataUnignoreKeepsOSJunkIgnored: re-including .lore/data never
 // re-includes OS junk (.DS_Store, ._ files, Thumbs.db); real rows are
-// committed.
+// committed. The repo holds a data folder: one without it keeps its rows
+// elsewhere and gets no .gitignore edit (devco:D-1081).
 func TestGitWireDataUnignoreKeepsOSJunkIgnored(t *testing.T) {
 	dir := t.TempDir()
 	gitT(t, dir, "init", "-q")
+	if err := os.MkdirAll(filepath.Join(dir, ".lore", "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("_*\n.DS_Store\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
