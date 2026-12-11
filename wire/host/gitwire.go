@@ -993,7 +993,7 @@ func (s *liveSession) sayPrivate(ctx context.Context, root, stamp, fp string) {
 	if wire.ReadNoticeSaid(s.h.cfg.Home, stamp+privateNoticeSuffix, fp) {
 		return
 	}
-	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root)))
+	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root), wire.HoldsLoreData(root)))
 	wire.MarkReadNotice(s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
 }
 

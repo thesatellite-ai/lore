@@ -15,7 +15,11 @@ package dataignore
 import (
 	"bytes"
 	"context"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
@@ -117,4 +121,59 @@ func Ignored(ctx context.Context, root string, paths []string) (map[string]strin
 		res[string(f[i+3])] = string(f[i]) + ":" + string(f[i+1]) + ":" + pattern
 	}
 	return res, nil
+}
+
+// tmpPrefix starts rowfs's in-flight tmp file names (a write killed
+// mid-way leaves one until the next locked write sweeps it): never a row,
+// and kept out of git by lore's own DataTmpLine rule.
+const tmpPrefix = ".tmp-"
+
+// RowFiles lists the lore files that exist under root's data folder
+// (dataRel, a slash path relative to root), as slash paths relative to
+// root, sorted. A root without that folder has none: its rows live
+// elsewhere (a repo linked to a store keeps only .lore/stores.yaml), so
+// there is nothing of its own git could leave out (devco:D-1081).
+func RowFiles(root, dataRel string) ([]string, error) {
+	base := filepath.Join(root, filepath.FromSlash(dataRel))
+	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
+		return nil, nil
+	}
+	var out []string
+	err := filepath.WalkDir(base, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() || strings.HasPrefix(d.Name(), tmpPrefix) {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rel = filepath.ToSlash(rel); IsRowFile(rel) {
+			out = append(out, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, errs.Wrap(errs.Internal, "list "+dataRel, err)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// IgnoredRowFiles is the one answer to "does git leave out lore files this
+// repo must commit?" (devco:D-1081): each lore file that exists under
+// root's data folder and git ignores, mapped to the rule responsible
+// ("<source>:<line>:<pattern>"). `lore sync`'s refusal, the git wiring a
+// write or a hook runs, and a read's warning all ask it, so they never
+// disagree, and what they name is always a real file. A repo with no data
+// folder of its own (its rows live in a linked store) gets none, whatever
+// its .gitignore says: ignoring .lore/ there hides nothing.
+func IgnoredRowFiles(ctx context.Context, root, dataRel string) (map[string]string, error) {
+	files, err := RowFiles(root, dataRel)
+	if err != nil || len(files) == 0 {
+		return nil, err
+	}
+	return Ignored(ctx, root, files)
 }

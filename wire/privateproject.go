@@ -138,11 +138,18 @@ func RepoMayHoldLoreFiles(ctx context.Context, root string) bool {
 // ignored .lore/ before D-500, devco D-513) and names the rule that does
 // it (rule as git check-ignore -v gives it, "<source>:<line>:<pattern>";
 // "" when git could not say), so init reports the ignore and what lore
-// does about it in one message, not two.
-func PrivateProjectNotice(root, rule string) string {
+// does about it in one message, not two. holdsData is HoldsLoreData(root):
+// a repo with no data folder of its own keeps its rows in a linked store,
+// which `lore sync` still exchanges, so the line says that instead of
+// "nothing reaches teammates" (devco:D-1081: sync agrees with it now).
+func PrivateProjectNotice(root, rule string, holdsData bool) string {
 	by := ""
 	if rule != "" {
 		by = " (ignored by " + rule + ")"
 	}
-	return "git ignores lore data in " + root + by + ", so lore treats this project as private to this machine: it writes no pointer block, no .gitattributes lines and no hook block into the repo's tracked files; your agent reads the notes through its git-excluded local file (CLAUDE.local.md for Claude Code) or `lore context`, and nothing reaches teammates (to share them, remove that rule)"
+	head := "git ignores lore data in " + root + by + ", so lore treats this project as private to this machine: it writes no pointer block, no .gitattributes lines and no hook block into the repo's tracked files; your agent reads the notes through its git-excluded local file (CLAUDE.local.md for Claude Code) or `lore context`"
+	if !holdsData {
+		return head + "; this repo keeps no rows of its own (they live in its linked store, which `lore sync` still sends to teammates)"
+	}
+	return head + ", and nothing reaches teammates (to share them, remove that rule)"
 }
