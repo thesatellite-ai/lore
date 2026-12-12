@@ -51,12 +51,6 @@ const (
 // ask searches only the personal store (found by this story, 2026-12-12).
 const lcPendingTeammate = "lifecycle-teammate-ignored-link"
 
-// lcPendingTag names the open finding the rows step works around: in a
-// linked repo `lore tag add` with no --to writes the repo (refused
-// E_STORE_READ_ONLY when the repo keeps no data of its own), while every
-// other add writes the linked folder (found by this story, 2026-12-12).
-const lcPendingTag = "lifecycle-tag-add-default"
-
 var (
 	lcAlice = journeys.Person{Name: "Alice Doe", Email: "alice@acme.example", Login: "alice-gh"}
 	lcBob   = journeys.Person{Name: "Bob Roe", Email: "bob@acme.example", Login: "bob-gh"}
@@ -333,14 +327,12 @@ func (w *lcWorld) rows(n int) {
 		{"billing", "Rate-limit the billing API", "the billing worker retries a failed invoice every 45 seconds", "how often does the billing worker retry a failed invoice"},
 	}
 	tp := topics[n-1]
-	// a tag as a person adds it: no --to. In a linked repo every other add
-	// writes the linked folder; tag add writes the repo, which a linked repo
-	// with no data of its own refuses (lcPendingTag): then the folder.
-	if r := w.lore("tag", "add", "--name", tp.tag); r.Code != 0 && w.st.linked {
-		journeys.Pending(t, lcPendingTag, "lore tag add with no --to in a linked repo writes the linked folder, as every other add does", func(tb testing.TB) { r.OK(tb) })
-		w.lore("tag", "add", "--name", tp.tag, "--to", lcFolder).OK(t)
-	} else {
-		r.OK(t)
+	// a tag as a person adds it: no --to. In a linked repo it goes to the
+	// linked folder, as every other add does (devco:D-1085: it wrote the
+	// repo, refused E_STORE_READ_ONLY when the repo kept no data of its own).
+	r := w.lore("tag", "add", "--name", tp.tag).OK(t)
+	if w.st.linked {
+		r.Never(t, ".lore/data/tags")
 	}
 	task := w.add([]string{"task", "add", "--title", tp.task, "--commitment", "accepted", "--body", "lifecycle batch " + fmt.Sprint(n)}, "", "")
 	w.lore("tag", "attach", "--on-id", task.ID, "--tag", tp.tag).OK(t)
