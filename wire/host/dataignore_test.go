@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,7 +69,7 @@ func TestEnsureDataNotIgnored(t *testing.T) {
 			}
 			gi := filepath.Join(root, ".gitignore")
 			before, berr := os.ReadFile(filepath.Clean(gi))
-			changed, still, err := EnsureDataNotIgnored(context.Background(), root)
+			changed, still, err := EnsureDataNotIgnored(context.Background(), root, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +91,7 @@ func TestEnsureDataNotIgnored(t *testing.T) {
 				t.Fatalf(".gitignore lacks %q:\n%s", c.gitignore, after)
 			}
 			// Run twice: the block is never added a second time.
-			if again, _, _ := EnsureDataNotIgnored(context.Background(), root); again {
+			if again, _, _ := EnsureDataNotIgnored(context.Background(), root, nil); again {
 				t.Fatal("a second run changed .gitignore again")
 			}
 		})
@@ -154,7 +155,7 @@ func TestSyncLinkedRepoIgnoredLoreDir(t *testing.T) {
 		t.Fatalf("linked repo: sync refused: %v", err)
 	}
 	for _, fix := range []bool{false, true} { // the wiring's read and install look
-		if still, err := stillIgnoredData(ctx, linked, fix); err != nil || len(still) != 0 {
+		if still, err := stillIgnoredData(ctx, linked, fix, nil); err != nil || len(still) != 0 {
 			t.Fatalf("linked repo, fix=%v: still ignored %v, %v; want none", fix, still, err)
 		}
 	}
@@ -172,8 +173,68 @@ func TestSyncLinkedRepoIgnoredLoreDir(t *testing.T) {
 	if msg := err.Error(); !strings.Contains(msg, want) || strings.Contains(msg, "sample.json") || strings.Contains(msg, "_purged.json") || strings.Contains(msg, "more") {
 		t.Fatalf("own rows ignored: refusal must name exactly the real files:\n%s", msg)
 	}
-	hook, herr := stillIgnoredData(ctx, own, false)
+	hook, herr := stillIgnoredData(ctx, own, false, nil)
 	if herr != nil || len(hook) != 2 {
 		t.Fatalf("own rows ignored: the wiring's look = %v, %v; want the same 2 real files as sync", hook, herr)
+	}
+}
+
+// TestSyncLinkedRepoLeftoverData (devco:D-1083, issue #271 reopened): a
+// repo that kept rows in .lore/data before it was linked to a store, then
+// moved every row there, still holds lore's own files (_meta.json, 5
+// actors, a project, a tag, 92 entity_tags links of moved rows). With
+// /.lore/ ignored, `lore sync` refused E_SYNC_DATA_IGNORED naming them and
+// pushed not even the store, while the commit hook called the repo
+// private and carried on. Now sync, the wiring's read and install looks
+// (the hook's) all ask the one rule: linked, so nothing is ignored, and
+// .gitignore is left as it is. The same files in a repo that is not
+// linked are real rows: still refused, naming them.
+// Break-verified: with v0.1.90's rule (no link answer) the linked sync
+// refuses naming .lore/data/_meta.json and "and 95 more".
+func TestSyncLinkedRepoLeftoverData(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	shape := func() string {
+		root := t.TempDir()
+		gitT(t, root, "init", "-q")
+		writeIgnore(t, root, ".lore/data/_meta.json", "{}\n")
+		writeIgnore(t, root, ".lore/data/projects/prj_0001.json", "{}\n")
+		writeIgnore(t, root, ".lore/data/tags/tag_0001.json", "{}\n")
+		for i := range 5 {
+			writeIgnore(t, root, ".lore/data/actors/act_"+strconv.Itoa(1000+i)+".json", "{}\n")
+		}
+		for i := range 92 {
+			writeIgnore(t, root, ".lore/data/entity_tags/etg_"+strconv.Itoa(1000+i)+".json", "{}\n")
+		}
+		writeIgnore(t, root, ".gitignore", "/.lore/\n")
+		return root
+	}
+	linkedFn := func(context.Context) bool { return true }
+	linked := shape()
+	l := liveSync{h: &liveHost{cfg: LiveConfig{WorkDir: linked, RepoLinked: linkedFn}}}
+	if err := l.refuseIgnoredData(ctx); err != nil {
+		t.Fatalf("linked repo with leftovers: sync refused: %v", err)
+	}
+	for _, fix := range []bool{false, true} { // the hook's and a write's read look, the install step
+		if still, err := stillIgnoredData(ctx, linked, fix, linkedFn); err != nil || len(still) != 0 {
+			t.Fatalf("linked repo, fix=%v: still ignored %d files, %v; want none", fix, len(still), err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(linked, ".gitignore")); string(b) != "/.lore/\n" {
+		t.Fatalf("linked repo: .gitignore changed to %q", b)
+	}
+
+	own := shape()
+	err := (liveSync{h: &liveHost{cfg: LiveConfig{WorkDir: own, RepoLinked: func(context.Context) bool { return false }}}}).refuseIgnoredData(ctx)
+	if errs.CodeOf(err) != errs.SyncDataIgnored {
+		t.Fatalf("not linked: got %v, want E_SYNC_DATA_IGNORED", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, ".lore/data/_meta.json (ignored by .gitignore:1:/.lore/)") || !strings.Contains(msg, "and 95 more") {
+		t.Fatalf("not linked: refusal must name the real files:\n%s", msg)
+	}
+	hook, herr := stillIgnoredData(ctx, own, false, nil)
+	if herr != nil || len(hook) != 100 {
+		t.Fatalf("not linked: the wiring's look = %d files, %v; want the same 100 as sync", len(hook), herr)
 	}
 }

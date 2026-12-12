@@ -383,7 +383,7 @@ func TestGitWireDataUnignoreKeepsOSJunkIgnored(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("_*\n.DS_Store\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	changed, still, err := EnsureDataNotIgnored(context.Background(), dir)
+	changed, still, err := EnsureDataNotIgnored(context.Background(), dir, nil)
 	if err != nil || !changed || len(still) != 0 {
 		t.Fatalf("re-include: changed=%v still=%v err=%v", changed, still, err)
 	}

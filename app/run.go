@@ -253,6 +253,9 @@ func run(ctx context.Context, args []string) (code int) {
 		PushHold: func(ctx context.Context) (time.Time, string, bool) { return app.LivePushHold(ctx) },
 		// J-11: a link of a client repo with no .lore/ installs the leak guard there.
 		ClientRepo: clientRepo,
+		// devco:D-1083: a repo an org link names keeps its rows in the store,
+		// so nothing in its ignored .lore/ blocks lore sync.
+		RepoLinked: func(ctx context.Context) bool { return org.LinkTarget(ctx) != "" },
 		// devco:D-1046: a client repo's landing asks before pushing to its default branch.
 		LandAsk: landAsk,
 		// devco:D-1029: a read fetches its stores.yaml and personal store clones at once.

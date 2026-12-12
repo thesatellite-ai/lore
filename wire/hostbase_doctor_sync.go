@@ -192,6 +192,18 @@ func (a *App) doctorSync(ctx context.Context, warn, note func(string)) *opsdocto
 			}
 		}
 	}
+	// devco:D-1083 (dataignore.IgnoredRowFiles, the rule lore sync asks): a
+	// repo linked to a store keeps its rows there, so nothing its ignored
+	// .lore/data still holds is "never shared"; asked once, only when git
+	// ignores something
+	linkAsked, isLinked := false, false
+	linked := func() bool {
+		if !linkAsked {
+			linkAsked = true
+			isLinked = a.opts.RepoLinkTarget != nil && a.opts.RepoLinkTarget(ctx) != ""
+		}
+		return isLinked
+	}
 	if out, gerr := git("status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all", "--", dataRel); gerr == nil {
 		entries := nulFields(out)
 		for i := 0; i < len(entries); i++ {
@@ -201,7 +213,7 @@ func (a *App) doctorSync(ctx context.Context, warn, note func(string)) *opsdocto
 			switch {
 			case dataignore.IsOSJunk(p): // OS clutter: not lore's, ignored or not
 			case strings.HasPrefix(e, gitStatusIgnored):
-				if dataignore.IsRowFile(p) {
+				if dataignore.IsRowFile(p) && !linked() {
 					s.DataIgnored = true // a real row file git will not take
 				}
 			default:
@@ -224,7 +236,11 @@ func (a *App) doctorSync(ctx context.Context, warn, note func(string)) *opsdocto
 			probes[i] = dataRel + strings.TrimPrefix(p, dataignore.DataRel)
 		}
 		var perr error
-		if hit, perr = dataignore.Ignored(ctx, dir, probes); perr == nil && len(hit) > 0 {
+		switch hit, perr = dataignore.Ignored(ctx, dir, probes); {
+		case perr != nil || len(hit) == 0:
+		case linked():
+			hit = nil // devco:D-1083: its rows live in the store
+		default:
 			s.DataIgnored = true // a whole kind of lore file is ignored
 		}
 	}
