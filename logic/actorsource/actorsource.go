@@ -23,6 +23,7 @@ package actorsource
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/model/hlc"
@@ -92,6 +93,24 @@ func SplitAliases(s string) []string {
 		}
 	}
 	return out
+}
+
+// AliasesJSON is the keys of a key_aliases value as a row file holds it:
+// the text SplitAliases reads (what lore writes) or a JSON list of keys
+// (a hand-made row). Anything else is none. Why (devco:D-1087): the
+// roster readers that decide who is an admin or on a team decoded the
+// text into a list, which failed on every actor whose email had changed,
+// so such a person lost their role and teams in the org file's eyes.
+func AliasesJSON(raw []byte) []string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return SplitAliases(text)
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return SplitAliases(strings.Join(list, AliasSep))
+	}
+	return nil
 }
 
 // Source is where an actor's truth lives, as this machine sees it.

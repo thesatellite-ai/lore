@@ -83,7 +83,7 @@ type ResAddIn struct {
 	Kind string   `json:"kind" arg:"0" desc:"the kind (name or knd_ id)"`
 	Name string   `json:"name" arg:"1" desc:"the resource name (snake_case, or DNS / IP under the kind's name format)"`
 	Set  []string `json:"set,omitempty" flag:"set" desc:"field=value (repeatable; ref fields take resource names)"`
-	To   string   `json:"to,omitempty" flag:"to" desc:"where the row is written (repo, <store>, <store>/<folder>; default repo)"`
+	To   string   `json:"to,omitempty" flag:"to" desc:"where the row is written (repo, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 	ResValueFlags
 	// MetaFlags: --meta, --meta-json, --meta-stdin (engine binds them, R13).
 	engine.MetaFlags
@@ -1130,7 +1130,7 @@ func (o ops) resAdd(ctx context.Context, in ResAddIn) (RowOut, error) {
 	if err = checkResourceName(d, in.Name); err != nil {
 		return RowOut{}, err
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableResources)
 	if herr != nil {
 		return RowOut{}, herr
 	}

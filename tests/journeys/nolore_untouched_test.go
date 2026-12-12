@@ -11,7 +11,7 @@ package journeys
 // the link's resolution leave its tree byte-identical.
 //
 // S-2 widens it to the standing rule: EVERY registry operation that is not
-// init, setup or link, run in such a linked repo, leaves it byte-identical
+// init, setup or org link, run in such a linked repo, leaves it byte-identical
 // (internal/untouchedwalk; app's TestUntouchedRepoEveryCommand walks a repo
 // no link names).
 
@@ -109,7 +109,7 @@ func TestJourneyNoLoreRepoUntouched(t *testing.T) {
 	})
 
 	w.Step("day3/every-command-leaves-the-linked-repo-alone", func() {
-		// S-2: every registry operation but init, setup and link, each in
+		// S-2: every registry operation but init, setup and org link, each in
 		// its own copy of the linked clone (in the setup's folders, so the
 		// link resolves), nlWalkers at a time on lee's machine
 		quiet := filepath.Join(parent, "quiet")

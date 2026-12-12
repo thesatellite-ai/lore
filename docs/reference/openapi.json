@@ -31698,7 +31698,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "store to write to (a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
                   },
                   "yes": {
                     "type": "boolean",
@@ -38773,7 +38773,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "where the key row is written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the key row is written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "type": {
                     "type": "string",
@@ -38939,7 +38939,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place that takes them (default repo)"
+                    "description": "the place that takes them (default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -39965,7 +39965,7 @@
                   },
                   "in": {
                     "type": "string",
-                    "description": "the place whose key rows are rebuilt (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "the place whose key rows are rebuilt (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -40192,7 +40192,7 @@
                   },
                   "in": {
                     "type": "string",
-                    "description": "the place whose rows are checked (default repo)"
+                    "description": "the place whose rows are checked (default: the store folder this repo is linked to, else repo)"
                   },
                   "to": {
                     "type": "string",
@@ -57050,7 +57050,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e, \u003cstore\u003e/org; default repo)"
+                    "description": "the place (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e, \u003cstore\u003e/org; default: the store folder this repo is linked to, else repo)"
                   },
                   "value": {
                     "type": "string",
@@ -57212,7 +57212,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place whose row is removed (default repo)"
+                    "description": "the place whose row is removed (default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -66552,7 +66552,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "where the kind row is written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the kind row is written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -68290,7 +68290,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "where the row is written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the row is written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -68454,7 +68454,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place that takes them (default repo)"
+                    "description": "the place that takes them (default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -68808,7 +68808,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "where the new row is written (default repo)"
+                    "description": "where the new row is written (default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -69162,7 +69162,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "where the rows are written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the rows are written (repo, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "upsert_by": {
                     "type": "string",
@@ -69802,7 +69802,7 @@
                 "properties": {
                   "in": {
                     "type": "string",
-                    "description": "the place whose resources are checked (default repo)"
+                    "description": "the place whose resources are checked (default: the store folder this repo is linked to, else repo)"
                   },
                   "store": {
                     "type": "string",
@@ -81843,7 +81843,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place whose rule row is written (repo, me, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "the place whose rule row is written (repo, me, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -82021,7 +82021,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place whose rule row is written (repo, me, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "the place whose rule row is written (repo, me, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -82184,7 +82184,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "the place (default repo; --to me: your own captures only)"
+                    "description": "the place (default: the store folder this repo is linked to, else repo; --to me: your own captures only)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -82346,7 +82346,7 @@
                 "properties": {
                   "to": {
                     "type": "string",
-                    "description": "the place (default repo)"
+                    "description": "the place (default: the store folder this repo is linked to, else repo)"
                   },
                   "yes": {
                     "type": "boolean",
@@ -101304,7 +101304,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "store to write to (a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
                   },
                   "yes": {
                     "type": "boolean",
@@ -104643,7 +104643,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "store to write to (default repo)"
+                    "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
                   }
                 },
                 "required": [
@@ -105519,7 +105519,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "store to write to (default repo)"
+                    "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
                   }
                 },
                 "additionalProperties": false
@@ -107636,7 +107636,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "store to write to (default repo)"
+                    "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
                   },
                   "where": {
                     "type": "array",
@@ -108201,7 +108201,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "store to write to (default repo)"
+                    "description": "where the row is written: a name from .lore/stores.yaml, me, \u003cstore\u003e/\u003cfolder\u003e, or repo (this repo's .lore/data); default: the store folder this repo is linked to (where its reads come from), else the repo"
                   },
                   "where": {
                     "type": "array",
@@ -130449,7 +130449,7 @@
                   },
                   "to": {
                     "type": "string",
-                    "description": "where the variable lives (repo, me, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default repo)"
+                    "description": "where the variable lives (repo, me, \u003cstore\u003e, \u003cstore\u003e/\u003cfolder\u003e; default: the store folder this repo is linked to, else repo)"
                   },
                   "type": {
                     "type": "string",

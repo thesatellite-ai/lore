@@ -130,8 +130,10 @@ vars:
     stories-an        4   test:stories:an PARALLEL=8
     stories-bl        4   test:stories:bl PARALLEL=8
     stories-o         4   test:stories:o PARALLEL=8
+    stories-og        4   test:stories:og PARALLEL=8
     stories-oz        4   test:stories:oz PARALLEL=8
     stories-wuct      4   test:stories:wuct PARALLEL=8
+    stories-wam       2   test:stories:wam PARALLEL=8
     stories           4   test:stories:rest PARALLEL=8
     journey-teamlead  3   test:journeys:teamlead PARALLEL=2
     journey-solo      2   test:journeys:solo PARALLEL=4
@@ -790,7 +792,7 @@ tasks:
   # the same story O just as slowly at that load), the part had simply grown to two gates'
   # worth of story O at a load the gate meets most days, so it runs as two steps: stories-an
   # (A to N, landings BL the largest) and stories-o (owner shape O alone; since devco D-882
-  # stories-o and stories-oz).
+  # stories-o and stories-oz, since devco D-1088 stories-o, stories-og and stories-oz).
   # Counted at the slowdown that same gate measured (devco D-811: the stories parts that are
   # many tests ran about 3.4 times their count, story WW's matrices about 1.5), stories-an and
   # the catch-all were still over 70 % of their limit (the catch-all ran 891 s of its 900), so
@@ -809,21 +811,29 @@ tasks:
         vars: {PART: bl, FILTER: "-run '^TestStoryBL'", PARALLEL: "{{.PARALLEL}}"}
 
   # Story O grew to 66 tests (about 12 of its 15 minutes counted at the gate's slowdown, devco
-  # D-882), so it runs in two steps by measured time: stories-o the O stories A to N
-  # (TestStoryOActor… to TestStoryONo…), stories-oz every other O story (the owner shape
-  # TestStoryOOwnerShape, the personal store, the team store, …, and every O story added later
-  # under a name past N).
+  # D-882), so it ran in two steps by measured time; at 135 O stories stories-o (A to N, 81 of them) was at 62 %
+  # of its limit (devco D-1088), so it runs in three, about 5 minutes each counted: stories-o the
+  # O stories A to F (TestStoryOActor… to TestStoryOFix…), stories-og G to O (the leak guards,
+  # the linked repos, the owner shape TestStoryOOwnerShape), stories-oz every other O story (the
+  # personal and team stores, the squash and sync stories, and every O story added later under
+  # a name past O).
   test:stories:o:
-    desc: "Story O (the owner-shaped machine: personal, team and linked stores on one box), its stories A to N (TestStoryOA… to TestStoryON…): the first of story O's two parts"
+    desc: "Story O (the owner-shaped machine: personal, team and linked stores on one box), its stories A to F (TestStoryOA… to TestStoryOF…): the first of story O's three parts"
     cmds:
       - task: test:stories:part
-        vars: {PART: o, FILTER: "-run '^TestStoryO[A-N]'", PARALLEL: "{{.PARALLEL}}"}
+        vars: {PART: o, FILTER: "-run '^TestStoryO[A-F]'", PARALLEL: "{{.PARALLEL}}"}
+
+  test:stories:og:
+    desc: "Story O's stories G to O (TestStoryOH… to TestStoryOO…, the leak guards, linked repos and the owner shape TestStoryOOwnerShape): the second of story O's three parts"
+    cmds:
+      - task: test:stories:part
+        vars: {PART: og, FILTER: "-run '^TestStoryO[G-O]'", PARALLEL: "{{.PARALLEL}}"}
 
   test:stories:oz:
-    desc: "Story O's every other story (the owner shape TestStoryOOwnerShape, the personal and team stores, every O story not named A to N): the second of story O's two parts"
+    desc: "Story O's every other story (the personal and team stores, the squash and sync stories, every O story not named A to O): the third of story O's three parts"
     cmds:
       - task: test:stories:part
-        vars: {PART: oz, FILTER: "-run '^TestStoryO' -skip '^TestStoryO[A-N]'", PARALLEL: "{{.PARALLEL}}"}
+        vars: {PART: oz, FILTER: "-run '^TestStoryO' -skip '^TestStoryO[A-O]'", PARALLEL: "{{.PARALLEL}}"}
 
   test:stories:wuct:
     desc: "The W stories WU and WCT (the use and count passes from every place a person stands): a catch-all part of their own"
@@ -831,11 +841,24 @@ tasks:
       - task: test:stories:part
         vars: {PART: wuct, FILTER: "-run '^TestStoryW(U|CT)'", PARALLEL: "{{.PARALLEL}}"}
 
-  test:stories:rest:
-    desc: "Every story no other part runs (the catch-all of the gate's stories parts): the W stories but WW, WU and WCT, the harness and guard tests, and every story added later under another name"
+  # The catch-all then sat at 10m19s counted, 98 % of the 70 % bar (devco D-1088): every story
+  # added under a new name failed the full gate there (H-344, H-349). Its longest stories are
+  # the serial W passes, so the W stories A to M (WAA, WL, WM; WCT stays in stories-wuct) have
+  # their own step, stories-wam, and the catch-all keeps the W stories N to Z but WW and WU, the
+  # harness and guard tests and every new name, at about 6 of its 15 minutes counted.
+  # TestGateStepsFitTheirTimeout names the step with room, and the rename that moves a story
+  # there, when a part is over.
+  test:stories:wam:
+    desc: "The W stories A to M but WCT (TestStoryWAA…, TestStoryWL…, TestStoryWM…, the serial use passes): a catch-all part of their own"
     cmds:
       - task: test:stories:part
-        vars: {PART: rest, FILTER: "-skip '^TestStory(WW|WU|WCT|[A-O])'", PARALLEL: "{{.PARALLEL}}"}
+        vars: {PART: wam, FILTER: "-run '^TestStoryW[A-M]' -skip '^TestStoryWCT'", PARALLEL: "{{.PARALLEL}}"}
+
+  test:stories:rest:
+    desc: "Every story no other part runs (the catch-all of the gate's stories parts): the W stories N to Z but WW and WU, the harness and guard tests, and every story added later under another name"
+    cmds:
+      - task: test:stories:part
+        vars: {PART: rest, FILTER: "-skip '^TestStory(WW|WU|WCT|W[A-M]|[A-O])'", PARALLEL: "{{.PARALLEL}}"}
 
   test:journeys:frame:
     desc: "Journey harness self-tests: a walk through every harness action, every shared invariant bites, Pending records"

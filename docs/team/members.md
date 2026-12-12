@@ -77,6 +77,8 @@ Security note: the check trusts the commit's git author, which anyone with push 
 
 A person who was removed and runs the join line again is told so: `E_REFUSED` "<email> is on the roster of <org> (<org>/org) but marked as left since <day>", with the admin's `lore actor rejoin --actor @<handle> --type employee` line, then the admin's `lore sync`, then the join line again, instead of "not a member". Only someone whose stints all ended (or whose status is left or archived) is told "marked as left": a person on the roster with no stint at all (their own `lore org import` before the admin's add was sent) is told they are not a member yet.
 
+**An admin reads every store of the org.** Whatever a store's `audience:` in `lore-org.yaml` (`admins`, `team:@<team>`), an admin of the org reads it, on that team or not; the audience limits members only, and an admin's write rights are unchanged by it. Making someone an admin (`lore member edit --who <who> --role admin --yes`) brings every restricted store to them at their next sync; ending it (`--role member`) drops the ones whose audience they are not in, and their next sync says so once with the fix (doctor keeps naming it until the store is read again or its clone is forgotten): [Team stores](identity-and-stores.md#team-stores) (devco D-1087).
+
 ## Pending invites
 
 Invites written before `member add` existed still work. `lore doctor` lists the org's pending invites with one hint: `lore member add --from-invites` turns them into members now (an outsider can keep the invite).

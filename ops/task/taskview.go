@@ -69,7 +69,7 @@ type ViewAddIn struct {
 	GroupBy string   `json:"group_by,omitempty" flag:"group-by" desc:"board grouping: status | assignee | priority | mission | repo | parent"`
 	Columns []string `json:"columns,omitempty" flag:"columns" desc:"task list columns: id,title,estimate,tracked,… (comma-separated or repeated; the task list --columns names)"`
 	Project string   `json:"project,omitempty" flag:"project" desc:"the project (prj_ id or name; default the repo's one project)"`
-	To      string   `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (default repo)"`
+	To      string   `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 }
 
 // ViewNameIn is the input of task.view.show.

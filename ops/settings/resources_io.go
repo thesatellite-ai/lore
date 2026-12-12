@@ -74,7 +74,7 @@ type ResImportIn struct {
 	Kind       string `json:"kind,omitempty" flag:"kind" desc:"the kind of every row (required for csv; json/yaml rows name their kind)"`
 	From       string `json:"from,omitempty" flag:"from" desc:"csv, json or yaml (default: from the file extension)"`
 	UpsertBy   string `json:"upsert_by,omitempty" flag:"upsert-by" desc:"name: update rows with the same (place, kind, name), create the rest"`
-	To         string `json:"to,omitempty" flag:"to" desc:"where the rows are written (repo, <store>, <store>/<folder>; default repo)"`
+	To         string `json:"to,omitempty" flag:"to" desc:"where the rows are written (repo, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 	DryRun     bool   `json:"dry_run,omitempty" flag:"dry-run" desc:"check and list what would be written; write nothing"`
 	SkipErrors bool   `json:"skip_errors,omitempty" flag:"skip-errors" desc:"write the valid rows and list the rest (default: all or nothing)"`
 	Overwrite  bool   `json:"overwrite,omitempty" flag:"overwrite" desc:"re-import: also replace rows edited in lore since the last import (default: keep them)"`
@@ -501,7 +501,7 @@ func (o ops) resImport(ctx context.Context, in ResImportIn) (ResImportOut, error
 	if err != nil {
 		return ResImportOut{}, err
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableResources)
 	if herr != nil {
 		return ResImportOut{}, herr
 	}
@@ -1015,7 +1015,7 @@ type ResCloneIn struct {
 	From string   `json:"from" arg:"0" desc:"the resource to copy (name or res_ id)"`
 	Name string   `json:"name" arg:"1" desc:"the new resource's name"`
 	Set  []string `json:"set,omitempty" flag:"set" desc:"field=value overriding a copied value (repeatable)"`
-	To   string   `json:"to,omitempty" flag:"to" desc:"where the new row is written (default repo)"`
+	To   string   `json:"to,omitempty" flag:"to" desc:"where the new row is written (default: the store folder this repo is linked to, else repo)"`
 }
 
 func (o ops) resClone(ctx context.Context, in ResCloneIn) (RowOut, error) {

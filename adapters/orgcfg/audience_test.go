@@ -118,3 +118,44 @@ func TestSharedForTeamStore(t *testing.T) {
 		t.Errorf("team handles = %v; want secret, sync", got)
 	}
 }
+
+// TestViewerKnowsEarlierEmails (devco:D-1087): an actor's key_aliases is
+// comma separated text in the row file. The org file's roster read
+// decoded it as a list, failed, and dropped the whole actor row, so a
+// person whose email had changed was no admin and on no team: an admin
+// lost the stores kept to a team, a team member lost the team's store; an
+// earlier email kept as an identity contact (lore member edit --email)
+// was not followed either. By the current or an earlier email the person
+// is the same admin, and the same team member.
+func TestViewerKnowsEarlierEmails(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir, _ := authOrg(t)
+	authCommit(t, dir, authAdmin, authAdminE, map[string]string{
+		"org/lore-org.yaml": "name: acme\nstores:\n    - url: git@example.invalid:acme/team.git\n      org_folder: org\n" +
+			"    - url: git@example.invalid:acme/lore-secret.git\n      audience: team:@secret\n",
+		"org/actors/act_a.json": `{"id":"act_a","stable_key":"human:` + authAdminE + `","key_aliases":"human:boss@old.example"}`,
+		"org/actors/act_m.json": `{"id":"act_m","stable_key":"human:` + authMembE + `","key_aliases":"human:mem@old.example, human:mem@older.example"}`,
+		"org/teams/tea_s.json":  `{"id":"tea_s","handle":"secret","member_actor_ids":["act_m"],"active":true}`,
+		// lore member edit --email keeps the earlier address as a contact
+		"org/actor_contacts/aco_m.json": `{"id":"aco_m","actor_id":"act_m","kind":"email","value_norm":"mem@before.example"}`,
+		"org/actor_contacts/aco_a.json": `{"id":"aco_a","actor_id":"act_a","kind":"email","value_norm":"boss@before.example"}`,
+	})
+	sg, found, err := readSuggestionFile(ctx, dir, "HEAD", "org/lore-org.yaml", "org", "example.invalid/acme/team", "main", "sto_x")
+	if err != nil || !found {
+		t.Fatalf("readSuggestionFile: %v, found %v", err, found)
+	}
+	for _, key := range []string{"human:" + authAdminE, "human:boss@old.example", "human:boss@before.example"} {
+		if v := sg.ViewerOf(ctx, key); !v.Admin {
+			t.Errorf("%s: viewer %+v; want the org admin", key, v)
+		}
+		if mine, _ := sg.SharedFor(ctx, key); len(mine.Stores) != 2 {
+			t.Errorf("%s: copy %+v; want both stores (an admin reads every store)", key, mine.Stores)
+		}
+	}
+	for _, key := range []string{"human:" + authMembE, "human:mem@old.example", "human:mem@older.example", "human:mem@before.example"} {
+		if v := sg.ViewerOf(ctx, key); v.Admin || !slices.Equal(v.Teams, []string{"secret"}) {
+			t.Errorf("%s: viewer %+v; want a member on @secret", key, v)
+		}
+	}
+}

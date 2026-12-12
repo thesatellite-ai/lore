@@ -74,7 +74,7 @@ type KindAddIn struct {
 	// SecretManager is the manager a bare secret_ref path means for this
 	// kind (RES 3.1); it replaces the fixed gopass default of RES-SR1.
 	SecretManager string `json:"secret_manager,omitempty" flag:"secret-manager" desc:"the secret manager a bare secret_ref path means (gopass, op, vault, …; default from policy)"`
-	To            string `json:"to,omitempty" flag:"to" desc:"where the kind row is written (repo, <store>, <store>/<folder>; default repo)"`
+	To            string `json:"to,omitempty" flag:"to" desc:"where the kind row is written (repo, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 }
 
 // KindEditIn is the input of resource.kind.edit.
@@ -464,7 +464,7 @@ func (o ops) kindAdd(ctx context.Context, in KindAddIn) (RowOut, error) {
 	if err := optTexts(fields, map[string]string{kName: in.Kind, kDescription: in.Description, kNameFormat: in.NameFormat, kRender: in.Render, kSecretMgr: in.SecretManager, kAddedBy: byWhom}); err != nil {
 		return RowOut{}, err
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableKinds)
 	if herr != nil {
 		return RowOut{}, herr
 	}

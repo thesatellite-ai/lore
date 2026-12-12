@@ -32,7 +32,7 @@ type Mover interface {
 // AdoptIn is the input of resource.adopt.
 type AdoptIn struct {
 	From string `json:"from" flag:"from" desc:"the place whose kind and field rows move here (<store>, <store>/<folder>)"`
-	To   string `json:"to,omitempty" flag:"to" desc:"the place that takes them (default repo)"`
+	To   string `json:"to,omitempty" flag:"to" desc:"the place that takes them (default: the store folder this repo is linked to, else repo)"`
 }
 
 // AdoptOut is the output of resource.adopt.
@@ -53,7 +53,7 @@ func (o AdoptOut) Text() string { return o.Human }
 type RehomeIn struct {
 	// --store <store> (devco D-499): the read names its store.
 	op.StoreFlag
-	In string `json:"in,omitempty" flag:"in" desc:"the place whose resources are checked (default repo)"`
+	In string `json:"in,omitempty" flag:"in" desc:"the place whose resources are checked (default: the store folder this repo is linked to, else repo)"`
 }
 
 // RehomeItem is one thing the place can no longer see.
@@ -117,7 +117,7 @@ func (o ops) adopt(ctx context.Context, in AdoptIn) (AdoptOut, error) {
 		return AdoptOut{}, errs.New(errs.Unsupported, "resource adopt needs the engine's move")
 	}
 	from := store.Source(in.From)
-	to, herr := o.home(ctx, in.To)
+	to, herr := o.home(ctx, in.To, schema.TableKinds)
 	if herr != nil {
 		return AdoptOut{}, herr
 	}
@@ -215,7 +215,10 @@ func skipConflicted(kinds, fields []located) (keepK, keepF []located, skipped []
 // Report only (DECISION: refs carry no stored label yet, so there is
 // nothing to repoint by label; repoint stays a separate command).
 func (o ops) rehome(ctx context.Context, in RehomeIn) (RehomeOut, error) {
-	src := targetOf(in.In)
+	src, err := o.home(ctx, in.In, schema.TableResources) // devco:D-1090: a linked repo's place is its folder
+	if err != nil {
+		return RehomeOut{}, err
+	}
 	out := RehomeOut{Clashes: []string{}, Missing: []RehomeItem{}, Store: string(src)}
 	kinds, _, err := o.kindRows(ctx)
 	if err != nil {

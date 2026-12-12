@@ -52,13 +52,13 @@ type PolicyShowIn struct {
 type PolicySetIn struct {
 	Key   string `json:"key" arg:"0" desc:"the policy key (lore policy show lists them)"`
 	Value string `json:"value" arg:"1" desc:"the value (a list key takes a comma list)"`
-	To    string `json:"to,omitempty" flag:"to" desc:"the place (repo, <store>, <store>/<folder>, <store>/org; default repo)"`
+	To    string `json:"to,omitempty" flag:"to" desc:"the place (repo, <store>, <store>/<folder>, <store>/org; default: the store folder this repo is linked to, else repo)"`
 }
 
 // PolicyUnsetIn is the input of policy.unset.
 type PolicyUnsetIn struct {
 	Key string `json:"key" arg:"0" desc:"the policy key"`
-	To  string `json:"to,omitempty" flag:"to" desc:"the place whose row is removed (default repo)"`
+	To  string `json:"to,omitempty" flag:"to" desc:"the place whose row is removed (default: the store folder this repo is linked to, else repo)"`
 	// Reason is the deleted_reason of the removed row: required while
 	// delete.require_reason is true (E_REASON_REQUIRED), as for every
 	// other delete; without it that policy row could never be unset.
@@ -335,7 +335,7 @@ func (o ops) policySet(ctx context.Context, in PolicySetIn) (RowOut, error) {
 	if !ok {
 		return RowOut{}, errs.New(errs.InvalidInput, "unknown policy key "+quote(in.Key)).WithHint("lore policy show lists the keys")
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TablePolicies)
 	if herr != nil {
 		return RowOut{}, herr
 	}
@@ -503,7 +503,7 @@ func (o ops) policyUnset(ctx context.Context, in PolicyUnsetIn) (RowOut, error) 
 	if _, ok := policy.Lookup(policy.Key(in.Key)); !ok {
 		return RowOut{}, errs.New(errs.InvalidInput, "unknown policy key "+quote(in.Key)).WithHint("lore policy show lists the keys")
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TablePolicies)
 	if herr != nil {
 		return RowOut{}, herr
 	}

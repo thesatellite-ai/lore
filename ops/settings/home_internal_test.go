@@ -9,6 +9,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/model/value"
+	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -92,7 +93,7 @@ func TestLinkedRepoSettingsWritesGoToTheFolder(t *testing.T) {
 	}
 
 	// --to repo still names the repo store
-	if got, herr := o.home(ctx, string(store.SourceRepo)); herr != nil || got != store.SourceRepo {
+	if got, herr := o.home(ctx, string(store.SourceRepo), schema.TableSecretRules); herr != nil || got != store.SourceRepo {
 		t.Fatalf("home(--to repo) = %q, %v", got, herr)
 	}
 

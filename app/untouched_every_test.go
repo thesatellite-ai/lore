@@ -4,7 +4,7 @@ package app
 // data is never touched" (internal/untouchedwalk): a git repo with no
 // .lore/ stays byte-identical (its tree, .git/config, .git/hooks,
 // .git/info, .git/lore) after every read and every command that is not
-// init, setup or link. The walk is over the real command tree (every
+// init, setup or org link. The walk is over the real command tree (every
 // registry operation plus the host's own commands), so a new command is
 // covered the day it is added; only the commands it may not run are named
 // (untouchedwalk.Skip, each with its reason).

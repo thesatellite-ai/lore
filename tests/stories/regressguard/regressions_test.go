@@ -104,7 +104,10 @@ const summaryNeeds = "needs a test"
 var (
 	idRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9._/:-]*$`)
 	testNameRe = regexp.MustCompile(`^Test[A-Za-z0-9_]*$`)
-	testFuncRe = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\(`)
+	// lifecycleOrderRe finds one named order in lifecycle.go's lcNamed:
+	// {"<name>", "<step>,<step>,…"}.
+	lifecycleOrderRe = regexp.MustCompile(`\{"([a-z0-9][a-z0-9-]*)", "[a-z0-9,-]+"\}`)
+	testFuncRe       = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\(`)
 )
 
 // row is one parsed table row of the index.
@@ -155,6 +158,29 @@ func TestRegressionIndex(t *testing.T) {
 	}
 }
 
+// lifecycleRel is the lifecycle story's step library, which holds the named
+// orders (lcNamed) a row's test cell may point at as lifecycle:<name>.
+const lifecycleRel = "tests/stories/lifecycle.go"
+
+// lifecyclePrefix starts a test-cell entry naming a lifecycle order: a bug
+// that came from a repo's history is guarded by the named order that walks
+// that history (devco D-1084).
+const lifecyclePrefix = "lifecycle:"
+
+// lifecycleOrders reads the named orders of the lifecycle story under root
+// (none when the file is missing).
+func lifecycleOrders(root string) map[string]bool {
+	orders := map[string]bool{}
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(lifecycleRel)))
+	if err != nil {
+		return orders
+	}
+	for _, m := range lifecycleOrderRe.FindAllSubmatch(b, -1) {
+		orders[string(m[1])] = true
+	}
+	return orders
+}
+
 // checkRows returns one message per broken rule over the rows, and the ids
 // of the fixed rows still waiting for a test (NONE). tests is the set of
 // Test functions in the tree; root resolves script paths. It is split out
@@ -164,6 +190,7 @@ func checkRows(rows []row, tests map[string]bool, root string) (problems, waitin
 		problems = append(problems, at+": "+msg)
 	}
 	seen := map[string]int{}
+	var orders map[string]bool // read on the first lifecycle: entry
 	for _, r := range rows {
 		at := indexRel + ":" + strconv.Itoa(r.line) + " " + r.id
 		if prev, dup := seen[r.id]; dup {
@@ -216,6 +243,13 @@ func checkRows(rows []row, tests map[string]bool, root string) (problems, waitin
 			switch {
 			case name == "":
 				bad(at, "empty entry in the test cell")
+			case strings.HasPrefix(name, lifecyclePrefix):
+				if orders == nil {
+					orders = lifecycleOrders(root)
+				}
+				if o := strings.TrimPrefix(name, lifecyclePrefix); !orders[o] {
+					bad(at, fmt.Sprintf("lifecycle order %q is not a named order in %s (lcNamed)", o, lifecycleRel))
+				}
 			case testNameRe.MatchString(name):
 				if !tests[name] {
 					bad(at, fmt.Sprintf("test %s does not exist in any _test.go file", name))
@@ -529,5 +563,33 @@ func moduleRoot(t *testing.T) string {
 			t.Fatal("no go.mod above the test folder")
 		}
 		dir = parent
+	}
+}
+
+// TestGuardLifecycleOrders proves a lifecycle:<name> entry is checked
+// against the named orders of the lifecycle story: a name it holds passes,
+// any other name (or no lifecycle file at all) is a problem.
+func TestGuardLifecycleOrders(t *testing.T) {
+	root := t.TempDir()
+	row := func(cell string) []row {
+		return []row{{line: 1, id: "devco:D-1", kind: "finding", title: "t", state: StateFixed, tests: cell, section: "devco"}}
+	}
+	if problems, _ := checkRows(row(lifecyclePrefix+"r1-shape"), map[string]bool{}, root); len(problems) != 1 {
+		t.Fatalf("a lifecycle entry with no lifecycle file gave %d problems, want 1: %v", len(problems), problems)
+	}
+	p := filepath.Join(root, filepath.FromSlash(lifecycleRel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := "var lcNamed = []struct{ Name, Order string }{\n\t{\"r1-shape\", \"init,rows,link\"},\n}\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if problems, _ := checkRows(row(lifecyclePrefix+"r1-shape, TestX"), map[string]bool{"TestX": true}, root); len(problems) != 0 {
+		t.Fatalf("a named order was refused: %v", problems)
+	}
+	problems, _ := checkRows(row(lifecyclePrefix+"r2-gone"), map[string]bool{}, root)
+	if len(problems) != 1 || !strings.Contains(problems[0], `lifecycle order "r2-gone"`) {
+		t.Fatalf("an unknown order gave %v, want one problem naming it", problems)
 	}
 }

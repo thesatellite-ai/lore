@@ -39,6 +39,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"go/build/constraint"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,6 +53,13 @@ import (
 // fill: the rest is room for a slower day (the gate's load swings from 60
 // to over 150 on the gate server, and every step slows with it).
 const budgetShare = 0.70
+
+// roomShare is how full a step may be after a test is moved into it, the
+// fill the parts are balanced to (devco D-1088). The stories catch-all sat
+// at 98 % of the 70 % bar, so every new story that landed there failed the
+// full gate (H-344, H-349) and its fixer had to guess which part could take
+// it; a move that only fills the next part to the bar starts that again.
+const roomShare = 0.60
 
 // gateSlowdown is, per measured suite, how much slower than the guard's
 // count its gate parts really ran in a full gate: the step's wall in the
@@ -174,13 +182,25 @@ type stepEstimate struct {
 // shorter than the longest one), times slow, the step's gate slowdown
 // (slowdowns.of; under 1 counts as 1). tests are the suite's test names.
 func estimate(sel gateSelector, tests []string, times map[string]testTime, slow float64) stepEstimate {
-	var mean float64
-	for _, tt := range times {
-		mean += tt.secs
+	return estimateOf(sel, selectedBy(sel, tests), times, slow)
+}
+
+// selectedBy is the names of tests that sel runs, in their order.
+func selectedBy(sel gateSelector, tests []string) []string {
+	var out []string
+	for _, name := range tests {
+		if sel.selects(name) {
+			out = append(out, name)
+		}
 	}
-	if len(times) > 0 {
-		mean /= float64(len(times))
-	}
+	return out
+}
+
+// estimateOf is estimate over names sel is taken to run, whether its
+// filter picks them or not: the guard's what-if when it weighs moving a
+// test from one part to another (roomFor).
+func estimateOf(sel gateSelector, names []string, times map[string]testTime, slow float64) stepEstimate {
+	mean := suiteMean(times)
 	par := effectiveParallel(sel)
 	e := stepEstimate{step: sel.step, timeout: sel.timeout}
 	var serial, parSum, parMax float64
@@ -189,10 +209,7 @@ func estimate(sel gateSelector, tests []string, times map[string]testTime, slow 
 		secs float64
 	}
 	var run []named
-	for _, name := range tests {
-		if !sel.selects(name) {
-			continue
-		}
+	for _, name := range names {
 		e.tests++
 		tt, ok := times[name]
 		if !ok {
@@ -214,6 +231,162 @@ func estimate(sel gateSelector, tests []string, times map[string]testTime, slow 
 		e.longest = append(e.longest, fmt.Sprintf("%s %.0fs", r.name, r.secs))
 	}
 	return e
+}
+
+// suiteMean is the mean measured time of a suite's tests, what a test
+// with no row counts as.
+func suiteMean(times map[string]testTime) float64 {
+	var mean float64
+	for _, tt := range times {
+		mean += tt.secs
+	}
+	if len(times) > 0 {
+		mean /= float64(len(times))
+	}
+	return mean
+}
+
+// roomFor says where the tests of an over-full step can go (devco
+// D-1088): the fixer of a new story used to read the estimates and guess
+// a part and a name for it. The tests with no row first (the new ones,
+// counted at the suite's mean), then the longest, each test is offered to
+// the other step on the suite that still fits roomShare of its -timeout
+// with it and with the moves already offered, until the step fits
+// budgetShare again. Of the steps with room it takes the one whose rename
+// changes the name least, then the emptiest; each offer names a test name
+// that only that step's filter picks, so the rename alone moves the test.
+// It says so when no step has room: then a new part is due.
+func roomFor(over gateSelector, sels []gateSelector, suiteTests map[string][]string, times map[string]map[string]testTime, slow slowdowns) []string {
+	tests := suiteTests[over.dir]
+	tt := times[over.dir]
+	mean := suiteMean(tt)
+	secsOf := func(name string) float64 {
+		if r, ok := tt[name]; ok {
+			return r.secs
+		}
+		return mean
+	}
+	left := selectedBy(over, tests)
+	order := slices.Clone(left)
+	measured := func(name string) bool { _, ok := tt[name]; return ok }
+	slices.SortStableFunc(order, func(a, b string) int {
+		if ma, mb := measured(a), measured(b); ma != mb {
+			if mb {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(secsOf(b), secsOf(a))
+	})
+	// added is what each target has been offered so far.
+	added := map[string][]string{}
+	var out []string
+	limit := time.Duration(float64(over.timeout) * budgetShare)
+	var homeless []string
+	for _, name := range order {
+		if estimateOf(over, left, tt, slow.of(over)).wall <= limit {
+			break
+		}
+		type offer struct {
+			to            gateSelector
+			newName       string
+			before, after time.Duration
+			fill          float64 // after over to's -timeout
+		}
+		var best *offer
+		for _, to := range sels {
+			if to.dir != over.dir || to.step == over.step || to.timeout <= 0 {
+				continue
+			}
+			names := append(selectedBy(to, tests), added[to.step]...)
+			after := estimateOf(to, append(slices.Clone(names), name), tt, slow.of(to)).wall
+			if after > time.Duration(float64(to.timeout)*roomShare) {
+				continue
+			}
+			newName := renameInto(name, to, sels, tests)
+			if newName == "" {
+				continue
+			}
+			o := offer{to: to, newName: newName, before: estimateOf(to, names, tt, slow.of(to)).wall, after: after, fill: float64(after) / float64(to.timeout)}
+			if best == nil || len(o.newName) < len(best.newName) || (len(o.newName) == len(best.newName) && o.fill < best.fill) {
+				best = &o
+			}
+		}
+		if best == nil {
+			homeless = append(homeless, fmt.Sprintf("%s (%.0fs)", name, secsOf(name)))
+			continue
+		}
+		added[best.to.step] = append(added[best.to.step], name)
+		left = slices.DeleteFunc(left, func(n string) bool { return n == name })
+		out = append(out, fmt.Sprintf("move %s (%.0fs) to %s, %s of its %s now and %s with it: rename it %s (%s picks it, no other step does)",
+			name, secsOf(name), best.to.step, best.before, best.to.timeout, best.after, best.newName, best.to.filter()))
+	}
+	if rest := estimateOf(over, left, tt, slow.of(over)); rest.wall > limit {
+		out = append(out, fmt.Sprintf("no step on %s has room under %.0f%% of its -timeout for %s, and %s still needs %s after the moves above: add a part",
+			over.dir, roomShare*100, strings.Join(homeless, ", "), over.step, rest.wall))
+	}
+	return out
+}
+
+// renameInto is the shortest test name that keeps as much of name as it
+// can and that to's filter runs while no other step on the suite does,
+// "" when it finds none. It is built from the names to already runs: one
+// of their prefixes, longer than the part it shares with name, then the
+// rest of name (TestStoryWMore into a part run by '^TestStory[A-N]'
+// becomes TestStoryAWMore).
+func renameInto(name string, to gateSelector, sels []gateSelector, tests []string) string {
+	taken := map[string]bool{}
+	for _, n := range tests {
+		taken[n] = true
+	}
+	only := func(cand string) bool {
+		if taken[cand] || !to.selects(cand) {
+			return false
+		}
+		return !slices.ContainsFunc(sels, func(s gateSelector) bool {
+			return s.dir == to.dir && s.step != to.step && s.selects(cand)
+		})
+	}
+	best, bestShared := "", -1
+	for _, n := range selectedBy(to, tests) {
+		shared := commonPrefixLen(name, n)
+		for k := shared + 1; k <= len(n); k++ {
+			cand := n[:k] + name[shared:]
+			if !only(cand) {
+				continue
+			}
+			if shared > bestShared || (shared == bestShared && (len(cand) < len(best) || (len(cand) == len(best) && cand < best))) {
+				best, bestShared = cand, shared
+			}
+			break
+		}
+	}
+	return best
+}
+
+// commonPrefixLen is how many leading bytes a and b share.
+func commonPrefixLen(a, b string) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return n
+}
+
+// filter is sel's go test -run and -skip as the Taskfile gives them, "every
+// test" when it has neither.
+func (s gateSelector) filter() string {
+	var f []string
+	if s.run != nil {
+		f = append(f, "-run '"+s.run.String()+"'")
+	}
+	if s.skip != nil {
+		f = append(f, "-skip '"+s.skip.String()+"'")
+	}
+	if len(f) == 0 {
+		return "every test"
+	}
+	return strings.Join(f, " ")
 }
 
 // effectiveParallel is how many of sel's tests run side by side on a full
@@ -248,8 +421,13 @@ func overBudget(sels []gateSelector, suiteTests map[string][]string, times map[s
 		if e.wall <= limit {
 			continue
 		}
-		out = append(out, fmt.Sprintf("%s: %d tests of %s (%d not measured, counted at the suite's mean) need about %s at -parallel %d (%d cores, gate slowdown %.2g), over %.0f%% of its %s -timeout (%s); longest: %s",
-			e.step, e.tests, sel.dir, e.unmeasured, e.wall, sel.parallel, sel.cores, slow.of(sel), budgetShare*100, e.timeout, limit.Round(time.Second), strings.Join(e.longest, ", ")))
+		msg := fmt.Sprintf("%s: %d tests of %s (%d not measured, counted at the suite's mean) need about %s at -parallel %d (%d cores, gate slowdown %.2g), over %.0f%% of its %s -timeout (%s); longest: %s",
+			e.step, e.tests, sel.dir, e.unmeasured, e.wall, sel.parallel, sel.cores, slow.of(sel), budgetShare*100, e.timeout, limit.Round(time.Second), strings.Join(e.longest, ", "))
+		msg += ". Move tests to a step with room (a rename its filter picks), split the part (a test:<suite>:<part> task with its own -run, a GATE_STEPS line, its pattern in the catch-all's -skip) or raise its PARALLEL with its cores; never the timeout alone (devco D-779)"
+		if moves := roomFor(sel, sels, suiteTests, times, slow); len(moves) > 0 {
+			msg += ". Where its tests fit (each step at most " + strconv.Itoa(int(roomShare*100)) + "% of its -timeout after the move, devco D-1088):\n  " + strings.Join(moves, "\n  ")
+		}
+		out = append(out, msg)
 	}
 	return out
 }
@@ -322,7 +500,7 @@ func TestGateStepsFitTheirTimeout(t *testing.T) {
 		t.Errorf("stepSlowdown names %s, which is no gate step on a measured suite: rename it with its step, or drop it (devco D-811)", name)
 	}
 	for _, msg := range overBudget(sels, suiteTests, times, gateSlowdowns) {
-		t.Errorf("%s. Split the part (a test:<suite>:<part> task with its own -run, a GATE_STEPS line, its pattern in the catch-all's -skip) or raise its PARALLEL with its cores; never the timeout alone (devco D-779)", msg)
+		t.Error(msg)
 	}
 }
 
@@ -506,5 +684,133 @@ tasks:
 	sels = gateSelectors(t, dflt)
 	if len(sels) != 2 || sels[0].parallel != 6 || sels[1].parallel != 8 {
 		t.Fatalf("want -parallel 6 from the step line and 8 from the default: %+v", sels)
+	}
+}
+
+// TestGateBudgetNamesRoom: an over-full part's failure names the part
+// with room and a test name only that part picks (devco D-1088), so the
+// fixer of a new story renames it once instead of guessing; a part that
+// the move would fill past roomShare is not offered, and with no room
+// anywhere the failure says a new part is due.
+func TestGateBudgetNamesRoom(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`vars:
+  GATE_STEPS: |
+    stories     4  test:stories:rest PARALLEL=8
+    stories-an  4  test:stories:an PARALLEL=8
+    stories-o   4  test:stories:o PARALLEL=8
+tasks:
+  test:stories:part:
+    cmds:
+      - "go test -tags 'stories journeys' -count=1 -parallel {{.PARALLEL | default 8}} -timeout $({{.TEST_TIME}} 15m) {{.FILTER}} ./tests/stories/"
+  test:stories:rest:
+    cmds:
+      - task: test:stories:part
+        vars: {PART: rest, FILTER: "-skip '^TestStory[A-O]'", PARALLEL: "{{.PARALLEL}}"}
+  test:stories:an:
+    cmds:
+      - task: test:stories:part
+        vars: {PART: an, FILTER: "-run '^TestStory[A-N]'", PARALLEL: "{{.PARALLEL}}"}
+  test:stories:o:
+    cmds:
+      - task: test:stories:part
+        vars: {PART: o, FILTER: "-run '^TestStoryO'", PARALLEL: "{{.PARALLEL}}"}
+`)
+	sels := gateSelectors(t, raw)
+	// The catch-all: 400 + 250 s of serial stories, over 630 s (70 % of
+	// 15 m). stories-an: 100 s, so the 400 s story leaves it at 500 s, under
+	// 540 s (60 %). stories-o: 500 s, full.
+	times := map[string]testTime{
+		"TestStoryWBig":  {secs: 400},
+		"TestStoryWMid":  {secs: 250},
+		"TestStoryAOne":  {secs: 100},
+		"TestStoryOFull": {secs: 500},
+	}
+	tests := []string{"TestStoryWBig", "TestStoryWMid", "TestStoryAOne", "TestStoryOFull"}
+	suite := map[string][]string{"tests/stories": tests}
+	all := map[string]map[string]testTime{"tests/stories": times}
+	got := overBudget(sels, suite, all, slowdowns{})
+	if len(got) != 1 || !strings.HasPrefix(got[0], "stories:") {
+		t.Fatalf("the catch-all alone is over: %v", got)
+	}
+	want := "move TestStoryWBig (400s) to stories-an, 1m40s of its 15m0s now and 8m20s with it: rename it TestStoryAWBig (-run '^TestStory[A-N]' picks it, no other step does)"
+	if !strings.Contains(got[0], want) {
+		t.Fatalf("the failure must name stories-an and the rename that moves the story there:\nwant %s\n got %s", want, got[0])
+	}
+	if strings.Contains(got[0], "TestStoryWMid") && strings.Contains(got[0], "move TestStoryWMid") {
+		t.Fatalf("one move brings the catch-all to 250 s, no second one is offered: %s", got[0])
+	}
+	// A story too long for any part is passed over for a shorter one that
+	// fits: with the 400 s story at 700 s, the 250 s one goes to stories-an
+	// (350 s) and the catch-all is still over, which the failure says.
+	times["TestStoryWBig"] = testTime{secs: 700}
+	got = overBudget(sels, suite, all, slowdowns{})
+	if len(got) != 1 || !strings.Contains(got[0], "move TestStoryWMid (250s) to stories-an") || !strings.Contains(got[0], "room under 60% of its -timeout for TestStoryWBig (700s), and stories still needs 11m40s") {
+		t.Fatalf("the shorter story must be offered and the rest reported: %v", got)
+	}
+	times["TestStoryWBig"] = testTime{secs: 400}
+	// The name offered is picked by stories-an alone.
+	for _, s := range sels {
+		if s.selects("TestStoryAWBig") != (s.step == "stories-an") {
+			t.Fatalf("TestStoryAWBig must run in stories-an only, %s says %v", s.step, s.selects("TestStoryAWBig"))
+		}
+	}
+	// Into a catch-all (a -skip only), the rename keeps the story's family.
+	if got := renameInto("TestStoryOFull", sels[0], sels, tests); got != "TestStoryWOFull" {
+		t.Fatalf("into the catch-all: want TestStoryWOFull, got %q", got)
+	}
+	// stories-an at 300 s would be 700 s with the story, past 540 s: no step
+	// has room, and the failure says a part is due.
+	times["TestStoryAOne"] = testTime{secs: 300}
+	got = overBudget(sels, suite, all, slowdowns{})
+	if len(got) != 1 || !strings.Contains(got[0], "no step on tests/stories has room under 60% of its -timeout for TestStoryWBig (400s), TestStoryWMid (250s), and stories still needs 10m50s after the moves above: add a part") || strings.Contains(got[0], "rename it Test") {
+		t.Fatalf("with no room anywhere the failure must say so and offer no move: %v", got)
+	}
+
+	// The story that tipped the part over is the new one, with no row: it
+	// is offered first, before the longer measured ones (the H-344 and
+	// H-349 fixers had to move their own new story), here to stories-an
+	// (100 s, and the new story at the suite's mean of 312.5 s).
+	times["TestStoryAOne"] = testTime{secs: 100}
+	times["TestStoryWMid"] = testTime{secs: 220}
+	withNew := append(slices.Clone(tests), "TestStoryWNew")
+	got = overBudget(sels, map[string][]string{"tests/stories": withNew}, all, slowdowns{})
+	if len(got) != 1 || !strings.Contains(got[0], "\n  move TestStoryWNew (") || !strings.Contains(got[0], "rename it TestStoryAWNew ") {
+		t.Fatalf("the unmeasured story must be the first offered: %v", got)
+	}
+}
+
+// TestGateRunTwiceBites: a story two parts both pick is flagged with both
+// parts (devco D-1088), the race re-run of teame2e is not.
+func TestGateRunTwiceBites(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`vars:
+  GATE_STEPS: |
+    stories-an  4  test:stories:an
+    stories     4  test:stories:rest
+tasks:
+  test:stories:an:
+    cmds:
+      - "go test -tags 'stories journeys' -run '^TestStory[A-N]' ./tests/stories/"
+  test:stories:rest:
+    cmds:
+      - "go test -tags 'stories journeys' -skip '^TestStory[A-M]' ./tests/stories/"
+`)
+	expr, err := constraint.Parse("//go:build stories && journeys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []suiteTest{
+		{dir: "tests/stories", file: "a_test.go", name: "TestStoryAOne", expr: expr},
+		{dir: "tests/stories", file: "n_test.go", name: "TestStoryNOne", expr: expr},
+		{dir: "tests/stories", file: "w_test.go", name: "TestStoryWOne", expr: expr},
+	}
+	sels := gateSelectors(t, raw)
+	got := runTwice(tests, sels, onceSuites)
+	if len(got) != 1 || got[0] != "tests/stories/n_test.go: TestStoryNOne runs in stories-an, stories" {
+		t.Fatalf("TestStoryNOne runs in both parts: %v", got)
+	}
+	if got := runTwice(tests, sels, []string{"tests/teame2e"}); len(got) != 0 {
+		t.Fatalf("a suite not listed is not checked: %v", got)
 	}
 }

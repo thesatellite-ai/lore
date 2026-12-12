@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strings"
 
-	opslink "github.com/thesatellite-ai/lore/ops/link"
 	opsorg "github.com/thesatellite-ai/lore/ops/orgcmd"
 	opsrepoinit "github.com/thesatellite-ai/lore/ops/repoinit"
 	opssetup "github.com/thesatellite-ai/lore/ops/setup"
@@ -33,9 +32,9 @@ const setUpPrefix = "setup."
 // repoSetUpOps are the operations that set the repo they run in up on
 // purpose, and so may create .lore/ there:
 //   - repo.init: lore init (`lore repo init`, the setup page's step);
-//   - org.link / org.unlink, link.add / link.remove: a link names the repo
-//     in a store folder (a repo only a link names still gets no .lore/: its
-//     open is read-only, wire/open.go);
+//   - org.link / org.unlink: a link names the repo in a store folder (a
+//     repo only a link names still gets no .lore/: its open is read-only,
+//     wire/open.go);
 //   - store.init / store.add / store.adopt: make or attach a store and
 //     attach it to this repo (.lore/stores.yaml);
 //   - sync.run: `lore sync` writes the project's row file of a clone whose
@@ -45,8 +44,6 @@ var repoSetUpOps = map[string]bool{
 	opsrepoinit.OpRepoInit: true,
 	opsorg.OpLink:          true,
 	opsorg.OpUnlink:        true,
-	opslink.OpAdd:          true,
-	opslink.OpRemove:       true,
 	opsstores.OpInit:       true,
 	opsstores.OpAdd:        true,
 	opsstores.OpAdopt:      true,
@@ -55,6 +52,15 @@ var repoSetUpOps = map[string]bool{
 
 // setsUpRepo reports whether the operation named name may set the repo it
 // runs in up (repoSetUpOps, or any setup operation but setup.run).
+//
+// link.add and link.remove are not set-up operations (devco:D-1089): they
+// link a row to a commit inside the repo's project, they never name the
+// repo in a store folder. Counted as set-up ones, they opened the repo
+// the way lore init does, which ignores a store link by the repo's remote
+// once .lore/ exists (wire settingUpHere), so in a repo linked by its
+// remote whose .lore/ held only stores.yaml `lore link add` failed
+// E_NOT_FOUND "this repository has no lore project" while every other add
+// there resolved the linked folder's project.
 //
 // setup.run (`lore setup` itself: --agent-hooks, --dry-run, --schema-only,
 // the page) sets no repo up: its This folder step runs repo.init through
