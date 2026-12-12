@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"testing"
 )
 
@@ -50,7 +51,7 @@ func TestIgnoredRowFilesRealOnly(t *testing.T) {
 	ctx := context.Background()
 	t.Run("linked repo, /.lore/ ignored", func(t *testing.T) {
 		root := rowFilesRepo(t, "/.lore/\n", ".lore/stores.yaml")
-		got, err := IgnoredRowFiles(ctx, root, DataRel)
+		got, err := IgnoredRowFiles(ctx, root, DataRel, nil)
 		if err != nil || len(got) != 0 {
 			t.Fatalf("IgnoredRowFiles = %v, %v; want nothing (no rows live here)", got, err)
 		}
@@ -58,7 +59,7 @@ func TestIgnoredRowFilesRealOnly(t *testing.T) {
 	t.Run("own rows, /.lore/ ignored", func(t *testing.T) {
 		root := rowFilesRepo(t, "/.lore/\n", ".lore/data/_meta.json", ".lore/data/tasks/tsk_0001.json",
 			".lore/data/tasks/.DS_Store", ".lore/data/tasks/._tsk_0001.json", ".lore/data/tasks/.tmp-0a1b")
-		got, err := IgnoredRowFiles(ctx, root, DataRel)
+		got, err := IgnoredRowFiles(ctx, root, DataRel, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,8 +77,56 @@ func TestIgnoredRowFilesRealOnly(t *testing.T) {
 	})
 	t.Run("own rows, nothing ignored", func(t *testing.T) {
 		root := rowFilesRepo(t, "node_modules/\n", ".lore/data/_meta.json")
-		if got, err := IgnoredRowFiles(ctx, root, DataRel); err != nil || len(got) != 0 {
+		if got, err := IgnoredRowFiles(ctx, root, DataRel, nil); err != nil || len(got) != 0 {
 			t.Fatalf("IgnoredRowFiles = %v, %v; want nothing", got, err)
 		}
 	})
+}
+
+// leftoverShape is the files a linked repo's ignored .lore/data still
+// holds once every row moved to its store (issue #271 reopened): init's
+// _meta.json, lore's bookkeeping rows (5 actors, 1 project, 1 tag) and 92
+// v0.1.17 entity_tags links of rows that moved.
+func leftoverShape() []string {
+	out := []string{".lore/data/_meta.json", ".lore/data/projects/prj_0001.json", ".lore/data/tags/tag_0001.json"}
+	for i := range 5 {
+		out = append(out, ".lore/data/actors/act_"+strconv.Itoa(1000+i)+".json")
+	}
+	for i := range 92 {
+		out = append(out, ".lore/data/entity_tags/etg_"+strconv.Itoa(1000+i)+".json")
+	}
+	return out
+}
+
+// TestIgnoredRowFilesLinkedLeftovers (devco:D-1083, issue #271 reopened):
+// a repo that kept rows in .lore/data, then was linked to a store and had
+// every row moved there, still holds lore's own files (_meta.json, actors,
+// a project, a tag, 92 entity_tags links of moved rows). With /.lore/
+// ignored none of them blocks anything: the repo's rows go to the store,
+// so the rule reports nothing and never asks again. The same files in a
+// repo that is not linked are its real rows, so all 100 are named.
+// Break-verified: without the linked answer (v0.1.90's rule) the linked
+// case names all 100 files.
+func TestIgnoredRowFilesLinkedLeftovers(t *testing.T) {
+	ctx := context.Background()
+	files := leftoverShape()
+	root := rowFilesRepo(t, "/.lore/\n", files...)
+	asked := 0
+	linked := func(context.Context) bool { asked++; return true }
+	if got, err := IgnoredRowFiles(ctx, root, DataRel, linked); err != nil || len(got) != 0 {
+		t.Fatalf("linked repo: IgnoredRowFiles = %d files, %v; want none (its rows live in the store)", len(got), err)
+	}
+	if asked != 1 {
+		t.Fatalf("linked asked %d times, want once", asked)
+	}
+	got, err := IgnoredRowFiles(ctx, root, DataRel, func(context.Context) bool { return false })
+	if err != nil || len(got) != len(files) {
+		t.Fatalf("not linked: IgnoredRowFiles = %d files, %v; want all %d real files", len(got), err, len(files))
+	}
+	// nothing ignored: the link is never resolved
+	plain := rowFilesRepo(t, "node_modules/\n", files...)
+	asked = 0
+	if got, err := IgnoredRowFiles(ctx, plain, DataRel, linked); err != nil || len(got) != 0 || asked != 0 {
+		t.Fatalf("nothing ignored: got %v, %v, linked asked %d times; want none, never asked", got, err, asked)
+	}
 }

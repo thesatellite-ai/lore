@@ -15,11 +15,21 @@ package wire
 //	     id after the store write: its repo file and live-ref entry go,
 //	     recorded as moved out (movedout.go, D-710) so the repo's
 //	     pre-commit commits the removal instead of refusing a hand delete
+//	  ─▶ with it, the v0.1.17 entity_tags link files that tag it: the
+//	     migration folded them into the row's tag_ids, which the move
+//	     carried to the store, so the tag links follow the row and no
+//	     orphan link stays in .lore/data (devco:D-1083)
 //	  ─▶ nothing but actors / the project row left in .lore/data (besides
 //	     _meta.json, the policies and the repos row the repo keeps): they
 //	     go too (the store holds the actors it needs; the folder is its own
 //	     project), except a row a kept row still references, which stays
 //	     and the move says why (W_REPO_ROW_KEPT)
+//
+// When the repo then keeps no rows of its own, the move says so and names
+// what stays in .lore/data as lore's own bookkeeping (devco:D-1083): it is
+// kept on disk, never deleted, and never blocks `lore sync`, even with
+// .lore/ ignored (dataignore.IgnoredRowFiles). That includes entity_tags
+// links an older move left behind.
 //
 // A row whose store copy cannot be read back keeps its repo copy, and the
 // move says so. An unlinked repo keeps today's tombstone: there the repo
@@ -32,6 +42,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -60,6 +71,16 @@ type movedDrop struct {
 	// because a row the repo keeps (its repos row, _meta.json) still
 	// references it, and who references it.
 	LeftKept []string
+	// TagLinks is how many v0.1.17 entity_tags link files of the moved
+	// rows went with them (their tags travel in each row's tag_ids).
+	TagLinks int
+	// Target is the store folder the rows moved to; Bookkeeping, set when
+	// the repo keeps no rows of its own after the move, is how many files
+	// stay in .lore/data (_meta.json and lore's bookkeeping rows).
+	Target      store.Source
+	Bookkeeping int
+	// NoRowsLeft: the repo keeps no rows of its own after the move.
+	NoRowsLeft bool
 }
 
 // Warning codes of dropMovedRepoCopies (devco D-731).
@@ -72,7 +93,17 @@ const (
 	// WarnRepoRowKept: an actor or project row stays in the repo after the
 	// move because a row the repo keeps still references it.
 	WarnRepoRowKept engine.WarnCode = "W_REPO_ROW_KEPT"
+	// WarnTagLinksMoved: the v0.1.17 entity_tags links of the moved rows
+	// went with them (devco:D-1083).
+	WarnTagLinksMoved engine.WarnCode = "W_TAG_LINKS_MOVED"
+	// WarnRepoNoRows: the linked repo keeps no rows of its own after the
+	// move; what stays in .lore/data is lore's bookkeeping (devco:D-1083).
+	WarnRepoNoRows engine.WarnCode = "W_REPO_NO_ROWS"
 )
+
+// repoNoRowsLine is WarnRepoNoRows's message; %[1]s is the store folder
+// the rows live in, %[2]d how many files stay in .lore/data.
+const repoNoRowsLine = "this repo keeps no rows of its own now: they live in %[1]s, where every write with no --to goes; the %[2]d file(s) left in .lore/data (_meta.json, which the link names this repo by, and lore's bookkeeping rows) stay on disk, are never shared and never block `lore sync`, even when .gitignore excludes .lore/"
 
 // warnings are d's lines for the move's output.
 func (d movedDrop) warnings() []engine.Warning {
@@ -85,6 +116,12 @@ func (d movedDrop) warnings() []engine.Warning {
 	}
 	for _, k := range d.LeftKept {
 		out = append(out, engine.Warning{Code: WarnRepoRowKept, Message: k})
+	}
+	if d.TagLinks > 0 {
+		out = append(out, engine.Warning{Code: WarnTagLinksMoved, Message: plural(d.TagLinks, "tag link") + " (0.1.17 entity_tags files) went with the rows: their tags travel in each row's tag_ids"})
+	}
+	if d.NoRowsLeft {
+		out = append(out, engine.Warning{Code: WarnRepoNoRows, Message: fmt.Sprintf(repoNoRowsLine, d.Target, d.Bookkeeping)})
 	}
 	return out
 }
@@ -154,9 +191,11 @@ func (a *App) dropMovedRepoCopies(ctx context.Context, to store.Source, moved []
 	}
 	// verify by id that the store holds each row before its repo copy goes
 	keys := make([]store.Key, 0, len(all))
+	gone := map[string]bool{}
 	for _, r := range all {
 		if a.storeHolds(ctx, st, to, r.Table, r.ID) {
 			keys = append(keys, store.Key{Table: r.Table, ID: r.ID})
+			gone[r.ID.String()] = true
 		} else {
 			out.Kept = append(out.Kept, r.ID.String()+": its copy in "+string(to)+" was not found, so the repo copy stays")
 		}
@@ -164,6 +203,12 @@ func (a *App) dropMovedRepoCopies(ctx context.Context, to store.Source, moved []
 	if len(keys) == 0 {
 		return out, nil
 	}
+	links, err := movedTagLinks(top, gone)
+	if err != nil {
+		return out, err
+	}
+	out.TagLinks = len(links)
+	keys = append(keys, links...)
 	if _, _, err = a.adoptLiveRemove(ctx, top, keys); err != nil {
 		return out, err
 	}
@@ -183,7 +228,81 @@ func (a *App) dropMovedRepoCopies(ctx context.Context, to store.Source, moved []
 		}
 	}
 	pruneEmptyDirs(filepath.Join(top, filepath.FromSlash(dataDirRel)))
+	if n, ok, berr := repoBookkeepingOnly(top); berr == nil && ok {
+		out.Target, out.Bookkeeping, out.NoRowsLeft = to, n, true
+	}
 	return out, RecordMovedOut(ctx, top, string(to), MovedByMove, out.Removed)
+}
+
+// movedTagLinks are the keys of the v0.1.17 entity_tags link files in the
+// repo at top that tag a row in gone (ids of rows the target now holds):
+// the migration folded each into its row's tag_ids, so the link goes with
+// the row (devco:D-1083). Before, they stayed behind as orphan links in
+// .lore/data, and with .lore/ ignored v0.1.90's `lore sync` refused on
+// them. The files are read from disk: the repo store reads no entity_tags
+// rows any more (the table is v0.1.17's).
+func movedTagLinks(top string, gone map[string]bool) ([]store.Key, error) {
+	dir := filepath.Join(top, filepath.FromSlash(dataDirRel), entityTagsTable)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errs.Wrap(errs.Internal, "read "+dir, err)
+	}
+	var out []store.Key
+	for _, e := range entries {
+		table, id, ok := rowfs.ParseRowPath(entityTagsTable + "/" + e.Name())
+		if e.IsDir() || !ok {
+			continue
+		}
+		doc, rerr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if rerr != nil {
+			return nil, errs.Wrap(errs.Internal, "read "+e.Name(), rerr)
+		}
+		if l, lok := v1TagLinkOf(doc); lok && gone[l.EntityID] {
+			out = append(out, store.Key{Table: table, ID: id})
+		}
+	}
+	return out, nil
+}
+
+// bookkeepingTable reports whether t is one of the tables whose rows a linked repo's .lore/data
+// may still hold when it keeps no rows of its own (devco:D-1083): the
+// rows the repo keeps (movedDropKeptByRepo), the actor and project rows a
+// kept row references (movedDropLeftover), tags, and v0.1.17 entity_tags
+// links an older move left behind.
+func bookkeepingTable(t row.Table) bool {
+	return movedDropKeptByRepo[t] || movedDropLeftover[t] || t == schema.TableTags || t.String() == entityTagsTable
+}
+
+// repoBookkeepingOnly reports whether the repo at top keeps no rows of its
+// own in .lore/data (only _meta.json and bookkeeping rows), and how many
+// files are left there.
+func repoBookkeepingOnly(top string) (int, bool, error) {
+	data := filepath.Join(top, filepath.FromSlash(dataDirRel))
+	n, other := 0, false
+	werr := filepath.WalkDir(data, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || rowfs.IsOSJunk(d.Name()) || !strings.HasSuffix(d.Name(), rowfs.RowFileExt) {
+			return err
+		}
+		n++
+		if d.Name() == rowfs.MetaFileName {
+			return nil
+		}
+		rel, rerr := filepath.Rel(data, p)
+		if rerr != nil {
+			return rerr
+		}
+		if table, _, ok := rowfs.ParseRowPath(filepath.ToSlash(rel)); !ok || !bookkeepingTable(table) {
+			other = true
+		}
+		return nil
+	})
+	if werr != nil && !errors.Is(werr, fs.ErrNotExist) {
+		return 0, false, errs.Wrap(errs.Internal, "read "+data, werr)
+	}
+	return n, !other, nil
 }
 
 // dataDirRel is the repo's row folder, slash path from the git top.

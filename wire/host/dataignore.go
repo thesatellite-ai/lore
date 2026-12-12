@@ -10,13 +10,15 @@ package host
 // pushed) while any row file stays ignored: teammates would silently miss
 // those rows.
 //
-// One rule decides (dataignore.IgnoredRowFiles, devco:D-1081): only lore
-// files that exist under this repo's own .lore/data count, and every list
-// names those real files. A repo with no data folder (a repo linked to a
-// store: its rows live in the store) has nothing git could leave out, so an
-// ignored .lore/ there blocks no sync: the commit hook already treated it
-// as private to this machine, and `lore sync` refused, listing probe paths
-// that did not exist, and pushed not even the linked store.
+// One rule decides (dataignore.IgnoredRowFiles, devco:D-1081, D-1083):
+// only lore files that exist under this repo's own .lore/data count, and
+// every list names those real files. A repo whose rows do not live there
+// (no data folder, or linked to a store: every write with no --to goes to
+// the store) has nothing git could leave out, so an ignored .lore/ there
+// blocks no sync, whatever it still holds (init's _meta.json, bookkeeping
+// rows, tombstones, entity_tags links left by moves): the commit hook
+// already treated it as private to this machine, and `lore sync` refused,
+// naming those files, and pushed not even the linked store (issue #271).
 //
 //	probes (_meta.json, _purged.json, <table>/<id>.json per synced table)
 //	  ─▶ git check-ignore -v ─▶ none: done
@@ -69,19 +71,25 @@ const maxIgnoredShown = 5
 // ignoredData maps each lore file kind git ignores in root (its probe
 // path) to the rule responsible ("<source>:<line>:<pattern>"): what the
 // re-include step tries to fix, a kind with no file yet included. A root
-// with no data folder has no kind to fix (devco:D-1081).
-func ignoredData(ctx context.Context, root string) (map[string]string, error) {
+// whose rows do not live in its data folder (none, or linked: the one
+// rule, dataignore.IgnoredRowFiles) has no kind to fix, so its .gitignore
+// is never rewritten (devco:D-1081, D-1083).
+func ignoredData(ctx context.Context, root string, linked dataignore.LinkedFunc) (map[string]string, error) {
 	if !wire.HoldsLoreData(root) {
 		return nil, nil
 	}
-	return dataignore.Ignored(ctx, root, nil)
+	hit, err := dataignore.Ignored(ctx, root, nil)
+	if err != nil || len(hit) == 0 || dataignore.IsLinked(ctx, linked) {
+		return nil, err
+	}
+	return hit, nil
 }
 
 // ignoredRowFiles is what git leaves out of root right now: real lore
 // files only, each as "path (ignored by rule)", sorted (the one rule,
 // dataignore.IgnoredRowFiles).
-func ignoredRowFiles(ctx context.Context, root string) ([]string, error) {
-	hit, err := dataignore.IgnoredRowFiles(ctx, root, dataRel)
+func ignoredRowFiles(ctx context.Context, root string, linked dataignore.LinkedFunc) ([]string, error) {
+	hit, err := dataignore.IgnoredRowFiles(ctx, root, dataRel, linked)
 	if err != nil {
 		return nil, err
 	}
@@ -125,14 +133,15 @@ func restoreGitignore(root string, original []byte, existed bool) error {
 
 // EnsureDataNotIgnored is the re-include step (see the file comment): it
 // returns whether .gitignore changed and the real lore files that stay
-// ignored, each as "path (ignored by rule)", sorted.
-func EnsureDataNotIgnored(ctx context.Context, root string) (bool, []string, error) {
-	ignored, err := ignoredData(ctx, root)
+// ignored, each as "path (ignored by rule)", sorted. linked reports
+// whether the repo is linked to a store (nil: not linked).
+func EnsureDataNotIgnored(ctx context.Context, root string, linked dataignore.LinkedFunc) (bool, []string, error) {
+	ignored, err := ignoredData(ctx, root, linked)
 	if err != nil {
 		return false, nil, err
 	}
 	if len(ignored) == 0 {
-		still, serr := ignoredRowFiles(ctx, root) // a rule no probe matches (a name pattern)
+		still, serr := ignoredRowFiles(ctx, root, linked) // a rule no probe matches (a name pattern)
 		return false, still, serr
 	}
 	gi := filepath.Join(root, gitignoreName)
@@ -147,7 +156,7 @@ func EnsureDataNotIgnored(ctx context.Context, root string) (bool, []string, err
 	}
 	now, _ := os.ReadFile(filepath.Clean(gi))
 	changed := !bytes.Equal(now, original)
-	if ignored, err = ignoredData(ctx, root); err != nil {
+	if ignored, err = ignoredData(ctx, root, linked); err != nil {
 		return changed, nil, err
 	}
 	if changed && len(ignored) >= before {
@@ -156,19 +165,19 @@ func EnsureDataNotIgnored(ctx context.Context, root string) (bool, []string, err
 		}
 		changed = false
 	}
-	still, err := ignoredRowFiles(ctx, root)
+	still, err := ignoredRowFiles(ctx, root, linked)
 	return changed, still, err
 }
 
 // stillIgnoredData is the real lore files git leaves out of root: after
 // the re-include step when fix is set, else as the rules stand. None in a
-// root with no data folder of its own (devco:D-1081).
-func stillIgnoredData(ctx context.Context, root string, fix bool) ([]string, error) {
+// root whose rows do not live in its data folder (devco:D-1081, D-1083).
+func stillIgnoredData(ctx context.Context, root string, fix bool, linked dataignore.LinkedFunc) ([]string, error) {
 	if fix {
-		_, still, err := EnsureDataNotIgnored(ctx, root)
+		_, still, err := EnsureDataNotIgnored(ctx, root, linked)
 		return still, err
 	}
-	return ignoredRowFiles(ctx, root)
+	return ignoredRowFiles(ctx, root, linked)
 }
 
 // dataIgnoredError is `lore sync`'s refusal while row files stay ignored.
