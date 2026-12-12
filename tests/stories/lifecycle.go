@@ -1,0 +1,749 @@
+//go:build stories && !windows
+
+package stories
+
+// lifecycle.go — the step library of the lifecycle story (LC, page
+// LC-lifecycle.md; generator in LC_lifecycle_test.go). A real repo reaches
+// its state through history: lore init before a link, rows written and then
+// moved, /.lore/ ignored later, a 0.1.17 project upgraded, a teammate who
+// joins before or after the admin's add is sent. Bugs like #271 only showed
+// in repos that went through such a history, never in one set up cleanly, so
+// the story walks a synthetic repo through generated ORDERS of these steps
+// and checks after every step that the main commands still work and no row
+// is lost.
+//
+// A step has two halves: Ready/Apply act on lcModel (pure flags, used to
+// generate the orders that respect the steps' dependencies before anything
+// runs) and Run does the step for real on an lcWorld, recording every row it
+// writes and where it lives. Adding a step for a new bug report's history:
+// add it to lcSteps with its Ready, Apply and Run, add it to a set in
+// lcSets (or a named order in lcNamed), and give its effect on rows to
+// lcWorld (where they live afterwards); the checks pick it up.
+//
+// Every name, email, url and row text is made up.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/thesatellite-ai/lore/tests/journeys"
+	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
+)
+
+// The lifecycle story's org, folder and people (placeholders).
+const (
+	lcOrg     = "acme"
+	lcOwn     = "github.com/acme-co/*"
+	lcFolder  = lcOrg + "/demo-app"
+	lcSetup   = "acme"
+	lcFolders = "~/code/**"
+)
+
+var (
+	lcAlice = journeys.Person{Name: "Alice Doe", Email: "alice@acme.example", Login: "alice-gh"}
+	lcBob   = journeys.Person{Name: "Bob Roe", Email: "bob@acme.example", Login: "bob-gh"}
+)
+
+// lcRowID finds the row id an add printed (task, memory, rule).
+var lcRowID = regexp.MustCompile(`\b(tsk|mem|rul)_[0-9a-f]{20,}\b`)
+
+// lcDataPath finds a path under .lore/data in an output.
+var lcDataPath = regexp.MustCompile(`\.lore/data/[^\s:,'"()]+`)
+
+// lcModel is what the generator knows of a repo's state: enough to say which
+// step may come next. It never runs lore.
+type lcModel struct {
+	done                                   map[string]bool
+	inited, old, upgraded, ignored, linked bool
+	repoRows, joined                       bool
+	teamStore, bobAdmin                    bool // devco:D-1087
+}
+
+func (m lcModel) clone() lcModel {
+	c := m
+	c.done = make(map[string]bool, len(m.done))
+	for k, v := range m.done {
+		c.done[k] = v
+	}
+	return c
+}
+
+// writable is true once a write with no --to has a place to land that
+// takes it today: the repo's own data (after init or the upgrade) or the
+// store folder the repo is linked to.
+func (m lcModel) writable() bool {
+	return (m.inited || m.upgraded || m.linked) && (!m.old || m.upgraded)
+}
+
+// lcStep is one thing that happens in a repo's life.
+type lcStep struct {
+	Name   string
+	Doc    string
+	Repeat bool // may come more than once in an order (sync)
+	Ready  func(m lcModel) bool
+	Apply  func(m *lcModel)
+	Run    func(w *lcWorld)
+}
+
+// lcSteps is the step library, by name.
+var lcSteps = map[string]lcStep{
+	"old": {
+		Name: "old", Doc: "a lore 0.1.17 project (format 1) committed in the repo, with a tag and its entity_tags links",
+		Ready: func(m lcModel) bool { return len(m.done) == 0 },
+		Apply: func(m *lcModel) { m.old, m.repoRows = true, true },
+		Run:   func(w *lcWorld) { w.old() },
+	},
+	"migrate": {
+		Name: "migrate", Doc: "lore migrate run: the 0.1.17 project to today's format, committed",
+		Ready: func(m lcModel) bool { return m.old && !m.upgraded },
+		Apply: func(m *lcModel) { m.upgraded = true },
+		Run:   func(w *lcWorld) { w.migrate() },
+	},
+	"init": {
+		Name: "init", Doc: "lore init",
+		Ready: func(m lcModel) bool { return !m.inited && !m.old },
+		Apply: func(m *lcModel) { m.inited = true },
+		Run: func(w *lcWorld) {
+			w.lore("init").OK(w.t())
+			w.st.inited = true
+		},
+	},
+	"rows": {
+		Name: "rows", Doc: "a tagged task, a tagged memory and a rule, written with no --to",
+		Ready: func(m lcModel) bool { return m.writable() && !m.done["rows"] },
+		Apply: func(m *lcModel) {
+			if !m.linked {
+				m.repoRows = true
+			}
+		},
+		Run: func(w *lcWorld) { w.rows(1) },
+	},
+	"settings": {
+		Name: "settings", Doc: "every settings kind written with no --to (resource kind, field, resource, metadata key, variable, secret rule, policy) and read back",
+		Ready: func(m lcModel) bool { return m.linked },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.settings() },
+	},
+	"rows2": {
+		Name: "rows2", Doc: "a second batch of rows, written with no --to",
+		Ready: func(m lcModel) bool { return m.writable() && m.done["rows"] },
+		Apply: func(m *lcModel) {
+			if !m.linked {
+				m.repoRows = true
+			}
+		},
+		Run: func(w *lcWorld) { w.rows(2) },
+	},
+	"ignore": {
+		Name: "ignore", Doc: ".gitignore excludes /.lore/ (taken out of the index when committed), committed through the hook",
+		Ready: func(m lcModel) bool { return !m.old || m.upgraded },
+		Apply: func(m *lcModel) { m.ignored = true },
+		Run:   func(w *lcWorld) { w.ignore() },
+	},
+	"link": {
+		Name: "link", Doc: "the org store is made and the repo linked to its folder as its default (org link --own --default)",
+		Ready: func(m lcModel) bool { return !m.old || m.upgraded },
+		Apply: func(m *lcModel) { m.linked = true },
+		Run:   func(w *lcWorld) { w.link() },
+	},
+	"move": {
+		Name: "move", Doc: "lore row move --from repo --to the linked folder: every repo row to the store",
+		Ready: func(m lcModel) bool { return m.linked && m.repoRows },
+		Apply: func(m *lcModel) { m.repoRows = false },
+		Run:   func(w *lcWorld) { w.move() },
+	},
+	"sync": {
+		Name: "sync", Doc: "the code repo pushed and lore sync run (what a person does before a break)", Repeat: true,
+		Ready: func(m lcModel) bool { return true },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.push() },
+	},
+	"join": {
+		Name: "join", Doc: "the admin adds Bob (member add) and syncs, then Bob joins on his laptop",
+		Ready: func(m lcModel) bool { return m.linked },
+		Apply: func(m *lcModel) { m.joined = true },
+		Run:   func(w *lcWorld) { w.join(false) },
+	},
+	"join-early": {
+		Name: "join-early", Doc: "#272: Bob imports the org and joins before the admin's member add is sent; refused as not a member yet, then the admin syncs and Bob joins",
+		Ready: func(m lcModel) bool { return m.linked },
+		Apply: func(m *lcModel) { m.joined = true },
+		Run:   func(w *lcWorld) { w.join(true) },
+	},
+	// devco:D-1087: an org admin reads every store of the org whatever
+	// its audience; demoted, they are told once with the fix
+	"teamstore": {
+		Name: "teamstore", Doc: "Alice keeps a second org store to team @secret (audience team:@secret), writes a note there, then leaves @secret: as an admin she still reads it",
+		Ready: func(m lcModel) bool { return m.linked && !m.teamStore },
+		Apply: func(m *lcModel) { m.teamStore = true },
+		Run:   func(w *lcWorld) { w.teamStore() },
+	},
+	"promote": {
+		Name: "promote", Doc: "Alice makes Bob an admin (member edit --role admin); Bob, not on @secret, reads the team store after his sync",
+		Ready: func(m lcModel) bool { return m.joined && m.teamStore && !m.bobAdmin },
+		Apply: func(m *lcModel) { m.bobAdmin = true },
+		Run:   func(w *lcWorld) { w.promote() },
+	},
+	"demote": {
+		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
+		Ready: func(m lcModel) bool { return m.bobAdmin },
+		Apply: func(m *lcModel) { m.bobAdmin = false },
+		Run:   func(w *lcWorld) { w.demote() },
+	},
+}
+
+// lcSecretNote is the team store's note (devco:D-1087 steps).
+const lcSecretNote = "SECRETNOTE the client deploys from the blue cluster"
+
+// lcSets are the step sets the generator orders: every order of a set that
+// respects each step's Ready is a lifecycle. A set names the history a kind
+// of repo goes through; one with no init starts linked (H-344's shape).
+var lcSets = [][]string{
+	{"init", "rows", "ignore", "link", "move", "rows2", "sync", "join"},
+	{"init", "rows", "ignore", "link", "rows2", "sync", "join-early"},
+	{"old", "migrate", "rows", "ignore", "link", "move", "sync", "join"},
+	{"ignore", "link", "rows", "init", "rows2", "sync", "join-early"},
+}
+
+// lcNamed are the reported histories, by name: each bug report about a
+// repo's history adds its order here (and its steps to lcSteps).
+var lcNamed = []struct{ Name, Order string }{
+	// #271 as the owner asked it: /.lore/ ignored from the start, lore init
+	// before the link, tagged rows in the repo, link, move, sync
+	{"r271-ignored-init-rows-link-move", "ignore,init,rows,link,move,sync"},
+	// #271 reopened, the reporter's script: rows committed in the repo,
+	// pushed, link, move, then /.lore/ ignored
+	{"r271-reporter-script", "init,rows,sync,link,move,ignore,sync"},
+	// #271 with a 0.1.17 project's entity_tags links in the repo
+	{"r271-old-format-moved", "old,migrate,link,move,ignore,sync"},
+	// #271 first report: linked from the start, /.lore/ ignored, rows in
+	// the store
+	{"r271-linked-from-start", "ignore,link,rows,sync"},
+	// #272: the teammate joins before the admin's member add is sent
+	{"r272-join-before-add-sent", "init,link,rows,join-early,rows2"},
+	// devco:D-1089: linked by its remote with no lore init and /.lore/ kept
+	// in git (its .lore/ holds the stores.yaml store init wrote): the rows
+	// step's link add needs the linked folder's project
+	{"h352-linked-no-init-commit-link", "link,rows,sync,rows2"},
+	// devco:D-1087: admins read every store whatever its audience; a
+	// demoted admin is told once, with the fix
+	{"d1087-admin-reads-team-store", "init,link,rows,join,teamstore,promote,demote,sync"},
+	// devco:D-1091: lore init after the link (the repo keeps the link's id
+	// in its _meta.json), then rows: the tag the rows step adds lands in
+	// the linked folder under the folder's project, and tag attach must
+	// find it there; a plain lore doctor on the way writes no project row
+	{"h354-link-init-teammate-rows", "link,init,ignore,sync,join-early,rows,rows2"},
+	{"h354-link-teammate-init-rows", "link,ignore,join-early,init,rows,rows2,sync"},
+	// H-349: lore init before the link, /.lore/ ignored, rows in the linked
+	// folder, then a teammate joins and clones (no _meta.json in his clone)
+	{"r349-teammate-ignored-init-link", "init,link,ignore,rows,join,rows2"},
+	// devco:D-1090 (H-353): lore store init --name acme in the repo (its
+	// stores.yaml attaches acme at the store root), then the link to
+	// acme/demo-app: every add with no --to must land in demo-app/, not
+	// the store root's _store/
+	{"h353-store-init-then-link-rows", "init,link,rows,rows2,sync"},
+	// devco:D-1090 (H-355, owner decision 17): every settings kind written
+	// with no --to in a linked repo lands in the linked folder and reads
+	// back from there: with no lore data of its own, and after lore init
+	// (where they wrote the code repo's .lore/data)
+	{"h355-linked-no-init-settings", "link,settings,sync"},
+	{"h355-init-link-settings", "init,link,settings,rows,sync"},
+}
+
+// lcOrders lists every order of set that respects the steps' dependencies.
+func lcOrders(set []string) [][]string {
+	var out [][]string
+	var walk func(m lcModel, seq []string)
+	walk = func(m lcModel, seq []string) {
+		if len(seq) == len(set) {
+			out = append(out, append([]string(nil), seq...))
+			return
+		}
+		for _, name := range set {
+			st := lcSteps[name]
+			if m.done[name] || !st.Ready(m) {
+				continue
+			}
+			n := m.clone()
+			st.Apply(&n)
+			n.done[name] = true
+			walk(n, append(seq, name))
+		}
+	}
+	walk(lcModel{done: map[string]bool{}}, nil)
+	return out
+}
+
+// lcValid says why order cannot run (a step it names is unknown, repeats or
+// is not ready when its turn comes), or "" when it can.
+func lcValid(order []string) string {
+	m := lcModel{done: map[string]bool{}}
+	for i, name := range order {
+		st, ok := lcSteps[name]
+		switch {
+		case !ok:
+			return fmt.Sprintf("step %d %q is not a lifecycle step (%s)", i+1, name, strings.Join(lcStepNames(), ", "))
+		case m.done[name] && !st.Repeat:
+			return fmt.Sprintf("step %d %q comes twice", i+1, name)
+		case !st.Ready(m):
+			return fmt.Sprintf("step %d %q cannot come after %s", i+1, name, strings.Join(order[:i], ","))
+		}
+		st.Apply(&m)
+		m.done[name] = true
+	}
+	return ""
+}
+
+func lcStepNames() []string {
+	names := make([]string, 0, len(lcSteps))
+	for n := range lcSteps {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// lcRow is one row the lifecycle wrote, and where it must be found.
+type lcRow struct {
+	ID      string
+	InStore bool   // lives in the linked store folder (else the repo's .lore/data)
+	Fact    string // a memory's text `lore ask` must find ("" = not asked)
+	Query   string // the question that finds Fact
+}
+
+// lcState is what the lifecycle did so far, for the checks.
+type lcState struct {
+	inited, old, upgraded, ignored, linked bool
+	bob                                    *journeys.Machine
+	bobApp                                 *teamharness.Clone
+	rows                                   []*lcRow
+}
+
+// lcWorld is one lifecycle's world: Alice's laptop with the code repo, the
+// org store's remote, and Bob once he joins.
+type lcWorld struct {
+	s     *Story
+	order []string
+	alice *journeys.Machine
+	store *teamharness.Remote
+	appR  *teamharness.Remote
+	app   *teamharness.Clone
+	st    lcState
+}
+
+func lcNew(t *testing.T, order []string) *lcWorld {
+	s := New(t, "LC")
+	w := &lcWorld{s: s, order: order, store: s.Remote("github.com/acme-co/notes")}
+	w.appR = s.Seed(s.Remote("github.com/acme-co/demo-app"), func(dir string) { PlainRepo(t, dir) })
+	w.alice = s.Person(lcAlice.Name, lcAlice.Email)
+	w.app = w.alice.Clone(w.appR, "demo-app")
+	w.alice.MoveClone(t, w.app, filepath.Join(w.alice.Home, "code", "demo-app"))
+	return w
+}
+
+func (w *lcWorld) t() *testing.T { return w.s.T }
+
+func (w *lcWorld) lore(args ...string) teamharness.Result {
+	w.t().Helper()
+	return w.alice.LoreIn(w.app, args...)
+}
+
+// replay is the line that reruns this lifecycle alone.
+func (w *lcWorld) replay() string {
+	return "LORE_LIFECYCLE_ORDER=" + strings.Join(w.order, ",") + " go test -tags 'stories journeys' -run '^TestStoryLCLifecycle$' ./tests/stories"
+}
+
+// add writes one row with no --to and records where it must live.
+func (w *lcWorld) add(args []string, fact, query string) *lcRow {
+	t := w.t()
+	t.Helper()
+	r := w.lore(args...).OK(t)
+	id := lcRowID.FindString(r.Out())
+	if id == "" {
+		t.Fatalf("%s printed no row id:\n%s", strings.Join(args[:2], " "), r.Out())
+	}
+	row := &lcRow{ID: id, InStore: w.st.linked, Fact: fact, Query: query}
+	w.st.rows = append(w.st.rows, row)
+	return row
+}
+
+// settings writes one row of every settings kind with no --to and reads
+// each back (devco:D-1090, owner decision 17): in a linked repo they land
+// in the linked folder, never in the code repo's .lore/data (lore init's
+// own context.targets policy stays there; the one this step sets is read
+// back from the folder).
+func (w *lcWorld) settings() {
+	t := w.t()
+	for _, s := range []struct {
+		table string
+		args  []string
+	}{
+		{"kinds", []string{"resource", "kind", "add", "--kind", "host"}},
+		{"kind_fields", []string{"resource", "field", "add", "--kind", "host", "--field", "provider", "--type", "text"}},
+		{"resources", []string{"resource", "add", "--kind", "host", "--name", "hub_prod", "--set", "provider=hetzner"}},
+		{"meta_keys", []string{"meta", "add", "--name", "priority_band", "--type", "text", "--strict", "--values", "urgent,later"}},
+		{"vars", []string{"vars", "set", "--name", "api_host", "--value", "api.example.com"}},
+		{"secret_rules", []string{"secrets", "rule", "add", "--id", "acme-token", "--regex", "acmetok_[0-9a-z]{24}", "--yes"}},
+		{"policies", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--yes"}},
+	} {
+		w.lore(s.args...).OK(t)
+		if s.table == "policies" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(w.app.Dir, ".lore", "data", s.table)); err == nil {
+			w.fail(t, "lore "+strings.Join(s.args[:2], " ")+" with no --to wrote the code repo's .lore/data/"+s.table+" in a linked repo; it belongs in "+lcFolder, w.lore("whoami"))
+		}
+	}
+	w.lore("resource", "kinds").OK(t).Says(t, lcFolder)
+	w.lore("resource", "list", "--kind", "host").OK(t).Says(t, "hub_prod")
+	w.lore("meta", "keys").OK(t).Says(t, "priority_band")
+	w.lore("vars", "show", "--id", "api_host").OK(t).Says(t, "in "+lcFolder)
+	w.lore("secrets", "rules").OK(t).Says(t, lcFolder)
+	w.lore("policy", "show", "--id", "trash").OK(t).Says(t, "folder "+lcFolder)
+}
+
+// rows writes batch n: a tag, a task linked to HEAD and a memory with that
+// tag, a rule.
+func (w *lcWorld) rows(n int) {
+	t := w.t()
+	topics := []struct{ tag, task, fact, query string }{
+		{"checkout", "Fix the checkout page", "the checkout service listens on port 8080", "which port does the checkout service listen on"},
+		{"billing", "Rate-limit the billing API", "the billing worker retries a failed invoice every 45 seconds", "how often does the billing worker retry a failed invoice"},
+	}
+	tp := topics[n-1]
+	// a tag as a person adds it: no --to. In a linked repo it goes to the
+	// linked folder, as every other add does (devco:D-1085: it wrote the
+	// repo, refused E_STORE_READ_ONLY when the repo kept no data of its own).
+	r := w.lore("tag", "add", "--name", tp.tag).OK(t)
+	if w.st.linked {
+		r.Never(t, ".lore/data/tags")
+	}
+	task := w.add([]string{"task", "add", "--title", tp.task, "--commitment", "accepted", "--body", "lifecycle batch " + fmt.Sprint(n)}, "", "")
+	w.lore("tag", "attach", "--on-id", task.ID, "--tag", tp.tag).OK(t)
+	// the task linked to the repo's HEAD commit, no --to: it needs the
+	// repo's project, which a repo linked by its remote with no lore init
+	// takes from its linked folder (devco:D-1089: link add failed E_NOT_FOUND
+	// "no lore project" there once .lore/ held stores.yaml)
+	w.lore("link", "add", "--entity", task.ID, "--commit", "HEAD").OK(t).Never(t, "no lore project")
+	w.lore("commit", "show", "--id", "HEAD").OK(t).Says(t, task.ID)
+	w.add([]string{"memory", "add", "--body", tp.fact, "--tag", tp.tag}, tp.fact, tp.query)
+	w.add([]string{"rule", "add", "--body", "every " + tp.tag + " change needs a test (batch " + fmt.Sprint(n) + ")"}, "", "")
+}
+
+// old lays down a lore 0.1.17 project with a tag on its first task (the
+// entity_tags link file 0.1.17 kept for it) and commits it.
+func (w *lcWorld) old() {
+	t := w.t()
+	p := V017Repo(t, w.app.Dir, "demo-app", Shape{"tasks": 3, "memories": 2, "rules": 2, "actors": 1, "projects": 1})
+	data := filepath.Join(w.app.Dir, ".lore", "data")
+	const stamp = `"created_at":"2025-10-02T09:00:00.000000000Z","updated_at":"2025-10-02T09:00:00.000000000Z"`
+	tag, link := v017ID("tag", 1), v017ID("etg", 1)
+	writeFile(t, filepath.Join(data, "tags", tag+".json"), `{"_table":"tags","_v":1,`+stamp+`,"id":"`+tag+`","name":"legacy","project_id":"`+p.ID+`"}`+"\n")
+	writeFile(t, filepath.Join(data, "entity_tags", link+".json"), `{"_table":"entity_tags","_v":1,`+stamp+`,"entity_id":"`+p.Rows["tasks"][0]+`","entity_table":"tasks","id":"`+link+`","tag_id":"`+tag+`"}`+"\n")
+	for _, tb := range []string{"tasks", "memories", "rules"} {
+		for _, id := range p.Rows[tb] {
+			w.st.rows = append(w.st.rows, &lcRow{ID: id})
+		}
+	}
+	w.st.old = true
+	w.app.CommitAll("notes from lore 0.1.17")
+}
+
+func (w *lcWorld) migrate() {
+	w.lore("migrate", "run").OK(w.t())
+	w.st.upgraded = true
+	w.app.CommitAll("lore migrate run")
+}
+
+// ignore makes .gitignore exclude /.lore/ and commits through the hook.
+func (w *lcWorld) ignore() {
+	if w.app.Git("ls-files", ".lore") != "" {
+		w.app.Git("rm", "-r", "-q", "--cached", ".lore")
+	}
+	gi, _ := w.app.ReadFile(".gitignore")
+	w.app.WriteFile(".gitignore", gi+"/.lore/\n")
+	w.app.CommitAll("keep lore files out of the repo")
+	w.st.ignored = true
+}
+
+// link makes the org store and links the repo to its folder as its default.
+func (w *lcWorld) link() {
+	t := w.t()
+	w.lore("store", "init", "--name", lcOrg, "--url", w.store.SSHURL(), "--yes").OK(t)
+	w.lore("org", "create", "--org", lcOrg, "--store", w.store.SSHURL(), "--own", lcOwn,
+		"--key", "human:"+lcAlice.Email, "--name", lcAlice.Name, "--yes").OK(t)
+	w.lore("org", "link", "--org", lcOrg, "--project", "demo-app", "--own", "--default", "--yes").OK(t)
+	w.st.linked = true
+}
+
+// move moves every repo row to the linked folder.
+func (w *lcWorld) move() {
+	w.lore("row", "move", "--from", "repo", "--to", lcFolder, "--yes").OK(w.t())
+	for _, r := range w.st.rows {
+		r.InStore = true
+	}
+}
+
+// push pushes the code repo and runs lore sync.
+func (w *lcWorld) push() {
+	w.app.Git("push", "-q", "origin", "HEAD:main")
+	w.sync(w.t(), w.alice, w.app)
+}
+
+// join adds Bob to the roster and has him join on his laptop. early: Bob
+// imports the org and runs the join step before the admin's add is sent
+// (#272): refused as not a member yet, never as one who left.
+func (w *lcWorld) join(early bool) {
+	t := w.t()
+	w.lore("member", "add", "--email", lcBob.Email, "--name", lcBob.Name, "--yes").OK(t)
+	bob := w.s.Person(lcBob.Name, lcBob.Email)
+	journeys.GitHubLogin(t, w.s.World, bob, lcBob.Login)
+	app := bob.Clone(w.appR, "demo-app")
+	bob.MoveClone(t, app, filepath.Join(bob.Home, "code", "demo-app"))
+	if early {
+		bob.LoreIn(app, "org", "import", "--url", w.store.SSHURL(), "--key", "human:"+lcBob.Email, "--name", lcBob.Name, "--yes").OK(t)
+		for _, s := range []struct {
+			step string
+			ans  map[string]any
+		}{
+			{"kind", map[string]any{"kind": "member", "name": lcSetup}},
+			{"identity", map[string]any{"name": lcBob.Name, "email": lcBob.Email}},
+			{"github", map[string]any{"github_account": lcBob.Login, "host_alias": "github.com"}},
+			{"personal_store", map[string]any{"personal_store": "local"}},
+		} {
+			b, err := json.Marshal(s.ans)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bob.Lore(app.Dir, "setup", "apply", lcSetup, "--step", s.step, "--answers", string(b), "--json").OK(t)
+		}
+		bob.Lore(app.Dir, "setup", "apply", lcSetup, "--step", "join", "--answers", `{"invite":"`+w.store.SSHURL()+`"}`).
+			Refused(t).Says(t, lcBob.Email+" is not a member of "+lcOrg, "lore member add --email "+lcBob.Email+", then lore sync").
+			Never(t, "marked as left", "rejoin")
+	}
+	w.lore("sync").OK(t)
+	journeys.Join(t, bob, app.Dir, lcSetup, w.store.SSHURL(), lcBob, []string{lcFolders})
+	w.st.bob, w.st.bobApp = bob, app
+}
+
+// teamStore adds lore-secret for team @secret, a note in it, and takes
+// Alice (an admin) off the team: she must still read it (devco:D-1087).
+func (w *lcWorld) teamStore() {
+	t := w.t()
+	secret := w.s.Remote("github.com/acme-co/lore-secret")
+	w.lore("team", "add", "--handle", "@secret", "--members", lcAlice.Email, "--yes").OK(t)
+	w.lore("sync").OK(t)
+	w.lore("org", "store", "add", "--org", lcOrg, "--url", secret.SSHURL(), "--audience", "team:@secret", "--push", "--yes").OK(t)
+	w.lore("store", "folder", "add", secret.SSHURL(), "secret").OK(t)
+	w.lore("memory", "add", "--body", lcSecretNote, "--to", "lore-secret/secret", "--yes").OK(t)
+	w.lore("team", "member", "remove", "--handle", "@secret", "--members", lcAlice.Email, "--yes").OK(t)
+	if r := w.lore("sync"); r.Code != 0 || strings.Contains(r.Out(), "no longer read") {
+		w.fail(t, "the admin's sync dropped the team store after she left @secret", r)
+	}
+	// Alice has no setup here: her org entry, the list every reader of
+	// hers works from, must still hold the store
+	if cfg, err := os.ReadFile(filepath.Join(w.alice.Home, ".lore", "config.yaml")); err != nil || !strings.Contains(string(cfg), "lore-secret") {
+		t.Fatalf("lifecycle %s: an admin not on @secret lost the team store from her org entry (%v):\n%s\nreplay: %s", strings.Join(w.order, ","), err, cfg, w.replay())
+	}
+}
+
+// promote makes Bob an admin: he reads the team store without being on
+// @secret (devco:D-1087).
+func (w *lcWorld) promote() {
+	t := w.t()
+	w.lore("member", "edit", "--who", lcBob.Email, "--role", "admin", "--yes").OK(t)
+	w.lore("sync").OK(t)
+	w.sync(t, w.st.bob, w.st.bobApp)
+	w.sync(t, w.st.bob, w.st.bobApp)
+	if r := w.st.bob.LoreIn(w.st.bobApp, "search", "blue cluster", "--everywhere"); !strings.Contains(r.Out(), "SECRETNOTE") {
+		w.fail(t, "Bob, made admin, does not read the team store", r)
+	}
+}
+
+// demote makes Bob a member again: his next sync says once that the
+// team store is no longer read, naming the admin and the command that
+// puts him on @secret (devco:D-1087), and he no longer reads it.
+func (w *lcWorld) demote() {
+	t := w.t()
+	w.lore("member", "edit", "--who", lcBob.Email, "--role", "member", "--yes").OK(t)
+	w.lore("sync").OK(t)
+	r := w.sync(t, w.st.bob, w.st.bobApp)
+	for _, want := range []string{"lore-secret: no longer read: audience team:@secret", "ask an admin of " + lcOrg + " (" + lcAlice.Email,
+		"lore team member add --handle @secret --members " + lcBob.Email + " --yes"} {
+		if !strings.Contains(r.Out(), want) {
+			w.fail(t, "the demoted admin's sync does not say "+want, r)
+		}
+	}
+	if r := w.st.bob.LoreIn(w.st.bobApp, "search", "blue cluster", "--everywhere"); strings.Contains(r.Out(), "SECRETNOTE") {
+		w.fail(t, "Bob, no longer admin and not on @secret, still reads the team store", r)
+	}
+}
+
+// sync runs lore sync on m in c and checks what it may say in this state.
+func (w *lcWorld) sync(tb testing.TB, m *journeys.Machine, c *teamharness.Clone) teamharness.Result {
+	tb.Helper()
+	r := m.LoreIn(c, "sync")
+	if strings.Contains(r.Out(), "E_SYNC_DATA_IGNORED") {
+		// a refusal is right only for rows git would lose: an unlinked repo
+		// whose own files sit in an ignored .lore/data, named as they are
+		if w.st.linked || !w.st.ignored {
+			w.fail(tb, "lore sync refused E_SYNC_DATA_IGNORED in a "+w.shape()+" repo", r)
+		}
+		paths := lcDataPath.FindAllString(r.Out(), -1)
+		if len(paths) == 0 {
+			w.fail(tb, "lore sync refused E_SYNC_DATA_IGNORED naming no file", r)
+		}
+		for _, p := range paths {
+			if _, err := os.Stat(filepath.Join(c.Dir, p)); err != nil {
+				w.fail(tb, "lore sync refused naming "+p+", which does not exist", r)
+			}
+		}
+		return r
+	}
+	if r.Code != 0 {
+		w.fail(tb, fmt.Sprintf("lore sync exited %d in a %s repo", r.Code, w.shape()), r)
+	}
+	return r
+}
+
+// shape says the repo's state in words, for failures.
+func (w *lcWorld) shape() string {
+	var p []string
+	for _, f := range []struct {
+		on   bool
+		name string
+	}{{w.st.inited, "inited"}, {w.st.old, "0.1.17"}, {w.st.upgraded, "migrated"}, {w.st.ignored, "/.lore/ ignored"}, {w.st.linked, "linked"}, {w.st.bob != nil, "with Bob"}} {
+		if f.on {
+			p = append(p, f.name)
+		}
+	}
+	if len(p) == 0 {
+		return "plain"
+	}
+	return strings.Join(p, ", ")
+}
+
+// fail stops the lifecycle with what broke, the order, the step and the
+// line that replays it.
+func (w *lcWorld) fail(tb testing.TB, what string, r teamharness.Result) {
+	tb.Helper()
+	tb.Fatalf("lifecycle %s, at %s: %s\n%s\nreplay: %s", strings.Join(w.order, ","), w.s.CurrentStep(), what, r, w.replay())
+}
+
+// check is what runs after every step: lore sync, lore doctor, lore ask for
+// a fact written earlier, a code commit through the hook, and every row
+// written so far readable where it lives (and on the store remote once
+// synced). Bob, once he joined, syncs and reads the store's rows too.
+func (w *lcWorld) check() {
+	t := w.t()
+	t.Helper()
+	tb := testing.TB(t)
+	synced := w.sync(tb, w.alice, w.app)
+	if d := w.lore("doctor"); d.Code == 2 {
+		w.fail(tb, "lore doctor says broken in a "+w.shape()+" repo", d)
+	} else if w.st.linked && strings.Contains(d.Out(), ".lore/data is gitignored") {
+		w.fail(tb, "lore doctor warns about ignored lore data in a linked repo", d)
+	} else if strings.Contains(d.Out(), "linked_rows_in_store_root") {
+		w.fail(tb, "lore doctor finds rows of this repo in the root of the org's store: an add with no --to missed the linked folder (devco:D-1090)", d)
+	}
+	w.rowsReadable(tb, w.alice, w.app, false)
+	if synced.Code == 0 && w.st.linked {
+		for _, r := range w.st.rows {
+			if r.InStore && len(w.store.FilesMatching("main", r.ID)) == 0 {
+				w.fail(tb, r.ID+" lives in the store but is not on the store remote after lore sync: a teammate never receives it", synced)
+			}
+		}
+	}
+	w.ask(tb, w.alice, w.app, false)
+	// a code change, committed and pushed through the hooks
+	w.app.WriteFile("CHANGES.md", "step "+w.s.CurrentStep()+"\n")
+	w.app.Git("add", "-A")
+	if c := w.app.TryGit("commit", "-q", "-m", "code change"); c.Code != 0 {
+		w.fail(tb, "a code commit was refused (the commit hook) in a "+w.shape()+" repo", c)
+	}
+	if p := w.app.TryGit("push", "-q", "origin", "HEAD:main"); p.Code != 0 {
+		w.fail(tb, "a code push was refused (the pre-push hook) in a "+w.shape()+" repo", p)
+	}
+	if w.st.bob == nil {
+		return
+	}
+	// Bob keeps up with the code, then syncs and reads what lives in the store
+	if p := w.st.bobApp.TryGit("pull", "-q", "--ff-only", "origin", "main"); p.Code != 0 {
+		w.fail(tb, "Bob's git pull of the code repo failed", p)
+	}
+	bob := func(tb testing.TB) {
+		w.sync(tb, w.st.bob, w.st.bobApp)
+		w.rowsReadable(tb, w.st.bob, w.st.bobApp, true)
+		w.ask(tb, w.st.bob, w.st.bobApp, true)
+	}
+	// devco:D-1086 (H-349): with /.lore/ ignored and the repo linked, Bob's
+	// clone finds the link by its remote and reads the linked folder too
+	bob(tb)
+}
+
+// rowsReadable checks every row is shown, from the place lore says it
+// lives: the repo (its .lore/data or the live ref) or the linked store.
+// storeOnly: only the store's rows (a teammate cannot read Alice's repo rows
+// when .lore/ is out of git).
+func (w *lcWorld) rowsReadable(tb testing.TB, m *journeys.Machine, c *teamharness.Clone, storeOnly bool) {
+	tb.Helper()
+	for _, r := range w.st.rows {
+		if storeOnly && !r.InStore {
+			continue
+		}
+		s := m.LoreIn(c, "show", "--id", r.ID, "--json")
+		var got struct {
+			ID    string `json:"id"`
+			Store string `json:"store"`
+		}
+		if s.Code != 0 || json.Unmarshal([]byte(s.Stdout), &got) != nil || got.ID != r.ID {
+			w.fail(tb, r.ID+" written earlier cannot be read on "+m.Name+"\nwhoami there: "+m.LoreIn(c, "whoami").Out(), s)
+		}
+		// devco:D-1090 (H-353): a store row lives in exactly the linked
+		// folder, never the root of the store `lore store init` attached
+		// under the org's name (which is "not the repo" too). Where this
+		// clone's .lore/stores.yaml attaches that root as acme, the folder
+		// is acme/demo-app; in a clone without it (Bob's, /.lore/ out of
+		// git) the folder itself is attached as acme.
+		want := []string{"repo"}
+		if r.InStore {
+			want = []string{lcFolder}
+			if !lcRootAttached(c.Dir) {
+				want = append(want, lcOrg)
+			}
+		}
+		if !slices.Contains(want, got.Store) {
+			w.fail(tb, r.ID+" should live in "+strings.Join(want, " or ")+" on "+m.Name+", lore show says store "+got.Store, s)
+		}
+	}
+}
+
+// lcRootAttached reports whether the clone at dir attaches the org's
+// store root under the org's bare name (.lore/stores.yaml, written by the
+// link step's `lore store init --name acme`), which renames the linked
+// folder acme/demo-app there.
+func lcRootAttached(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, ".lore", "stores.yaml"))
+	return err == nil && strings.Contains(string(b), "name: "+lcOrg+"\n")
+}
+
+// ask asks for every fact written earlier and wants its memory back.
+func (w *lcWorld) ask(tb testing.TB, m *journeys.Machine, c *teamharness.Clone, storeOnly bool) {
+	tb.Helper()
+	for _, r := range w.st.rows {
+		if r.Fact == "" || (storeOnly && !r.InStore) {
+			continue
+		}
+		a := m.LoreIn(c, "ask", "--query", r.Query)
+		if a.Code != 0 || (!strings.Contains(a.Out(), r.ID) && !strings.Contains(a.Out(), r.Fact)) {
+			w.fail(tb, "lore ask "+fmt.Sprintf("%q", r.Query)+" on "+m.Name+" does not find "+r.ID+"\nwhoami there: "+m.LoreIn(c, "whoami").Out(), a)
+		}
+	}
+}

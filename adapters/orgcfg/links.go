@@ -264,6 +264,43 @@ func (g *GitLinks) EntryLinks(ctx context.Context, o *orgconf.Org, projectID str
 	return out, true, nil
 }
 
+// ProjectsAtRemotes implements RemoteProjects: the project ids the links
+// of the readable, non-staging entries name at any of remotes, sorted and
+// once each. Why (devco:D-1086, hunt H-349): a repo that ran `lore init`
+// before `lore org link` is linked by its init project id, which lives in
+// .lore/data/_meta.json; with /.lore/ ignored a teammate's clone has no
+// such file, and its remote is the one thing every clone shares, so the
+// link is found by the remote and the project id is taken from it.
+func (g *GitLinks) ProjectsAtRemotes(ctx context.Context, remotes []string) ([]string, error) {
+	if g.Config == nil || len(remotes) == 0 {
+		return nil, nil
+	}
+	want := setOf(remotes)
+	var orgs []*orgconf.Org
+	for i := range g.Config.Orgs {
+		if g.Only == nil || g.Only[g.Config.Orgs[i].Name] {
+			orgs = append(orgs, &g.Config.Orgs[i])
+		}
+	}
+	ctx = context.WithValue(ctx, prefetchedKey{}, g.fetchDue(ctx, orgs))
+	var pids []string
+	for _, o := range orgs {
+		links, status, _, err := g.entryLinks(ctx, o, false)
+		if err != nil {
+			return nil, fmt.Errorf("orgcfg: links of %s: %w", o.Name, err)
+		}
+		if status == entryStaging || status == entryUnknown {
+			continue // fail closed: a copy too old to trust names no project
+		}
+		for _, l := range links {
+			if l.ProjectID != "" && wantRemote(want, l.Remote) {
+				pids = append(pids, l.ProjectID)
+			}
+		}
+	}
+	return sortedUnique(pids), nil
+}
+
 // DefaultBranch implements LinkSource: the branch the store's HEAD named
 // at the last fetch, orgconf.DefaultStoreBranch when unknown.
 func (g *GitLinks) DefaultBranch(_ context.Context, storeNorm string) string {

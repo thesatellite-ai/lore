@@ -283,6 +283,33 @@ func uncovered(tests []suiteTest, sels []gateSelector) []string {
 	return out
 }
 
+// onceSuites are the suites whose gate parts split one go test run by name
+// (devco D-1088): each test runs in exactly one part, or it runs twice and
+// the budget guard counts it twice. teame2e is not one: its race step runs
+// the Race tests again under -race on purpose.
+var onceSuites = []string{"tests/journeys", "tests/stories"}
+
+// runTwice lists every test of the dirs suites that more than one gate
+// step runs, with the steps.
+func runTwice(tests []suiteTest, sels []gateSelector, dirs []string) []string {
+	var out []string
+	for _, tc := range tests {
+		if !slices.Contains(dirs, tc.dir) {
+			continue
+		}
+		var steps []string
+		for _, s := range sels {
+			if s.dir == tc.dir && s.selects(tc.name) && !slices.Contains(steps, s.step) {
+				steps = append(steps, s.step)
+			}
+		}
+		if len(steps) > 1 {
+			out = append(out, tc.dir+"/"+tc.file+": "+tc.name+" runs in "+strings.Join(steps, ", "))
+		}
+	}
+	return out
+}
+
 // TestGateRunsEveryTaggedSuiteTest is the D-223 guard on the real Taskfile.
 func TestGateRunsEveryTaggedSuiteTest(t *testing.T) {
 	t.Parallel()
@@ -307,6 +334,9 @@ func TestGateRunsEveryTaggedSuiteTest(t *testing.T) {
 	}
 	if miss := uncovered(tests, sels); len(miss) > 0 {
 		t.Errorf("%d test(s) of the tagged suites run in no gate step (GATE_STEPS in Taskfile.lore.yml; add them to a part's -run, or let a catch-all part's -skip leave them in):\n  %s", len(miss), strings.Join(miss, "\n  "))
+	}
+	if dup := runTwice(tests, sels, onceSuites); len(dup) > 0 {
+		t.Errorf("%d test(s) run in more than one gate step (each part's -run must be in the catch-all's -skip and the parts' filters must not overlap, devco D-1088):\n  %s", len(dup), strings.Join(dup, "\n  "))
 	}
 }
 

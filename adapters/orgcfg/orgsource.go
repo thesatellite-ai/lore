@@ -211,6 +211,18 @@ func (s Suggestion) IsAdmin(ctx context.Context, key string) bool {
 	return orgAdminAt(ctx, s.dir, s.at, s.Folder, email)
 }
 
+// AdminEmails is the emails of the org's admins (an open roster stint
+// with org_role admin, each actor's stable key) at the commit the
+// suggestion was read at, sorted; empty when it was not read from a
+// clone. Why (devco:D-1087): the line saying a store is no longer read
+// names who to ask to put the person back.
+func (s Suggestion) AdminEmails(ctx context.Context) []string {
+	if s.dir == "" || s.at == "" {
+		return nil
+	}
+	return adminEmailsAt(ctx, s.dir, s.at, s.Folder)
+}
+
 // Source is the stamp a config copy of this suggestion carries.
 func (s Suggestion) Source() orgconf.OrgSource {
 	return orgconf.OrgSource{Store: s.StoreID, Version: s.Version}

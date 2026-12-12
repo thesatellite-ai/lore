@@ -1566,8 +1566,9 @@ func (storeOnlyProvenance) Upstream(context.Context, string) bool { return false
 func (p storeOnlyProvenance) Writer() (string, ids.MachineID) { return p.inner.Writer() }
 
 // LinkedRemoteProject is the project id an org store link gives the repo
-// of a by its remote (orgresolve.RemoteProjectID(remote), the only place
-// that id lives), for `lore init` in a repo that held no lore files when
+// of a by its remote (Options.RepoLinkedProjectID: the link's own id, or
+// else orgresolve.RemoteProjectID(remote); the link is the only place that
+// id lives in this checkout), for `lore init` in a repo that held no lore files when
 // the process started (B1-18): the project then takes it, so the link
 // keeps naming the repo and its store folder's rows keep reaching it.
 // The caller checks that: init's own RootAt has made .lore/ by now, so the
@@ -1580,9 +1581,15 @@ func (a *App) LinkedRemoteProject(ctx context.Context) (ids.ID[ids.Project], str
 	if remote == "" {
 		return ids.ID[ids.Project]{}, "", false
 	}
-	raw, err := orgresolve.RemoteProjectID(remote)
-	if err != nil {
-		return ids.ID[ids.Project]{}, "", false
+	raw := ""
+	if a.opts.RepoLinkedProjectID != nil {
+		raw = a.opts.RepoLinkedProjectID(ctx) // the link's own id (devco:D-1086)
+	}
+	if raw == "" {
+		var err error
+		if raw, err = orgresolve.RemoteProjectID(remote); err != nil {
+			return ids.ID[ids.Project]{}, "", false
+		}
 	}
 	pid, err := ids.Parse[ids.Project](raw)
 	if err != nil {

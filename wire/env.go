@@ -454,7 +454,11 @@ func (a *App) Project(ctx context.Context) (ids.ID[ids.Project], error) {
 			return ids.ID[ids.Project]{}, e // D-8/D-10: never "run lore init" there
 		}
 		return ids.ID[ids.Project]{}, noLoreProjectErr()
-	case 1:
+	}
+	if pid, ok, lerr := a.ownLinkedFolderProject(ctx, eng); ok {
+		return pid, lerr // devco:D-1091: the folder its rows go to is the project
+	}
+	if len(rows) == 1 {
 		return ids.As[ids.Project](rows[0].ID)
 	}
 	// FA-AGENT-10: a `repo fork --new-project` clone holds its upstream's

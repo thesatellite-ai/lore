@@ -98,6 +98,76 @@ func (a *App) linkedRepoProject(ctx context.Context, eng *engine.Engine) (ids.ID
 	return pid, true, err
 }
 
+// ownLinkedFolderProject is Project() of an own repo linked to a store
+// folder whose .lore/data still holds a project row (`lore init` before or
+// after `lore org link`): the linked folder's project, the one its rows
+// carry. ok is false in an unlinked repo, a client repo (F14 keeps some
+// kinds in the repo there, under the repo's own project), a command that
+// names the repo itself (--to repo, --store repo), a repo whose
+// .lore/data still holds notes of its own (they carry the repo's id; doctor's
+// D-729 warning moves them to the folder with one command, and this rule
+// applies from then on), and when the folder is not open here or has no
+// project id yet (the repo's own row answers then, as before).
+//
+// Why (devco:D-1091, hunt H-354): such a repo writes every row with no --to
+// into the linked folder (D-723, D-729), where the engine gives it the
+// folder's project (placeFolderProject, D-718), while Project() answered
+// the repo's own row. `lore tag add` then wrote the tag under the folder's
+// project and `lore tag attach` looked it up under the repo's and answered
+// "not found in project"; every read that filters by this project missed
+// the rows the repo had just written, and a teammate's clone that keeps
+// .lore/ out of git (linked by its remote: linkedFolderProject) named the
+// folder's project, so two clones of one repo disagreed. The repo's own id
+// stays its name in the link (_meta.json, D-736); the folder is the project.
+func (a *App) ownLinkedFolderProject(ctx context.Context, eng *engine.Engine) (ids.ID[ids.Project], bool, error) {
+	top := a.ownLinkedTop(ctx)
+	if top == "" {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	if orgcfg.HoldsNotes(top, isRoutedTable) {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	if a.mayBeClientRepo(ctx) {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	if named, _ := ctx.Value(repoTargetKey{}).(bool); named {
+		return ids.ID[ids.Project]{}, false, nil // --to repo / --store repo: the repo's own rows, under its own project
+	}
+	src, open := a.linkedFolderSource(ctx, eng, a.linkedFolderTarget(ctx, top))
+	if !open {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	st, err := a.state(ctx)
+	if err != nil {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	if pid, perr := folderProjectIDOf(ctx, st, src); perr != nil || pid.IsZero() {
+		return ids.ID[ids.Project]{}, false, nil
+	}
+	pid, err := a.folderProject(ctx, st, src)
+	return pid, true, err
+}
+
+// repoTargetKey marks a command that names the repo store itself as its
+// target (`--to repo`, `--store repo`; prepareTarget): its rows are the
+// repo's own, under the repo's own project row, never the linked
+// folder's (ownLinkedFolderProject).
+type repoTargetKey struct{}
+
+// mayBeClientRepo reports whether this repo is, or may be, a client repo
+// of its org (Options.ClientRepo, and repoIsClient: the class the open
+// gives the repo store, where no hook or an error counts as client, fail
+// closed): F14 keeps some kinds in a client repo under its own project,
+// and F15 refuses a client row that points at an internal folder's
+// project, so its project is never the linked folder's by default.
+func (a *App) mayBeClientRepo(ctx context.Context) bool {
+	if c := a.clientRepo(ctx); c.Org != "" || c.Unlisted != "" {
+		return true
+	}
+	client, _ := repoIsClient(ctx, a.opts)
+	return client
+}
+
 // LinkedFolderStore is the store a linked repo's own settings go to
 // (D-736, the D-729 class): the attached store folder its org link names,
 // so a setting such as context.targets that `lore init` or `lore render

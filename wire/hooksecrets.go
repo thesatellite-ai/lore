@@ -42,6 +42,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/value"
 	opssettings "github.com/thesatellite-ai/lore/ops/settings"
 	"github.com/thesatellite-ai/lore/schema"
+	"github.com/thesatellite-ai/lore/store"
 )
 
 // secret_allows row fields and folder (schema.Builtin).
@@ -359,8 +360,11 @@ func committedAllows(ctx context.Context, root string) (hookAllows, error) {
 // folder cannot be read here: the check then takes fewer allows, never
 // more (fail closed).
 func (a *App) linkedAllows(ctx context.Context) linkedAllowSet {
-	src, linked, err := a.RepoHomeStore(ctx)
-	if err != nil || !linked {
+	// where `lore secrets allow --file` writes them (SettingsHomeStore,
+	// devco:D-1090: a linked repo's folder even while its .lore/data
+	// still holds rows)
+	src, err := a.SettingsHomeStore(ctx, schema.TableSecretAllows)
+	if err != nil || src == "" || src == store.SourceRepo {
 		return linkedAllowSet{}
 	}
 	out := linkedAllowSet{home: a.StoreLabel(src)}

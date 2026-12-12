@@ -93,7 +93,7 @@ type idCreator interface {
 
 // MetaRebuildIn is the input of meta.rebuild.
 type MetaRebuildIn struct {
-	In           string `json:"in,omitempty" flag:"in" desc:"the place whose key rows are rebuilt (repo, <store>, <store>/<folder>; default repo)"`
+	In           string `json:"in,omitempty" flag:"in" desc:"the place whose key rows are rebuilt (repo, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 	DryRun       bool   `json:"dry_run,omitempty" flag:"dry-run" desc:"list what would be rebuilt; write nothing"`
 	AllowShallow bool   `json:"allow_shallow,omitempty" flag:"allow-shallow" desc:"rebuild on a shallow clone or a sparse checkout that leaves the metadata folders out"`
 }
@@ -226,7 +226,10 @@ type missingKey struct {
 
 // metaRebuild is the op (see the file's flow sketch; R6, 3.18).
 func (o ops) metaRebuild(ctx context.Context, in MetaRebuildIn) (MetaRebuildOut, error) {
-	src := targetOf(in.In)
+	src, err := o.home(ctx, in.In, schema.TableMetaKeys) // devco:D-1090: a linked repo's place is its folder
+	if err != nil {
+		return MetaRebuildOut{}, err
+	}
 	out := MetaRebuildOut{Store: string(src), Keys: []MetaRebuildKey{}, Elsewhere: []MetaRebuildElsewhere{}, DryRun: in.DryRun}
 	mine, elsewhere, err := o.missingKeys(ctx, src)
 	if err != nil {

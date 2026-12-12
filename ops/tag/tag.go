@@ -89,7 +89,7 @@ type Env interface {
 type AddIn struct {
 	Name  string `json:"name" flag:"name" desc:"tag name (snake_case)"`
 	Color string `json:"color,omitempty" flag:"color" desc:"optional hex color #RRGGBB"`
-	To    string `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (a name from .lore/stores.yaml, me, <store>/<folder>; default repo)"`
+	To    string `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 }
 
 // AddOut is the output of tag.add.

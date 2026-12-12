@@ -79,6 +79,9 @@ func (a *App) prepareTarget(ctx context.Context, e op.Entry, d op.Decoder, c op.
 	if err != nil {
 		return ctx, d, err
 	}
+	if namesRepoTarget(e, d) {
+		ctx = context.WithValue(ctx, repoTargetKey{}, true) // devco:D-1091 (linkidentity.go)
+	}
 	if created.target != "" {
 		ctx = context.WithValue(ctx, newFolderKey{}, created)
 	}
@@ -136,6 +139,17 @@ func (a *App) attachFolderTarget(ctx context.Context, e op.Entry, d op.Decoder, 
 		to, _ = in.NamedTarget()
 	}
 	return a.attachFolderPlace(ctx, to, c.Yes || createAsked(in), a.targetReadCommand(e, in, to))
+}
+
+// namesRepoTarget reports whether the operation's typed target (`--to`,
+// `--store`) names the repo store itself.
+func namesRepoTarget(e op.Entry, d op.Decoder) bool {
+	in, err := e.Decode(d)
+	if err != nil {
+		return false
+	}
+	_, to := typedTarget(in)
+	return to == attach.ReservedRepo
 }
 
 // targetReadCommand is the read the unattached note of a `--to

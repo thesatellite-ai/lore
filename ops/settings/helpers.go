@@ -433,14 +433,28 @@ type repoHomer interface {
 	RepoHomeStore(ctx context.Context) (src store.Source, linked bool, err error)
 }
 
-// home is the store a settings write goes to: --to as given, else the
-// repo's home (repoHomer; the repo store without it). Every settings
-// writer whose default is "this repo" goes through it (secrets rule and
-// allow, policy, vars, meta, kinds, resources), so none writes a row into
-// a linked repo (devco D-736).
-func (o ops) home(ctx context.Context, to string) (store.Source, error) {
+// settingsHomer is the optional Env upgrade (wire.App.SettingsHomeStore)
+// naming the store a settings write of table with no --to goes to: where
+// the one default-target resolution routes it (in a linked repo the store
+// folder its link names, whatever its .lore/data still holds), else the
+// repo's home (repoHomer). An error is a linked folder not open here.
+type settingsHomer interface {
+	SettingsHomeStore(ctx context.Context, table row.Table) (store.Source, error)
+}
+
+// home is the store a settings write of table goes to: --to as given,
+// else settingsHomer, else the repo's home (repoHomer; the repo store
+// without either). Every settings writer whose default is "this repo"
+// goes through it (secrets rule and allow, policy, vars, meta, kinds,
+// resources), so none writes a row into a linked repo (devco D-736), and
+// a linked repo that ran `lore init` files them in its folder like every
+// note (devco:D-1090, owner decision 17).
+func (o ops) home(ctx context.Context, to string, table row.Table) (store.Source, error) {
 	if to != "" {
 		return store.Source(to), nil
+	}
+	if h, ok := upgrade.As[settingsHomer](o.env); ok {
+		return h.SettingsHomeStore(ctx, table)
 	}
 	h, ok := upgrade.As[repoHomer](o.env)
 	if !ok {

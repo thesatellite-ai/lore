@@ -12,7 +12,7 @@ package stories
 // hook ask one rule over real files only, so the task reaches the store.
 // devco:D-1083 (issue #271 reopened): the same with lore's own files left
 // in the ignored .lore/data by rows that lived in the repo before the link.
-// (Named past N: story O's second gate part, stories-oz, has the time.)
+// (Named past O: story O's last gate part, stories-oz, has the time.)
 
 import (
 	"fmt"

@@ -294,6 +294,9 @@ func (r *OrgResolution) Apply(o *Options) {
 	if o.RepoLinkedByRemote == nil {
 		o.RepoLinkedByRemote = r.LinkedByRemote
 	}
+	if o.RepoLinkedProjectID == nil {
+		o.RepoLinkedProjectID = r.LinkedProjectID
+	}
 	if o.RepoLinkTarget == nil {
 		o.RepoLinkTarget = r.LinkTarget
 	}
@@ -373,6 +376,17 @@ func (r *OrgResolution) LinkedByRemote(ctx context.Context) string {
 		return ""
 	}
 	return s.LinkedByRemote
+}
+
+// LinkedProjectID is Options.RepoLinkedProjectID: the project id of the
+// store link that names this repo by its remote (orgcfg Situation
+// ProjectID while LinkedByRemote is set); "" otherwise.
+func (r *OrgResolution) LinkedProjectID(ctx context.Context) string {
+	s, err := r.Situation(ctx)
+	if err != nil || s == nil || s.LinkedByRemote == "" {
+		return ""
+	}
+	return s.ProjectID
 }
 
 // UnknownLinks is Options.RepoUnknownLinks: the folders only a store copy
@@ -720,8 +734,7 @@ var routeKinds = map[row.Table]string{
 	schema.TableTechDocs:          "tech_doc",
 	// D-729: the rest of the notes a person writes, so a linked repo files
 	// every one of them in its store folder and none lands in a pull
-	// request of the code repo (tags, links, task views and templates are
-	// settings that stay with the rows they serve).
+	// request of the code repo.
 	schema.TableBehaviours:      "behaviour",
 	schema.TableSuggestions:     "suggestion",
 	schema.TableTastePrefs:      "taste_pref",
@@ -729,6 +742,52 @@ var routeKinds = map[row.Table]string{
 	schema.TableWorkspaces:      "workspace",
 	schema.TableSnapshots:       "snapshot",
 	schema.TableExternalSources: "external_source",
+	// devco D-1085: tags, commit links, task views and task templates stay
+	// with the rows they serve, and in a linked repo those rows are in the
+	// linked folder. Left out, `lore tag add` with no --to wrote the code
+	// repo (refused E_STORE_READ_ONLY when the repo keeps no lore data of
+	// its own) while the memory it tags went to the folder.
+	schema.TableTags:          "tag",
+	schema.TableCommitLinks:   "commit_link",
+	schema.TableTaskViews:     "task_view",
+	schema.TableTaskTemplates: "task_template",
+}
+
+// routeSettingKinds are the store-wide settings tables (no project_id) a
+// person writes with a default place: resource kinds, resources, metadata
+// keys, variables, secret rules and allow entries, and policies. They are
+// routed exactly like the notes in routeKinds (one resolution:
+// Options.DefaultTarget), so in a linked repo a settings write with no
+// --to goes to the linked store folder, as every other write does.
+//
+// Why (devco:D-1090, owner decision 17, hunt H-355): ops/settings defaulted
+// to the repo store, so in a linked repo that ran `lore init` every
+// `lore vars set`, `lore policy set`, `lore resource kind add` and the rest
+// wrote the code repo's .lore/data (into its pull requests) while its
+// notes went to the folder. They are kept apart from routeKinds because
+// that set also answers "does .lore/data still hold notes" (HoldsNotes):
+// `lore init` writes a context.targets policy of its own, which is no
+// leftover note. Kind fields and metadata values are not here: they are
+// written beside their kind or key, wherever that lives; scopes follow
+// the repo's identity rows (RepoHomeStore).
+var routeSettingKinds = map[row.Table]string{
+	schema.TableKinds:        "resource_kind",
+	schema.TableResources:    "resource",
+	schema.TableMetaKeys:     "meta_key",
+	schema.TableVars:         "var",
+	schema.TableSecretRules:  "secret_rule",
+	schema.TableSecretAllows: "secret_allow",
+	schema.TablePolicies:     "policy",
+}
+
+// routeKindOf is the F14 kind of table for a default target: a note kind (routeKinds) or a settings kind
+// (routeSettingKinds); ok false for a table that places itself.
+func routeKindOf(table row.Table) (string, bool) {
+	if kind, ok := routeKinds[table]; ok {
+		return kind, true
+	}
+	kind, ok := routeSettingKinds[table]
+	return kind, ok
 }
 
 // Routed is the F14 rule that chose the target of this process's routed
@@ -743,12 +802,19 @@ func (r *OrgResolution) Routed() string { return r.routed }
 // runs. A folder this process has not attached answers "" too, so the
 // guard refuses it naming the --to to use (fail closed).
 func (r *OrgResolution) DefaultTarget(ctx context.Context, q WriteQuery) (store.Source, error) {
-	kind, ok := routeKinds[q.Table]
+	kind, ok := routeKindOf(q.Table)
 	if !ok {
 		return "", nil
 	}
 	s, dec, err := r.decide(ctx, false, kind, q)
 	if err != nil {
+		if _, setting := routeSettingKinds[q.Table]; setting {
+			// a settings write follows a link that is there; F14's
+			// refusals of a note with nowhere to go (a client repo with no
+			// link, links that cannot be read) keep its place as before
+			// (this repo's home, RepoHomeStore), never refuse it
+			return "", nil
+		}
 		return "", err
 	}
 	if s.Result.Org == nil {
@@ -770,17 +836,38 @@ func (r *OrgResolution) DefaultTarget(ctx context.Context, q WriteQuery) (store.
 		// linked by remote is.
 		return r.linkedFolderTarget(ctx, s)
 	}
-	attached, err := r.OrgStores(ctx)
+	attached, named, err := r.attachedOrgStores(ctx)
 	if err != nil {
 		return "", err
 	}
-	for _, a := range attached {
+	for i, a := range attached {
 		if a.Folder == dec.Folder {
 			r.routed = dec.Rule
-			return a.Name, nil
+			return named[i].Name, nil
 		}
 	}
 	return "", nil
+}
+
+// attachedOrgStores is OrgStores as given (raw) and under the names the
+// open attaches them by (named, index for index): renameOrgClashes calls
+// the linked folder "<org>/<folder>" when the repo's stores.yaml already
+// gives the bare org name to another place (the store root `lore store
+// init` attached in this repo). A default target must be the attached
+// name: the bare name there is the store root, so a write with no --to
+// landed in the root while it said it went to the linked folder, and a
+// teammate whose clone keeps .lore/ (and its stores.yaml) out of git never
+// saw it (devco:D-1086, hunt H-349).
+func (r *OrgResolution) attachedOrgStores(ctx context.Context) (raw, named []attach.Store, err error) {
+	raw, err = r.OrgStores(ctx)
+	if err != nil || len(raw) == 0 {
+		return raw, raw, err
+	}
+	top, terr := git.RepoRoot(ctx, r.dir, r.home)
+	if terr != nil {
+		return raw, raw, nil // not a repo: no stores.yaml to clash with
+	}
+	return raw, renameOrgClashes(raw, top), nil
 }
 
 // linkedFolderTarget is the attached store of the folder a link names
@@ -792,7 +879,7 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 	if s.LinkedByRemote != "" {
 		why = "this repo holds no lore files and its store link by remote (" + s.LinkedByRemote + ")"
 	}
-	attached, err := r.OrgStores(ctx)
+	attached, named, err := r.attachedOrgStores(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -802,12 +889,12 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 			linked[l.Folder] = true
 		}
 	}
-	for _, a := range attached {
+	for i, a := range attached {
 		// the org store attached at the linked folder; one attached at its
 		// root (the link's store is not the entry's) is not that folder
 		if a.Name == store.Source(s.Result.Org.Name) && linked[a.Folder] {
 			r.routed = why + " names " + string(a.Name) + "/" + a.Folder
-			return a.Name, nil
+			return named[i].Name, nil
 		}
 	}
 	// L-4: the linked folder is not attached (its store is not one of the
@@ -830,6 +917,9 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 // links cannot be read (E_LINK_UNKNOWN); a write F14 keeps here gets the
 // F16 leak check (RepoWriteCheck). explicit is `--to repo`.
 func (r *OrgResolution) GuardRepoWrite(ctx context.Context, q WriteQuery, explicit bool) error {
+	// notes only: a settings row (routeSettingKinds) that lands in the
+	// repo store was put there by its own default (no link) or by --to
+	// repo, and holds no note text for the client leak check
 	kind, ok := routeKinds[q.Table]
 	if !ok {
 		return nil

@@ -148,7 +148,8 @@ func (a *App) CoreDoctorBase(ctx context.Context, fix bool) (opsdoctor.Base, err
 	if err := a.doctorSupersedes(ctx, fix, warn, note, fail, fixed); err != nil { // hostbase_doctor_supersede.go
 		return opsdoctor.Base{}, err
 	}
-	a.doctorLinkedRows(ctx, fix, warn, fixed) // hostbase_doctor_linkrows.go: rows a linked repo with no notes left does not need (D-736)
+	a.doctorLinkedRows(ctx, fix, warn, fixed)    // hostbase_doctor_linkrows.go: rows a linked repo with no notes left does not need (D-736)
+	a.doctorLinkedProject(ctx, fix, warn, fixed) // hostbase_doctor_linkproject.go: folder rows that carry the repo's own project id (D-1091)
 	return b, nil
 }
 
