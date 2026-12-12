@@ -77,7 +77,7 @@ type VarsShowIn struct {
 type VarsSetIn struct {
 	Name        string `json:"name" arg:"0" desc:"the variable name (snake_case)"`
 	Value       string `json:"value,omitempty" arg:"1" desc:"the value (or --set-stdin)"`
-	To          string `json:"to,omitempty" flag:"to" desc:"where the variable lives (repo, me, <store>, <store>/<folder>; default repo)"`
+	To          string `json:"to,omitempty" flag:"to" desc:"where the variable lives (repo, me, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 	Shareable   bool   `json:"shareable,omitempty" flag:"shareable" desc:"resolves for everyone who reads this repo"`
 	Type        string `json:"type,omitempty" flag:"type" desc:"text | number | url | dns | ip | cidr | email | date | datetime | duration | secret_ref (default text)"`
 	Description string `json:"description,omitempty" flag:"description" desc:"what the variable is"`
@@ -276,7 +276,7 @@ func (o ops) varsSet(ctx context.Context, in VarsSetIn) (RowOut, error) {
 			return RowOut{}, err
 		}
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableVars)
 	if herr != nil {
 		return RowOut{}, herr
 	}

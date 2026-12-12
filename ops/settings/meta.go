@@ -70,7 +70,7 @@ const (
 type MetaAddIn struct {
 	Name        string `json:"name" arg:"0" desc:"the key (snake_case, dotted for a field; not a reserved word: id, meta, _*, mky*, val*, a type word, repo, project, org or a column name such as state, status, title)"`
 	Type        string `json:"type" flag:"type" desc:"text | number | bool | date | datetime | list | json | …"`
-	To          string `json:"to,omitempty" flag:"to" desc:"where the key row is written (repo, <store>, <store>/<folder>; default repo)"`
+	To          string `json:"to,omitempty" flag:"to" desc:"where the key row is written (repo, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 	Description string `json:"description,omitempty" flag:"description" desc:"what the key means (at most 300 characters)"`
 	Strict      bool   `json:"strict,omitempty" flag:"strict" desc:"refuse type mismatches"`
 	Values      string `json:"values,omitempty" flag:"values" desc:"allowed values, comma separated (a closed set, at most 100; each snake_case: a-z, 0-9 and _, starting with a letter)"`
@@ -356,7 +356,7 @@ func (o ops) metaAdd(ctx context.Context, in MetaAddIn) (RowOut, error) {
 	if err := checkMetaValues("--values", vals); err != nil {
 		return RowOut{}, err
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableMetaKeys)
 	if herr != nil {
 		return RowOut{}, herr
 	}

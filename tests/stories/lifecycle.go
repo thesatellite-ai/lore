@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -109,7 +110,10 @@ var lcSteps = map[string]lcStep{
 		Name: "init", Doc: "lore init",
 		Ready: func(m lcModel) bool { return !m.inited && !m.old },
 		Apply: func(m *lcModel) { m.inited = true },
-		Run:   func(w *lcWorld) { w.lore("init").OK(w.t()); w.st.inited = true },
+		Run: func(w *lcWorld) {
+			w.lore("init").OK(w.t())
+			w.st.inited = true
+		},
 	},
 	"rows": {
 		Name: "rows", Doc: "a tagged task, a tagged memory and a rule, written with no --to",
@@ -120,6 +124,12 @@ var lcSteps = map[string]lcStep{
 			}
 		},
 		Run: func(w *lcWorld) { w.rows(1) },
+	},
+	"settings": {
+		Name: "settings", Doc: "every settings kind written with no --to (resource kind, field, resource, metadata key, variable, secret rule, policy) and read back",
+		Ready: func(m lcModel) bool { return m.linked },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.settings() },
 	},
 	"rows2": {
 		Name: "rows2", Doc: "a second batch of rows, written with no --to",
@@ -234,6 +244,17 @@ var lcNamed = []struct{ Name, Order string }{
 	// H-349: lore init before the link, /.lore/ ignored, rows in the linked
 	// folder, then a teammate joins and clones (no _meta.json in his clone)
 	{"r349-teammate-ignored-init-link", "init,link,ignore,rows,join,rows2"},
+	// devco:D-1090 (H-353): lore store init --name acme in the repo (its
+	// stores.yaml attaches acme at the store root), then the link to
+	// acme/demo-app: every add with no --to must land in demo-app/, not
+	// the store root's _store/
+	{"h353-store-init-then-link-rows", "init,link,rows,rows2,sync"},
+	// devco:D-1090 (H-355, owner decision 17): every settings kind written
+	// with no --to in a linked repo lands in the linked folder and reads
+	// back from there: with no lore data of its own, and after lore init
+	// (where they wrote the code repo's .lore/data)
+	{"h355-linked-no-init-settings", "link,settings,sync"},
+	{"h355-init-link-settings", "init,link,settings,rows,sync"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -351,6 +372,41 @@ func (w *lcWorld) add(args []string, fact, query string) *lcRow {
 	row := &lcRow{ID: id, InStore: w.st.linked, Fact: fact, Query: query}
 	w.st.rows = append(w.st.rows, row)
 	return row
+}
+
+// settings writes one row of every settings kind with no --to and reads
+// each back (devco:D-1090, owner decision 17): in a linked repo they land
+// in the linked folder, never in the code repo's .lore/data (lore init's
+// own context.targets policy stays there; the one this step sets is read
+// back from the folder).
+func (w *lcWorld) settings() {
+	t := w.t()
+	for _, s := range []struct {
+		table string
+		args  []string
+	}{
+		{"kinds", []string{"resource", "kind", "add", "--kind", "host"}},
+		{"kind_fields", []string{"resource", "field", "add", "--kind", "host", "--field", "provider", "--type", "text"}},
+		{"resources", []string{"resource", "add", "--kind", "host", "--name", "hub_prod", "--set", "provider=hetzner"}},
+		{"meta_keys", []string{"meta", "add", "--name", "priority_band", "--type", "text", "--strict", "--values", "urgent,later"}},
+		{"vars", []string{"vars", "set", "--name", "api_host", "--value", "api.example.com"}},
+		{"secret_rules", []string{"secrets", "rule", "add", "--id", "acme-token", "--regex", "acmetok_[0-9a-z]{24}", "--yes"}},
+		{"policies", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--yes"}},
+	} {
+		w.lore(s.args...).OK(t)
+		if s.table == "policies" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(w.app.Dir, ".lore", "data", s.table)); err == nil {
+			w.fail(t, "lore "+strings.Join(s.args[:2], " ")+" with no --to wrote the code repo's .lore/data/"+s.table+" in a linked repo; it belongs in "+lcFolder, w.lore("whoami"))
+		}
+	}
+	w.lore("resource", "kinds").OK(t).Says(t, lcFolder)
+	w.lore("resource", "list", "--kind", "host").OK(t).Says(t, "hub_prod")
+	w.lore("meta", "keys").OK(t).Says(t, "priority_band")
+	w.lore("vars", "show", "--id", "api_host").OK(t).Says(t, "in "+lcFolder)
+	w.lore("secrets", "rules").OK(t).Says(t, lcFolder)
+	w.lore("policy", "show", "--id", "trash").OK(t).Says(t, "folder "+lcFolder)
 }
 
 // rows writes batch n: a tag, a task linked to HEAD and a memory with that
@@ -594,6 +650,8 @@ func (w *lcWorld) check() {
 		w.fail(tb, "lore doctor says broken in a "+w.shape()+" repo", d)
 	} else if w.st.linked && strings.Contains(d.Out(), ".lore/data is gitignored") {
 		w.fail(tb, "lore doctor warns about ignored lore data in a linked repo", d)
+	} else if strings.Contains(d.Out(), "linked_rows_in_store_root") {
+		w.fail(tb, "lore doctor finds rows of this repo in the root of the org's store: an add with no --to missed the linked folder (devco:D-1090)", d)
 	}
 	w.rowsReadable(tb, w.alice, w.app, false)
 	if synced.Code == 0 && w.st.linked {
@@ -648,14 +706,32 @@ func (w *lcWorld) rowsReadable(tb testing.TB, m *journeys.Machine, c *teamharnes
 		if s.Code != 0 || json.Unmarshal([]byte(s.Stdout), &got) != nil || got.ID != r.ID {
 			w.fail(tb, r.ID+" written earlier cannot be read on "+m.Name+"\nwhoami there: "+m.LoreIn(c, "whoami").Out(), s)
 		}
-		if inRepo := got.Store == "repo"; inRepo == r.InStore {
-			want := "the repo"
-			if r.InStore {
-				want = "the store folder " + lcFolder
+		// devco:D-1090 (H-353): a store row lives in exactly the linked
+		// folder, never the root of the store `lore store init` attached
+		// under the org's name (which is "not the repo" too). Where this
+		// clone's .lore/stores.yaml attaches that root as acme, the folder
+		// is acme/demo-app; in a clone without it (Bob's, /.lore/ out of
+		// git) the folder itself is attached as acme.
+		want := []string{"repo"}
+		if r.InStore {
+			want = []string{lcFolder}
+			if !lcRootAttached(c.Dir) {
+				want = append(want, lcOrg)
 			}
-			w.fail(tb, r.ID+" should live in "+want+", lore show says store "+got.Store, s)
+		}
+		if !slices.Contains(want, got.Store) {
+			w.fail(tb, r.ID+" should live in "+strings.Join(want, " or ")+" on "+m.Name+", lore show says store "+got.Store, s)
 		}
 	}
+}
+
+// lcRootAttached reports whether the clone at dir attaches the org's
+// store root under the org's bare name (.lore/stores.yaml, written by the
+// link step's `lore store init --name acme`), which renames the linked
+// folder acme/demo-app there.
+func lcRootAttached(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, ".lore", "stores.yaml"))
+	return err == nil && strings.Contains(string(b), "name: "+lcOrg+"\n")
 }
 
 // ask asks for every fact written earlier and wants its memory back.

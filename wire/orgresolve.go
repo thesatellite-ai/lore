@@ -753,6 +753,43 @@ var routeKinds = map[row.Table]string{
 	schema.TableTaskTemplates: "task_template",
 }
 
+// routeSettingKinds are the store-wide settings tables (no project_id) a
+// person writes with a default place: resource kinds, resources, metadata
+// keys, variables, secret rules and allow entries, and policies. They are
+// routed exactly like the notes in routeKinds (one resolution:
+// Options.DefaultTarget), so in a linked repo a settings write with no
+// --to goes to the linked store folder, as every other write does.
+//
+// Why (devco:D-1090, owner decision 17, hunt H-355): ops/settings defaulted
+// to the repo store, so in a linked repo that ran `lore init` every
+// `lore vars set`, `lore policy set`, `lore resource kind add` and the rest
+// wrote the code repo's .lore/data (into its pull requests) while its
+// notes went to the folder. They are kept apart from routeKinds because
+// that set also answers "does .lore/data still hold notes" (HoldsNotes):
+// `lore init` writes a context.targets policy of its own, which is no
+// leftover note. Kind fields and metadata values are not here: they are
+// written beside their kind or key, wherever that lives; scopes follow
+// the repo's identity rows (RepoHomeStore).
+var routeSettingKinds = map[row.Table]string{
+	schema.TableKinds:        "resource_kind",
+	schema.TableResources:    "resource",
+	schema.TableMetaKeys:     "meta_key",
+	schema.TableVars:         "var",
+	schema.TableSecretRules:  "secret_rule",
+	schema.TableSecretAllows: "secret_allow",
+	schema.TablePolicies:     "policy",
+}
+
+// routeKindOf is the F14 kind of table for a default target: a note kind (routeKinds) or a settings kind
+// (routeSettingKinds); ok false for a table that places itself.
+func routeKindOf(table row.Table) (string, bool) {
+	if kind, ok := routeKinds[table]; ok {
+		return kind, true
+	}
+	kind, ok := routeSettingKinds[table]
+	return kind, ok
+}
+
 // Routed is the F14 rule that chose the target of this process's routed
 // create ("" when none did), for v0.1.17's "  filed: <rule>" line.
 func (r *OrgResolution) Routed() string { return r.routed }
@@ -765,12 +802,19 @@ func (r *OrgResolution) Routed() string { return r.routed }
 // runs. A folder this process has not attached answers "" too, so the
 // guard refuses it naming the --to to use (fail closed).
 func (r *OrgResolution) DefaultTarget(ctx context.Context, q WriteQuery) (store.Source, error) {
-	kind, ok := routeKinds[q.Table]
+	kind, ok := routeKindOf(q.Table)
 	if !ok {
 		return "", nil
 	}
 	s, dec, err := r.decide(ctx, false, kind, q)
 	if err != nil {
+		if _, setting := routeSettingKinds[q.Table]; setting {
+			// a settings write follows a link that is there; F14's
+			// refusals of a note with nowhere to go (a client repo with no
+			// link, links that cannot be read) keep its place as before
+			// (this repo's home, RepoHomeStore), never refuse it
+			return "", nil
+		}
 		return "", err
 	}
 	if s.Result.Org == nil {
@@ -873,6 +917,9 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 // links cannot be read (E_LINK_UNKNOWN); a write F14 keeps here gets the
 // F16 leak check (RepoWriteCheck). explicit is `--to repo`.
 func (r *OrgResolution) GuardRepoWrite(ctx context.Context, q WriteQuery, explicit bool) error {
+	// notes only: a settings row (routeSettingKinds) that lands in the
+	// repo store was put there by its own default (no link) or by --to
+	// repo, and holds no note text for the client leak check
 	kind, ok := routeKinds[q.Table]
 	if !ok {
 		return nil

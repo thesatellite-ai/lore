@@ -18,7 +18,7 @@ Use **metadata** when you want to sort or count rows by something lore has no fi
 ## Before you start
 
 - A repo with lore set up: see [Your first project](first-project.md).
-- Run every command inside the repo. Variables and metadata keys are written to the repo's store (`.lore/data`) unless you pass `--to` with another place.
+- Run every command inside the repo. Variables and metadata keys are written to the repo's store (`.lore/data`) unless you pass `--to` with another place; in a repo linked to a store folder (`lore org link`) they go to that folder by default, like every other write with no `--to`.
 
 ## Step 1 — Set a variable
 

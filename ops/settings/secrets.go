@@ -84,20 +84,20 @@ type RuleAddIn struct {
 	Keywords    string `json:"keywords,omitempty" flag:"keywords" desc:"keywords that must appear, comma separated"`
 	Entropy     string `json:"entropy,omitempty" flag:"entropy" desc:"minimum Shannon entropy of a match"`
 	Description string `json:"description,omitempty" flag:"description" desc:"what the rule catches"`
-	To          string `json:"to,omitempty" flag:"to" desc:"the place whose rule row is written (repo, me, <store>, <store>/<folder>; default repo)"`
+	To          string `json:"to,omitempty" flag:"to" desc:"the place whose rule row is written (repo, me, <store>, <store>/<folder>; default: the store folder this repo is linked to, else repo)"`
 }
 
 // RuleOffIn is the input of secrets.rule.off.
 type RuleOffIn struct {
 	RuleID string `json:"id" arg:"0" desc:"the rule id (a lore or gitleaks rule)"`
 	Reason string `json:"reason" flag:"reason" desc:"why it is off (lore doctor lists it)"`
-	To     string `json:"to,omitempty" flag:"to" desc:"the place (default repo; --to me: your own captures only)"`
+	To     string `json:"to,omitempty" flag:"to" desc:"the place (default: the store folder this repo is linked to, else repo; --to me: your own captures only)"`
 }
 
 // RuleOnIn is the input of secrets.rule.on.
 type RuleOnIn struct {
 	RuleID string `json:"id" arg:"0" desc:"the rule id"`
-	To     string `json:"to,omitempty" flag:"to" desc:"the place (default repo)"`
+	To     string `json:"to,omitempty" flag:"to" desc:"the place (default: the store folder this repo is linked to, else repo)"`
 }
 
 // AllowIn is the input of secrets.allow.
@@ -198,7 +198,7 @@ func (o ops) allowFile(ctx context.Context, in AllowIn) (RowOut, error) {
 	// devco D-736: a linked repo's .lore/data holds no rows, so the entry
 	// and the project it names come from the folder its link names (the
 	// repo store in an unlinked repo).
-	home, err := o.home(ctx, "")
+	home, err := o.home(ctx, "", schema.TableSecretAllows)
 	if err != nil {
 		return RowOut{}, err
 	}
@@ -534,7 +534,7 @@ func (o ops) ruleAdd(ctx context.Context, in RuleAddIn) (RowOut, error) {
 	if err != nil {
 		return RowOut{}, err
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableSecretRules)
 	if herr != nil {
 		return RowOut{}, herr
 	}
@@ -557,7 +557,7 @@ func (o ops) ruleEdit(ctx context.Context, in RuleAddIn) (RowOut, error) {
 	if len(fields) == 0 {
 		return RowOut{}, errs.New(errs.InvalidInput, "secrets rule edit: nothing to change").WithHint("give --regex, --keywords, --entropy or --description")
 	}
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableSecretRules)
 	if herr != nil {
 		return RowOut{}, herr
 	}
@@ -588,7 +588,7 @@ func (o ops) ruleOff(ctx context.Context, in RuleOffIn) (RowOut, error) {
 	if err := optTexts(fields, map[string]string{sState: schema.SecretRuleOff, sReason: in.Reason}); err != nil {
 		return RowOut{}, err
 	}
-	target, err := o.home(ctx, in.To)
+	target, err := o.home(ctx, in.To, schema.TableSecretRules)
 	if err != nil {
 		return RowOut{}, err
 	}
@@ -596,7 +596,7 @@ func (o ops) ruleOff(ctx context.Context, in RuleOffIn) (RowOut, error) {
 }
 
 func (o ops) ruleOn(ctx context.Context, in RuleOnIn) (RowOut, error) {
-	target, herr := o.home(ctx, in.To)
+	target, herr := o.home(ctx, in.To, schema.TableSecretRules)
 	if herr != nil {
 		return RowOut{}, herr
 	}
