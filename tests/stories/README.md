@@ -22,6 +22,7 @@ A story is a [journeys](../journeys/README.md) World (`New(t, "<id>")`): the fak
 | `ownershape.go` | the owner-shaped machine every store or setup story can use (`OwnerShaped`): two git identities by folder (includeIf), the org account behind an ssh host alias with url.insteadOf and git carried over it, a GitHub org move (`MoveRemote`), `GitignoredLore`, `ClaudeLinkOut` (story O) |
 | `harness_test.go` | the harness's own tests: every rule check bites, the generators build their shapes, one short replay |
 | `<id>-<name>.md` + `<id>_<name>_test.go` | one story |
+| `lifecycle.go` + `LC_lifecycle_test.go` + `LC-lifecycle.md` | the lifecycle generator (story LC): a step library of a repo's history (init, rows, ignore, link, move, migrate from 0.1.17, sync, a teammate joining) and every named order (the reported histories, #271 and #272) plus a seeded sample of every order the steps' dependencies allow, with sync, doctor, ask and a commit checked after every step |
 | `GRID.md` + `GRID_*_test.go` | the feature grid: one line per pair of features (live rows, branch layers, linked stores, client guards, tracked hooks, 0.1.17 data, audiences, moves, org links, migrate) saying what must hold and which test replays it; one `TestStoryGRID…` per cell no other test covered |
 
 Every fixture is generated: no file is copied from a real repo, and every name, email, URL and text is made up.
@@ -35,3 +36,4 @@ Every fixture is generated: no file is copied from a real repo, and every name, 
 1. Write `tests/stories/<id>-<name>.md`: who, the steps in plain words, what must hold (the standing rules it touches included), the journeys it links, and the findings it guards. One physical line per paragraph.
 2. Write `tests/stories/<id>_<name>_test.go` (build tag `stories && !windows`) with `TestStory<Id>…` tests that start with `s := New(t, "<id>")`; keep each under about 3 minutes (split a long story into parts).
 3. Add a `REGRESSIONS.md` row for every finding the story guards.
+4. A bug that came from a repo's history (the order of set up, write, ignore, link, move, upgrade, sync, join) also adds its steps as a named order of the lifecycle story (`lcNamed` in `lifecycle.go`, new steps in `lcSteps`) and names it in its row as `lifecycle:<name>`: [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md#bugs-that-come-from-a-repos-history-the-lifecycle-generator).
