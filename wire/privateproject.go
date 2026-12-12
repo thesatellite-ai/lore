@@ -138,10 +138,12 @@ func RepoMayHoldLoreFiles(ctx context.Context, root string) bool {
 // ignored .lore/ before D-500, devco D-513) and names the rule that does
 // it (rule as git check-ignore -v gives it, "<source>:<line>:<pattern>";
 // "" when git could not say), so init reports the ignore and what lore
-// does about it in one message, not two. holdsData is HoldsLoreData(root):
-// a repo with no data folder of its own keeps its rows in a linked store,
-// which `lore sync` still exchanges, so the line says that instead of
-// "nothing reaches teammates" (devco:D-1081: sync agrees with it now).
+// does about it in one message, not two. holdsData is whether the repo's
+// rows live in its own .lore/data (HoldsLoreData, and not linked to a
+// store: devco:D-1083): a repo with no data folder, or one linked to a
+// store, keeps its rows in that store, which `lore sync` still exchanges,
+// so the line says that instead of "nothing reaches teammates"
+// (devco:D-1081: sync agrees with it now).
 func PrivateProjectNotice(root, rule string, holdsData bool) string {
 	by := ""
 	if rule != "" {

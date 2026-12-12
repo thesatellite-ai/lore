@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/adapters/dataignore"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/adapters/machineguard"
 	"github.com/thesatellite-ai/lore/adapters/reposync"
@@ -601,7 +602,7 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 	if client {
 		// devco:D-754: a rule of the client's .gitignore hiding row files
 		// is said, never rewritten
-		if still, err := stillIgnoredData(ctx, root, false); err != nil {
+		if still, err := stillIgnoredData(ctx, root, false, s.h.cfg.RepoLinked); err != nil {
 			s.warn("git wiring: " + err.Error())
 			return
 		} else if len(still) > 0 {
@@ -616,7 +617,7 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 		// devco:D-753: re-including the row files edits the tracked
 		// .gitignore, which only an install step does; a plain write warns
 		// like a read and names the step (`lore sync` refuses meanwhile).
-		switch still, err := stillIgnoredData(ctx, root, false); {
+		switch still, err := stillIgnoredData(ctx, root, false, s.h.cfg.RepoLinked); {
 		case err != nil:
 			s.warn("git wiring: " + err.Error())
 			return
@@ -629,7 +630,7 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 		writeWiringStamp(s.stateDir, stamp, s.h.cfg.Version, fpBin, rel, paths)
 		return
 	}
-	switch changed, still, err := EnsureDataNotIgnored(ctx, root); {
+	switch changed, still, err := EnsureDataNotIgnored(ctx, root, s.h.cfg.RepoLinked); {
 	case err != nil:
 		s.warn("git wiring: " + err.Error())
 		return
@@ -717,7 +718,7 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 		s.cmdNotice(ctx, "git is not set up for lore's row files in this clone: "+strings.Join(steps, "; "))
 	}
 	if data {
-		switch still, err := stillIgnoredData(ctx, root, false); {
+		switch still, err := stillIgnoredData(ctx, root, false, s.h.cfg.RepoLinked); {
 		case err != nil:
 			s.warn("git wiring: " + err.Error())
 		case len(still) > 0:
@@ -993,7 +994,10 @@ func (s *liveSession) sayPrivate(ctx context.Context, root, stamp, fp string) {
 	if wire.ReadNoticeSaid(s.h.cfg.Home, stamp+privateNoticeSuffix, fp) {
 		return
 	}
-	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root), wire.HoldsLoreData(root)))
+	// devco:D-1083: a linked repo's rows live in its store, whatever its
+	// ignored .lore/data still holds
+	rowsHere := wire.HoldsLoreData(root) && !dataignore.IsLinked(ctx, s.h.cfg.RepoLinked)
+	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root), rowsHere))
 	wire.MarkReadNotice(s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
 }
 

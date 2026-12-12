@@ -217,7 +217,7 @@ func (l liveSync) refuseIgnoredData(ctx context.Context) error {
 		return nil
 	}
 	// devco:D-754: a client repo's .gitignore is checked, never rewritten
-	still, err := stillIgnoredData(ctx, root, os.Getenv(EnvSyncGit) != envOff && !clientRepoHere(ctx, l.h.cfg.ClientRepo))
+	still, err := stillIgnoredData(ctx, root, os.Getenv(EnvSyncGit) != envOff && !clientRepoHere(ctx, l.h.cfg.ClientRepo), l.h.cfg.RepoLinked)
 	if err != nil {
 		return err
 	}
