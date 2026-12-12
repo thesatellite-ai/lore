@@ -282,6 +282,7 @@ tests/stories	TestHarnessHintsAndSecretsBite	0.0	parallel
 tests/stories	TestHarnessReplay	1.4	parallel
 tests/stories	TestHarnessTreeOfBites	0.0	parallel
 tests/stories	TestHarnessV017Shapes	0.4	parallel
+tests/stories	TestLCOrdersRespectDependencies	0.0	serial
 tests/stories	TestStoryAAgents	2.9	parallel
 tests/stories	TestStoryABranches	20.5	parallel
 tests/stories	TestStoryAWeek1	16.5	parallel
@@ -351,6 +352,7 @@ tests/stories	TestStoryJ1AdminManyRepos	30.2	parallel
 tests/stories	TestStoryJ2TeammateSecondMachine	12.8	parallel
 tests/stories	TestStoryJ3NewUser	5.4	parallel
 tests/stories	TestStoryJ4Upgrade	14.7	parallel
+tests/stories	TestStoryLCLifecycle	24.2	parallel
 tests/stories	TestStoryMRMigrateRealRepos	11.9	parallel
 tests/stories	TestStoryOActorListWith	5.1	parallel
 tests/stories	TestStoryOAdoptListsNearDuplicates	12.7	parallel

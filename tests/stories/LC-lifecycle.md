@@ -1,0 +1,47 @@
+# Story LC: a repo's whole history, in every realistic order (lifecycle generator)
+
+Test: `TestStoryLCLifecycle` (tests/stories/LC_lifecycle_test.go, steps in tests/stories/lifecycle.go); the generator's own check `TestLCOrdersRespectDependencies`. Regression: devco:D-1084.
+
+A real repo reaches its state through history: `lore init` before or after a link, rows written into the repo and moved to the store later, `/.lore/` ignored from the start or only once the rows moved, a lore 0.1.17 project upgraded with `lore migrate run`, a teammate who joins before or after the admin's `lore member add` is sent. Issue #271 slipped through twice because every test started from a repo set up one clean way; this story walks a synthetic repo (Alice's `demo-app`, her org `acme` with its store, Bob as the teammate) through generated orders of those steps instead.
+
+## The steps
+
+- `old`: a lore 0.1.17 project (format 1) committed in the repo, with a tag and the `entity_tags` link 0.1.17 kept for it (the `V017Repo` fixture). Only first.
+- `migrate`: `lore migrate run`, committed. After `old`.
+- `init`: `lore init`. Not in a 0.1.17 repo.
+- `rows`, `rows2`: a tag (`lore tag add`), a task and a memory with that tag, and a rule, every one written with no `--to`, as a person writes them; they land where lore says a write goes (the repo, or the linked folder once the repo is linked).
+- `ignore`: `.gitignore` excludes `/.lore/` (taken out of the index when it was committed), committed through the hook.
+- `link`: the org store is made (`lore store init`, `lore org create`) and the repo linked to `acme/demo-app` as its default (`lore org link --own --default`).
+- `move`: `lore row move --from repo --to acme/demo-app`. After `link`, while the repo holds rows.
+- `sync`: the code repo pushed and `lore sync`. May come more than once.
+- `join`: Alice adds Bob (`lore member add`) and syncs, then Bob joins on his laptop with the guided setup and clones the repo.
+- `join-early` (#272): Bob imports the org and runs the join step before Alice's add is sent; the join is refused as "not a member … yet", never as one who left, and names Alice's `lore member add`, then her `lore sync`; after her sync the join passes.
+
+## What must hold after every step
+
+Alice runs `lore sync`, `lore doctor`, `lore ask` for every fact written so far, and commits and pushes a code change through the hooks. Bob, once he joined, pulls the code, syncs, and reads every row that lives in the store.
+
+- `lore sync` exits 0. It may refuse with `E_SYNC_DATA_IGNORED` only in a repo that is not linked and keeps its own files in an ignored `.lore/data`, and then every file it names exists.
+- `lore doctor` never says broken, and in a linked repo never warns about ignored lore data.
+- Every row written is readable (`lore show --id`) from the place lore says it lives (`store`: `repo`, or the linked folder once it was written there or moved), and once a sync passed, every store row is on the store remote.
+- `lore ask` finds each fact's memory.
+- The code commit and push go through the hooks.
+
+## Which orders run
+
+Every named order below, plus a sample of the orders the generator makes from four step sets (an inited repo, the same with a teammate who joins early, a 0.1.17 repo, a repo linked from the start), keeping only orders where each step comes when it can. The sample is drawn with a seed (today's date by default, so each day's gate tries other orders); the run logs the seed, and a failure prints its order and the one line that replays it: `LORE_LIFECYCLE_ORDER=<steps> go test -tags 'stories journeys' -run '^TestStoryLCLifecycle$' ./tests/stories`. `LORE_LIFECYCLE_SEED`, `LORE_LIFECYCLE_SAMPLE` and `LORE_LIFECYCLE_ALL=1` pick other orders (docs/DEVELOPMENT.md).
+
+- `r271-ignored-init-rows-link-move`: `ignore,init,rows,link,move,sync` (#271 as the owner asked it).
+- `r271-reporter-script`: `init,rows,sync,link,move,ignore,sync` (the reporter's script from the reopened #271).
+- `r271-old-format-moved`: `old,migrate,link,move,ignore,sync` (#271 with a 0.1.17 project's `entity_tags` links).
+- `r271-linked-from-start`: `ignore,link,rows,sync` (#271's first report).
+- `r272-join-before-add-sent`: `init,link,rows,join-early,rows2` (#272).
+
+lore 0.1.89 fails all five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one.
+
+## Open findings it records (PENDING until fixed)
+
+Two checks run as `journeys.Pending` (logged as `PENDING(<name>)`, failing only with `JOURNEYS_STRICT=1`) until their own fixes land:
+
+- `lifecycle-tag-add-default`: in a linked repo `lore tag add` with no `--to` writes the repo (refused `E_STORE_READ_ONLY` when the repo keeps no data of its own), while every other add writes the linked folder; the step then adds the tag with `--to acme/demo-app`.
+- `lifecycle-teammate-ignored-link`: Bob's clone of a linked repo that keeps `/.lore/` out of git cannot read the linked folder: with no `.lore/data/_meta.json` "no project id here yet, so no store link can name this repo" and `lore ask` searches only his personal store, and even where the link resolves `lore show` does not find the rows Alice wrote there.
