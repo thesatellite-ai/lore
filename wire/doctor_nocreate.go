@@ -262,7 +262,7 @@ func (a *App) loreRootFrom(top string) string {
 // no lore data (no .lore/ from dir up to its top, as loreRootFrom looks),
 // "" otherwise (a lore project, or not a git repo). S-2: such a repo, one
 // a store only links included, is left byte-identical by every command but
-// init, setup and link, so the commands that write files of the work tree
+// init, setup and org link, so the commands that write files of the work tree
 // outside the repo store (render, sync install-action) ask this first.
 func UntouchedRepo(ctx context.Context, dir string) string {
 	top := gitTopLevel(ctx, dir)

@@ -200,6 +200,10 @@ var lcNamed = []struct{ Name, Order string }{
 	{"r271-linked-from-start", "ignore,link,rows,sync"},
 	// #272: the teammate joins before the admin's member add is sent
 	{"r272-join-before-add-sent", "init,link,rows,join-early,rows2"},
+	// devco:D-1089: linked by its remote with no lore init and /.lore/ kept
+	// in git (its .lore/ holds the stores.yaml store init wrote): the rows
+	// step's link add needs the linked folder's project
+	{"h352-linked-no-init-commit-link", "link,rows,sync,rows2"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -319,7 +323,8 @@ func (w *lcWorld) add(args []string, fact, query string) *lcRow {
 	return row
 }
 
-// rows writes batch n: a tag, a task and a memory with that tag, a rule.
+// rows writes batch n: a tag, a task linked to HEAD and a memory with that
+// tag, a rule.
 func (w *lcWorld) rows(n int) {
 	t := w.t()
 	topics := []struct{ tag, task, fact, query string }{
@@ -336,6 +341,12 @@ func (w *lcWorld) rows(n int) {
 	}
 	task := w.add([]string{"task", "add", "--title", tp.task, "--commitment", "accepted", "--body", "lifecycle batch " + fmt.Sprint(n)}, "", "")
 	w.lore("tag", "attach", "--on-id", task.ID, "--tag", tp.tag).OK(t)
+	// the task linked to the repo's HEAD commit, no --to: it needs the
+	// repo's project, which a repo linked by its remote with no lore init
+	// takes from its linked folder (devco:D-1089: link add failed E_NOT_FOUND
+	// "no lore project" there once .lore/ held stores.yaml)
+	w.lore("link", "add", "--entity", task.ID, "--commit", "HEAD").OK(t).Never(t, "no lore project")
+	w.lore("commit", "show", "--id", "HEAD").OK(t).Says(t, task.ID)
 	w.add([]string{"memory", "add", "--body", tp.fact, "--tag", tp.tag}, tp.fact, tp.query)
 	w.add([]string{"rule", "add", "--body", "every " + tp.tag + " change needs a test (batch " + fmt.Sprint(n) + ")"}, "", "")
 }

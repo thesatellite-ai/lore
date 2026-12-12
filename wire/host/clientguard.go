@@ -3,12 +3,12 @@ package host
 // clientguard.go — lore's leak guard in a client repo a store links by
 // its remote (J-11). Such a repo holds no .lore/ and lore wires nothing
 // else into it (S-2, F-14: no merge driver, no .gitattributes, no refresh
-// hooks). The link command (org link, link add: the set-up commands S-2
-// lets write to the clone) and `lore doctor --fix` / `lore fix` there
+// hooks). The link command (org link: the set-up command S-2 lets write
+// to the clone) and `lore doctor --fix` / `lore fix` there
 // install the two blocks that guard what leaves the clone, through one
 // installer (wireClientGuard):
 //
-//	org link / link add ok, doctor --fix, fix ─▶ no .lore/ here, client repo?
+//	org link ok, doctor --fix, fix ─▶ no .lore/ here, client repo?
 //	   ─▶ hooks folder of the clone (.git/hooks, or a local core.hooksPath
 //	      outside the work tree): untracked, the repo's files stay
 //	      byte-identical
@@ -56,7 +56,6 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/machineguard"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/op"
-	opslink "github.com/thesatellite-ai/lore/ops/link"
 	opsorg "github.com/thesatellite-ai/lore/ops/orgcmd"
 	opssetup "github.com/thesatellite-ai/lore/ops/setup"
 	"github.com/thesatellite-ai/lore/wire"
@@ -65,7 +64,7 @@ import (
 // clientGuardOps are the operations whose success installs the guard in
 // a linked client repo with no .lore/ (doctor --fix and fix install it
 // through doctorClientGuard).
-var clientGuardOps = map[string]bool{opsorg.OpLink: true, opslink.OpAdd: true}
+var clientGuardOps = map[string]bool{opsorg.OpLink: true} // link add links a commit, not the repo (devco:D-1089)
 
 // clientGuardSetupOps are the setup operations that make a member's clone
 // ready (devco D-802, owner: a member's setup or join installs the guard

@@ -1,6 +1,6 @@
 # Story LC: a repo's whole history, in every realistic order (lifecycle generator)
 
-Test: `TestStoryLCLifecycle` (tests/stories/LC_lifecycle_test.go, steps in tests/stories/lifecycle.go); the generator's own check `TestLCOrdersRespectDependencies`. Regression: devco:D-1084.
+Test: `TestStoryLCLifecycle` (tests/stories/LC_lifecycle_test.go, steps in tests/stories/lifecycle.go); the generator's own check `TestLCOrdersRespectDependencies`. Regression: devco:D-1084 (and devco:D-1089 for the commit link of the rows steps).
 
 A real repo reaches its state through history: `lore init` before or after a link, rows written into the repo and moved to the store later, `/.lore/` ignored from the start or only once the rows moved, a lore 0.1.17 project upgraded with `lore migrate run`, a teammate who joins before or after the admin's `lore member add` is sent. Issue #271 slipped through twice because every test started from a repo set up one clean way; this story walks a synthetic repo (Alice's `demo-app`, her org `acme` with its store, Bob as the teammate) through generated orders of those steps instead.
 
@@ -9,7 +9,7 @@ A real repo reaches its state through history: `lore init` before or after a lin
 - `old`: a lore 0.1.17 project (format 1) committed in the repo, with a tag and the `entity_tags` link 0.1.17 kept for it (the `V017Repo` fixture). Only first.
 - `migrate`: `lore migrate run`, committed. After `old`.
 - `init`: `lore init`. Not in a 0.1.17 repo.
-- `rows`, `rows2`: a tag (`lore tag add`), a task and a memory with that tag, and a rule, every one written with no `--to`, as a person writes them; they land where lore says a write goes (the repo, or the linked folder once the repo is linked).
+- `rows`, `rows2`: a tag (`lore tag add`), a task and a memory with that tag, and a rule, every one written with no `--to`, as a person writes them; they land where lore says a write goes (the repo, or the linked folder once the repo is linked). The task is also linked to the repo's `HEAD` commit (`lore link add --entity <task> --commit HEAD`, no `--to`) and `lore commit show --id HEAD` must list it: a commit link needs the repo's project, which a repo linked with no `lore init` takes from its linked folder (devco:D-1089).
 - `ignore`: `.gitignore` excludes `/.lore/` (taken out of the index when it was committed), committed through the hook.
 - `link`: the org store is made (`lore store init`, `lore org create`) and the repo linked to `acme/demo-app` as its default (`lore org link --own --default`).
 - `move`: `lore row move --from repo --to acme/demo-app`. After `link`, while the repo holds rows.
@@ -36,6 +36,7 @@ Every named order below, plus a sample of the orders the generator makes from fo
 - `r271-old-format-moved`: `old,migrate,link,move,ignore,sync` (#271 with a 0.1.17 project's `entity_tags` links).
 - `r271-linked-from-start`: `ignore,link,rows,sync` (#271's first report).
 - `r272-join-before-add-sent`: `init,link,rows,join-early,rows2` (#272).
+- `h352-linked-no-init-commit-link`: `link,rows,sync,rows2` (devco:D-1089: linked by its remote with no `lore init`, `.lore/` holding only the `stores.yaml` that `lore store init` wrote; lore 0.1.91 fails its `lore link add` with `E_NOT_FOUND` "this repository has no lore project").
 
 lore 0.1.89 fails all five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one.
 
