@@ -1,6 +1,6 @@
 # Story LC: a repo's whole history, in every realistic order (lifecycle generator)
 
-Test: `TestStoryLCLifecycle` (tests/stories/LC_lifecycle_test.go, steps in tests/stories/lifecycle.go); the generator's own check `TestLCOrdersRespectDependencies`. Regression: devco:D-1084 (and devco:D-1089 for the commit link of the rows steps).
+Test: `TestStoryLCLifecycle` (tests/stories/LC_lifecycle_test.go, steps in tests/stories/lifecycle.go); the generator's own check `TestLCOrdersRespectDependencies`. Regression: devco:D-1084 (and devco:D-1089 for the commit link of the rows steps, devco:D-1090 for the exact linked folder).
 
 A real repo reaches its state through history: `lore init` before or after a link, rows written into the repo and moved to the store later, `/.lore/` ignored from the start or only once the rows moved, a lore 0.1.17 project upgraded with `lore migrate run`, a teammate who joins before or after the admin's `lore member add` is sent. Issue #271 slipped through twice because every test started from a repo set up one clean way; this story walks a synthetic repo (Alice's `demo-app`, her org `acme` with its store, Bob as the teammate) through generated orders of those steps instead.
 
@@ -22,8 +22,8 @@ A real repo reaches its state through history: `lore init` before or after a lin
 Alice runs `lore sync`, `lore doctor`, `lore ask` for every fact written so far, and commits and pushes a code change through the hooks. Bob, once he joined, pulls the code, syncs, and reads every row that lives in the store.
 
 - `lore sync` exits 0. It may refuse with `E_SYNC_DATA_IGNORED` only in a repo that is not linked and keeps its own files in an ignored `.lore/data`, and then every file it names exists.
-- `lore doctor` never says broken, and in a linked repo never warns about ignored lore data.
-- Every row written is readable (`lore show --id`) from the place lore says it lives (`store`: `repo`, or the linked folder once it was written there or moved), and once a sync passed, every store row is on the store remote.
+- `lore doctor` never says broken, in a linked repo never warns about ignored lore data, and never finds rows of the repo in the store's root (`linked_rows_in_store_root`, devco:D-1090).
+- Every row written is readable (`lore show --id`) from the place lore says it lives (`store`: `repo`, or exactly the linked folder `acme/demo-app` once it was written there or moved, never the root of the store `lore store init --name acme` attached), and once a sync passed, every store row is on the store remote.
 - `lore ask` finds each fact's memory.
 - The code commit and push go through the hooks.
 
@@ -40,8 +40,10 @@ Every named order below, plus a sample of the orders the generator makes from fo
 - `d1087-admin-reads-team-store`: `init,link,rows,join,teamstore,promote,demote,sync` (devco:D-1087: an org admin reads a store kept to a team they are not on; a member made admin reads it after his sync; demoted, his next sync says once that it is no longer read, naming the admin to ask and `lore team member add --handle @secret --members <his email> --yes`).
 - `h354-link-init-teammate-rows` and `h354-link-teammate-init-rows`: `link,init,ignore,sync,join-early,rows,rows2` and `link,ignore,join-early,init,rows,rows2,sync` (devco:D-1091: `lore init` after the link gives the repo a project row of its own; its rows go to the linked folder under the folder's project, and `lore tag attach` must find the tag `lore tag add` just wrote there; a plain `lore doctor` on the way writes no project row).
 - `r349-teammate-ignored-init-link`: `init,link,ignore,rows,join,rows2` (H-349, devco:D-1086: a teammate's clone of a linked repo that keeps `/.lore/` out of git; dev before that fix fails it).
+- `h353-store-init-then-link-rows`: `init,link,rows,rows2,sync` (devco:D-1090: the `link` step runs `lore store init --name acme` in the repo before the link, so its stores.yaml attaches `acme` at the store root; every add with no `--to` must land in `acme/demo-app`).
+- `h355-linked-no-init-settings` and `h355-init-link-settings`: `link,settings,sync` and `init,link,settings,rows,sync` (devco:D-1090, owner decision 17: the `settings` step writes a resource kind, a field, a resource, a metadata key, a variable, a secret rule and a policy with no `--to` and reads each back; in a linked repo none may land in the code repo's `.lore/data`, with no lore data of its own or after `lore init`, where lore 0.1.91 wrote them all).
 
-lore 0.1.89 fails the first five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one.
+lore 0.1.89 fails the first five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one. With the exact-folder check (devco:D-1090), a build without the default-target fix of devco:D-1086 fails `h353-store-init-then-link-rows`: its rows land in the root of store `acme`, and `lore doctor` names them (`linked_rows_in_store_root`).
 
 ## Findings it recorded
 

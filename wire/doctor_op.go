@@ -72,6 +72,7 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		{DoctorCheckProjects, a.DoctorProjects},                                                                                 // doctor_projects.go
 		{DoctorCheckDuplicateRepos, func(c context.Context) ([]DoctorFinding, error) { return a.DoctorDuplicateRepos(c, fix) }}, // doctor_duprepos.go (B2-7)
 		{DoctorCheckKindRoute, a.DoctorKindRoutes},                                                                              // doctor_kindroutes.go (G-META-9)
+		{DoctorCheckLinkedRootRows, a.DoctorLinkedRootRows},                                                                     // doctor_linkedrootrows.go (devco:D-1090)
 		{DoctorCheckIdentityContacts, a.DoctorIdentityContacts},                                                                 // doctor_identity.go (TEAM_PROFILES 6.4)
 		{DoctorCheckStoreClone, a.DoctorStoreClones},                                                                            // doctor_clones.go
 		{DoctorCheckRemovedFolder, a.DoctorRemovedFolders},                                                                      // doctor_removedfolder.go

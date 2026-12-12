@@ -60,3 +60,29 @@ func (a *App) routedDefault(ctx context.Context, q WriteQuery) (store.Source, er
 	}
 	return a.opts.DefaultTarget(ctx, q)
 }
+
+// SettingsHomeStore is the store a settings write of table with no --to
+// goes to: where the one default-target resolution (DefaultTargetOf,
+// Options.DefaultTarget) routes it, else RepoHomeStore (the repo store,
+// or the linked folder of a repo whose home moved there, devco D-736).
+// It satisfies the optional settingsHomer upgrade of ops/settings
+// structurally.
+//
+// Why (devco:D-1090, owner decision 17, hunt H-355): ops/settings asked
+// only RepoHomeStore, which moves to the linked folder once the repo's
+// .lore/data holds no project row, so a linked repo that ran `lore init`
+// wrote its variables, policies, resource kinds, resources, metadata keys
+// and secret rules into the code repo while every note went to the
+// folder. Routing them through the same resolution keeps one answer for
+// "where does a write with no --to go".
+func (a *App) SettingsHomeStore(ctx context.Context, table row.Table) (store.Source, error) {
+	to, err := a.DefaultTargetOf(ctx, table)
+	if err != nil {
+		return "", err
+	}
+	if to != "" {
+		return to, nil
+	}
+	src, _, err := a.RepoHomeStore(ctx)
+	return src, err
+}

@@ -259,7 +259,7 @@ One piece of text can match more than one rule (here `github_token` and `github-
 
 ## Add your own patterns
 
-`lore secrets rule add` adds your own pattern (a regular expression: a small text language for "this shape of text", like `INV-[0-9]{6}` for "INV- and six digits"). It is a settings row of the place you add it to (this repo by default, or `--to <store>`), so everyone who works there gets it, and lore checks every new note against it at once:
+`lore secrets rule add` adds your own pattern (a regular expression: a small text language for "this shape of text", like `INV-[0-9]{6}` for "INV- and six digits"). It is a settings row of the place you add it to (by default this repo, or in a repo linked to a store folder that folder, as every write with no `--to`; or `--to <store>`), so everyone who works there gets it, and lore checks every new note against it at once:
 
 <!-- example: ops#pii-pattern -->
 ```console

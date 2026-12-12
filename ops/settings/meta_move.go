@@ -29,7 +29,7 @@ const (
 // MetaAdoptIn is the input of meta.adopt.
 type MetaAdoptIn struct {
 	From string `json:"from" flag:"from" desc:"the place whose key rows move here (<store>, <store>/<folder>)"`
-	To   string `json:"to,omitempty" flag:"to" desc:"the place that takes them (default repo)"`
+	To   string `json:"to,omitempty" flag:"to" desc:"the place that takes them (default: the store folder this repo is linked to, else repo)"`
 	// DryRun previews (CLI_REFERENCE 3.1): the clash check runs, nothing moves.
 	DryRun bool `json:"dry_run,omitempty" flag:"dry-run" desc:"list what would move; write nothing"`
 }
@@ -54,7 +54,7 @@ func (o MetaMoveOut) Text() string { return o.Human }
 
 // MetaRehomeIn is the input of meta.rehome.
 type MetaRehomeIn struct {
-	In string `json:"in,omitempty" flag:"in" desc:"the place whose rows are checked (default repo)"`
+	In string `json:"in,omitempty" flag:"in" desc:"the place whose rows are checked (default: the store folder this repo is linked to, else repo)"`
 	// To is where a key that must be created lands (3.18; default the
 	// place --in names).
 	To string `json:"to,omitempty" flag:"to" desc:"the place that takes a new key row when no visible key of that name and type exists (default: --in)"`
@@ -155,7 +155,7 @@ func (o ops) metaAdopt(ctx context.Context, in MetaAdoptIn) (MetaMoveOut, error)
 		return MetaMoveOut{}, errs.New(errs.InvalidInput, "meta adopt needs --from <place>")
 	}
 	from := store.Source(in.From)
-	to, herr := o.home(ctx, in.To)
+	to, herr := o.home(ctx, in.To, schema.TableMetaKeys)
 	if herr != nil {
 		return MetaMoveOut{}, herr
 	}
@@ -297,7 +297,7 @@ func (o ops) metaMoveKey(ctx context.Context, in MetaMoveIn) (MetaMoveOut, error
 	if err != nil {
 		return MetaMoveOut{}, err
 	}
-	to, herr := o.home(ctx, in.To)
+	to, herr := o.home(ctx, in.To, schema.TableMetaKeys)
 	if herr != nil {
 		return MetaMoveOut{}, herr
 	}
@@ -392,7 +392,10 @@ func (o ops) moveKey(ctx context.Context, k located, to store.Source) (internal 
 // The missing ids are the chain change (a scope this place no longer
 // sees); rehomeRefile re-files them (FA-META-13, replaces OV58-4).
 func (o ops) metaRehome(ctx context.Context, in MetaRehomeIn) (MetaRehomeOut, error) {
-	src := targetOf(in.In)
+	src, err := o.home(ctx, in.In, schema.TableMetaKeys) // devco:D-1090: a linked repo's place is its folder
+	if err != nil {
+		return MetaRehomeOut{}, err
+	}
 	out := MetaRehomeOut{Clashes: []string{}, Missing: []MetaRehomeItem{}, Store: string(src)}
 	keys, err := liveRows(ctx, o.env, engine.ReadStoresOf(o.env), schema.TableMetaKeys)
 	if err != nil {
