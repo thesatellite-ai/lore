@@ -39,11 +39,13 @@ Every named order below, plus a sample of the orders the generator makes from fo
 - `h352-linked-no-init-commit-link`: `link,rows,sync,rows2` (devco:D-1089: linked by its remote with no `lore init`, `.lore/` holding only the `stores.yaml` that `lore store init` wrote; lore 0.1.91 fails its `lore link add` with `E_NOT_FOUND` "this repository has no lore project").
 - `d1087-admin-reads-team-store`: `init,link,rows,join,teamstore,promote,demote,sync` (devco:D-1087: an org admin reads a store kept to a team they are not on; a member made admin reads it after his sync; demoted, his next sync says once that it is no longer read, naming the admin to ask and `lore team member add --handle @secret --members <his email> --yes`).
 - `h354-link-init-teammate-rows` and `h354-link-teammate-init-rows`: `link,init,ignore,sync,join-early,rows,rows2` and `link,ignore,join-early,init,rows,rows2,sync` (devco:D-1091: `lore init` after the link gives the repo a project row of its own; its rows go to the linked folder under the folder's project, and `lore tag attach` must find the tag `lore tag add` just wrote there; a plain `lore doctor` on the way writes no project row).
+- `r349-teammate-ignored-init-link`: `init,link,ignore,rows,join,rows2` (H-349, devco:D-1086: a teammate's clone of a linked repo that keeps `/.lore/` out of git; dev before that fix fails it).
 
-lore 0.1.89 fails all five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one.
+lore 0.1.89 fails the first five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one.
 
-## Open findings it records (PENDING until fixed)
+## Findings it recorded
 
-One check runs as `journeys.Pending` (logged as `PENDING(<name>)`, failing only with `JOURNEYS_STRICT=1`) until its own fix lands:
+It found two bugs, run as `journeys.Pending` checks until their fixes landed; both are hard checks now:
 
-- `lifecycle-teammate-ignored-link`: Bob's clone of a linked repo that keeps `/.lore/` out of git cannot read the linked folder: with no `.lore/data/_meta.json` "no project id here yet, so no store link can name this repo" and `lore ask` searches only his personal store, and even where the link resolves `lore show` does not find the rows Alice wrote there.
+- `lifecycle-tag-add-default` (devco:D-1085): in a linked repo `lore tag add` with no `--to` wrote the repo, while every other add writes the linked folder.
+- `lifecycle-teammate-ignored-link` (devco:D-1086): Bob's clone of a linked repo that keeps `/.lore/` out of git (no `.lore/data/_meta.json`) could not read the linked folder; it now finds the link by the repo's remote (TestStoryLinkedTeammateCloneIgnoredLore covers it on its own).

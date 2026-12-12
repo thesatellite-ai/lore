@@ -45,12 +45,6 @@ const (
 	lcFolders = "~/code/**"
 )
 
-// lcPendingTeammate names the open finding a teammate's reads in a linked
-// repo with /.lore/ ignored wait on: the clone has no .lore/data/_meta.json,
-// so "no project id here yet, so no store link can name this repo" and lore
-// ask searches only the personal store (found by this story, 2026-12-12).
-const lcPendingTeammate = "lifecycle-teammate-ignored-link"
-
 var (
 	lcAlice = journeys.Person{Name: "Alice Doe", Email: "alice@acme.example", Login: "alice-gh"}
 	lcBob   = journeys.Person{Name: "Bob Roe", Email: "bob@acme.example", Login: "bob-gh"}
@@ -237,6 +231,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// find it there; a plain lore doctor on the way writes no project row
 	{"h354-link-init-teammate-rows", "link,init,ignore,sync,join-early,rows,rows2"},
 	{"h354-link-teammate-init-rows", "link,ignore,join-early,init,rows,rows2,sync"},
+	// H-349: lore init before the link, /.lore/ ignored, rows in the linked
+	// folder, then a teammate joins and clones (no _meta.json in his clone)
+	{"r349-teammate-ignored-init-link", "init,link,ignore,rows,join,rows2"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -628,10 +625,8 @@ func (w *lcWorld) check() {
 		w.rowsReadable(tb, w.st.bob, w.st.bobApp, true)
 		w.ask(tb, w.st.bob, w.st.bobApp, true)
 	}
-	if w.st.ignored && w.st.linked {
-		journeys.Pending(t, lcPendingTeammate, "a teammate's clone of a linked repo that keeps /.lore/ out of git reads the linked folder", bob)
-		return
-	}
+	// devco:D-1086 (H-349): with /.lore/ ignored and the repo linked, Bob's
+	// clone finds the link by its remote and reads the linked folder too
 	bob(tb)
 }
 

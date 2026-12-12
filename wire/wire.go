@@ -221,6 +221,13 @@ type Options struct {
 	// under ~/.lore, its repo store is read-only, and its git is never
 	// wired (no hooks, .gitignore or .gitattributes lines).
 	RepoLinkedByRemote func(ctx context.Context) string
+	// RepoLinkedProjectID is the project id the store link found by
+	// RepoLinkedByRemote names ("" when none): the remote's own id
+	// (orgresolve.RemoteProjectID) for a repo linked with no lore data, or
+	// the id `lore init` gave the repo before it was linked, which a clone
+	// that keeps /.lore/ out of git can only learn from the link
+	// (devco:D-1086). Nil: the remote's own id.
+	RepoLinkedProjectID func(ctx context.Context) string
 	// RepoUnknownLinks are the folders that link this repo by its remote
 	// only in a store copy older than link_index.max_age while the store
 	// does not answer (linkunknown.go, devco:D-860): the repo is then not

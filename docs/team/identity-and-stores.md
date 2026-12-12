@@ -206,6 +206,8 @@ mem_76bd…3f10 [retrieved] the client replies faster on WhatsApp than email [ag
 ```
 <!-- /example -->
 
+A teammate's clone of such a repo has no `.lore/data/_meta.json` when `.gitignore` excludes `/.lore/`. lore then finds the link by the repo's remote, which every clone shares, and takes the project id the link names: `lore whoami` shows that id and the linked folder, and the teammate's `lore search`, `lore ask`, `lore show`, `lore context`, the commit hook and a later `lore init` in that clone use the linked folder as the first clone does. When links of more than one project name the same remote, lore uses none of them, and the `links` line of `lore whoami` lists them. A write with no `--to` goes to the linked folder even when the repo also attaches the store's top folder under the org's name (a `lore store init` run in this repo): the linked folder is then attached as `<org>/<folder>`, and that is where the write goes and what its `filed:` line names.
+
 If the original was already pushed or committed, the client may have seen it; see [Cleaning up a leak](use-cases/leak-cleanup.md).
 
 ## Step 7 — Look inside a store, or drop your copy: `lore store open` and `forget`

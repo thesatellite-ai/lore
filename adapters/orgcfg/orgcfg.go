@@ -80,6 +80,18 @@ type LinkSource interface {
 	ClientRepoDefaults(ctx context.Context, o *orgconf.Org) (map[string]string, error)
 }
 
+// RemoteProjects is the optional part of a LinkSource that finds the
+// links naming a remote whatever their project id (GitLinks does). Gather
+// uses it for a clone with no project id of its own whose remote a store
+// links under the project id `lore init` gave the repo before it was
+// linked (devco:D-1086): /.lore/ is ignored, so only the first clone holds
+// that id.
+type RemoteProjects interface {
+	// ProjectsAtRemotes returns the project ids the readable links name
+	// at any of remotes, sorted, once each.
+	ProjectsAtRemotes(ctx context.Context, remotes []string) ([]string, error)
+}
+
 // In is what Gather reads.
 type In struct {
 	// Home is the folder holding config.yaml (~/.lore).
@@ -129,6 +141,11 @@ type Situation struct {
 	// a client repo linked by `lore org link` without any lore data in
 	// it); "" otherwise.
 	LinkedByRemote string
+	// RemoteProjectIDs are the project ids several store links name at
+	// this repo's remote when it holds no project id of its own and no one
+	// of them can be picked (devco:D-1086): the repo is then not linked,
+	// and whoami says why. nil otherwise.
+	RemoteProjectIDs []string
 	// OldLinks are the links of a store copy too old to decide by while
 	// the store is unreachable (orgresolve.LinkResult.Old): reads attach
 	// the folders they name, nothing else uses them (W-15).
@@ -576,6 +593,9 @@ func Gather(ctx context.Context, in In) (*Situation, error) {
 		}
 		byRemote(links)
 		if s.ProjectID == "" {
+			linkedByRemoteID(ctx, s, links)
+		}
+		if s.ProjectID == "" {
 			// D-7: a client repo (an org's repos: pattern matches it) that
 			// no link names in this machine's copy of the org stores may
 			// have been linked since the last fetch (the admin's `lore org
@@ -587,6 +607,9 @@ func Gather(ctx context.Context, in In) (*Situation, error) {
 				fresh.Always = true
 				links = &fresh
 				byRemote(links)
+				if s.ProjectID == "" {
+					linkedByRemoteID(ctx, s, links)
+				}
 			}
 		}
 		if s.ProjectID != "" {
@@ -630,12 +653,53 @@ func Gather(ctx context.Context, in In) (*Situation, error) {
 		Setup:              in.Setup,
 		OwnData:            s.LinkedByRemote == "" && OwnData(root),
 	})
+	if len(s.RemoteProjectIDs) > 1 {
+		// devco:D-1086: whoami's links line says why the clone is not linked
+		s.Result.LinkDetail += fmt.Sprintf("; links of %d projects (%s) name this repo's remote and this clone has no .lore/data/_meta.json to say which one it is, so none is used",
+			len(s.RemoteProjectIDs), strings.Join(s.RemoteProjectIDs, ", "))
+	}
 	if s.ResolveErr == nil && s.Result.Org != nil && s.ProjectID != "" && in.Links != nil && orgresolve.IsStaging(s.Result.Org, defBranch) {
 		if err := stagingLinks(ctx, s, in.Links); err != nil {
 			return nil, err
 		}
 	}
 	return s, nil
+}
+
+// linkedByRemoteID links a repo with no project id of its own by a store
+// link that names its remote under another project id (devco:D-1086, hunt
+// H-349): the repo ran `lore init` before `lore org link`, so the link
+// carries init's id, and /.lore/ is ignored, so a teammate's clone has no
+// _meta.json to read it from. The remote is what every clone shares: one
+// project id at it is taken (the clone then reads, writes and inits as the
+// first clone does); several are left unlinked and listed in
+// RemoteProjectIDs, since nothing here says which one this clone is.
+func linkedByRemoteID(ctx context.Context, s *Situation, src orgresolve.LinkSource) {
+	rp, ok := src.(RemoteProjects)
+	if !ok || len(s.Remotes) == 0 {
+		return
+	}
+	pids, err := rp.ProjectsAtRemotes(ctx, s.Remotes)
+	if err != nil || len(pids) == 0 {
+		return // an unreadable store is reported by the project's own lookup below
+	}
+	if len(pids) > 1 {
+		s.RemoteProjectIDs = pids
+		return
+	}
+	got, err := src.Links(ctx, pids[0], s.Remotes)
+	if err != nil || len(got.Links) == 0 {
+		return
+	}
+	remote := got.Links[0].Remote
+	for _, r := range s.Remotes { // the repo's own spelling of the remote the link names
+		if r == remote || r == CanonicalRemote(remote) {
+			remote = r
+			break
+		}
+	}
+	s.ProjectID, s.LinkedByRemote, s.RemoteProjectIDs = pids[0], remote, nil
+	s.UnknownLinks = nil
 }
 
 // stagingLinks replaces the link answer of a staging entry chosen on

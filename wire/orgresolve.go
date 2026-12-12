@@ -294,6 +294,9 @@ func (r *OrgResolution) Apply(o *Options) {
 	if o.RepoLinkedByRemote == nil {
 		o.RepoLinkedByRemote = r.LinkedByRemote
 	}
+	if o.RepoLinkedProjectID == nil {
+		o.RepoLinkedProjectID = r.LinkedProjectID
+	}
 	if o.RepoLinkTarget == nil {
 		o.RepoLinkTarget = r.LinkTarget
 	}
@@ -373,6 +376,17 @@ func (r *OrgResolution) LinkedByRemote(ctx context.Context) string {
 		return ""
 	}
 	return s.LinkedByRemote
+}
+
+// LinkedProjectID is Options.RepoLinkedProjectID: the project id of the
+// store link that names this repo by its remote (orgcfg Situation
+// ProjectID while LinkedByRemote is set); "" otherwise.
+func (r *OrgResolution) LinkedProjectID(ctx context.Context) string {
+	s, err := r.Situation(ctx)
+	if err != nil || s == nil || s.LinkedByRemote == "" {
+		return ""
+	}
+	return s.ProjectID
 }
 
 // UnknownLinks is Options.RepoUnknownLinks: the folders only a store copy
@@ -778,17 +792,38 @@ func (r *OrgResolution) DefaultTarget(ctx context.Context, q WriteQuery) (store.
 		// linked by remote is.
 		return r.linkedFolderTarget(ctx, s)
 	}
-	attached, err := r.OrgStores(ctx)
+	attached, named, err := r.attachedOrgStores(ctx)
 	if err != nil {
 		return "", err
 	}
-	for _, a := range attached {
+	for i, a := range attached {
 		if a.Folder == dec.Folder {
 			r.routed = dec.Rule
-			return a.Name, nil
+			return named[i].Name, nil
 		}
 	}
 	return "", nil
+}
+
+// attachedOrgStores is OrgStores as given (raw) and under the names the
+// open attaches them by (named, index for index): renameOrgClashes calls
+// the linked folder "<org>/<folder>" when the repo's stores.yaml already
+// gives the bare org name to another place (the store root `lore store
+// init` attached in this repo). A default target must be the attached
+// name: the bare name there is the store root, so a write with no --to
+// landed in the root while it said it went to the linked folder, and a
+// teammate whose clone keeps .lore/ (and its stores.yaml) out of git never
+// saw it (devco:D-1086, hunt H-349).
+func (r *OrgResolution) attachedOrgStores(ctx context.Context) (raw, named []attach.Store, err error) {
+	raw, err = r.OrgStores(ctx)
+	if err != nil || len(raw) == 0 {
+		return raw, raw, err
+	}
+	top, terr := git.RepoRoot(ctx, r.dir, r.home)
+	if terr != nil {
+		return raw, raw, nil // not a repo: no stores.yaml to clash with
+	}
+	return raw, renameOrgClashes(raw, top), nil
 }
 
 // linkedFolderTarget is the attached store of the folder a link names
@@ -800,7 +835,7 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 	if s.LinkedByRemote != "" {
 		why = "this repo holds no lore files and its store link by remote (" + s.LinkedByRemote + ")"
 	}
-	attached, err := r.OrgStores(ctx)
+	attached, named, err := r.attachedOrgStores(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -810,12 +845,12 @@ func (r *OrgResolution) linkedFolderTarget(ctx context.Context, s *orgcfg.Situat
 			linked[l.Folder] = true
 		}
 	}
-	for _, a := range attached {
+	for i, a := range attached {
 		// the org store attached at the linked folder; one attached at its
 		// root (the link's store is not the entry's) is not that folder
 		if a.Name == store.Source(s.Result.Org.Name) && linked[a.Folder] {
 			r.routed = why + " names " + string(a.Name) + "/" + a.Folder
-			return a.Name, nil
+			return named[i].Name, nil
 		}
 	}
 	// L-4: the linked folder is not attached (its store is not one of the
