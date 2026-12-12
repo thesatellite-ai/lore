@@ -137,7 +137,9 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		// devco:D-858: the setup's stores are still checked for changes
 		// every reader holds back (rosterhold.go), so a hold is named by
 		// doctor in every folder, not only in sync
-		return append(runs, a.setupDoctorRuns(ctx)...)
+		// devco:D-1087: a store lore stopped reading for this person is
+		// named in every folder too, with the fix
+		return append(append(runs, a.setupDoctorRuns(ctx)...), a.droppedDoctorRuns()...)
 	}
 	// Outside any git work tree there is no repo store to open: a check
 	// that needs it is skipped (one note below), not counted as a check
@@ -230,6 +232,21 @@ func (a *App) setupDoctorRuns(ctx context.Context) []opsdoctor.CheckRun {
 		return nil
 	}
 	run := opsdoctor.CheckRun{Check: string(DoctorCheckHeldChanges)}
+	for _, f := range found {
+		run.Findings = append(run.Findings, opsdoctor.Finding{Check: string(f.Check), Level: doctorLevel(f.Level), Line: f.Line()})
+	}
+	return []opsdoctor.CheckRun{run}
+}
+
+// droppedDoctorRuns is the org-source run naming each store lore
+// stopped reading for this person (droppedStoreFindings), nil when none:
+// doctor in a folder with no lore project shows it as the full run does.
+func (a *App) droppedDoctorRuns() []opsdoctor.CheckRun {
+	found := droppedStoreFindings(a.opts.Home)
+	if len(found) == 0 {
+		return nil
+	}
+	run := opsdoctor.CheckRun{Check: string(DoctorCheckOrgSource)}
 	for _, f := range found {
 		run.Findings = append(run.Findings, opsdoctor.Finding{Check: string(f.Check), Level: doctorLevel(f.Level), Line: f.Line()})
 	}

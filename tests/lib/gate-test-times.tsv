@@ -554,6 +554,7 @@ tests/stories	TestStoryOSupersedesInALinkedFolder	10.2	parallel
 tests/stories	TestStoryOSyncLinkedRepoIgnoredLore	8.2	parallel
 tests/stories	TestStoryOTeamContact	6.4	parallel
 tests/stories	TestStoryOTeamStore	13.7	parallel
+tests/stories	TestStoryOTeamStoreAdmin	16.3	parallel
 tests/stories	TestStoryOTeamStoreAtJoin	10.0	parallel
 tests/stories	TestStoryOTextAllow	7.5	parallel
 tests/stories	TestStoryOTrackedHooksNameTheFlag	7.4	parallel

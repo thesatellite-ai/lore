@@ -37,6 +37,7 @@ Every named order below, plus a sample of the orders the generator makes from fo
 - `r271-linked-from-start`: `ignore,link,rows,sync` (#271's first report).
 - `r272-join-before-add-sent`: `init,link,rows,join-early,rows2` (#272).
 - `h352-linked-no-init-commit-link`: `link,rows,sync,rows2` (devco:D-1089: linked by its remote with no `lore init`, `.lore/` holding only the `stores.yaml` that `lore store init` wrote; lore 0.1.91 fails its `lore link add` with `E_NOT_FOUND` "this repository has no lore project").
+- `d1087-admin-reads-team-store`: `init,link,rows,join,teamstore,promote,demote,sync` (devco:D-1087: an org admin reads a store kept to a team they are not on; a member made admin reads it after his sync; demoted, his next sync says once that it is no longer read, naming the admin to ask and `lore team member add --handle @secret --members <his email> --yes`).
 
 lore 0.1.89 fails all five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one.
 

@@ -68,6 +68,7 @@ type lcModel struct {
 	done                                   map[string]bool
 	inited, old, upgraded, ignored, linked bool
 	repoRows, joined                       bool
+	teamStore, bobAdmin                    bool // devco:D-1087
 }
 
 func (m lcModel) clone() lcModel {
@@ -172,7 +173,30 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) { m.joined = true },
 		Run:   func(w *lcWorld) { w.join(true) },
 	},
+	// devco:D-1087: an org admin reads every store of the org whatever
+	// its audience; demoted, they are told once with the fix
+	"teamstore": {
+		Name: "teamstore", Doc: "Alice keeps a second org store to team @secret (audience team:@secret), writes a note there, then leaves @secret: as an admin she still reads it",
+		Ready: func(m lcModel) bool { return m.linked && !m.teamStore },
+		Apply: func(m *lcModel) { m.teamStore = true },
+		Run:   func(w *lcWorld) { w.teamStore() },
+	},
+	"promote": {
+		Name: "promote", Doc: "Alice makes Bob an admin (member edit --role admin); Bob, not on @secret, reads the team store after his sync",
+		Ready: func(m lcModel) bool { return m.joined && m.teamStore && !m.bobAdmin },
+		Apply: func(m *lcModel) { m.bobAdmin = true },
+		Run:   func(w *lcWorld) { w.promote() },
+	},
+	"demote": {
+		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
+		Ready: func(m lcModel) bool { return m.bobAdmin },
+		Apply: func(m *lcModel) { m.bobAdmin = false },
+		Run:   func(w *lcWorld) { w.demote() },
+	},
 }
+
+// lcSecretNote is the team store's note (devco:D-1087 steps).
+const lcSecretNote = "SECRETNOTE the client deploys from the blue cluster"
 
 // lcSets are the step sets the generator orders: every order of a set that
 // respects each step's Ready is a lifecycle. A set names the history a kind
@@ -204,6 +228,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// in git (its .lore/ holds the stores.yaml store init wrote): the rows
 	// step's link add needs the linked folder's project
 	{"h352-linked-no-init-commit-link", "link,rows,sync,rows2"},
+	// devco:D-1087: admins read every store whatever its audience; a
+	// demoted admin is told once, with the fix
+	{"d1087-admin-reads-team-store", "init,link,rows,join,teamstore,promote,demote,sync"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -445,6 +472,59 @@ func (w *lcWorld) join(early bool) {
 	w.lore("sync").OK(t)
 	journeys.Join(t, bob, app.Dir, lcSetup, w.store.SSHURL(), lcBob, []string{lcFolders})
 	w.st.bob, w.st.bobApp = bob, app
+}
+
+// teamStore adds lore-secret for team @secret, a note in it, and takes
+// Alice (an admin) off the team: she must still read it (devco:D-1087).
+func (w *lcWorld) teamStore() {
+	t := w.t()
+	secret := w.s.Remote("github.com/acme-co/lore-secret")
+	w.lore("team", "add", "--handle", "@secret", "--members", lcAlice.Email, "--yes").OK(t)
+	w.lore("sync").OK(t)
+	w.lore("org", "store", "add", "--org", lcOrg, "--url", secret.SSHURL(), "--audience", "team:@secret", "--push", "--yes").OK(t)
+	w.lore("store", "folder", "add", secret.SSHURL(), "secret").OK(t)
+	w.lore("memory", "add", "--body", lcSecretNote, "--to", "lore-secret/secret", "--yes").OK(t)
+	w.lore("team", "member", "remove", "--handle", "@secret", "--members", lcAlice.Email, "--yes").OK(t)
+	if r := w.lore("sync"); r.Code != 0 || strings.Contains(r.Out(), "no longer read") {
+		w.fail(t, "the admin's sync dropped the team store after she left @secret", r)
+	}
+	// Alice has no setup here: her org entry, the list every reader of
+	// hers works from, must still hold the store
+	if cfg, err := os.ReadFile(filepath.Join(w.alice.Home, ".lore", "config.yaml")); err != nil || !strings.Contains(string(cfg), "lore-secret") {
+		t.Fatalf("lifecycle %s: an admin not on @secret lost the team store from her org entry (%v):\n%s\nreplay: %s", strings.Join(w.order, ","), err, cfg, w.replay())
+	}
+}
+
+// promote makes Bob an admin: he reads the team store without being on
+// @secret (devco:D-1087).
+func (w *lcWorld) promote() {
+	t := w.t()
+	w.lore("member", "edit", "--who", lcBob.Email, "--role", "admin", "--yes").OK(t)
+	w.lore("sync").OK(t)
+	w.sync(t, w.st.bob, w.st.bobApp)
+	w.sync(t, w.st.bob, w.st.bobApp)
+	if r := w.st.bob.LoreIn(w.st.bobApp, "search", "blue cluster", "--everywhere"); !strings.Contains(r.Out(), "SECRETNOTE") {
+		w.fail(t, "Bob, made admin, does not read the team store", r)
+	}
+}
+
+// demote makes Bob a member again: his next sync says once that the
+// team store is no longer read, naming the admin and the command that
+// puts him on @secret (devco:D-1087), and he no longer reads it.
+func (w *lcWorld) demote() {
+	t := w.t()
+	w.lore("member", "edit", "--who", lcBob.Email, "--role", "member", "--yes").OK(t)
+	w.lore("sync").OK(t)
+	r := w.sync(t, w.st.bob, w.st.bobApp)
+	for _, want := range []string{"lore-secret: no longer read: audience team:@secret", "ask an admin of " + lcOrg + " (" + lcAlice.Email,
+		"lore team member add --handle @secret --members " + lcBob.Email + " --yes"} {
+		if !strings.Contains(r.Out(), want) {
+			w.fail(t, "the demoted admin's sync does not say "+want, r)
+		}
+	}
+	if r := w.st.bob.LoreIn(w.st.bobApp, "search", "blue cluster", "--everywhere"); strings.Contains(r.Out(), "SECRETNOTE") {
+		w.fail(t, "Bob, no longer admin and not on @secret, still reads the team store", r)
+	}
 }
 
 // sync runs lore sync on m in c and checks what it may say in this state.
