@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
+	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/op"
 	opsdoctor "github.com/thesatellite-ai/lore/ops/doctor"
 	hosthooks "github.com/thesatellite-ai/lore/wire/host"
@@ -46,7 +47,12 @@ func doctorRenderHook(rend *lateRender, wd, home string) hosthooks.Hook {
 		if !ok {
 			return res, nil
 		}
-		warnings, notes := rend.h.ContextDoctor(ctx, root)
+		// devco:D-1091: the context rows are a read, with --fix too (the
+		// repair ran inside next). The op marks its own context a read
+		// (ops/doctor Run), not this hook's: unmarked, the LORE.md budget's
+		// project lookup in a repo linked to a store folder committed that
+		// folder's project row (and an actor row) on a plain lore doctor.
+		warnings, notes := rend.h.ContextDoctor(engine.WithAccess(ctx, op.AccessRead), root)
 		if len(warnings)+len(notes) == 0 {
 			return res, nil
 		}
