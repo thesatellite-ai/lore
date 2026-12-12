@@ -2,7 +2,7 @@
 // rule "a repo with no lore data is never touched": a git repo with no
 // .lore/ (and one only a store link names) stays byte-identical (its tree,
 // .git/config, .git/hooks, .git/info, .git/lore) after every read and every
-// command that is not init, setup or link.
+// command that is not init, setup or org link.
 //
 // Two tests walk every command with it: app's TestUntouchedRepoEveryCommand
 // (a plain repo, the whole command tree) and the journey
@@ -35,8 +35,6 @@ var Skip = map[string]string{
 	"onboard":          "the setup web page (a server that waits for a browser)",
 	"org link":         "links the repo to an org store folder: a link is a setup step",
 	"org unlink":       "undoes org link",
-	"link add":         "links the repo to a store folder",
-	"link remove":      "undoes link add",
 	"spec":             "writes lore's own CLI and API reference files to the path it is given (default docs/reference/): a docs build tool whose output file is its job",
 	"api":              "a server that runs until stopped",
 	"tui":              "an interactive screen",
