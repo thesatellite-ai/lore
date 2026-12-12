@@ -444,6 +444,7 @@ tests/stories	TestStoryOTeamStoreAtJoin	10.0	parallel
 tests/stories	TestStoryOTextAllow	7.5	parallel
 tests/stories	TestStoryOTrackedHooksNameTheFlag	7.4	parallel
 tests/stories	TestStoryOWhoamiNamesTheFolderItReads	4.3	parallel
+tests/stories	TestStoryR271LinkedRepoIgnoredLore	6.2	parallel
 tests/stories	TestStoryWAAUp3Lists	6.1	serial
 tests/stories	TestStoryWCTStoreMoveForward	7.8	serial
 tests/stories	TestStoryWCTStoreMoveTakeIn	8.8	serial

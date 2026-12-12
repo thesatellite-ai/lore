@@ -200,6 +200,7 @@ lore: wrote ~/work/website/.lore/data/memories/mem_76bd…3f10.json
 lore: wrote ~/.lore/stores/agency/notes/client/_meta.json (store agency/client)
 ✓ mem_76bd…3f10 moved to store agency (same id; the old copy is tombstoned)
   warning: projects/prj_05e9…4603 stays: repos/rep_d431…313a project_id references it
+  warning: this repo keeps no rows of its own now: they live in agency, where every write with no --to goes; the 4 file(s) left in .lore/data (_meta.json, which the link names this repo by, and lore's bookkeeping rows) stay on disk, are never shared and never block `lore sync`, even when .gitignore excludes .lore/
 $ lore memory list
 mem_76bd…3f10 [retrieved] the client replies faster on WhatsApp than email [agency/client]
 ```

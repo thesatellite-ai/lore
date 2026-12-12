@@ -162,18 +162,46 @@ func RowFiles(root, dataRel string) ([]string, error) {
 	return out, nil
 }
 
+// LinkedFunc reports whether the repo at hand is linked to a store folder
+// (an org link names it): every row it writes with no --to goes to that
+// folder, so its own .lore/data is not where its rows live. nil reads as
+// not linked.
+type LinkedFunc func(ctx context.Context) bool
+
 // IgnoredRowFiles is the one answer to "does git leave out lore files this
-// repo must commit?" (devco:D-1081): each lore file that exists under
-// root's data folder and git ignores, mapped to the rule responsible
+// repo must commit?" (devco:D-1081, D-1083): each lore file that exists
+// under root's data folder and git ignores, mapped to the rule responsible
 // ("<source>:<line>:<pattern>"). `lore sync`'s refusal, the git wiring a
 // write or a hook runs, and a read's warning all ask it, so they never
-// disagree, and what they name is always a real file. A repo with no data
-// folder of its own (its rows live in a linked store) gets none, whatever
-// its .gitignore says: ignoring .lore/ there hides nothing.
-func IgnoredRowFiles(ctx context.Context, root, dataRel string) (map[string]string, error) {
+// disagree, and what they name is always a real file.
+//
+// Only a repo whose rows live in its own data folder can lose rows to an
+// ignore rule. A repo with no data folder has none to lose; neither has a
+// repo linked to a store (linked): its rows go to the store, which `lore
+// sync` exchanges, and what its ignored .lore/data still holds (the
+// _meta.json `lore init` wrote, lore's bookkeeping rows, tombstones and
+// 0.1.17 entity_tags links left by moves) is never what teammates read.
+// Why: v0.1.90 counted those files in a linked repo that had kept rows of
+// its own before the link, so `lore sync` refused there and pushed not
+// even the store (issue #271, reopened). linked is asked only when git
+// ignores some file, so an ordinary repo never resolves its link here.
+func IgnoredRowFiles(ctx context.Context, root, dataRel string, linked LinkedFunc) (map[string]string, error) {
 	files, err := RowFiles(root, dataRel)
 	if err != nil || len(files) == 0 {
 		return nil, err
 	}
-	return Ignored(ctx, root, files)
+	hit, err := Ignored(ctx, root, files)
+	if err != nil || len(hit) == 0 {
+		return nil, err
+	}
+	if IsLinked(ctx, linked) {
+		return nil, nil
+	}
+	return hit, nil
+}
+
+// IsLinked asks linked (nil: not linked). The one place a nil LinkedFunc
+// is read, for IgnoredRowFiles and the probe check of the git wiring.
+func IsLinked(ctx context.Context, linked LinkedFunc) bool {
+	return linked != nil && linked(ctx)
 }

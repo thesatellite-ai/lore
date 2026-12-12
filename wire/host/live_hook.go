@@ -149,6 +149,12 @@ type LiveConfig struct {
 	// cmd/lore passes the org resolution's role. nil installs nothing and
 	// treats every repo as an own repo.
 	ClientRepo func(ctx context.Context) bool
+	// RepoLinked reports whether the repo of WorkDir is linked to a store
+	// folder (an org link names it), so its rows live in the store and
+	// nothing its ignored .lore/data holds blocks `lore sync` or warns in
+	// the git wiring (devco:D-1083, dataignore.IgnoredRowFiles). cmd/lore
+	// passes the org resolution's link; nil treats every repo as unlinked.
+	RepoLinked func(ctx context.Context) bool
 	// LandAsk asks the person at the terminal whether a client repo's
 	// landing may push straight to its default branch (live_landpr.go,
 	// devco:D-1046); without a yes it goes to LandPRBranch. cmd/lore passes
