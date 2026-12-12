@@ -231,6 +231,12 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1087: admins read every store whatever its audience; a
 	// demoted admin is told once, with the fix
 	{"d1087-admin-reads-team-store", "init,link,rows,join,teamstore,promote,demote,sync"},
+	// devco:D-1091: lore init after the link (the repo keeps the link's id
+	// in its _meta.json), then rows: the tag the rows step adds lands in
+	// the linked folder under the folder's project, and tag attach must
+	// find it there; a plain lore doctor on the way writes no project row
+	{"h354-link-init-teammate-rows", "link,init,ignore,sync,join-early,rows,rows2"},
+	{"h354-link-teammate-init-rows", "link,ignore,join-early,init,rows,rows2,sync"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
