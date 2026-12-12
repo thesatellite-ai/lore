@@ -720,8 +720,7 @@ var routeKinds = map[row.Table]string{
 	schema.TableTechDocs:          "tech_doc",
 	// D-729: the rest of the notes a person writes, so a linked repo files
 	// every one of them in its store folder and none lands in a pull
-	// request of the code repo (tags, links, task views and templates are
-	// settings that stay with the rows they serve).
+	// request of the code repo.
 	schema.TableBehaviours:      "behaviour",
 	schema.TableSuggestions:     "suggestion",
 	schema.TableTastePrefs:      "taste_pref",
@@ -729,6 +728,15 @@ var routeKinds = map[row.Table]string{
 	schema.TableWorkspaces:      "workspace",
 	schema.TableSnapshots:       "snapshot",
 	schema.TableExternalSources: "external_source",
+	// devco D-1085: tags, commit links, task views and task templates stay
+	// with the rows they serve, and in a linked repo those rows are in the
+	// linked folder. Left out, `lore tag add` with no --to wrote the code
+	// repo (refused E_STORE_READ_ONLY when the repo keeps no lore data of
+	// its own) while the memory it tags went to the folder.
+	schema.TableTags:          "tag",
+	schema.TableCommitLinks:   "commit_link",
+	schema.TableTaskViews:     "task_view",
+	schema.TableTaskTemplates: "task_template",
 }
 
 // Routed is the F14 rule that chose the target of this process's routed

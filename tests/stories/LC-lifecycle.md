@@ -41,7 +41,6 @@ lore 0.1.89 fails all five; lore 0.1.90 passes `r271-linked-from-start` and `r27
 
 ## Open findings it records (PENDING until fixed)
 
-Two checks run as `journeys.Pending` (logged as `PENDING(<name>)`, failing only with `JOURNEYS_STRICT=1`) until their own fixes land:
+One check runs as `journeys.Pending` (logged as `PENDING(<name>)`, failing only with `JOURNEYS_STRICT=1`) until its own fix lands:
 
-- `lifecycle-tag-add-default`: in a linked repo `lore tag add` with no `--to` writes the repo (refused `E_STORE_READ_ONLY` when the repo keeps no data of its own), while every other add writes the linked folder; the step then adds the tag with `--to acme/demo-app`.
 - `lifecycle-teammate-ignored-link`: Bob's clone of a linked repo that keeps `/.lore/` out of git cannot read the linked folder: with no `.lore/data/_meta.json` "no project id here yet, so no store link can name this repo" and `lore ask` searches only his personal store, and even where the link resolves `lore show` does not find the rows Alice wrote there.

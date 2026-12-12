@@ -121,7 +121,7 @@ type TemplateAddIn struct {
 	Name     string `json:"name" arg:"0" desc:"the template name (snake_case)"`
 	FromFile string `json:"from_file,omitempty" flag:"from-file" desc:"the YAML form (name, description, args, task) from this file"`
 	From     string `json:"from,omitempty" flag:"from" desc:"snapshot this task and its sub-tasks (tsk_…) as the template (add only)"`
-	To       string `json:"to,omitempty" flag:"to" alias:"store" desc:"store to write to (default repo)"`
+	To       string `json:"to,omitempty" flag:"to" alias:"store" desc:"shared:write-to"`
 }
 
 // TemplateRenameIn is the input of task.template.rename.
