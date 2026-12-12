@@ -178,7 +178,11 @@ func refreshOrgEntries(ctx context.Context, home string, cfg *orgconf.Config, on
 		if writeOrgSource(home, orgRefreshLockWait, o.Name, sh, sg.Source()) == nil { // best effort, see above
 			// D-727: a team (or admins) store this copy stops listing
 			// for the person is said once, by the next lore sync
-			recordDroppedStores(home, droppedRestricted(o.Name, orgconf.SharedOf(o), mine, sg.Shared()))
+			// D-1087: with who to ask and the person's email, so the line
+			// carries the exact command
+			if ds := droppedRestricted(o.Name, orgconf.SharedOf(o), mine, sg.Shared()); len(ds) > 0 {
+				recordDroppedStores(home, withDropWho(ds, orgPersonKey(cfg, o), sg.AdminEmails(ctx)))
+			}
 		}
 	}
 }
@@ -341,6 +345,9 @@ func (a *App) DoctorOrgSources(ctx context.Context) ([]DoctorFinding, error) {
 		// information with what to ask, nothing for lore to fix
 		out = append(out, DoctorFinding{Check: DoctorCheckOrgSource, Level: DoctorNote, Message: orgcfg.NoAccessNote(n)})
 	}
+	// D-1087: a store lore stopped reading for this person, with the fix,
+	// until it is read again or its clone is forgotten
+	out = append(out, droppedStoreFindings(a.opts.Home)...)
 	for i := range cfg.Orgs {
 		o := &cfg.Orgs[i]
 		sg, serr := orgSuggestionLocalErr(ctx, a.opts.Home, cfg, o)

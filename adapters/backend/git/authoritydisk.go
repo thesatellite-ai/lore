@@ -63,8 +63,9 @@ const authorityHashLen = 8
 // savedAuthority changes shape (2: the clone path, devco:D-812; 3: the
 // org file's changes, devco:D-999; 4: the hold log, devco:D-1004; 5:
 // stamp lists per file and 16-byte content keys, devco:D-1017; 6: one
-// record per file in the parts, with binary ids, devco:D-1018).
-const authorityFormat = 6
+// record per file in the parts, with binary ids, devco:D-1018; 7: an
+// actor's key aliases in the saved rows, devco:D-1087).
+const authorityFormat = 7
 
 // authorityFiles maps a clone folder to the replay file its open chose
 // (authorityFileFor), so a Backend made without an open uses the same

@@ -40,6 +40,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/thesatellite-ai/lore/logic/actorsource"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/schema"
 )
@@ -306,14 +307,21 @@ func sameOrgDoc(a, b OrgFileDoc) bool {
 
 // rosterRow is the part of a roster row the admin check reads.
 type rosterRow struct {
-	ID         string   `json:"id"`
-	StableKey  string   `json:"stable_key"`
-	KeyAliases []string `json:"key_aliases"`
-	Actor      string   `json:"actor_id"`
-	EndedOn    string   `json:"ended_on"`
-	OrgRole    string   `json:"org_role"`
-	CreatedBy  string   `json:"created_by"`
-	Deleted    bool     `json:"_deleted"`
+	ID        string `json:"id"`
+	StableKey string `json:"stable_key"`
+	// KeyAliases is the actor's earlier keys after an email change, as
+	// the row file holds them (comma separated text; a list is read too,
+	// actorsource.AliasesJSON). A []string here failed to decode lore's own text and
+	// dropped the whole actor row (devco:D-1087).
+	KeyAliases json.RawMessage `json:"key_aliases"`
+	Actor      string          `json:"actor_id"`
+	// ValueNorm is an actor_contacts row's address (an earlier email
+	// `lore member edit --email` keeps as the person's, devco:D-1087).
+	ValueNorm string `json:"value_norm"`
+	EndedOn   string `json:"ended_on"`
+	OrgRole   string `json:"org_role"`
+	CreatedBy string `json:"created_by"`
+	Deleted   bool   `json:"_deleted"`
 	// teams rows (D-727): the handle, its members and whether it left
 	Handle  string          `json:"handle"`
 	Members json.RawMessage `json:"member_actor_ids"`
@@ -376,6 +384,29 @@ func isOrgAdminAt(ctx context.Context, dir, rev, folder, email string) bool {
 	return false
 }
 
+// adminEmailsAt is the emails (stable keys) of the actors of org folder
+// folder with an open admin stint at rev, sorted.
+func adminEmailsAt(ctx context.Context, dir, rev, folder string) []string {
+	base := rosterBase(folder)
+	admin := map[string]bool{}
+	for _, p := range rosterRowsAt(ctx, dir, rev, base, schema.TableActorPeriods, `"`+schema.FieldPeriodOrgRole+`"[[:space:]]*:[[:space:]]*"`+orgRoleAdmin+`"`) {
+		if p.EndedOn == "" && p.OrgRole == orgRoleAdmin {
+			admin[p.Actor] = true
+		}
+	}
+	if len(admin) == 0 {
+		return nil
+	}
+	var out []string
+	for _, a := range rosterRowsAt(ctx, dir, rev, base, schema.TableActors, "") {
+		if e, ok := strings.CutPrefix(strings.ToLower(a.StableKey), "human:"); ok && e != "" && admin[a.ID] && !slices.Contains(out, e) {
+			out = append(out, e)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // rosterBase is the path prefix of the roster tables of org folder folder
 // in a store tree ("" for the store root).
 func rosterBase(folder string) string {
@@ -424,13 +455,24 @@ func rosterRowsAt(ctx context.Context, dir, rev, base, table, re string) []roste
 }
 
 // actorIDsAt is the ids of the roster actors (under base, at rev) whose
-// stable key or a key alias is human:<email>.
+// stable key or a key alias is human:<email>, or who have email as an
+// identity contact: the person under any email the roster keeps as
+// theirs, as the trusted replay knows them (devco:D-1087: an email change
+// left a person's earlier address in key_aliases or as a contact, and
+// this read missed both, so they lost their teams and, without a replay,
+// their admin role).
 func actorIDsAt(ctx context.Context, dir, rev, base, email string) []string {
-	key := "human:" + strings.ToLower(strings.TrimSpace(email))
+	email = strings.ToLower(strings.TrimSpace(email))
+	key := "human:" + email
 	var who []string
 	for _, a := range rosterRowsAt(ctx, dir, rev, base, schema.TableActors, regexp.QuoteMeta(key)) {
-		if strings.EqualFold(a.StableKey, key) || slices.ContainsFunc(a.KeyAliases, func(k string) bool { return strings.EqualFold(k, key) }) {
+		if strings.EqualFold(a.StableKey, key) || slices.ContainsFunc(actorsource.AliasesJSON(a.KeyAliases), func(k string) bool { return strings.EqualFold(k, key) }) {
 			who = append(who, a.ID)
+		}
+	}
+	for _, c := range rosterRowsAt(ctx, dir, rev, base, schema.TableActorContacts, regexp.QuoteMeta(email)) {
+		if strings.EqualFold(c.ValueNorm, email) && c.Actor != "" && !slices.Contains(who, c.Actor) {
+			who = append(who, c.Actor)
 		}
 	}
 	return who

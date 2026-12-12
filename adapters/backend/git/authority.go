@@ -97,6 +97,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/logic/actorsource"
 	"github.com/thesatellite-ai/lore/logic/teamprofile"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -149,9 +150,13 @@ type rosterDoc struct {
 	EndedOn   string          `json:"ended_on"`
 	Status    string          `json:"status"`
 	StableKey string          `json:"stable_key"`
-	Owner     string          `json:"owner_actor_id"`
-	ValueNorm string          `json:"value_norm"`
-	Email     string          `json:"email"`
+	// KeyAliases is an actor's earlier keys after an email change: a
+	// person still known on a machine by an earlier email is the same
+	// admin or team member (devco:D-1087).
+	KeyAliases aliasList `json:"key_aliases"`
+	Owner      string    `json:"owner_actor_id"`
+	ValueNorm  string    `json:"value_norm"`
+	Email      string    `json:"email"`
 	// the row-author check (R-4) and the contractor wall (R-15)
 	DisplayName string `json:"display_name"`
 	UpdatedBy   string `json:"updated_by"`
@@ -195,6 +200,28 @@ func (l *strList) UnmarshalJSON(b []byte) error {
 	}
 	*l = nil
 	return nil
+}
+
+// aliasList is a key_aliases value: lore writes comma separated text
+// (actorsource.AliasesJSON reads it and a JSON list alike).
+type aliasList []string
+
+// UnmarshalJSON reads either shape; anything else is no alias.
+func (l *aliasList) UnmarshalJSON(b []byte) error {
+	*l = actorsource.AliasesJSON(b)
+	return nil
+}
+
+// humanEmails is every email the actor row d is known by: its stable key
+// and its key aliases ("human:<email>" each), lowercased.
+func (d rosterDoc) humanEmails() []string {
+	var out []string
+	for _, k := range append([]string{d.StableKey}, d.KeyAliases...) {
+		if e, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(k)), humanKeyPrefix); ok && e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // has reports whether v is in l.
@@ -604,7 +631,7 @@ func (s *rosterState) actorOf(email string) string {
 		return ""
 	}
 	for _, d := range s.byTable(schema.TableActors) {
-		if strings.EqualFold(d.StableKey, humanKeyPrefix+email) {
+		if slices.Contains(d.humanEmails(), email) { // stable key or an earlier one (devco:D-1087)
 			return d.ID
 		}
 	}
@@ -784,7 +811,10 @@ func (s *rosterState) adminSnapshot() *adminSet {
 		}
 	}
 	for _, d := range s.byTable(schema.TableActors) {
-		if e, ok := strings.CutPrefix(strings.ToLower(d.StableKey), humanKeyPrefix); ok && admin[d.ID] {
+		if !admin[d.ID] {
+			continue
+		}
+		for _, e := range d.humanEmails() { // an earlier email too (devco:D-1087)
 			out.emails[e] = true
 		}
 	}
