@@ -72,7 +72,12 @@ func TestJourneyHandoverNamesPeople(t *testing.T) {
 		tlFirstSteps(t, ann, dir, tlTeamSetup, "member", tlAnn)
 		tlApply(t, ann, dir, tlTeamSetup, "join", map[string]any{"invite": tt.store.SSHURL()})
 		tlLastSteps(t, ann, dir, tlTeamSetup, []string{tlFolders})
-		tt.lore(tlAnn, "init").OK(t)
+		// devco:D-1086: her clone has no .lore/ (Lee's is not committed), but
+		// Lee's link names its remote, so it is the client repo linked to
+		// the team's folder: init there asks first, as in any client repo,
+		// and with --yes takes the project id the link names
+		tt.lore(tlAnn, "init").Fails(t, 26, "client repo of "+tlOrg, "lore init --yes")
+		tt.lore(tlAnn, "init", "--yes").OK(t)
 	})
 
 	w.Step("week1/bob-leads-a-task-ann-and-bob-watch", func() {
@@ -96,7 +101,7 @@ func TestJourneyHandoverNamesPeople(t *testing.T) {
 
 	w.Step("week3/anns-inbox-names-people", func() {
 		tt.lore(tlAnn, "sync").OK(t)
-		tt.lore(tlAnn, "org", "link", tlOrg, "--project", tlProject, "--yes").OK(t) // her clone: Lee's link is not committed
+		tt.lore(tlAnn, "org", "link", tlOrg, "--project", tlProject, "--yes").OK(t) // her clone already has Lee's link (devco:D-1086); linking again is accepted
 		tt.lore(tlAnn, "inbox").OK(t).Says(t, task, "assignees @"+hnBob+" → @lee").Never(t, "act_")
 	})
 }
