@@ -125,10 +125,21 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 		return base, nil
 	}
 	branch := s.defaultBranch(ctx)
-	lands := landsNext(plan, folder) // what the next sync lands (devco N-14)
+	keep := s.linkFilter(ctx)
+	lands := landsNext(plan, folder, keep) // what the next sync lands (devco N-14)
 	only, old, waiting, conflicts := 0, 0, 0, 0
 	for _, p := range plan {
 		if p.File.Deleted() {
+			continue
+		}
+		if keep != nil && !p.File.Block.ToRepo {
+			// devco:D-1095: a linked repo never lands its rows from before
+			// the link (nor an actor row beside them), so none "reaches
+			// main at live.max_age" or "waits to land"; the warning below
+			// names the move
+			if p.File.Block.Conflict || isConflict(p) {
+				conflicts++
+			}
 			continue
 		}
 		if !p.Decision.OnMain() { // devco N-14: main holds this version too
@@ -150,14 +161,13 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 			old++
 		}
 	}
-	if held, move := s.linkHeld(ctx); held {
-		// devco:D-1095: a linked repo never lands its live rows, so none
-		// "reaches main at live.max_age" or "waits to land"; name the move
+	if keep != nil {
+		// devco:D-1095: name the move for the rows from before the link
 		// (companion rows, an actor beside them, go when their rows go)
 		if n := linkHeldCount(plan); n > 0 {
+			_, move := s.linkHeld(ctx)
 			warn(fmt.Sprintf(doctorLinkHeldWarning, n, branch, move))
 		}
-		only, waiting, old = 0, 0, 0
 	}
 	if only > 0 {
 		note(fmt.Sprintf("%d row(s) exist only in live (forks, ZIP downloads and shallow clones do not carry refs/lore/*; open rows reach %s at live.max_age)", only, branch))

@@ -21,10 +21,10 @@ func TestLoneCompanionIsNotWaitingToLand(t *testing.T) {
 		Decision: live.LandDecision{Action: live.LandStay}}
 	done := landPlanRow{Key: live.RowKey{Table: "tasks", ID: "tsk_done"},
 		Decision: live.LandDecision{Action: live.LandFinal}}
-	if got := landsNext([]landPlanRow{companion, open}, live.RootFolder); len(got) != 0 {
+	if got := landsNext([]landPlanRow{companion, open}, live.RootFolder, nil); len(got) != 0 {
 		t.Fatalf("a lone companion row counts as waiting to land: %v", got)
 	}
-	got := landsNext([]landPlanRow{companion, open, done}, live.RootFolder)
+	got := landsNext([]landPlanRow{companion, open, done}, live.RootFolder, nil)
 	if !got[companion.Key] || !got[done.Key] || got[open.Key] || len(got) != 2 {
 		t.Fatalf("with a finished row beside it, the companion and the finished row land, the open row stays: %v", got)
 	}

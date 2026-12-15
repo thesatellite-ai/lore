@@ -337,12 +337,16 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 			}
 		}
 	}
-	items = withoutLoneSupporting(items)
-	if held, move := s.linkHeld(ctx); held && len(items) > 0 {
-		// devco:D-1095: a linked repo's rows belong in its store folder;
-		// nothing lands on (or is pushed to) the code repo's branch
-		out.LinkHeld, out.LinkMove, items = len(items), move, nil
+	// devco:D-1095/D-1097: a linked repo's rows from before the link
+	// belong in its store folder and never land on (or are pushed to) the
+	// code repo's branch; rows written to the repo since (to_repo) land
+	if keep := s.linkFilter(ctx); keep != nil {
+		items, out.LinkHeld = splitLinkHeld(items, keep)
+		if out.LinkHeld > 0 {
+			_, out.LinkMove = s.linkHeld(ctx)
+		}
 	}
+	items = withoutLoneSupporting(items)
 	items, out.WaitPush, out.WaitCommit = s.heldByLocalBranch(ctx, out.Branch, items)
 	out.Remote = s.ref.RemoteName
 	exact := map[live.RowKey]live.File{}
@@ -453,13 +457,15 @@ func (s *liveSession) heldByLocalBranch(ctx context.Context, branch string, item
 // count "waiting to land" from it (devco N-14: a lone companion row was
 // reported as "1 row(s) waiting to land; the next live write or `lore
 // sync` lands them" right after a sync that, by design, did not land it).
-func landsNext(plan []landPlanRow, folder string) map[live.RowKey]bool {
+// keep is the linked repo's filter (liveSession.linkFilter; nil: none).
+func landsNext(plan []landPlanRow, folder string, keep func(live.File) bool) map[live.RowKey]bool {
 	var items []live.LandItem
 	for _, p := range plan {
 		if p.Decision.Action == live.LandFinal || p.Decision.Action == live.LandCopy {
 			items = append(items, live.LandItem{Folder: folder, Key: p.Key, File: p.File, Action: p.Decision.Action})
 		}
 	}
+	items, _ = splitLinkHeld(items, keep)
 	out := map[live.RowKey]bool{}
 	for _, it := range withoutLoneSupporting(items) {
 		out[it.Key] = true
@@ -570,9 +576,14 @@ func (s *liveSession) planLines(ctx context.Context, folder string, named landSe
 	if err != nil {
 		return nil, err
 	}
-	n := 0
+	keep := s.linkFilter(ctx)
+	n, held := 0, 0
 	for _, p := range plan {
-		if p.Decision.Action != live.LandStay {
+		switch {
+		case p.Decision.Action == live.LandStay:
+		case keep != nil && !keep(p.File):
+			held++ // devco:D-1095: from before the link, stays off the branch
+		default:
 			n++
 		}
 	}
@@ -581,8 +592,9 @@ func (s *liveSession) planLines(ctx context.Context, folder string, named landSe
 		// devco:D-1096: say where the landing really goes
 		lines = []string{fmt.Sprintf(landPlanPRLine, n, s.defaultBranch(ctx), LandPRBranch, folder, why)}
 	}
-	if held, move := s.linkHeld(ctx); held && n > 0 {
-		lines = []string{fmt.Sprintf(landLinkHeldLine, "", n, s.defaultBranch(ctx), move)}
+	if held > 0 {
+		_, move := s.linkHeld(ctx)
+		lines = append(lines, fmt.Sprintf(landLinkHeldLine, "", held, s.defaultBranch(ctx), move))
 	}
 	for _, p := range plan {
 		lines = append(lines, fmt.Sprintf("  %-40s %-5s %s", p.Key.ID, p.Decision.Action, p.Decision.Reason))

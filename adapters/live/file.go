@@ -23,6 +23,7 @@ const (
 	blockLastCopyAt = "last_copy_at"
 	blockConflict   = "conflict"
 	blockCompanion  = "companion"
+	blockToRepo     = "to_repo"
 )
 
 // idKey is the row id key every row document carries.
@@ -54,6 +55,12 @@ type Block struct {
 	// their first write). It lands only together with a content row, so a
 	// plain live write never moves main on its own (F2).
 	Companion bool
+	// ToRepo marks a row that first went live while the repo was linked to
+	// a store folder. Such a repo writes a new row into itself only when
+	// asked (`--to repo`), so the row lands like any repo row; a row that
+	// went live before the link has no mark and stays off the branch
+	// (wire/host live_linkheld.go, devco:D-1097). Edits keep the mark.
+	ToRepo bool
 }
 
 // File is one decoded live file: the row body (exactly what lands on main)
@@ -123,6 +130,7 @@ func decodeBlock(m canonjson.Object) (Block, error) {
 	b.Deleted, _ = m[blockDeleted].AsBool()
 	b.Conflict, _ = m[blockConflict].AsBool()
 	b.Companion, _ = m[blockCompanion].AsBool()
+	b.ToRepo, _ = m[blockToRepo].AsBool()
 	return b, nil
 }
 
@@ -173,6 +181,9 @@ func (b Block) toMap() canonjson.Object {
 	}
 	if b.Companion {
 		m[blockCompanion] = canonjson.Bool(true)
+	}
+	if b.ToRepo {
+		m[blockToRepo] = canonjson.Bool(true)
 	}
 	return m
 }
