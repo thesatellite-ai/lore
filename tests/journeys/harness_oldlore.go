@@ -6,10 +6,9 @@ package journeys
 // the upgrader journey: one machine keeps running the old binary while
 // another runs the new one, both writing to the same repo.
 //
-//	JOURNEYS_LORE_OLD set ──▶ that binary (must answer "lore version 0.1.17")
-//	else ──▶ built once from the v0.1.17 tag (git archive + go build, the
-//	         release's own main package) into $TMPDIR/lore-journeys-v0117/,
-//	         reused by later runs; no tag here ──▶ the test is skipped
+// The binary comes from tests/oldlore (LORE_OLD_BIN, else built once from
+// the v0.1.17 tag; without either the journey skips with one notice, and
+// fails under the release step `task lore:test:compat-v0117`).
 //
 // An old machine has the old lore first on its PATH, so the git hooks 0.1.17
 // installs (which run whatever `lore` is on PATH) run the old binary too. It
@@ -24,101 +23,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
+	"github.com/thesatellite-ai/lore/tests/oldlore"
 	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
 )
-
-const (
-	// envLoreOld names a prebuilt lore 0.1.17.
-	envLoreOld = "JOURNEYS_LORE_OLD"
-	// oldLoreTag is the release the upgrader comes from.
-	oldLoreTag = "v0.1.17"
-	// oldLoreVersion is what `lore --version` of that release prints.
-	oldLoreVersion = "lore version 0.1.17"
-	// oldLoreMain is the release's main package (a go.work workspace then).
-	oldLoreMain = "./saas/cmd/cli"
-)
-
-var (
-	oldLoreOnce sync.Once
-	oldLorePath string
-	oldLoreSkip string // why there is no old binary (the test skips)
-	oldLoreErr  string // the build failed (the test fails)
-)
-
-// oldLoreBin returns a lore 0.1.17 binary, building it on first use.
-func oldLoreBin(t testing.TB) string {
-	t.Helper()
-	oldLoreOnce.Do(provideOldLore)
-	switch {
-	case oldLoreErr != "":
-		t.Fatalf("lore %s: %s", oldLoreTag, oldLoreErr)
-	case oldLoreSkip != "":
-		t.Skipf("lore %s: %s", oldLoreTag, oldLoreSkip)
-	}
-	return oldLorePath
-}
-
-func provideOldLore() {
-	if p := os.Getenv(envLoreOld); p != "" {
-		oldLorePath = p
-		checkOldVersion()
-		return
-	}
-	repo, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		oldLoreErr = err.Error()
-		return
-	}
-	commit, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "-q", oldLoreTag+"^{commit}").Output()
-	if err != nil {
-		oldLoreSkip = "the tag is not in this clone and " + envLoreOld + " is unset"
-		return
-	}
-	cache := filepath.Join(os.TempDir(), "lore-journeys-v0117", strings.TrimSpace(string(commit))[:12])
-	oldLorePath = filepath.Join(cache, "lore")
-	if _, err := os.Stat(oldLorePath); err == nil {
-		checkOldVersion()
-		return
-	}
-	src, err := os.MkdirTemp("", "lore-v0117-src-")
-	if err != nil {
-		oldLoreErr = err.Error()
-		return
-	}
-	defer os.RemoveAll(src)
-	archive := exec.Command("sh", "-c", `git -C "$1" archive "$2" | tar -x -C "$3"`, "sh", repo, oldLoreTag, src)
-	if out, err := archive.CombinedOutput(); err != nil {
-		oldLoreErr = "git archive: " + err.Error() + ": " + string(out)
-		return
-	}
-	if err := os.MkdirAll(cache, 0o755); err != nil {
-		oldLoreErr = err.Error()
-		return
-	}
-	tmp := oldLorePath + ".tmp"
-	build := exec.Command("go", "build", "-trimpath", "-ldflags", "-X main.version=0.1.17", "-o", tmp, oldLoreMain)
-	build.Dir = src
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK="+filepath.Join(src, "go.work"))
-	if out, err := build.CombinedOutput(); err != nil {
-		oldLoreErr = "go build: " + err.Error() + ": " + string(out)
-		return
-	}
-	if err := os.Rename(tmp, oldLorePath); err != nil {
-		oldLoreErr = err.Error()
-		return
-	}
-	checkOldVersion()
-}
-
-func checkOldVersion() {
-	out, err := exec.Command(oldLorePath, "--version").Output()
-	if err != nil || !strings.Contains(string(out), oldLoreVersion) {
-		oldLoreErr = oldLorePath + " is not lore 0.1.17: " + strings.TrimSpace(string(out))
-	}
-}
 
 // OldMachine is a machine that runs lore 0.1.17.
 type OldMachine struct {
@@ -131,7 +40,7 @@ type OldMachine struct {
 // comment): the old binary first on PATH, and asleep for the invariants.
 func UseOldLore(t testing.TB, m *Machine) *OldMachine {
 	t.Helper()
-	bin := oldLoreBin(t)
+	bin := oldlore.Bin(t)
 	dir := filepath.Join(m.w.Root, "oldlore-"+m.Name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)

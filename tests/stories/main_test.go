@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/thesatellite-ai/lore/tests/journeys"
+	"github.com/thesatellite-ai/lore/tests/oldlore"
 )
 
 // envLore is a prebuilt lore binary built with -tags loretest (the Taskfile
@@ -25,6 +26,7 @@ func TestMain(m *testing.M) { os.Exit(runMain(m)) }
 
 func runMain(m *testing.M) int {
 	syscall.Umask(userUmask)
+	defer oldlore.Remove() // the v0.1.17 build the compatibility journeys make (tests/oldlore)
 	if bin := os.Getenv(envLore); bin != "" {
 		journeys.UseBinary(bin)
 		return m.Run()

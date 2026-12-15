@@ -19,32 +19,18 @@ package teame2e
 import (
 	"bytes"
 	"errors"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/thesatellite-ai/lore/model/fspath"
+	"github.com/thesatellite-ai/lore/tests/oldlore"
 	th "github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
-	"github.com/thesatellite-ai/lore/tests/tmpworld"
 )
 
 const (
-	// envOldBin names a prebuilt v0.1.17 binary; unset, the tests build
-	// one from the tag.
-	envOldBin = "LORE_OLD_BIN"
-	// oldLoreTag is the last release before the 0.1.18 format.
-	oldLoreTag = "v0.1.17"
-	// oldLoreRef is that release's commit. The version tags before v0.1.50
-	// were removed from the repository when its history was rewritten on
-	// 2026-11-25, so the build exports the commit (reachable from dev; the
-	// gate checks out the full history) rather than the tag.
-	oldLoreRef = "407f0d0cb680c1284dd410632dd6aec36eaec441"
-	// oldLoreMain is v0.1.17's release main package (its .goreleaser.yml
-	// builds.main), built inside the tag's go.work.
-	oldLoreMain = "./saas/cmd/cli"
+	// oldLoreTag is the last release before the 0.1.18 format (the binary
+	// comes from tests/oldlore: built from the tag, or LORE_OLD_BIN).
+	oldLoreTag = oldlore.Tag
 	// oldNewerFormat is what v0.1.17 says for a `_v: 2` file
 	// (lsync decodeDoc): the person is told to upgrade.
 	oldNewerFormat = "file written by a newer lore format"
@@ -54,82 +40,13 @@ const (
 	oldLiveFloor = "this lore is too old to write live rows here"
 )
 
-// The v0.1.17 build is shared by every test of this process (one build of
-// a fixed tag, a few seconds with a warm module cache).
-var (
-	oldBinOnce sync.Once
-	oldBinPath string
-	oldBinErr  error
-	// oldBinDir is the temp folder of the build (source export and
-	// binary, ~1,500 files); runMain removes it when the suite ends. It
-	// used to stay in the shared temp folder after every run.
-	oldBinDir string
-)
-
-// removeOldLore deletes the v0.1.17 build folder (runMain, after the run).
-func removeOldLore() {
-	if oldBinDir != "" {
-		_ = tmpworld.RemoveAll(oldBinDir) // best effort: a temp folder
-	}
-}
-
-// oldLore returns the v0.1.17 binary: LORE_OLD_BIN, else built once from
-// the tag. It never skips: a binary that cannot be had fails the test.
+// oldLore returns the v0.1.17 binary (tests/oldlore): it skips the test
+// with one notice when this clone has no v0.1.17 tag and LORE_OLD_BIN is
+// unset (the public history starts at 0.1.18), and fails it under the
+// release step (LORE_COMPAT_REQUIRED) or when the build fails.
 func oldLore(t *testing.T) string {
 	t.Helper()
-	if b := os.Getenv(envOldBin); b != "" {
-		return b
-	}
-	oldBinOnce.Do(func() { oldBinPath, oldBinErr = buildOldLore() })
-	if oldBinErr != nil {
-		t.Fatalf("build the %s binary (or set %s to a prebuilt one): %v", oldLoreTag, envOldBin, oldBinErr)
-	}
-	return oldBinPath
-}
-
-// buildOldLore exports the release commit (oldLoreRef) with git archive into a temp dir (the
-// checkout is not touched) and builds it the way its release did:
-// CGO_ENABLED=0 with the tag's go.work active.
-func buildOldLore() (string, error) {
-	dir, err := os.MkdirTemp("", "lore-old-")
-	if err != nil {
-		return "", err
-	}
-	oldBinDir = dir
-	// canonical (devco D-413, M-12): go build compares GOWORK with the
-	// folder it runs in, which it reads resolved; under a linked temp
-	// folder (macOS /var -> /private/var) the two spellings differed and
-	// go refused the build ("not one of the workspace modules")
-	src := filepath.Join(fspath.Canonical(dir), "src")
-	if err := os.MkdirAll(src, 0o755); err != nil {
-		return "", err
-	}
-	// git archive from a subfolder archives only that subfolder, so it
-	// runs at the top level of this checkout.
-	top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		return "", errors.New("find the repo top level: " + err.Error())
-	}
-	var arch, errb bytes.Buffer
-	archive := exec.Command("git", "archive", "--format=tar", oldLoreRef)
-	archive.Dir = string(bytes.TrimSpace(top))
-	archive.Stdout, archive.Stderr = &arch, &errb
-	if err := archive.Run(); err != nil {
-		return "", errors.New("git archive " + oldLoreTag + " (is the tag fetched?): " + err.Error() + ": " + errb.String())
-	}
-	untar := exec.Command("tar", "-x", "-C", src)
-	untar.Stdin = &arch
-	if out, err := untar.CombinedOutput(); err != nil {
-		return "", errors.New("untar: " + err.Error() + ": " + string(out))
-	}
-	bin := filepath.Join(dir, "lore-"+oldLoreTag)
-	build := exec.Command("go", "build", "-trimpath", "-ldflags", "-X main.version="+strings.TrimPrefix(oldLoreTag, "v"), "-o", bin, oldLoreMain)
-	build.Dir = src
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOWORK="+filepath.Join(src, "go.work"))
-	if out, err := build.CombinedOutput(); err != nil {
-		return "", errors.New("go build: " + err.Error() + ": " + string(out))
-	}
-	return bin, nil
+	return oldlore.Bin(t)
 }
 
 // runOld runs the v0.1.17 binary in c with c's actor environment (HOME,

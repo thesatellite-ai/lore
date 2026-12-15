@@ -20,6 +20,7 @@ import (
 	"github.com/thesatellite-ai/lore/internal/testenv"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/schema"
+	"github.com/thesatellite-ai/lore/tests/oldlore"
 	"github.com/thesatellite-ai/lore/wire"
 )
 
@@ -37,7 +38,7 @@ func runMain(m *testing.M) int {
 	// $TMPDIR is a symlink to the real folder, as macOS /var links to
 	// /private/var, so the old-build compat tests meet it on Linux too
 	defer testenv.LinkTemp("lore-teame2e-link-")()
-	defer removeOldLore() // the v0.1.17 build some tests make (fin_compat)
+	defer oldlore.Remove() // the v0.1.17 build some tests make (fin_compat)
 	if os.Getenv(envTeamBin) != "" || testing.Short() {
 		return m.Run()
 	}

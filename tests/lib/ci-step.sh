@@ -24,9 +24,18 @@ start=$(date +%s)
 # runs use that binary, and the local gate builds it once before any step starts.
 task --taskfile Taskfile.lore.yml build:test >/dev/null 2>&1 || task --taskfile Taskfile.lore.yml build:test
 # The task and its vars are words of the GATE_STEPS line (no quotes), split on purpose.
+# A test that needs lore v0.1.17 skips here (the public history starts at 0.1.18; tests/oldlore) and
+# writes its name to LORE_COMPAT_NOTICE; the count goes into this step's log as one warning.
+notice="$PWD/tmp/check/compat-notice-$step.txt"
+rm -f "$notice"
 # shellcheck disable=SC2086
-task --taskfile Taskfile.lore.yml $spec 2>&1 | tee "$log"
+LORE_COMPAT_NOTICE="$notice" task --taskfile Taskfile.lore.yml $spec 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
+if [ -s "$notice" ]; then
+  n=$(sort -u "$notice" | wc -l | tr -d ' ')
+  echo "::warning title=lore v0.1.17 compatibility tests skipped::step $step skipped $n test(s) that need lore v0.1.17 ($(sort -u "$notice" | head -5 | paste -sd ' ' -)...): this clone has no v0.1.17 tag (the public history starts at 0.1.18). The release step task lore:test:compat-v0117 runs them."
+  rm -f "$notice"
+fi
 wall=$(($(date +%s) - start))
 
 dirty=$(git status --porcelain --untracked-files=all)

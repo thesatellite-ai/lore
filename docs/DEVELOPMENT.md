@@ -197,6 +197,10 @@ Plain `go build`:
 CGO_ENABLED=0 go build -o tmp/bin/lore ./cmd/lore
 ```
 
+### Compatibility tests: lore v0.1.17 beside the lore under test
+
+The upgrader journeys, story E and the teame2e `TestFinCompat_*` tests run a real lore 0.1.17 binary next to the lore under test (old and new machines on one repo, an old binary reading rows of the new format). `tests/oldlore` gives them that binary: `LORE_OLD_BIN` when it names one (its `--version` output must name 0.1.17), otherwise a build of the `v0.1.17` tag of this clone (`git archive` of the tag into a temp folder, built the way that release was). The public history starts at 0.1.18, so a clone of the public repository has no such tag: there each of these tests skips with one line naming the missing tag and the release step, and the Actions gate prints one warning per step with the count of skipped tests (`lore v0.1.17 compatibility tests skipped`, also in the run summary). A build that fails while the tag is there still fails the test. They run for real in the release step `task lore:test:compat-v0117` (`tests/lib/compat-v0117.sh`, under `testlock` where it is installed), from a clone that has the tag or with `LORE_OLD_BIN` set: it sets `LORE_COMPAT_REQUIRED=1`, under which a missing old lore fails instead of skipping, so the step cannot pass by skipping. A new test that reaches the old binary goes into that script's lists; `tests/oldlore` `TestCompatListNamesEveryOldLoreTest` fails until it does.
+
 ## Composing the binary (package app)
 
 All of the `lore` command lives in package `app`; `cmd/lore/main.go` is three lines that stamp the version and call `app.Main`. Another build composes the same command by importing this module and passing options, never by copying or swapping files:
@@ -228,7 +232,7 @@ This repository publishes no binaries. A release of the core is a version tag on
 
 Contributors branch from `dev` and open pull requests against `dev`. A branch made before a re-cut moves onto the new `dev` with `git fetch origin && git rebase --onto origin/dev <old dev tip> <branch>` (the old tip is the `archive/dev-…` tag of that release), so only its own commits are replayed.
 
-Every fix in the tagged commit landed on `task check:fast` with its own story ("Landing" above), and the release waits for the Actions gate (`gate.yml`, "Where the full gate runs" above) to pass on the exact commit it tags.
+Every fix in the tagged commit landed on `task check:fast` with its own story ("Landing" above), and the release waits for the Actions gate (`gate.yml`, "Where the full gate runs" above) to pass on the exact commit it tags. The compatibility tests that need lore 0.1.17 skip in that gate (the public history starts at 0.1.18), so the release also runs `task lore:test:compat-v0117` on the same commit from a clone that has the `v0.1.17` tag; a failure there stops the release ("Compatibility tests" above).
 
 No binary is built here and the workflow creates no GitHub Release. The tag is also the Go module version an importing build requires, so a tag is permanent: never move or reuse one, fix forward with the next version.
 
