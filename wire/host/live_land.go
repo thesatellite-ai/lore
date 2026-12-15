@@ -287,6 +287,11 @@ type landOutcome struct {
 	PRBranch string
 	PRRows   int
 	PRStep   string
+	// LinkHeld counts the rows a repo linked to a store folder kept off
+	// its branch instead of landing them, LinkMove the command that moves
+	// them to the folder (live_linkheld.go, devco:D-1095).
+	LinkHeld int
+	LinkMove string
 }
 
 // liveNoteProtected records that the branch refused a direct landing.
@@ -331,6 +336,11 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 		}
 	}
 	items = withoutLoneSupporting(items)
+	if held, move := s.linkHeld(ctx); held && len(items) > 0 {
+		// devco:D-1095: a linked repo's rows belong in its store folder;
+		// nothing lands on (or is pushed to) the code repo's branch
+		out.LinkHeld, out.LinkMove, items = len(items), move, nil
+	}
 	items, out.WaitPush, out.WaitCommit = s.heldByLocalBranch(ctx, out.Branch, items)
 	out.Remote = s.ref.RemoteName
 	exact := map[live.RowKey]live.File{}
@@ -504,6 +514,7 @@ func landLines(out landOutcome) []string {
 		lines = append(lines, prLines(out)...)
 	case live.LandNothing, live.LandNoRemote:
 	}
+	lines = append(lines, linkHeldLine(out, branch)...)
 	if out.WaitPush > 0 {
 		sha := out.WaitCommit
 		if len(sha) > shortSHALen {
@@ -560,6 +571,9 @@ func (s *liveSession) planLines(ctx context.Context, folder string, named landSe
 		}
 	}
 	lines := []string{fmt.Sprintf("would land %d row(s) to %s (%s/):", n, s.defaultBranch(ctx), folder)}
+	if held, move := s.linkHeld(ctx); held && n > 0 {
+		lines = []string{fmt.Sprintf(landLinkHeldLine, "", n, s.defaultBranch(ctx), move)}
+	}
 	for _, p := range plan {
 		lines = append(lines, fmt.Sprintf("  %-40s %-5s %s", p.Key.ID, p.Decision.Action, p.Decision.Reason))
 	}

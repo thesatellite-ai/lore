@@ -26,6 +26,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/engine/attach"
+	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -275,6 +276,20 @@ func CheckFolderName(name string) error {
 func checkSnakeFolder(verb, name string) error {
 	if !row.ValidName(name) {
 		return errs.New(errs.InvalidInput, verb+": the folder name "+quote(name)+" must be snake_case")
+	}
+	return nil
+}
+
+// checkLinkFolder refuses a name no store folder can have, for a command
+// verb that works on a folder that may exist already (adopt, folder
+// remove). It takes every name a link may name (orgconf.ValidateFolderName:
+// `lore org link --project demo-app` makes demo-app/), not only the
+// snake_case names `store folder add` makes: lore printed `lore store adopt
+// --target <store>/demo-app --move` for a linked repo, and adopt refused
+// the folder its own link had made (devco:D-1095).
+func checkLinkFolder(verb, name string) error {
+	if err := orgconf.ValidateFolderName(name); err != nil {
+		return errs.New(errs.InvalidInput, verb+": the folder name "+quote(name)+": "+err.Error())
 	}
 	return nil
 }

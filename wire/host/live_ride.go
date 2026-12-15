@@ -542,8 +542,12 @@ func (s *liveSession) waitingRows(ctx context.Context) ([]live.LandItem, error) 
 }
 
 // landableRows are the live rows a landing pass would land or copy now,
-// in every live folder, without companions that would land alone.
+// in every live folder, without companions that would land alone; none in
+// a repo linked to a store folder (live_linkheld.go).
 func (s *liveSession) landableRows(ctx context.Context) ([]live.LandItem, error) {
+	if held, _ := s.linkHeld(ctx); held {
+		return nil, nil // devco:D-1095: nothing rides or folds into a linked repo's push
+	}
 	_, tree, err := s.ref.LocalTree(ctx)
 	if err != nil {
 		return nil, err

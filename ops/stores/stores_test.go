@@ -156,3 +156,19 @@ func TestVisibilityInternalListsRepos(t *testing.T) {
 		t.Errorf("unchanged lists repos: %s", got)
 	}
 }
+
+// TestCheckLinkFolder (devco:D-1095): adopt and folder remove take every
+// folder name a link may make (`lore org link --project demo-app` makes
+// demo-app/), so the move command lore prints for a linked repo runs as
+// printed; a name no folder can have stays E_INVALID_INPUT.
+func TestCheckLinkFolder(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ok   bool
+	}{{"demo-app", true}, {"acme_hub", true}, {"web.v2", true}, {"", false}, {"a/b", false}, {"..", false}, {"_root", false}, {"tasks", false}} {
+		err := checkLinkFolder("store adopt", c.name)
+		if c.ok != (err == nil) || (err != nil && !errs.Has(err, errs.InvalidInput)) {
+			t.Errorf("checkLinkFolder(%q) = %v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+}

@@ -150,6 +150,15 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 			old++
 		}
 	}
+	if held, move := s.linkHeld(ctx); held {
+		// devco:D-1095: a linked repo never lands its live rows, so none
+		// "reaches main at live.max_age" or "waits to land"; name the move
+		// (companion rows, an actor beside them, go when their rows go)
+		if n := linkHeldCount(plan); n > 0 {
+			warn(fmt.Sprintf(doctorLinkHeldWarning, n, branch, move))
+		}
+		only, waiting, old = 0, 0, 0
+	}
 	if only > 0 {
 		note(fmt.Sprintf("%d row(s) exist only in live (forks, ZIP downloads and shallow clones do not carry refs/lore/*; open rows reach %s at live.max_age)", only, branch))
 	}

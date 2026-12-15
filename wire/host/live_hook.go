@@ -155,6 +155,12 @@ type LiveConfig struct {
 	// the git wiring (devco:D-1083, dataignore.IgnoredRowFiles). cmd/lore
 	// passes the org resolution's link; nil treats every repo as unlinked.
 	RepoLinked func(ctx context.Context) bool
+	// LinkedMove is the command that moves a linked repo's live rows to
+	// the store folder it is linked to (live_linkheld.go, devco:D-1095):
+	// a linked repo never lands them on its branch, and the landing line,
+	// doctor and `lore sync status` name it. cmd/lore passes the D-729
+	// adopt --move command; nil (or "") prints a generic one.
+	LinkedMove func(ctx context.Context) string
 	// LandAsk asks the person at the terminal whether a client repo's
 	// landing may push straight to its default branch (live_landpr.go,
 	// devco:D-1046); without a yes it goes to LandPRBranch. cmd/lore passes

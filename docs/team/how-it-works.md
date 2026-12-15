@@ -194,6 +194,12 @@ lore live: 2 row(s) went to branch lore/land, not main: this client repo takes c
 
 A sync before the merge pushes nothing and says `wait for their pull request in branch lore/land`; a newer landing while the pull request is open replaces the branch (lore owns it). The rows stay live until `main` holds them, then leave live as above. A person running `lore sync` or `lore land` at a terminal (not an agent) is asked first and may answer `y` to push to `main` this once. `git config lore.landdirect true` (in the clone, or `--global` for every repo) lets lore push to the default branch directly, as in an own repo. An own repo lands on `main` as before.
 
+**In a repo linked to a store folder: never.** A repo an org link names (`lore whoami` shows `reads <store>/<folder> (this repo's link)`) keeps its rows in that folder, so lore never lands live rows on its branch, whatever their age, and the pre-push hook and the ride-along add none to your pushes. Rows still on the repo's live ref (written before the link, or with `--to repo`) stay live, and `lore sync`, `lore land`, `lore doctor` and `lore sync status` name the one command that moves them to the folder:
+
+```text
+lore live: 3 live row(s) of this repo stay off main: the repo is linked to a store folder, where its rows belong, so lore never lands them on its branch; move them there with: lore store adopt --target acme/demo-app --move --own --yes
+```
+
 `lore land --dry-run` prints the plan for every row with its reason. `lore explain --id <id>` gives the decision for one row (`land: waits: main is protected; rides on your next push`).
 
 ## Protected main: the ride-along commit

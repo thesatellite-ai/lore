@@ -256,6 +256,9 @@ func run(ctx context.Context, args []string) (code int) {
 		// devco:D-1083: a repo an org link names keeps its rows in the store,
 		// so nothing in its ignored .lore/ blocks lore sync.
 		RepoLinked: func(ctx context.Context) bool { return org.LinkTarget(ctx) != "" },
+		// devco:D-1095: a linked repo never lands live rows on its branch;
+		// the landing line names the command that moves them to the folder.
+		LinkedMove: func(ctx context.Context) string { return app.LinkedMoveCommand(ctx) },
 		// devco:D-1046: a client repo's landing asks before pushing to its default branch.
 		LandAsk: landAsk,
 		// devco:D-1029: a read fetches its stores.yaml and personal store clones at once.
