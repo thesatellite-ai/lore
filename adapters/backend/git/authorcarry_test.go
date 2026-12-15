@@ -4,7 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/thesatellite-ai/lore/logic/auditfill"
 	"github.com/thesatellite-ai/lore/model/hlc"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
@@ -226,6 +228,37 @@ func TestSystemWritersRowsGoOutWithALine(t *testing.T) {
 	})
 }
 
+// TestUnknownWriterIsNeverMissing (devco:D-1094, bug hunt H-358): a
+// migration from lore 0.1.17 names the reserved `unknown` actor as the
+// writer of every row that version wrote without one. No store holds an
+// actors row for it, so the push guard must let such rows out without a
+// line, and doctor's view must not list it, whatever op made the commit
+// (a person's op here, the strictest case). Break-verified: without
+// reservedWriter in missingWriters the push is held naming act_0000…;
+// without it in OrphanWriters doctor lists it.
+func TestUnknownWriterIsNeverMissing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote, a, _ := unregistered(t)
+	before := gitT(t, remote, "rev-parse", testBranch)
+	unknown := &gen{t: t, clock: hlc.NewClock(auditfill.UnknownActor(), time.Now)}
+	for _, body := range []string{"one", "two"} {
+		if err := a.WriteBatch(ctx, Batch{Op: "memory.add"}, []store.Change{{Row: unknown.row(newID(t), body, hlc.HLC{})}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left, err := a.OrphanWriters(ctx); err != nil || len(left) != 0 {
+		t.Fatalf("doctor's view lists the reserved unknown actor as a writer with no actors row: %v %v", left, err)
+	}
+	rep, err := a.SyncWith(ctx, SyncOptions{Squash: true})
+	if err != nil || rep.Held != "" || !rep.Pushed || rep.Repair != "" {
+		t.Fatalf("rows naming the reserved unknown actor were kept back or sent with a repair line: %+v %v", rep, err)
+	}
+	if now := gitT(t, remote, "rev-parse", testBranch); now == before {
+		t.Fatal("the remote did not move")
+	}
+}
+
 // TestSystemWriteClass (devco:D-1063) pins the one list that says which
 // rows only warn: a change here is a change of owner decision 14.
 func TestSystemWriteClass(t *testing.T) {
@@ -239,6 +272,10 @@ func TestSystemWriteClass(t *testing.T) {
 		{"memories", "lore: row move mem_1", true},
 		{"memories", "lore: move 3 row(s) from kb to team", true},
 		{"memories", "lore: batch 3 rows (memories 3)", true},
+		// a migration's layout commits move rows and change no writer (devco:D-1094, H-358)
+		{"memories", FlattenSubject, true},
+		{"memories", StoreDirSubject, true},
+		{"memories", PersonalFlattenSubject, true},
 		{"memories", "", true}, // no local commit wrote it: merged in from the remote
 		{projectsTable, "lore: project add prj_1", true},
 		{"machines", "lore: machine register mch_1", true},
