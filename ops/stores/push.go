@@ -178,6 +178,11 @@ type CompactIn struct {
 	Verify bool `json:"verify,omitempty" flag:"verify" desc:"check this clone's compacted history against its archive (fetches it, replays the roster, re-does the rewrite); changes nothing"`
 	// UndoEpoch puts the archived history of that epoch back.
 	UndoEpoch string `json:"undo_epoch,omitempty" flag:"undo-epoch" desc:"put back the history the newest compaction archived (the epoch it replaced, e.g. 0) as a new epoch; writes made since are kept"`
+	// AgentCommits re-signs the commits older lore versions signed as an
+	// agent instead of squashing (devco:D-1092): the one command lore
+	// doctor's agent_commits finding names for whoever may rewrite the
+	// store's history.
+	AgentCommits bool `json:"agent_commits,omitempty" flag:"agent-commits" desc:"sign the store's old agent-signed commits (\"<person> via <tool>\", Lore-Agent trailers) as their people instead of squashing; every clone adopts the new history on its next sync"`
 }
 
 // CompactOut is the output of store.compact.
@@ -222,10 +227,88 @@ type CompactOut struct {
 	// shows its plan instead of refusing (devco:D-1010).
 	WouldRefuse string `json:"would_refuse,omitempty"`
 	Raise       string `json:"raise,omitempty"`
+	// AgentCommits answers --agent-commits: AgentRefs is every ref the
+	// re-signing covers, counted before it; AgentRefsAfter (a real run
+	// only) the same refs counted after it (a ref that is gone, moved to
+	// the archive, is left out); Resigned how many commits of the store
+	// branch got a new id.
+	AgentCommits   bool       `json:"agent_commits,omitempty"`
+	AgentRefs      []AgentRef `json:"agent_refs,omitempty"`
+	AgentRefsAfter []AgentRef `json:"agent_refs_after,omitempty"`
+	Resigned       int        `json:"resigned,omitempty"`
+}
+
+// AgentRef is one ref of the store clone as --agent-commits counts it.
+type AgentRef struct {
+	Ref string `json:"ref"`
+	// Commits is how many commits the ref reaches, Agent how many of them
+	// name an agent, Changed how many the re-signing re-makes (an agent's
+	// commit and every commit after one get new ids).
+	Commits int `json:"commits"`
+	Agent   int `json:"agent"`
+	Changed int `json:"changed"`
+}
+
+// agentTotals are the sums over AgentRefs.
+func (o CompactOut) agentTotals() (agent, changed int) {
+	for _, r := range o.AgentRefs {
+		agent += r.Agent
+		changed += r.Changed
+	}
+	return agent, changed
+}
+
+// agentTable is one line per ref: commits, agent-signed, re-made, and
+// after a real run the counts it left.
+func (o CompactOut) agentTable() string {
+	w := len("ref")
+	for _, r := range o.AgentRefs {
+		w = max(w, len(r.Ref))
+	}
+	var b strings.Builder
+	if o.DryRun {
+		fmt.Fprintf(&b, "  %-*s  %8s  %12s  %8s\n", w, "ref", "commits", "agent-signed", "re-made")
+		for _, r := range o.AgentRefs {
+			fmt.Fprintf(&b, "  %-*s  %8d  %12d  %8d\n", w, r.Ref, r.Commits, r.Agent, r.Changed)
+		}
+		return b.String()
+	}
+	fmt.Fprintf(&b, "  %-*s  %8s  %12s  %8s  ->  %8s  %12s\n", w, "ref", "commits", "agent-signed", "re-made", "commits", "agent-signed")
+	after := map[string]AgentRef{}
+	for _, r := range o.AgentRefsAfter {
+		after[r.Ref] = r
+	}
+	for _, r := range o.AgentRefs {
+		x, ok := after[r.Ref]
+		switch {
+		case ok:
+			fmt.Fprintf(&b, "  %-*s  %8d  %12d  %8d  ->  %8d  %12d\n", w, r.Ref, r.Commits, r.Agent, r.Changed, x.Commits, x.Agent)
+		default:
+			fmt.Fprintf(&b, "  %-*s  %8d  %12d  %8d  ->  %s\n", w, r.Ref, r.Commits, r.Agent, r.Changed, "gone (moved to the archive)")
+		}
+	}
+	return b.String()
+}
+
+// agentText prints --agent-commits.
+func (o CompactOut) agentText() string {
+	agent, changed := o.agentTotals()
+	switch {
+	case o.Nothing:
+		return fmt.Sprintf("nothing to re-sign in %s: no commit on its %d ref(s) names an agent\n", o.Store, len(o.AgentRefs)) + o.refuseLine()
+	case o.DryRun:
+		return fmt.Sprintf("would sign the agent commits of %s as their people: %d agent-signed commit(s), %d commit(s) re-made over %d ref(s); trees and dates stay, every clone adopts the new history on its next sync; epoch %d → %d\n",
+			o.Store, agent, changed, len(o.AgentRefs), o.FromEpoch, o.ToEpoch) + o.agentTable() + o.refuseLine()
+	}
+	return fmt.Sprintf("✓ signed the agent commits of %s as their people: %d agent-signed commit(s), %d commit(s) of the store branch re-made, all %d row file(s) kept; epoch %d → %d (old history archived as %s)\n",
+		o.Store, agent, o.Resigned, o.Rows, o.FromEpoch, o.ToEpoch, o.Archive) + o.agentTable() + o.pushedLine() + o.layerLine()
 }
 
 // Text prints the compaction.
 func (o CompactOut) Text() string {
+	if o.AgentCommits {
+		return o.agentText()
+	}
 	switch {
 	case o.Verify && o.FromEpoch == 0:
 		return fmt.Sprintf("store %s was never compacted (epoch 0): nothing to verify\n", o.Store)
@@ -335,6 +418,11 @@ func hintStore(store string) string {
 
 // compactQuestion is what store.compact asks.
 func compactQuestion(o CompactOut) string {
+	if o.AgentCommits {
+		agent, changed := o.agentTotals()
+		return "rewrite the history of store " + o.Store + ": sign its " + strconv.Itoa(agent) + " agent-signed commit(s) as their people (" + strconv.Itoa(changed) + " commit(s) over " +
+			strconv.Itoa(len(o.AgentRefs)) + " ref(s) get new ids; trees and dates kept; a forced push; every clone re-fetches at epoch " + strconv.Itoa(o.ToEpoch) + ")?"
+	}
 	if o.Undo {
 		return "rewrite the history of store " + o.Store + ": put back the history epoch " + strconv.Itoa(o.UndoEpoch) + " archived, with the " + strconv.Itoa(o.Kept) +
 			" commit(s) made since (every clone re-fetches at epoch " + strconv.Itoa(o.ToEpoch) + ")?"
@@ -373,6 +461,7 @@ func pushOps(m Manager) []op.Entry {
 				{Title: "see what would be squashed", CLI: "lore store compact --store me --before 30d --dry-run", Want: ""},
 				{Title: "compact the personal store", CLI: "lore store compact --store me --yes", Want: ""},
 				{Title: "check a compacted store against its archive", CLI: "lore store compact --store me --verify", Want: ""},
+				{Title: "see which old agent-signed commits would be signed as their people", CLI: "lore store compact --store me --agent-commits --dry-run", Want: ""},
 			},
 		}, func(ctx context.Context, in CompactIn) (CompactOut, error) {
 			p, err := pusher(m, "compact")
@@ -380,6 +469,10 @@ func pushOps(m Manager) []op.Entry {
 				return CompactOut{}, err
 			}
 			in.Store = strings.TrimSpace(in.Store)
+			if in.AgentCommits && (in.Verify || in.UndoEpoch != "" || in.Before != "") {
+				return CompactOut{}, errs.New(errs.InvalidInput, "store compact: --agent-commits re-signs the whole history; it takes no --before, --verify or --undo-epoch").
+					WithHint("lore store compact --store " + hintStore(in.Store) + " --agent-commits --dry-run")
+			}
 			if in.Verify {
 				if in.UndoEpoch != "" || in.Before != "" || in.DryRun {
 					return CompactOut{}, errs.New(errs.InvalidInput, "store compact: --verify only reads; it takes no --before, --dry-run or --undo-epoch").

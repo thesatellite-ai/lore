@@ -2,6 +2,7 @@ package wire
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,12 +25,20 @@ const DoctorCheckAuthorActor DoctorCheck = "author_actor"
 // roster check decides whether it is this person's to add); the next
 // `lore sync` sends it. A row no history here holds is registered again
 // by the actor's person (gitbackend.AuthorFix).
+//
+// devco:D-1092: in an org's store, another person's missing actor row
+// that this clone's history no longer holds is not the reader's to
+// repair (the person it belongs to registers it again): for a member it
+// is a note (authorActorOthersLine) and --fix leaves it. One this clone
+// can put back (lore doctor --fix, anyone may) and the member's own keep
+// their warning and repair.
 func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding, error) {
 	st, err := a.state(ctx)
 	if err != nil {
 		return nil, err
 	}
 	name := a.teamActorNamer(ctx)
+	var own map[string]bool // read once, only when a member's finding needs it
 	var out []DoctorFinding
 	seen := map[string]bool{}
 	for i, src := range st.eng.Stores() {
@@ -48,8 +57,17 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 		if len(orphans) == 0 {
 			continue
 		}
+		org, admin := a.storeHistoryAdmin(ctx, gb.RemoteURL(), gb.Dir())
+		othersOnly := func(o gitbackend.OrphanWriter) bool { return false }
+		if !admin {
+			if own == nil {
+				own = a.ownActorIDs(ctx)
+			}
+			othersOnly = func(o gitbackend.OrphanWriter) bool { return !o.InHistory && !own[o.Actor] }
+		}
+		mineToFix := slices.ContainsFunc(orphans, func(o gitbackend.OrphanWriter) bool { return !othersOnly(o) })
 		restored, failed := false, ""
-		if fix {
+		if fix && mineToFix {
 			note, rerr := gb.RestoreWriters(ctx)
 			restored = rerr == nil && note != ""
 			if rerr != nil {
@@ -73,6 +91,11 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 			if !strings.Contains(who, o.Actor) {
 				who += " (" + o.Actor + ")" // the namer's own "unnamed writer act_…" already shows the id
 			}
+			if othersOnly(o) && !(fix && !still[o.Actor]) {
+				out = append(out, DoctorFinding{Check: DoctorCheckAuthorActor, Level: DoctorNote, Store: src,
+					Message: "store " + string(src) + ": " + strconv.Itoa(o.Rows) + " row(s) name " + who + " as their writer and the store holds no actor row for it; " + authorActorOthersLine(org)})
+				continue
+			}
 			f := DoctorFinding{Check: DoctorCheckAuthorActor, Level: DoctorWarning, Store: src,
 				Message: "store " + string(src) + ": " + strconv.Itoa(o.Rows) + " row(s) name " + who + " as their writer and the store holds no actor row for it, so everyone reading them sees that id instead of a name",
 				Fix:     authorActorFix(o)}
@@ -87,6 +110,12 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 		}
 	}
 	return out, nil
+}
+
+// authorActorOthersLine is a member's line for another person's writer
+// whose actor row no history here holds.
+func authorActorOthersLine(org string) string {
+	return "the person it belongs to (or an admin of " + org + ") can clean this up; nothing for you to do"
 }
 
 // authorActorFix is the repair line for one orphan writer: what the

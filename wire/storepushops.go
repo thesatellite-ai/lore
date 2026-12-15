@@ -325,16 +325,23 @@ func (a *App) CompactStore(ctx context.Context, in opsstores.CompactIn) (opsstor
 			Archive: v.Archive, OldTip: shortID(v.OldTip)}, nil
 	}
 	if place == placeOrg && !orgRosterAdmin(ctx, a.opts.Home, org) {
-		return opsstores.CompactOut{}, errNotAdmin(a.opts.Home, "store compact", in.Store, org).WithHint("ask the org admin to run `lore store compact --store " + in.Store + "`; only an admin rewrites an org store's history")
+		run := "lore store compact --store " + in.Store
+		if in.AgentCommits {
+			run += " --agent-commits" // the admin's run of the same command (devco:D-1092)
+		}
+		return opsstores.CompactOut{}, errNotAdmin(a.opts.Home, "store compact", in.Store, org).WithHint("ask the org admin to run `" + run + "`; only an admin rewrites an org store's history")
 	}
 	s := a.storeSettings(gb, place)
+	if in.AgentCommits {
+		return a.resignAgentCommits(ctx, gb, in, place, org, s)
+	}
 	if !s.CompactArchive || !git.CompactV2Enabled() {
 		return opsstores.CompactOut{}, errs.New(errs.Refused, "store compact: compaction with an archive is behind its flag; "+in.Store+" needs compact_archive=on and the run LORE_COMPACT_V2=1").
 			WithHint("lore store set --store " + in.Store + " --settings compact_archive=on, then LORE_COMPACT_V2=1 lore store compact --store " + in.Store + " --dry-run")
 	}
 	// devco:D-1010: the org's floor refuses only the real run; a dry run
 	// shows its plan and says what the real run needs first
-	gap, raise := compactFloorGap(a.opts.Home, org, in.Store)
+	gap, raise := compactFloorGap(a.opts.Home, org, in.Store, formatgate.VerifiedEpochs, "")
 	if gap != "" && !in.DryRun {
 		return opsstores.CompactOut{}, compactFloorErr(gap, raise)
 	}
@@ -426,11 +433,11 @@ func (a *App) undoCompaction(ctx context.Context, gb *git.Backend, in opsstores.
 // first (coordinator decision for devco D-1003). raise is the command that
 // declares that floor. Both are "" when the floor allows it; a store of no
 // org has no floor to raise.
-func compactFloorGap(home, org, storeName string) (gap, raise string) {
+func compactFloorGap(home, org, storeName, feature, flags string) (gap, raise string) {
 	if org == "" {
 		return "", ""
 	}
-	f, ok := formatgate.Lookup(formatgate.VerifiedEpochs)
+	f, ok := formatgate.Lookup(feature)
 	if !ok {
 		return "", ""
 	}
@@ -448,7 +455,55 @@ func compactFloorGap(home, org, storeName string) (gap, raise string) {
 		have = floor
 	}
 	return "org " + org + "'s min_lore_version is " + have + "; a compaction needs " + f.Since + " or later, so a lore too old to check the rewritten history is read-only on the org's stores instead of taking it unverified",
-		"lore org config set --org " + org + " --key min_lore_version --value " + f.Since + " --push --yes, then lore store compact --store " + storeName + " again"
+		"lore org config set --org " + org + " --key min_lore_version --value " + f.Since + " --push --yes, then lore store compact --store " + storeName + flags + " again"
+}
+
+// resignAgentCommits is `lore store compact --agent-commits`
+// (devco:D-1092): the store's old agent-signed commits signed as their
+// people through the verified epoch path (git Backend.ResignAgentCommits),
+// so every clone adopts the new history on its next sync. Who may run it
+// is compaction's rule (the caller checked: personal, or admin of the
+// org); it needs no compact_archive setting (the archive is always kept
+// and nothing is squashed), only the org floor at the release that
+// verifies a re-signing.
+func (a *App) resignAgentCommits(ctx context.Context, gb *git.Backend, in opsstores.CompactIn, place pushPlace, org string, s storepush.Settings) (opsstores.CompactOut, error) {
+	gap, raise := compactFloorGap(a.opts.Home, org, in.Store, formatgate.ResignedEpochs, " --agent-commits")
+	if gap != "" && !in.DryRun {
+		return opsstores.CompactOut{}, compactFloorErr(gap, raise)
+	}
+	if !in.DryRun && place != placePersonal {
+		if pending := otherClonesUnpushed(ctx, a.opts.Home, gb.Dir()); len(pending) > 0 {
+			return opsstores.CompactOut{}, errs.New(errs.Refused, "store compact: another clone of "+in.Store+" on this machine holds unpushed work ("+strings.Join(pending, ", ")+"); re-signing now would make it replay onto a rewritten history").
+				WithHint("run `lore sync` in the repos that use that clone (or `lore store show` to find it), then run it again")
+		}
+	}
+	res, err := gb.ResignAgentCommits(ctx, git.ResignRequest{DryRun: in.DryRun, Squash: s.Squash()})
+	if err != nil {
+		return opsstores.CompactOut{}, err
+	}
+	dry := in.DryRun && !res.Nothing // nothing to do is an answer, not a plan
+	out := opsstores.CompactOut{Store: in.Store, AgentCommits: true, DryRun: dry, Nothing: res.Nothing, Rows: res.Rows,
+		FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, Backup: res.Backup, Archive: res.Archive, Layers: res.Layers, LayerNote: res.LayerNote, Resigned: res.Commits}
+	for _, r := range res.Refs {
+		out.AgentRefs = append(out.AgentRefs, opsstores.AgentRef{Ref: r.Ref, Commits: r.Commits, Agent: r.Agent, Changed: r.Changed})
+	}
+	for _, r := range res.After {
+		out.AgentRefsAfter = append(out.AgentRefsAfter, opsstores.AgentRef{Ref: r.Ref, Commits: r.Commits, Agent: r.Agent})
+	}
+	if res.Nothing {
+		out.FromEpoch, out.ToEpoch = 0, 0
+	}
+	if in.DryRun && gap != "" {
+		out.WouldRefuse, out.Raise = gap, raise
+	}
+	if !in.DryRun && !res.Nothing {
+		writeStamp(git.StateDirOf(gb.Dir()), pushStampFile, a.opts.Wall())
+	}
+	if pushes := gb.TakePushes(); len(pushes) > 0 {
+		last := pushes[len(pushes)-1]
+		out.Commit, out.Branch = last.Short(), last.Branch
+	}
+	return out, nil
 }
 
 // compactFloorErr is the real run's refusal for compactFloorGap's answer.
@@ -559,7 +614,7 @@ func (b *storePush) autoCompact(ctx context.Context) {
 	}
 	if b.name != store.Source(attach.ReservedMe) {
 		org := cloneOrg(b.res.home, gb.Dir())
-		if gap, _ := compactFloorGap(b.res.home, org, string(b.name)); org != "" && (!orgRosterAdmin(ctx, b.res.home, org) || gap != "") {
+		if gap, _ := compactFloorGap(b.res.home, org, string(b.name), formatgate.VerifiedEpochs, ""); org != "" && (!orgRosterAdmin(ctx, b.res.home, org) || gap != "") {
 			return // not an admin, or the org's floor below the release that verifies epochs
 		}
 		if len(otherClonesUnpushed(ctx, b.res.home, gb.Dir())) > 0 {

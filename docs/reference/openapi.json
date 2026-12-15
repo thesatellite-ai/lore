@@ -93519,6 +93519,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "agent_commits": {
+                    "type": "boolean",
+                    "description": "sign the store's old agent-signed commits (\"\u003cperson\u003e via \u003ctool\u003e\", Lore-Agent trailers) as their people instead of squashing; every clone adopts the new history on its next sync"
+                  },
                   "before": {
                     "type": "string",
                     "description": "squash history older than this age (e.g. 30d; default: the store's compact_after, else 30d)"
@@ -93560,6 +93564,61 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "agent_commits": {
+                      "type": "boolean"
+                    },
+                    "agent_refs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "agent": {
+                            "type": "integer"
+                          },
+                          "changed": {
+                            "type": "integer"
+                          },
+                          "commits": {
+                            "type": "integer"
+                          },
+                          "ref": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "ref",
+                          "commits",
+                          "agent",
+                          "changed"
+                        ]
+                      }
+                    },
+                    "agent_refs_after": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "agent": {
+                            "type": "integer"
+                          },
+                          "changed": {
+                            "type": "integer"
+                          },
+                          "commits": {
+                            "type": "integer"
+                          },
+                          "ref": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "ref",
+                          "commits",
+                          "agent",
+                          "changed"
+                        ]
+                      }
+                    },
                     "archive": {
                       "type": "string"
                     },
@@ -93604,6 +93663,9 @@
                     },
                     "reason": {
                       "type": "string"
+                    },
+                    "resigned": {
+                      "type": "integer"
                     },
                     "rows": {
                       "type": "integer"

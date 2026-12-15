@@ -381,8 +381,11 @@ Examples:
   lore store compact --store me --yes
   # check a compacted store against its archive
   lore store compact --store me --verify
+  # see which old agent-signed commits would be signed as their people
+  lore store compact --store me --agent-commits --dry-run
 
 Flags:
+      --agent-commits            sign the store's old agent-signed commits ("<person> via <tool>", Lore-Agent trailers) as their people instead of squashing; every clone adopts the new history on its next sync
       --before string            squash history older than this age (e.g. 30d; default: the store's compact_after, else 30d)
       --dry-run                  show what would be squashed; change nothing
       --json                     print the result (or the error) as JSON
