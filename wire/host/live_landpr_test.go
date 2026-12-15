@@ -135,30 +135,48 @@ func TestClientRepoLandsThroughPullRequest(t *testing.T) {
 	}
 }
 
-// TestLandDirectStillLandsOnMain: an own repo lands on main as before;
-// a client repo does with git config lore.landdirect true, or when the
-// person at the terminal answers yes (asked once).
+// shared points the fixture's origin at a hosted-style address (a team's
+// shared main) that git maps back to the local bare repo, as a clone of a
+// hosted repo looks to lore.
+func (x lprFixture) shared(t *testing.T) {
+	t.Helper()
+	const url = "https://git.example.com/acme/shop"
+	gitT(t, x.f.s.top, "config", "url."+x.bare+".insteadOf", url)
+	gitT(t, x.f.s.top, "remote", "set-url", "origin", url)
+}
+
+// TestLandDirectStillLandsOnMain: an own repo whose remote is a local
+// path (a personal scratch remote) lands on main as before; any repo does
+// with git config lore.landdirect true, or when the person at the
+// terminal answers yes (asked once).
 func TestLandDirectStillLandsOnMain(t *testing.T) {
 	for name, c := range map[string]struct {
 		client    bool
+		shared    bool
 		direct    bool
 		answer    bool
 		wantAsked int
+		wantWhy   string
 	}{
-		"own repo":                {},
-		"client, landdirect":      {client: true, direct: true},
-		"client, person says yes": {client: true, answer: true, wantAsked: 1},
+		"own repo, local remote":          {},
+		"client, landdirect":              {client: true, direct: true},
+		"client, person says yes":         {client: true, answer: true, wantAsked: 1, wantWhy: landWhyClient},
+		"own repo, shared, landdirect":    {shared: true, direct: true},
+		"own repo, shared, person says y": {shared: true, answer: true, wantAsked: 1, wantWhy: landWhyShared},
 	} {
 		t.Run(name, func(t *testing.T) {
 			asked := 0
 			ask := func(_ context.Context, q string) bool {
 				asked++
-				if !strings.Contains(q, "client repo") || !strings.Contains(q, LandPRBranch) {
-					t.Errorf("question %q names neither the client repo nor %s", q, LandPRBranch)
+				if !strings.HasPrefix(q, c.wantWhy+": ") || !strings.Contains(q, LandPRBranch) || !strings.Contains(q, GitKeyLandDirect+" true") {
+					t.Errorf("question %q names neither why (%q), %s nor the opt-in", q, c.wantWhy, LandPRBranch)
 				}
 				return c.answer
 			}
 			x := newLPRFixture(t, c.client, ask)
+			if c.shared {
+				x.shared(t)
+			}
 			if c.direct {
 				gitT(t, x.f.s.top, "config", GitKeyLandDirect, "true")
 			}
@@ -173,6 +191,75 @@ func TestLandDirectStillLandsOnMain(t *testing.T) {
 				t.Fatalf("asked %d time(s), want %d", asked, c.wantAsked)
 			}
 		})
+	}
+}
+
+// TestOwnRepoSharedMainLandsThroughPullRequest (devco:D-1096, issue #1):
+// an own repo (no org, no client mark) pushed "lore: land 1 row" straight
+// onto a shared remote's main. Now every repo whose remote sits at a
+// network address lands on branch lore/land for a pull request, as a
+// client repo does, and lore land --dry-run says so; git config
+// lore.landdirect false does the same for a local-path remote.
+func TestOwnRepoSharedMainLandsThroughPullRequest(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T, x lprFixture) string{
+		"shared remote": func(t *testing.T, x lprFixture) string { x.shared(t); return landWhyShared },
+		"landdirect false": func(t *testing.T, x lprFixture) string {
+			gitT(t, x.f.s.top, "config", GitKeyLandDirect, "false")
+			return landWhyConfig
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newLPRFixture(t, false, nil)
+			why := setup(t, x)
+			r := &liveRun{h: x.f.s.h, sessions: map[string]*liveSession{}, kind: live.FetchAlways, asked: true}
+			ctx := withRun(context.Background(), r)
+			plan, err := (liveSync{h: x.f.s.h}).Land(ctx, opssync.LandIn{All: true, DryRun: true})
+			r.finish(ctx)
+			if err != nil || len(plan.Lines) == 0 || !strings.Contains(plan.Lines[0], "1 row(s) to main through branch "+LandPRBranch) || !strings.Contains(plan.Lines[0], why) {
+				t.Fatalf("lore land --dry-run does not name %s (%v):\n%s", LandPRBranch, err, strings.Join(plan.Lines, "\n"))
+			}
+			got := x.sync(t)
+			if after := x.remoteRef(t, "refs/heads/main"); after != x.main {
+				t.Fatalf("an own repo's sync pushed to main (%s -> %s):\n%s", x.main, after, got)
+			}
+			pr := x.remoteRef(t, "refs/heads/"+LandPRBranch)
+			if pr == "" {
+				t.Fatalf("no %s branch on the remote:\n%s", LandPRBranch, got)
+			}
+			if files := gitOutT(t, x.bare, "show", "--name-only", "--format=", pr); !strings.Contains(files, ltComment) {
+				t.Fatalf("%s does not hold the row:\n%s", LandPRBranch, files)
+			}
+			for _, want := range []string{"went to branch " + LandPRBranch + ", not main: " + why, "open a pull request from " + LandPRBranch + " into main", "git config " + GitKeyLandDirect + " true"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("sync's lines lack %q:\n%s", want, got)
+				}
+			}
+			if strings.Contains(got, "client repo") || strings.Contains(got, "landed on main") {
+				t.Fatalf("sync's lines call an own repo a client repo or say it landed on main:\n%s", got)
+			}
+		})
+	}
+}
+
+// TestSharedRemoteURL: which remote urls name a main other people share.
+func TestSharedRemoteURL(t *testing.T) {
+	for url, want := range map[string]bool{
+		"https://github.com/acme/shop":   true,
+		"ssh://git@git.example.com/shop": true,
+		"git://git.example.com/shop.git": true,
+		"git@github.com:acme/shop.git":   true,
+		"git.example.com:shop.git":       true,
+		"":                               false,
+		"/srv/git/shop.git":              false,
+		"../shop.git":                    false,
+		"./a:b/shop.git":                 false,
+		"file:///srv/git/shop.git":       false,
+		`C:\git\shop.git`:                false,
+		"shop.git":                       false,
+	} {
+		if got := sharedRemoteURL(url); got != want {
+			t.Errorf("sharedRemoteURL(%q) = %v, want %v", url, got, want)
+		}
 	}
 }
 

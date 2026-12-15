@@ -30,11 +30,13 @@ type Story struct {
 }
 
 // New starts a story on a fresh World at the journeys' day 1. Stories run in
-// parallel with each other (each has its own World under t.TempDir).
+// parallel with each other (each has its own World under t.TempDir). A
+// story keeps lore's default landing route (no lore.landdirect): a
+// landing onto a shared main goes to branch lore/land (devco:D-1096).
 func New(t *testing.T, id string) *Story {
 	t.Helper()
 	t.Parallel()
-	return &Story{World: journeys.NewWorld(t), ID: id}
+	return &Story{World: journeys.NewWorldDefaultLanding(t), ID: id}
 }
 
 // Person adds a persona with a made-up name and email (and their first

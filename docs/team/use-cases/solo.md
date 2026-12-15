@@ -76,6 +76,7 @@ The task is now a file in `.lore/data` on your branch ("not committed — commit
  default (tasks live)                       live.defaults.tasks: false
  task add  ──▶ refs/lore/live             task add  ──▶ .lore/data/tasks/… on your branch
  task done ──▶ lands on main              git commit / merge ──▶ main
+   (a shared remote: through branch lore/land for a pull request)
  (no remote: stays local until one exists)
 ```
 

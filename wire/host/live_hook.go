@@ -161,9 +161,10 @@ type LiveConfig struct {
 	// doctor and `lore sync status` name it. cmd/lore passes the D-729
 	// adopt --move command; nil (or "") prints a generic one.
 	LinkedMove func(ctx context.Context) string
-	// LandAsk asks the person at the terminal whether a client repo's
-	// landing may push straight to its default branch (live_landpr.go,
-	// devco:D-1046); without a yes it goes to LandPRBranch. cmd/lore passes
+	// LandAsk asks the person at the terminal whether a landing onto a
+	// shared main (a client repo, or a remote at a network address) may
+	// push straight to it (live_landpr.go, devco:D-1046, devco:D-1096);
+	// without a yes it goes to LandPRBranch. cmd/lore passes
 	// a stdin prompt that answers false without a terminal; nil never asks.
 	LandAsk LandAskFunc
 }

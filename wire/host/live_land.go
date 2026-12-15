@@ -281,12 +281,14 @@ type landOutcome struct {
 	WaitCommit string
 	// Remote is the remote WaitCommit's push goes to (landLines' hint).
 	Remote string
-	// PRBranch is the branch a client repo's landing went to or waits in
-	// (Status LandBranch / LandBranchHeld), PRRows its rows and PRStep how
-	// to open the pull request (live_landpr.go, devco:D-1046).
+	// PRBranch is the branch a landing went to or waits in (Status
+	// LandBranch / LandBranchHeld), PRRows its rows, PRStep how to open
+	// the pull request and PRWhy why it went there (live_landpr.go,
+	// devco:D-1046, devco:D-1096).
 	PRBranch string
 	PRRows   int
 	PRStep   string
+	PRWhy    string
 	// LinkHeld counts the rows a repo linked to a store folder kept off
 	// its branch instead of landing them, LinkMove the command that moves
 	// them to the folder (live_linkheld.go, devco:D-1095).
@@ -372,7 +374,7 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 				local = snap.Local
 			}
 		}
-		pr := s.landTarget(ctx, out.Branch, len(items))
+		pr, why := s.landTarget(ctx, out.Branch, len(items))
 		res, err := s.ref.Land(ctx, live.LandRequest{Branch: out.Branch, Items: items, Layout: s.layout(), Live: s.landLive, PRBranch: pr})
 		s.reportCarried(local, res.Live)
 		if err != nil {
@@ -399,7 +401,7 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 		case live.LandBranch, live.LandBranchHeld:
 			// devco:D-1046: the rows stay live until the default branch
 			// holds them (the pull request merged), then leave live
-			out.PRBranch, out.PRRows, out.PRStep = pr, res.Rows, s.prStep(ctx, out.Branch, pr)
+			out.PRBranch, out.PRRows, out.PRStep, out.PRWhy = pr, res.Rows, s.prStep(ctx, out.Branch, pr), why
 		case live.LandOffline, live.LandNoRemote, live.LandRetriesOut, live.LandRefused:
 			// nothing landed: the rows stay live and the next pass retries
 		}
@@ -558,6 +560,10 @@ func (s *liveSession) checkoutBranch(ctx context.Context, defaultBranch string) 
 	return name, name != defaultBranch
 }
 
+// landPlanPRLine is planLines' first line when the landing goes to the
+// pull request branch: rows, base, PR branch, folder, why (landRoute).
+const landPlanPRLine = "would land %d row(s) to %s through branch %s, for a pull request (%s/): %s"
+
 // planLines is `lore land --dry-run`'s plan (v0.1.17 printLandPlan text).
 func (s *liveSession) planLines(ctx context.Context, folder string, named landSelect) ([]string, error) {
 	plan, err := s.plan(ctx, folder, named)
@@ -571,6 +577,10 @@ func (s *liveSession) planLines(ctx context.Context, folder string, named landSe
 		}
 	}
 	lines := []string{fmt.Sprintf("would land %d row(s) to %s (%s/):", n, s.defaultBranch(ctx), folder)}
+	if why := s.landRoute(ctx); why != "" && n > 0 {
+		// devco:D-1096: say where the landing really goes
+		lines = []string{fmt.Sprintf(landPlanPRLine, n, s.defaultBranch(ctx), LandPRBranch, folder, why)}
+	}
 	if held, move := s.linkHeld(ctx); held && n > 0 {
 		lines = []string{fmt.Sprintf(landLinkHeldLine, "", n, s.defaultBranch(ctx), move)}
 	}

@@ -77,7 +77,9 @@ func runMain(m *testing.M) int {
 func newWorld(t *testing.T) *teamharness.World {
 	t.Helper()
 	scenParallel(t)
-	return teamharness.New(t, scenBin)
+	w := teamharness.New(t, scenBin)
+	w.LandDirect() // the scenarios land on main itself; the route is story H360's (devco:D-1096)
+	return w
 }
 
 // parallelMarked records the tests that already called t.Parallel through

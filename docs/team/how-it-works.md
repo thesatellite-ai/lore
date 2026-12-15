@@ -165,7 +165,7 @@ pending   2 write(s) not confirmed by the remote
           accepted              → done; local main is never read or moved
           main moved meanwhile  → start again on the new origin/main
           main is protected     → ride along (next section)
-          a client repo         → push to branch lore/land for a pull request instead (below)
+          a shared main         → push to branch lore/land for a pull request instead (below)
           no main on the remote → nothing to land yet (a brand-new repo): quiet, rows stay live
 
  when:  lore sync · lore land · your own git push of main (pre-push adds the landing
@@ -186,13 +186,14 @@ lore live: landed on main; this checkout is on feature, so those rows show here 
 
 Run `git merge origin/main` (or `git pull origin main`) on the branch and the rows show again. Nothing is lost: the rows are on `main`, and teammates on `main` see them at once.
 
-**In a client repo: through a pull request.** A repo the org names a client repo takes changes through pull requests, often only by convention (no branch protection refuses a push). There `lore sync` and `lore land` never push the landing onto `main`: the commit goes to the branch `lore/land`, built on `origin/main`'s tip, and the line says how to open the pull request where it is printed (`gh pr create --base main --head lore/land --fill` for a GitHub remote when `gh` is installed, the GitHub compare page without it, plain words for any other host):
+**On a shared main: through a pull request.** Teams take changes to a shared `main` through pull requests, often only by convention (no branch protection refuses a push). So `lore sync` and `lore land` never push the landing onto a shared `main` by default: the commit goes to the branch `lore/land`, built on `origin/main`'s tip, and the line says why and how to open the pull request where it is printed (`gh pr create --base main --head lore/land --fill` for a GitHub remote when `gh` is installed, the GitHub compare page without it, plain words for any other host). A `main` is shared when the repo's remote is at a network address (`https://`, `ssh://`, `git://` or `git@host:path`) or the org names the repo a client repo:
 
 ```text
+lore live: 2 row(s) went to branch lore/land, not main: main on a shared remote takes lore's landings through pull requests; open it with `gh pr create --base main --head lore/land --fill` (`git config lore.landdirect true` lets lore push to main directly)
 lore live: 2 row(s) went to branch lore/land, not main: this client repo takes changes through pull requests; open it with `gh pr create --base main --head lore/land --fill` (`git config lore.landdirect true` lets lore push to main directly)
 ```
 
-A sync before the merge pushes nothing and says `wait for their pull request in branch lore/land`; a newer landing while the pull request is open replaces the branch (lore owns it). The rows stay live until `main` holds them, then leave live as above. A person running `lore sync` or `lore land` at a terminal (not an agent) is asked first and may answer `y` to push to `main` this once. `git config lore.landdirect true` (in the clone, or `--global` for every repo) lets lore push to the default branch directly, as in an own repo. An own repo lands on `main` as before.
+A sync before the merge pushes nothing and says `wait for their pull request in branch lore/land`; a newer landing while the pull request is open replaces the branch (lore owns it). The rows stay live until `main` holds them, then leave live as above. `lore land --dry-run` says `would land N row(s) to main through branch lore/land, for a pull request`. A person running `lore sync` or `lore land` at a terminal (not an agent) is asked first and may answer `y` to push to `main` this once. `git config lore.landdirect true` (in the clone, or `--global` for every repo) is the opt-in to push to the default branch directly, as the people in this guide's examples have set; `git config lore.landdirect false` sends every landing of the repo to `lore/land`. A repo whose remote is a local path or a `file://` url (a personal scratch remote nobody else shares) lands on `main` as before, and a repo with no remote lands nothing until it has one. Before lore 0.1.93 only client repos went through `lore/land`; an own repo pushed its landings straight onto `main`.
 
 **In a repo linked to a store folder: never.** A repo an org link names (`lore whoami` shows `reads <store>/<folder> (this repo's link)`) keeps its rows in that folder, so lore never lands live rows on its branch, whatever their age, and the pre-push hook and the ride-along add none to your pushes. Rows still on the repo's live ref (written before the link, or with `--to repo`) stay live, and `lore sync`, `lore land`, `lore doctor` and `lore sync status` name the one command that moves them to the folder:
 

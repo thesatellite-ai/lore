@@ -62,6 +62,9 @@ HOOK
 }
 
 # person NAME EMAIL: a machine (HOME) for one person, with git identity and the fake GitHub.
+# lore.landdirect = true: the examples' teams land straight on main, as the pages say; without
+# it a landing onto the fake GitHub's main (a shared remote) goes to branch lore/land for a
+# pull request (devco:D-1096), shown in docs/team/how-it-works.md#landing.
 person() {
   local name="$1" email="$2" home="$HOMES/$1"
   mkdir -p "$home/work"
@@ -76,6 +79,8 @@ person() {
 	insteadOf = git@github.com:
 [advice]
 	detachedHead = false
+[lore]
+	landdirect = true
 CFG
 }
 

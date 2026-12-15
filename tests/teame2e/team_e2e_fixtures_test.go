@@ -165,6 +165,7 @@ func newTeamWorld(t *testing.T, caps ...th.Cap) *th.World {
 	t.Helper()
 	t.Parallel()
 	w := th.New(t, teamBin())
+	w.LandDirect()       // the suite tests landings on main itself, not the route (devco:D-1096)
 	w.RequireTestClock() // LORE_NOW is honoured only by -tags loretest builds
 	w.Require(caps...)
 	// The team suite tests live rows, claims and landings on every branch,
