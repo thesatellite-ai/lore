@@ -24,6 +24,14 @@ package wire
 //	                          the same id (an agent's owner first)
 //	                   no  ─▶ left: `lore doctor` names it for the person it
 //	                          belongs to (author_actor)
+//
+// The other side (devco:D-1103, bug hunt H-365): the move deletes the rows
+// in each store it takes them from, and those deletion records name the
+// mover as their last writer. A member who never wrote in that store
+// (an org's second store) left it naming them with no actors row, so its
+// readers saw a bare act_ id and doctor warned author_actor; the mover's
+// own row is now written there too (ensureMoveSourceActors), as a delete
+// (trash) does.
 
 import (
 	"context"
@@ -54,6 +62,49 @@ func (a *App) carryMovedWriters(ctx context.Context, st *state, to store.Source,
 			if err := c.carry(ctx, id, 0); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// moveSources are the stores refs are taken from, but to, the repo and
+// the machine store, resolved before the move (after it a ref without a
+// store finds the copy in to). Why the repo is left out: its rows keep no
+// writer stamps, and a linked repo keeps nothing of a row that left it
+// (devco D-731). A ref whose row cannot be read is left to the move, which
+// reports it.
+func moveSources(ctx context.Context, st *state, to store.Source, refs []engine.Ref) []store.Source {
+	done := map[store.Source]bool{to: true, store.SourceRepo: true, store.SourceMachine: true}
+	var out []store.Source
+	for _, r := range refs {
+		src := r.Store
+		if src == "" {
+			s, _, err := st.eng.Get(ctx, r)
+			if err != nil {
+				continue
+			}
+			src = s
+		}
+		if src = st.eng.StoreName(src); !done[src] {
+			done[src] = true
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+// ensureMoveSourceActors writes the mover's actors row into each of srcs
+// (ensureActor) once the move's deletion records landed there. Why: those
+// records name the mover as their writer, and a store must hold the row of
+// every writer its rows name (see the file comment). The write is direct,
+// not staged with the move: a stage holds one write per row key, so the
+// same actors row staged for the target would swallow it, and a single
+// move writes its tombstone straight to the source store anyway.
+func (a *App) ensureMoveSourceActors(ctx context.Context, st *state, srcs []store.Source) error {
+	ctx = engine.Unstaged(ctx)
+	for _, src := range srcs {
+		if err := a.ensureActor(ctx, st, src); err != nil {
+			return errs.Prefix("move: write your actor row to store "+string(src)+", whose moved rows' deletion records name you", err)
 		}
 	}
 	return nil

@@ -12,7 +12,9 @@ package wire
 //	code repo   refs/lore/* (signals, live, …)
 //	store clone refs/heads/* and refs/lore/* (the repo's stores; with
 //	            --all every store clone on the machine, devco:D-1099)
-//	   ─▶ per ref: how many commits name an agent, one example
+//	   ─▶ per ref: how many commits name an agent, one example (one git
+//	      log over every ref of the place, gitbackend.AgentRefsAt,
+//	      devco:D-1103: a store of hundreds of lore refs is read once)
 //	   ─▶ code repo: git filter-repo over those refs only (name, e-mail
 //	      and message callbacks), then git push --force of each ref
 //	   ─▶ store clone (devco:D-1092): `lore store compact --agent-commits`
@@ -50,23 +52,16 @@ var (
 	agentCommitRefsStore = []string{"refs/heads", "refs/lore"}
 )
 
-// agentRefCount is one ref holding commits that name an agent.
-type agentRefCount struct {
-	ref     string
-	count   int
-	example string // "name <email>" of the first such commit, or its trailer
-}
-
 // DoctorAgentCommits warns, per git directory, about lore refs whose
 // commits are authored or committed as an agent or carry a Lore-Agent
 // trailer, and prints how to rewrite them as the person.
 func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 	type place struct {
-		dir  string
-		url  string
-		src  store.Source
-		refs []string
-		gb   *gitbackend.Backend // a store clone: its one-pass scan (AgentRefs)
+		dir   string
+		url   string
+		src   store.Source
+		refs  []string
+		named bool // a store this repo opens (named by its attached name), not one --all found
 	}
 	var places []place
 	if top := gitTopLevel(ctx, a.projectDir()); top != "" {
@@ -80,7 +75,7 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 				continue
 			}
 			seen[gb.Dir()] = true
-			places = append(places, place{dir: gb.Dir(), url: gb.RemoteURL(), src: src, refs: agentCommitRefsStore, gb: gb})
+			places = append(places, place{dir: gb.Dir(), url: gb.RemoteURL(), src: src, refs: agentCommitRefsStore, named: true})
 		}
 	}
 	if opsdoctor.MachineSweep(ctx) {
@@ -104,45 +99,33 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 	}
 	var out []DoctorFinding
 	for _, p := range places {
-		if p.gb != nil {
-			// a store clone: one pass over every ref (a store of tens of
-			// thousands of commits over many layer refs is read once)
-			refs, err := p.gb.AgentRefs(ctx)
-			if err != nil || len(refs) == 0 {
-				continue // a ref it cannot read never fails doctor
-			}
-			total := 0
-			var parts []string
-			for _, r := range refs {
-				total += r.Agent
-				parts = append(parts, r.Ref+" ("+strconv.Itoa(r.Agent)+")")
-			}
-			out = append(out, a.agentCommitsStoreFinding(ctx, p.src, string(p.src), p.url, p.dir, total, parts))
-			continue
+		// one pass over every ref of the place (devco:D-1103): a store of
+		// hundreds of lore refs over thousands of commits is read once
+		counts, total, err := gitbackend.AgentRefsAt(ctx, p.dir, p.refs...)
+		if err != nil || len(counts) == 0 {
+			continue // a ref it cannot read never fails doctor
 		}
-		counts := agentCommitCounts(ctx, p.dir, p.refs)
-		if len(counts) == 0 {
-			continue
+		// total counts each commit once: refs share history, and a sum of
+		// the per-ref counts named 1922 commits for 10 (devco:D-1103)
+		var refs, parts []string
+		for _, c := range counts {
+			refs = append(refs, c.Ref)
+			parts = append(parts, c.Ref+" ("+strconv.Itoa(c.Agent)+")")
 		}
 		if p.src != "" {
-			// a store clone no store of this repo opens (--all): the
-			// store's finding, read ref by ref, named by its url, which
-			// lore store compact takes from any folder for an org's store
-			total := 0
-			var parts []string
-			for _, c := range counts {
-				total += c.count
-				parts = append(parts, c.ref+" ("+strconv.Itoa(c.count)+")")
+			// a store clone; one no store of this repo opens (--all) is
+			// named by its url, which lore store compact takes from any
+			// folder for an org's store
+			arg := string(p.src)
+			if !p.named {
+				arg = p.url
 			}
-			out = append(out, a.agentCommitsStoreFinding(ctx, p.src, p.url, p.url, p.dir, total, parts))
+			out = append(out, a.agentCommitsStoreFinding(ctx, p.src, arg, p.url, p.dir, total, parts))
 			continue
 		}
-		var refs, parts []string
-		total := 0
+		parts = parts[:0]
 		for _, c := range counts {
-			refs = append(refs, c.ref)
-			total += c.count
-			parts = append(parts, c.ref+" ("+strconv.Itoa(c.count)+", e.g. "+c.example+")")
+			parts = append(parts, c.Ref+" ("+strconv.Itoa(c.Agent)+", e.g. "+c.Example+")")
 		}
 		name := effectiveGitConfig(ctx, p.dir, "user.name")
 		email := effectiveGitConfig(ctx, p.dir, "user.email")
@@ -155,6 +138,11 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 	}
 	return out, nil
 }
+
+// agentCommitsRefsShown is how many refs a store's agent_commits warning
+// names before "N more ref(s)" (devco:D-1103: one store holds 219 lore
+// refs; its message named every one).
+const agentCommitsRefsShown = 5
 
 // agentCommitsStoreFinding is the finding for a store clone: the store's
 // history is rewritten by `lore store compact --agent-commits` (every
@@ -170,67 +158,16 @@ func (a *App) agentCommitsStoreFinding(ctx context.Context, src store.Source, ar
 	if !admin {
 		return DoctorFinding{Check: DoctorCheckAgentCommits, Level: DoctorNote, Store: src, Message: what + "; " + adminOnlyLine(org)}
 	}
+	if len(parts) > agentCommitsRefsShown {
+		// a store of hundreds of lore refs: the dry run the fix names lists them all
+		parts = append(parts[:agentCommitsRefsShown:agentCommitsRefsShown], strconv.Itoa(len(parts)-agentCommitsRefsShown)+" more ref(s)")
+	}
 	msg := what + ": " + strings.Join(parts, ", ") + "; lore signs every commit as its person now, and these keep the agent in the history of the store's remote"
 	fix := "lore store compact --store " + arg + " --agent-commits --dry-run (lists the refs and commits), then the same without --dry-run: signs them as their people, and every clone adopts the new history on its next lore sync"
 	if arg == url && org == "" {
 		fix = "in a repo that reads this store: lore store compact --store <its name there> --agent-commits --dry-run (lists the refs and commits), then the same without --dry-run: signs them as their people, and every clone adopts the new history on its next lore sync"
 	}
 	return DoctorFinding{Check: DoctorCheckAgentCommits, Level: DoctorWarning, Store: src, Message: msg, Fix: fix}
-}
-
-// agentCommitCounts reads every ref under the namespaces in dir and counts
-// the commits naming an agent (gitcommit.IsAgentSignature on author or
-// committer, or a Lore-Agent trailer). A git error means no finding: the
-// check never fails doctor for a ref it cannot read.
-func agentCommitCounts(ctx context.Context, dir string, namespaces []string) []agentRefCount {
-	listed, err := gitRun{dir: dir, args: append([]string{"for-each-ref", "--format=%(refname)"}, namespaces...)}.output(ctx)
-	if err != nil {
-		return nil
-	}
-	var out []agentRefCount
-	for _, ref := range strings.Fields(string(listed)) {
-		if strings.HasPrefix(ref, gitbackend.BackupRefNS) {
-			continue // lore's local backup of a replaced history (never pushed)
-		}
-		// one record per commit: author, committer, then the message,
-		// fields split by 0x1f and records by 0x1e
-		log, err := gitRun{dir: dir, args: []string{"log", "--format=%an\x1f%ae\x1f%cn\x1f%ce\x1f%B\x1e", ref, "--"}}.output(ctx)
-		if err != nil {
-			continue
-		}
-		c := agentRefCount{ref: ref}
-		for _, rec := range strings.Split(string(log), "\x1e") {
-			f := strings.SplitN(strings.TrimLeft(rec, "\n"), "\x1f", 5)
-			if len(f) != 5 {
-				continue
-			}
-			ex := ""
-			switch {
-			case gitcommit.IsAgentSignature(f[0], f[1]):
-				ex = f[0] + " <" + f[1] + ">"
-			case gitcommit.IsAgentSignature(f[2], f[3]):
-				ex = f[2] + " <" + f[3] + ">"
-			default:
-				for l := range strings.SplitSeq(f[4], "\n") {
-					if strings.HasPrefix(l, agentTrailerPrefix) {
-						ex = strings.TrimSpace(l)
-						break
-					}
-				}
-			}
-			if ex == "" {
-				continue
-			}
-			if c.count == 0 {
-				c.example = ex
-			}
-			c.count++
-		}
-		if c.count > 0 {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 // agentCommitsFix is the copy-paste rewrite of refs in dir as the person

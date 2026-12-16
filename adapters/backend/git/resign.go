@@ -53,6 +53,10 @@ type RefCount struct {
 	Commits int
 	Agent   int
 	Changed int
+	// Example names the newest agent commit the ref reaches: its agent's
+	// "name <email>" or its Lore-Agent line ("" when Agent is 0), for a
+	// finding that shows what it counted.
+	Example string
 }
 
 // ResignRequest asks for the agent-signed commits of the store history to
@@ -408,19 +412,56 @@ func (b *Backend) resignRefNames(ctx context.Context) []string {
 // or a Lore-Agent trailer), as lore doctor's agent_commits check counts
 // them: one pass over the history, however many refs share it.
 func (b *Backend) AgentRefs(ctx context.Context) ([]RefCount, error) {
-	listed, err := b.lines(ctx, "list the refs", "for-each-ref", "--format=%(refname)", "refs/heads", "refs/lore")
+	refs, _, err := b.agentRefsIn(ctx, "refs/heads", "refs/lore")
+	return refs, err
+}
+
+// AgentRefsAt is AgentRefs for the git directory dir, read without opening
+// it as a store, over the refs under namespaces (lore's local backups left
+// out), and how many distinct commits those refs reach that name an agent
+// (refs share history: the per-ref counts add one commit once per ref). Why: lore doctor reads the code repo's refs/lore and, with --all,
+// every store clone on the machine, also the ones no store of the repo it
+// runs in opens; read ref by ref, a store of a few hundred lore refs over
+// ten thousand commits took one git log per ref (devco:D-1103). A git that
+// is missing is E_GIT_MISSING; a history git cannot read, E_INTERNAL.
+func AgentRefsAt(ctx context.Context, dir string, namespaces ...string) ([]RefCount, int, error) {
+	bin, err := lookGit(DefaultBinary)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	b := &Backend{git: runner{bin: bin}, work: dir, mode: modeClone}
+	return b.agentRefsIn(ctx, namespaces...)
+}
+
+// agentRefsIn is AgentRefsAt in the clone: the refs and their tips come
+// from one for-each-ref, the counts from one git log. The format keeps to
+// the atoms gitfast answers in-process (objectname, objecttype, refname),
+// so listing starts no git; a ref naming an annotated tag (never one lore
+// writes) is peeled to its commit with a rev-parse of its own.
+func (b *Backend) agentRefsIn(ctx context.Context, namespaces ...string) ([]RefCount, int, error) {
+	listed, err := b.lines(ctx, "list the refs", append([]string{"for-each-ref", "--format=%(objectname) %(objecttype) %(refname)"}, namespaces...)...)
+	if err != nil {
+		return nil, 0, err
 	}
 	var names []string
-	for _, ref := range listed {
-		if !strings.HasPrefix(ref, BackupRefNS) {
-			names = append(names, ref)
+	tips := map[string]string{}
+	for _, l := range listed {
+		f := strings.SplitN(l, " ", 3)
+		if len(f) != 3 || strings.HasPrefix(f[2], BackupRefNS) {
+			continue
 		}
+		id, ref := f[0], f[2]
+		if f[1] != "commit" {
+			if id, err = b.resolve(ctx, b.work, ref); err != nil || id == "" {
+				continue // not a commit (a tag of a tree or blob): no history to read
+			}
+		}
+		names = append(names, ref)
+		tips[ref] = id
 	}
-	counts, err := b.scanRefs(ctx, names)
+	counts, distinct, err := b.scanTips(ctx, names, tips)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var out []RefCount
 	for _, c := range counts {
@@ -428,36 +469,52 @@ func (b *Backend) AgentRefs(ctx context.Context) ([]RefCount, error) {
 			out = append(out, c)
 		}
 	}
-	return out, nil
+	return out, distinct, nil
 }
 
 // scanRefs counts each ref of names (in that order; one that does not
-// resolve is left out) in ONE git log over all of them, oldest first:
-// a commit names an agent (author, committer or a Lore-Agent line), and
-// it changes when it names one or any parent changes. Each ref then walks
-// its own commits in memory, so a store of tens of thousands of commits
-// over many refs is read once.
+// resolve is left out) in ONE git log over all of them (scanTips).
 func (b *Backend) scanRefs(ctx context.Context, names []string) ([]RefCount, error) {
 	tips := map[string]string{}
-	var revs []string
 	for _, ref := range names {
 		id, err := b.resolve(ctx, b.work, ref)
 		if err != nil || id == "" {
 			continue
 		}
 		tips[ref] = id
-		revs = append(revs, id)
+	}
+	counts, _, err := b.scanTips(ctx, names, tips)
+	return counts, err
+}
+
+// scanTips counts each ref of names at its tip in tips (a ref with no tip
+// is left out) in ONE git log over all of them: a commit
+// names an agent (author, committer or a Lore-Agent line), and it changes
+// when it names one or any parent changes. Each ref then walks its own
+// commits in memory, so a store of tens of thousands of commits over many
+// refs is read once. It also returns how many distinct commits of that
+// history name an agent.
+func (b *Backend) scanTips(ctx context.Context, names []string, tips map[string]string) ([]RefCount, int, error) {
+	var revs []string
+	for _, ref := range names {
+		if id := tips[ref]; id != "" {
+			revs = append(revs, id)
+		}
 	}
 	if len(revs) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
-	out, err := b.git.run(ctx, call{dir: b.work, args: append(append([]string{"log", "--topo-order", "--reverse",
+	// a plain log of the tips, in no particular order: with one tip on a
+	// linear history gitfast answers it in-process (no git started), and
+	// changed is worked out below whatever the order
+	out, err := b.git.run(ctx, call{dir: b.work, args: append(append([]string{"log",
 		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e"}, slices.Compact(slices.Sorted(slices.Values(revs)))...), "--")})
 	if err != nil {
-		return nil, errs.Wrap(errs.Internal, "git: read the refs' history", err)
+		return nil, 0, errs.Wrap(errs.Internal, "git: read the refs' history", err)
 	}
 	parents := map[string][]string{}
-	agent, changed := map[string]bool{}, map[string]bool{}
+	agent := map[string]bool{}
+	example := map[string]string{} // an agent commit ─▶ what names the agent in it
 	for rec := range strings.SplitSeq(string(out), "\x1e") {
 		f := strings.SplitN(strings.TrimLeft(rec, "\n"), "\x1f", 7)
 		if len(f) != 7 {
@@ -465,16 +522,23 @@ func (b *Backend) scanRefs(ctx context.Context, names []string) ([]RefCount, err
 		}
 		id := f[0]
 		parents[id] = strings.Fields(f[1])
-		agent[id] = gitcommit.IsAgentSignature(f[2], f[3]) || gitcommit.IsAgentSignature(f[4], f[5]) || hasAgentTrailer(f[6])
-		changed[id] = agent[id]
-		for _, p := range parents[id] {
-			changed[id] = changed[id] || changed[p] // parents come first (--reverse --topo-order)
+		switch {
+		case gitcommit.IsAgentSignature(f[2], f[3]):
+			example[id] = f[2] + " <" + f[3] + ">"
+		case gitcommit.IsAgentSignature(f[4], f[5]):
+			example[id] = f[4] + " <" + f[5] + ">"
+		default:
+			if l, ok := agentTrailerLine(f[6]); ok {
+				example[id] = l
+			}
 		}
+		_, agent[id] = example[id]
 	}
+	changed := changedSince(parents, agent)
 	var res []RefCount
 	for _, ref := range names {
 		tip, ok := tips[ref]
-		if !ok {
+		if !ok || tip == "" {
 			continue
 		}
 		c := RefCount{Ref: ref}
@@ -485,6 +549,9 @@ func (b *Backend) scanRefs(ctx context.Context, names []string) ([]RefCount, err
 			c.Commits++
 			if agent[id] {
 				c.Agent++
+				if c.Example == "" {
+					c.Example = example[id] // the walk starts at the tip: the newest first
+				}
 			}
 			if changed[id] {
 				c.Changed++
@@ -498,7 +565,46 @@ func (b *Backend) scanRefs(ctx context.Context, names []string) ([]RefCount, err
 		}
 		res = append(res, c)
 	}
-	return res, nil
+	return res, len(example), nil
+}
+
+// changedSince marks each commit of parents that a re-signing re-makes:
+// it names an agent (agent) or any parent is re-made. Worked out from the
+// parent links alone (an explicit stack, parents before children), so the
+// log may list the commits in any order; a parent outside the history read
+// (a shallow clone's edge) counts as unchanged.
+func changedSince(parents map[string][]string, agent map[string]bool) map[string]bool {
+	changed := make(map[string]bool, len(parents))
+	done := make(map[string]bool, len(parents))
+	for start := range parents {
+		if done[start] {
+			continue
+		}
+		for stack := []string{start}; len(stack) > 0; {
+			id := stack[len(stack)-1]
+			if done[id] {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			pending := false
+			for _, p := range parents[id] {
+				if _, known := parents[p]; known && !done[p] {
+					stack = append(stack, p)
+					pending = true
+				}
+			}
+			if pending {
+				continue
+			}
+			c := agent[id]
+			for _, p := range parents[id] {
+				c = c || changed[p]
+			}
+			changed[id], done[id] = c, true
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return changed
 }
 
 // resigner is the re-signing rule for the history at tip: resignMeta with
@@ -735,12 +841,19 @@ func (b *Backend) resignRef(ctx context.Context, tip, oldTip string, idMap map[s
 // hasAgentTrailer reports whether a commit message has a line starting
 // with gitcommit.AgentTrailer.
 func hasAgentTrailer(msg string) bool {
+	_, ok := agentTrailerLine(msg)
+	return ok
+}
+
+// agentTrailerLine is the first line of msg starting with
+// gitcommit.AgentTrailer, trimmed.
+func agentTrailerLine(msg string) (string, bool) {
 	for l := range strings.SplitSeq(msg, "\n") {
 		if strings.HasPrefix(l, gitcommit.AgentTrailer) {
-			return true
+			return strings.TrimSpace(l), true
 		}
 	}
-	return false
+	return "", false
 }
 
 // verifyResign checks a re-signing: the clone's own re-signing of
