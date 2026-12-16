@@ -10,7 +10,8 @@ package wire
 // the old ones still on lore's refs, so the person can rewrite them:
 //
 //	code repo   refs/lore/* (signals, live, …)
-//	store clone refs/heads/* and refs/lore/*
+//	store clone refs/heads/* and refs/lore/* (the repo's stores; with
+//	            --all every store clone on the machine, devco:D-1099)
 //	   ─▶ per ref: how many commits name an agent, one example
 //	   ─▶ code repo: git filter-repo over those refs only (name, e-mail
 //	      and message callbacks), then git push --force of each ref
@@ -24,11 +25,13 @@ package wire
 
 import (
 	"context"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/gitcommit"
+	opsdoctor "github.com/thesatellite-ai/lore/ops/doctor"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -80,6 +83,25 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 			places = append(places, place{dir: gb.Dir(), url: gb.RemoteURL(), src: src, refs: agentCommitRefsStore, gb: gb})
 		}
 	}
+	if opsdoctor.MachineSweep(ctx) {
+		// devco:D-1099: `lore doctor --all` checks the whole machine, so
+		// every store clone of every setup is read, not only the stores the
+		// repo it runs in attaches (outside a repo: none, and the check
+		// reported a store of thousands of agent-signed commits as clean)
+		seen := map[string]bool{}
+		for _, p := range places {
+			seen[filepath.Clean(p.dir)] = true
+		}
+		found, _ := gitbackend.ScanClones(a.opts.Home) // an unreadable stores folder: nothing more to check
+		for _, f := range found {
+			dir := filepath.Clean(f.Paths.Dir)
+			if f.State != gitbackend.CloneWhole || seen[dir] {
+				continue
+			}
+			seen[dir] = true
+			places = append(places, place{dir: dir, url: f.Origin, src: store.Source(f.Rel), refs: agentCommitRefsStore})
+		}
+	}
 	var out []DoctorFinding
 	for _, p := range places {
 		if p.gb != nil {
@@ -95,11 +117,24 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 				total += r.Agent
 				parts = append(parts, r.Ref+" ("+strconv.Itoa(r.Agent)+")")
 			}
-			out = append(out, a.agentCommitsStoreFinding(ctx, p.src, p.url, p.dir, total, parts))
+			out = append(out, a.agentCommitsStoreFinding(ctx, p.src, string(p.src), p.url, p.dir, total, parts))
 			continue
 		}
 		counts := agentCommitCounts(ctx, p.dir, p.refs)
 		if len(counts) == 0 {
+			continue
+		}
+		if p.src != "" {
+			// a store clone no store of this repo opens (--all): the
+			// store's finding, read ref by ref, named by its url, which
+			// lore store compact takes from any folder for an org's store
+			total := 0
+			var parts []string
+			for _, c := range counts {
+				total += c.count
+				parts = append(parts, c.ref+" ("+strconv.Itoa(c.count)+")")
+			}
+			out = append(out, a.agentCommitsStoreFinding(ctx, p.src, p.url, p.url, p.dir, total, parts))
 			continue
 		}
 		var refs, parts []string
@@ -125,14 +160,21 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 // history is rewritten by `lore store compact --agent-commits` (every
 // clone adopts it), which the store's admin runs; a member of the org
 // gets a note saying so and no repair.
-func (a *App) agentCommitsStoreFinding(ctx context.Context, src store.Source, url, dir string, total int, parts []string) DoctorFinding {
+//
+// arg is what --store takes for it here: the attached name, or (--all, a
+// clone this repo does not attach) its url, which names an org's store
+// from any folder; a store of no org is named in a repo that reads it.
+func (a *App) agentCommitsStoreFinding(ctx context.Context, src store.Source, arg, url, dir string, total int, parts []string) DoctorFinding {
 	org, admin := a.storeHistoryAdmin(ctx, url, dir)
 	what := "store " + string(src) + ": " + strconv.Itoa(total) + " old commit(s) in its history are signed as an agent or name one in a Lore-Agent trailer (written by an older lore version)"
 	if !admin {
 		return DoctorFinding{Check: DoctorCheckAgentCommits, Level: DoctorNote, Store: src, Message: what + "; " + adminOnlyLine(org)}
 	}
 	msg := what + ": " + strings.Join(parts, ", ") + "; lore signs every commit as its person now, and these keep the agent in the history of the store's remote"
-	fix := "lore store compact --store " + string(src) + " --agent-commits --dry-run (lists the refs and commits), then the same without --dry-run: signs them as their people, and every clone adopts the new history on its next lore sync"
+	fix := "lore store compact --store " + arg + " --agent-commits --dry-run (lists the refs and commits), then the same without --dry-run: signs them as their people, and every clone adopts the new history on its next lore sync"
+	if arg == url && org == "" {
+		fix = "in a repo that reads this store: lore store compact --store <its name there> --agent-commits --dry-run (lists the refs and commits), then the same without --dry-run: signs them as their people, and every clone adopts the new history on its next lore sync"
+	}
 	return DoctorFinding{Check: DoctorCheckAgentCommits, Level: DoctorWarning, Store: src, Message: msg, Fix: fix}
 }
 

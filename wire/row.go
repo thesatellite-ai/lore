@@ -42,6 +42,9 @@ func (a *App) MoveWith(ctx context.Context, ref engine.Ref, to store.Source, opt
 		}
 		fromRepo := movedFromRepo(ctx, st, []engine.Ref{ref})
 		w, err := st.eng.MoveWith(ctx, ref, to, opt)
+		if err == nil { // devco:D-1099: the moved rows' writers travel with them
+			err = a.carryMovedWriters(ctx, st, to, append([]row.Row{w.Row}, alsoRows(w.Also)...))
+		}
 		if err == nil {
 			// #226: what kept rows of a client repo share with it is not internal
 			fromRepo[w.Row.ID.String()] = fromRepo[ref.ID.String()]
@@ -109,6 +112,10 @@ func (a *App) MoveMany(ctx context.Context, refs []engine.Ref, to store.Source, 
 			moved := make([]row.Row, 0, len(out.Rows))
 			for _, w := range out.Rows {
 				moved = append(moved, w.Row)
+			}
+			// devco:D-1099: the moved rows' writers travel with them
+			if merr = a.carryMovedWriters(ctx, st, to, moved); merr != nil {
+				return engine.Written{}, merr
 			}
 			var line string
 			if line, merr = a.stageMovedOverlap(ctx, st, to, moved, fromRepo); line != "" {

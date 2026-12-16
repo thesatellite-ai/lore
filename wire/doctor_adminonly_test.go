@@ -42,18 +42,18 @@ func TestAgentCommitsFindingFollowsTheRoleD1092(t *testing.T) {
 	}
 	parts := []string{"refs/heads/main (2, e.g. Mira via codex <agent.auto/codex/abc@lore.invalid>)"}
 
-	admin := w.app(t, w.repo, mira).agentCommitsStoreFinding(ctx, "agency", orgTestStoreURL, t.TempDir(), 2, parts)
+	admin := w.app(t, w.repo, mira).agentCommitsStoreFinding(ctx, "agency", "agency", orgTestStoreURL, t.TempDir(), 2, parts)
 	if admin.Level != DoctorWarning || !strings.Contains(admin.Fix, "lore store compact --store agency --agent-commits --dry-run") || strings.Contains(admin.Fix, "filter-repo") {
 		t.Fatalf("the admin's finding = %+v, want a warning naming lore store compact --agent-commits", admin)
 	}
-	member := w.app(t, out, bob).agentCommitsStoreFinding(ctx, "agency", orgTestStoreURL, t.TempDir(), 2, parts)
+	member := w.app(t, out, bob).agentCommitsStoreFinding(ctx, "agency", "agency", orgTestStoreURL, t.TempDir(), 2, parts)
 	if member.Level != DoctorNote || member.Fix != "" || !strings.Contains(member.Message, adminOnlyLine("agency")) {
 		t.Fatalf("the member's finding = %+v, want a note with %q and no fix", member, adminOnlyLine("agency"))
 	}
 	if doctorLevel(member.Level) == doctorLevel(DoctorWarning) {
 		t.Fatal("the member's note counts as a warning")
 	}
-	personal := w.app(t, out, bob).agentCommitsStoreFinding(ctx, "me", "file:///nowhere/personal.git", t.TempDir(), 2, parts)
+	personal := w.app(t, out, bob).agentCommitsStoreFinding(ctx, "me", "me", "file:///nowhere/personal.git", t.TempDir(), 2, parts)
 	if personal.Level != DoctorWarning || !strings.Contains(personal.Fix, "lore store compact --store me --agent-commits --dry-run") {
 		t.Fatalf("a personal store's finding = %+v, want the person's warning and command", personal)
 	}
