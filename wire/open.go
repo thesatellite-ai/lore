@@ -626,9 +626,24 @@ func openAttached(ctx context.Context, repoTop string, opts Options, reg *schema
 	// devco R-9: a committed store on a host outside the org that nobody
 	// attached here waits for the person's `lore store trust`
 	cfg.Stores, untrusted = heldCommittedStores(ctx, home, repoTop, cfg.Stores)
+	// H-366 (devco:D-1101): a committed file:// store whose folder no
+	// longer exists is left out like an unreachable org store, never
+	// failing the open (storegone.go)
+	var gone []goneStore
+	cfg.Stores, gone = goneFolderStores(repoTop, cfg.Stores)
+	unreachable = goneErrs(gone, unreachable)
+	for _, g := range gone {
+		if opts.Notice != nil {
+			opts.Notice(g.line() + "; " + g.steps())
+		}
+	}
 	for _, x := range extra {
 		// The committed file wins a name clash (an org store the repo
-		// also attaches by hand, or a recorded folder target).
+		// also attaches by hand, or a recorded folder target), a gone one
+		// too: it stays left out under its name.
+		if _, isGone := unreachable[x.Name]; isGone {
+			continue
+		}
 		if !slices.ContainsFunc(cfg.Stores, func(s attach.Store) bool { return s.Name == x.Name }) {
 			cfg.Stores = append(cfg.Stores, x)
 		}

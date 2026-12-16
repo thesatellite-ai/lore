@@ -65,6 +65,7 @@ type lcModel struct {
 	inited, old, upgraded, ignored, linked bool
 	repoRows, joined                       bool
 	teamStore, bobAdmin                    bool // devco:D-1087
+	deadAttach                             bool // devco:D-1101: stores.yaml attaches a folder that is gone
 }
 
 func (m lcModel) clone() lcModel {
@@ -80,7 +81,7 @@ func (m lcModel) clone() lcModel {
 // takes it today: the repo's own data (after init or the upgrade) or the
 // store folder the repo is linked to.
 func (m lcModel) writable() bool {
-	return (m.inited || m.upgraded || m.linked) && (!m.old || m.upgraded)
+	return (m.inited || m.upgraded || m.linked) && (!m.old || m.upgraded) && !m.deadAttach
 }
 
 // lcStep is one thing that happens in a repo's life.
@@ -106,6 +107,21 @@ var lcSteps = map[string]lcStep{
 		Ready: func(m lcModel) bool { return m.old && !m.upgraded },
 		Apply: func(m *lcModel) { m.upgraded = true },
 		Run:   func(w *lcWorld) { w.migrate() },
+	},
+	// devco:D-1101 (H-366): the 0.1.17 repo's stores.yaml attaches another
+	// repo's folder store, and that folder is removed (the other repo was
+	// migrated or deleted) before this one migrates
+	"deadattach": {
+		Name: "deadattach", Doc: "the repo's .lore/stores.yaml attaches another repo's folder store as shared, and that folder is removed, committed",
+		Ready: func(m lcModel) bool { return m.old && !m.upgraded && !m.done["deadattach"] },
+		Apply: func(m *lcModel) { m.deadAttach = true },
+		Run:   func(w *lcWorld) { w.deadAttach() },
+	},
+	"dropattach": {
+		Name: "dropattach", Doc: "the step doctor prints for the dead attach: lore store remove --name shared --yes, committed",
+		Ready: func(m lcModel) bool { return m.deadAttach && m.upgraded },
+		Apply: func(m *lcModel) { m.deadAttach = false },
+		Run:   func(w *lcWorld) { w.dropAttach() },
 	},
 	"init": {
 		Name: "init", Doc: "lore init",
@@ -299,6 +315,10 @@ var lcNamed = []struct{ Name, Order string }{
 	// the folder; the narrow order without the teammate fails the same way
 	{"h364-old-migrate-link-join-move-rows", "old,sync,migrate,link,join,move,rows,ignore"},
 	{"h364-old-migrate-link-move-rows", "old,migrate,link,move,rows"},
+	// devco:D-1101 (H-366): a 0.1.17 repo whose stores.yaml attaches a
+	// removed folder migrates (the dead attach a doctor warning, every
+	// read on), then the person drops the attach and writes again
+	{"h366-dead-attach-migrate", "old,deadattach,migrate,sync,dropattach,rows,sync"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -505,6 +525,36 @@ func (w *lcWorld) old() {
 	}
 	w.st.old = true
 	w.app.CommitAll("notes from lore 0.1.17")
+}
+
+// lcDeadStore is the folder the deadattach step attaches and removes:
+// another repo's in-repo folder store (devco:D-1101).
+const lcDeadStore = "code/other-app/.lore/stores"
+
+// deadAttach attaches another repo's folder store as shared in the old
+// project's stores.yaml, then removes that folder (the other repo was
+// migrated or deleted since), and commits the file.
+func (w *lcWorld) deadAttach() {
+	t := w.t()
+	dir := filepath.Join(w.alice.Home, filepath.FromSlash(lcDeadStore))
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(w.app.Dir, ".lore", "stores.yaml"), "stores:\n  - name: shared\n    url: file://"+filepath.ToSlash(dir)+"\n")
+	if err := os.RemoveAll(filepath.Dir(filepath.Dir(dir))); err != nil {
+		t.Fatal(err)
+	}
+	w.app.CommitAll("attach the other repo's notes")
+}
+
+// dropAttach runs the step doctor names for the dead attach and commits
+// the file; doctor has no warning about it afterwards.
+func (w *lcWorld) dropAttach() {
+	t := w.t()
+	w.lore("doctor").Says(t, "store shared is attached by this repo's .lore/stores.yaml").Says(t, "lore store remove --name shared")
+	w.lore("store", "remove", "--name", "shared", "--yes").OK(t)
+	w.app.CommitAll("drop the dead store attach")
+	w.lore("doctor").Never(t, "store shared is attached")
 }
 
 func (w *lcWorld) migrate() {

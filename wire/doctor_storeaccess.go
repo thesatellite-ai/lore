@@ -92,6 +92,7 @@ func (a *App) DoctorStoreAccessFix(ctx context.Context, fix bool) ([]DoctorFindi
 			out = append(out, f)
 		}
 	}
+	out = append(out, a.goneStoreFindings(ctx)...)         // storegone.go (devco:D-1101)
 	return append(out, a.unknownLinkFindings(ctx)...), nil // linkunknown.go (devco:D-860)
 }
 

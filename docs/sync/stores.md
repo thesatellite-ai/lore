@@ -82,11 +82,13 @@ If the store folder moves (or the store's git repo is renamed), `lore store list
 # alice, in website
 $ mv ~/stores/notes ~/stores/agency-notes
 $ lore store list
+store notes is attached by this repo's .lore/stores.yaml at ~/stores/notes, and that folder no longer exists: lore reads, migrates and fixes the rest without it; drop it: lore store remove --name notes (asks first; --yes for scripts); or, if its rows moved to another store, point it there: lore store set-url --name notes --url <url>
 stores:
   NAME   URL                                                                     FOLDER  READ_ONLY  BRANCH  PERSONAL  SOURCE       VISIBILITY  REACH    ADDRESS  AUDIENCE
   notes  file://~/stores/notes          false              false     stores.yaml              missing           
 count: 1
 $ lore store set-url --name notes --url file://$HOME/stores/agency-notes
+store notes is attached by this repo's .lore/stores.yaml at ~/stores/notes, and that folder no longer exists: lore reads, migrates and fixes the rest without it; drop it: lore store remove --name notes (asks first; --yes for scripts); or, if its rows moved to another store, point it there: lore store set-url --name notes --url <url>
 ✓ store notes (sto_7a67…9504) is now at file://~/stores/agency-notes (was file://~/stores/notes); its rows stay
   now naming it: .lore/stores.yaml notes
   note: the old address could not be read (E_NOT_A_STORE), so its store id was not compared
@@ -215,6 +217,8 @@ lore-store.yaml
 <!-- /example -->
 
 After the detach, `lore rule list` no longer shows the store's rule, while the store folder still holds it (and the `golang` folder).
+
+**A store whose folder is gone.** When `.lore/stores.yaml` attaches a folder store (`file://…`) whose folder no longer exists or is empty, for example another repo's `.lore/stores` that was migrated, moved or deleted since, lore leaves that store out instead of failing: every command, `lore migrate run` and `lore fix --all --migrate` included, reads and runs on without it and says once which store and which folder, and `lore doctor` reports it as a `store_access` warning. A write that names the store, or names no `--to` (it could belong there), is refused with `E_NOT_A_STORE` until you settle it: `lore store remove --name <name>` drops the entry (it asks first; `--yes` for scripts), or `lore store set-url --name <name> --url <url>` points it at the store its rows moved to (when the other repo is still there, `lore store list` in it shows where its rows are now). A relative `file://../other/.lore/stores` is read from the repo top for this check.
 
 ## Try it — try to move the note back
 
