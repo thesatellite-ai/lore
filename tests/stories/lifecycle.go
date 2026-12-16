@@ -292,6 +292,13 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1096 (H-360, owner decision 20): an own repo on a shared
 	// remote lands through branch lore/land, before and after more rows
 	{"h360-own-repo-lands-through-pr", "init,rows,sync,landpr,rows2,sync"},
+	// devco:D-1100 (H-364, drawn by seed 20261216): a 0.1.17 project with a
+	// tag, migrated, linked, a teammate joins, every row moved, then tagged
+	// rows: the tag the move left in the repo kept the repo on its own
+	// project, so tag attach missed the tag tag add had just written in
+	// the folder; the narrow order without the teammate fails the same way
+	{"h364-old-migrate-link-join-move-rows", "old,sync,migrate,link,join,move,rows,ignore"},
+	{"h364-old-migrate-link-move-rows", "old,migrate,link,move,rows"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -529,10 +536,27 @@ func (w *lcWorld) link() {
 
 // move moves every repo row to the linked folder.
 func (w *lcWorld) move() {
-	w.lore("row", "move", "--from", "repo", "--to", lcFolder, "--yes").OK(w.t())
+	t := w.t()
+	w.lore("row", "move", "--from", "repo", "--to", lcFolder, "--yes").OK(t)
 	for _, r := range w.st.rows {
 		r.InStore = true
 	}
+	if !w.st.old {
+		return
+	}
+	// devco:D-1100 (H-364): the 0.1.17 tag stays in the repo (a move
+	// leaves a place's tags; the moved task took the folder's tag of its
+	// name). The repo holds no notes of its own then, doctor never offers
+	// a move that would make a second tag of the name, and the tag is
+	// found by name for another moved task.
+	w.lore("doctor").Never(t, "still holds notes of its own", "lore move --id tag_")
+	for _, r := range w.st.rows {
+		if strings.HasPrefix(r.ID, "tsk_") && r.ID != w.st.rows[0].ID {
+			w.lore("tag", "attach", "--on-id", r.ID, "--tag", "legacy").OK(t)
+			break
+		}
+	}
+	w.lore("tag", "list").OK(t).Says(t, "legacy")
 }
 
 // push pushes the code repo and runs lore sync.

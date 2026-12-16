@@ -128,6 +128,16 @@ var placeTables = map[row.Table]bool{
 // roster's own).
 func movableTables() []row.Table { return bulkTables(false) }
 
+// MovesInBulk reports whether a bulk move (`lore row move --from`) takes
+// the rows of table: false for the place's own bookkeeping (placeTables:
+// tags, projects, policies, …), which stays where it is. Why (devco:D-1100,
+// hunt H-364): "this repo still keeps notes" (wire, orgcfg.HoldsNotes) must
+// count only rows the printed move would take; a 0.1.17 tag the move left
+// in the repo on purpose kept the repo on its own project after the move,
+// so `lore tag attach` missed the tag `lore tag add` had just written in
+// the linked folder.
+func MovesInBulk(table row.Table) bool { return slices.Contains(movableTables(), table) }
+
 // bulkTables is movableTables; with carry (a folder carried whole, devco
 // D-992) the folder's own bookkeeping (placeTables) goes with it too, all
 // but its project row: the folder in the new store has its own.

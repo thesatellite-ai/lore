@@ -10,7 +10,7 @@ package wire
 //
 //	code repo (not a store clone, not linked by remote)
 //	  ─► RepoLinkTarget: "<store>/<folder>" ("" = not linked: nothing)
-//	  ─► orgcfg.HoldsNotes(.lore/data, routed kinds): a live note row?
+//	  ─► orgcfg.HoldsNotes(.lore/data, isLeftoverNote): a live note a move takes?
 //	  ─► one warning naming the folder and the adopt --move command
 
 import (
@@ -37,7 +37,7 @@ func (a *App) doctorLinkedLeftovers(ctx context.Context, warn func(string)) {
 		return
 	}
 	target := a.opts.RepoLinkTarget(ctx)
-	if target == "" || !orgcfg.HoldsNotes(dir, isRoutedTable) {
+	if target == "" || !orgcfg.HoldsNotes(dir, isLeftoverNote) {
 		return
 	}
 	warn(fmt.Sprintf(doctorLinkedLeftoverWarning, target, a.leftoverMoveCommand(ctx, target)))

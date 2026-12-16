@@ -41,6 +41,7 @@ import (
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/op"
+	opsrow "github.com/thesatellite-ai/lore/ops/row"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -705,6 +706,20 @@ func emailOfKey(key string) string {
 func isRoutedTable(table string) bool {
 	_, ok := routeKinds[row.Table(table)]
 	return ok
+}
+
+// isLeftoverNote is the "notes of its own" test of a linked repo's
+// .lore/data (orgcfg.HoldsNotes): a routed kind (isRoutedTable) that a
+// bulk move takes (opsrow.MovesInBulk). Why (devco:D-1100, hunt H-364):
+// tags are routed (D-1085) but a move leaves them with their place (the
+// moved rows take the folder's tag of the same name, engine placeTags), so
+// a repo whose notes all moved still held its 0.1.17 tag and counted as
+// holding notes: Project() answered the repo's own project while every
+// write went to the folder, and `lore tag attach` missed the tag `lore tag
+// add` had just written there; doctor kept printing a move that leaves
+// the tag where it is.
+func isLeftoverNote(table string) bool {
+	return isRoutedTable(table) && opsrow.MovesInBulk(row.Table(table))
 }
 
 // routeKinds maps a core table to the kind name F14's routing rules

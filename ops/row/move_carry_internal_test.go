@@ -55,3 +55,24 @@ func TestFolderCarryText(t *testing.T) {
 		t.Errorf("run text: %q", done)
 	}
 }
+
+// TestMovesInBulk (devco:D-1100, hunt H-364): MovesInBulk answers what a
+// bulk move does: a place's tags and project stay, its notes go. Wire's
+// "this linked repo still holds notes" counts only what it answers true for.
+func TestMovesInBulk(t *testing.T) {
+	for _, tb := range []row.Table{schema.TableTags, schema.TableProjects, "policies"} {
+		if MovesInBulk(tb) {
+			t.Errorf("[devco:D-1100] MovesInBulk(%s) = true; a bulk move leaves it with its place", tb)
+		}
+	}
+	for _, tb := range []row.Table{schema.TableMemories, schema.TableTasks, schema.TableRules, schema.TableCommitLinks} {
+		if !MovesInBulk(tb) {
+			t.Errorf("[devco:D-1100] MovesInBulk(%s) = false; a bulk move takes it", tb)
+		}
+	}
+	for _, tb := range movableTables() {
+		if !MovesInBulk(tb) {
+			t.Errorf("MovesInBulk(%s) = false, but movableTables lists it", tb)
+		}
+	}
+}
