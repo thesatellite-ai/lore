@@ -142,11 +142,17 @@ type Index struct {
 	// person's address on the org's roster never goes into a client repo
 	// as text; identity trailers aside, see emailHits).
 	emails map[string]string
-	// shingles maps a normalised MinRunWords-word window to every row id
-	// whose text holds it, in index order. Every row is kept (not only the
-	// first) so that allowing one row's text for a shared copy never hides
-	// a second internal row that holds the same words.
-	shingles map[string][]string
+	// windows are the text rows in index order, each with the hashes of
+	// its MinRunWords-word windows (IndexRow.Windows).
+	windows []rowWindows
+	// shingles maps the hash of a normalised MinRunWords-word window
+	// (WindowHash) to every row id whose text holds it, in index order.
+	// Every row is kept (not only the first) so that allowing one row's
+	// text for a shared copy never hides a second internal row that holds
+	// the same words. Check fills it only with the windows the checked
+	// items hold (forItems, devco:D-1105): a check of one commit message
+	// never builds the windows of every row of a 10k-row store.
+	shingles map[uint64][]string
 	// sharedFrom maps the id of a deliberately shared copy to the internal
 	// row it was copied from (IndexRow.SharedAs): that copy's row file may
 	// carry the source's text, nothing else may.
@@ -181,13 +187,125 @@ type IndexRow struct {
 	// Emails are a roster actor's addresses (its stable key and email
 	// contacts), for the email rule; set on actor rows only.
 	Emails []string
+	// Windows are the hashes of Texts' MinRunWords-word windows (each
+	// once), as PrepareWindows computes them; WindowsSet marks them set.
+	// Why (devco:D-1105): a caller that keeps index rows between calls
+	// keeps these with them, so a check never normalises every row's text
+	// again. Unset, NewIndex computes them from Texts.
+	Windows    []uint64
+	WindowsSet bool
+}
+
+// rowWindows is one text row's id and window hashes.
+type rowWindows struct {
+	id     string
+	hashes []uint64
+}
+
+// PrepareWindows sets Windows on every row of rows whose text the text
+// rule reads (not a roster, project or repo key row), so they can be kept
+// with the rows (see IndexRow.Windows).
+func PrepareWindows(rows []IndexRow) {
+	for i := range rows {
+		r := &rows[i]
+		if r.RepoKey || r.Table == tableActors || r.Table == tableTeams || r.Table == tableProjects {
+			continue
+		}
+		r.Windows, r.WindowsSet = TextWindows(r.Texts), true
+	}
+}
+
+// TextWindows is the sorted set of WindowHash of every MinRunWords-word
+// window of texts that holds words of a note (contentWindow, #265).
+func TextWindows(texts []string) []uint64 {
+	var out []uint64
+	for _, t := range texts {
+		words := Words(t)
+		for i := 0; i+MinRunWords <= len(words); i++ {
+			if !contentWindow(words[i : i+MinRunWords]) {
+				continue // #265: regex or code fragments, no words of the note
+			}
+			out = append(out, WindowHash(words[i:i+MinRunWords]))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// WindowHash is the 64-bit FNV-1a hash of words joined by one space: the
+// key of a window in the index. A stable function (not a seeded map hash),
+// so hashes kept on disk match the ones a later process computes.
+func WindowHash(words []string) uint64 {
+	const offset64, prime64 = 14695981039346656037, 1099511628211
+	h := uint64(offset64)
+	for i, w := range words {
+		if i > 0 {
+			h = (h ^ ' ') * prime64
+		}
+		for j := 0; j < len(w); j++ {
+			h = (h ^ uint64(w[j])) * prime64
+		}
+	}
+	return h
+}
+
+// forItems is idx with shingles holding only the windows the items'
+// texts hold: the only keys textHits looks up. idx itself is not changed
+// (Check runs items in parallel over one index).
+func (idx *Index) forItems(items []Item) *Index {
+	want := map[uint64]bool{}
+	for _, it := range items {
+		ws := contentWords(string(it.Content))
+		for i := 0; i+MinRunWords <= len(ws); i++ {
+			want[windowAt(ws, i)] = true
+		}
+	}
+	v := *idx
+	v.shingles = map[uint64][]string{}
+	if len(want) == 0 {
+		return &v
+	}
+	for _, rw := range idx.windows {
+		for _, h := range rw.hashes {
+			if want[h] && !containsID(v.shingles[h], rw.id) {
+				v.shingles[h] = append(v.shingles[h], rw.id)
+			}
+		}
+	}
+	return &v
+}
+
+// wordPos is one normalised word of checked text and its 1-based line.
+type wordPos struct {
+	w    string
+	line int
+}
+
+// contentWords is content's words, line by line, as textHits reads them.
+func contentWords(content string) []wordPos {
+	var words []wordPos
+	for i, l := range strings.Split(content, "\n") {
+		for _, w := range Words(l) {
+			words = append(words, wordPos{w, i + 1})
+		}
+	}
+	return words
+}
+
+// windowAt is the WindowHash of the MinRunWords words of ws from i.
+func windowAt(ws []wordPos, i int) uint64 {
+	var parts [MinRunWords]string
+	for j := range parts {
+		parts[j] = ws[i+j].w
+	}
+	return WindowHash(parts[:])
 }
 
 // NewIndex builds an Index. Actor rows feed only the actor exception, never
 // the text rule (names are not secrets on their own).
 func NewIndex(rows []IndexRow, projectIDs map[string]string) *Index {
 	idx := &Index{IDs: map[string]string{}, ProjectIDs: map[string]string{}, actors: map[string]bool{},
-		actorLabels: map[string]string{}, emails: map[string]string{}, shingles: map[string][]string{}, sharedFrom: map[string]string{}}
+		actorLabels: map[string]string{}, emails: map[string]string{}, sharedFrom: map[string]string{}}
 	for k, v := range projectIDs {
 		idx.ProjectIDs[k] = v
 	}
@@ -217,17 +335,12 @@ func NewIndex(rows []IndexRow, projectIDs map[string]string) *Index {
 		for _, c := range r.SharedAs {
 			idx.sharedFrom[c] = r.ID
 		}
-		for _, t := range r.Texts {
-			words := Words(t)
-			for i := 0; i+MinRunWords <= len(words); i++ {
-				if !contentWindow(words[i : i+MinRunWords]) {
-					continue // #265: regex or code fragments, no words of the note
-				}
-				k := strings.Join(words[i:i+MinRunWords], " ")
-				if !containsID(idx.shingles[k], r.ID) {
-					idx.shingles[k] = append(idx.shingles[k], r.ID)
-				}
-			}
+		hs := r.Windows
+		if !r.WindowsSet {
+			hs = TextWindows(r.Texts)
+		}
+		if len(hs) > 0 {
+			idx.windows = append(idx.windows, rowWindows{id: r.ID, hashes: hs})
 		}
 	}
 	return idx
@@ -584,6 +697,9 @@ func Check(items []Item, idx *Index, o Options) []Finding {
 		secrets = nil
 	}
 	projected := projectedActors(items)
+	if idx != nil && idx.shingles == nil {
+		idx = idx.forItems(items) // devco:D-1105: only the windows these items hold
+	}
 	per := make([][]Finding, len(items))
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -942,24 +1058,12 @@ func textHits(it Item, content string, idx *Index, allowed map[string]bool, allo
 	if len(idx.shingles) == 0 {
 		return nil
 	}
-	lines := strings.Split(content, "\n")
-	type wordPos struct {
-		w    string
-		line int
+	words := contentWords(content)
+	hashes := make([]uint64, max(len(words)-MinRunWords+1, 0))
+	for i := range hashes {
+		hashes[i] = windowAt(words, i)
 	}
-	var words []wordPos
-	for i, l := range lines {
-		for _, w := range Words(l) {
-			words = append(words, wordPos{w, i + 1})
-		}
-	}
-	window := func(i int) string {
-		parts := make([]string, MinRunWords)
-		for j := 0; j < MinRunWords; j++ {
-			parts[j] = words[i+j].w
-		}
-		return strings.Join(parts, " ")
-	}
+	window := func(i int) uint64 { return hashes[i] }
 	seen := map[string]bool{}
 	var blocking, covered []Finding
 	for i := 0; i+MinRunWords <= len(words); i++ {

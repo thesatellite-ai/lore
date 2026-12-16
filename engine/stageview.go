@@ -43,6 +43,12 @@ func WithStagedReads(ctx context.Context) context.Context {
 // (WithStagedReads).
 func stagedReads(ctx context.Context) bool { return stagedReadsAsked(ctx) || CheckOnly(ctx) }
 
+// ReadsStage reports whether ctx's List calls lay an open stage's rows over
+// the stores' (WithStagedReads with a stage open). Why: a caller that keeps
+// a store's listing between commands (wire's leak index rows, D-1105) must
+// not keep one that holds rows no store has yet.
+func ReadsStage(ctx context.Context) bool { return stagedReadsAsked(ctx) && stageOf(ctx) != nil }
+
 // stagedReadsAsked reports whether ctx carries WithStagedReads: only then
 // does List lay the stage's rows over the store's (a check-only run's List
 // stays as it was, D-932).

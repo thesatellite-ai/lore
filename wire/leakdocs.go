@@ -36,6 +36,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/live"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
+	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/direction"
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
 	"github.com/thesatellite-ai/lore/logic/meta"
@@ -223,6 +224,7 @@ func (a *App) leakDocsSetupOf(ctx context.Context, res *OrgResolution) (*leakDoc
 	scope := a.leakScopeOf(s, client, a.leakAttached(ctx, expected))
 	var rows []leakcheck.IndexRow
 	var allows []leakcheck.TextAllow
+	ctx = engine.EnsureReadSnapshot(ctx) // devco:D-1105: each store read once for the index and the allows
 	err = a.withExtra(scope.Extra, func() error {
 		var rerr error
 		rows, rerr = a.leakRows(ctx, client, names, scope.Shared, scope.NoMeta)
@@ -580,12 +582,17 @@ var _ leakReader = (*App)(nil)
 // org stores the repo is not linked to (leakScope.NoMeta): indexed without
 // their metadata values (#138).
 func (a *App) leakRows(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, error) {
-	return leakRowsFrom(ctx, a, client, expected, shared, noMeta)
+	return a.leakRowsCached(ctx, client, expected, shared, noMeta) // leak_rowcache.go (devco:D-1105): built once per store version
 }
 
 // leakRowsFrom is leakRows over any leakReader; a read that fails refuses
 // (E_LEAK_BLOCKED "cannot check"), never counts as empty.
 func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, error) {
+	// devco:D-1105 (hunt H-369): one read of each store for every table
+	// (the snapshot), and every copy as the store holds it: hiding a move's
+	// leftovers re-read each table of every other store per list (stores x
+	// tables x stores reads), and a leftover copy is still internal text
+	ctx = engine.WithMovedCopies(engine.EnsureReadSnapshot(ctx))
 	idents, err := a.StoreIdentities(ctx)
 	if err != nil {
 		return nil, leakCannotCheckErr("", err)
