@@ -677,6 +677,7 @@ func (b *liveBackend) Write(ctx context.Context, changes []store.Change) error {
 	var branch []store.Change
 	liveRows := map[live.RowKey]live.File{}
 	now := s.clk.Now()
+	linked := lazyLinked(ctx, s)
 	for _, ch := range changes {
 		k := keyOf(ch.Row)
 		prev, inLive := files[k]
@@ -757,6 +758,11 @@ func (b *liveBackend) Write(ctx context.Context, changes []store.Change) error {
 		f, ferr := liveFileFor(ch.Row, prevPtr, now, s)
 		if ferr != nil {
 			return ferr
+		}
+		if !inLive && !inBranch && linked() {
+			// devco:D-1097: a new row in a repo linked to a store folder
+			// is here because it was asked for (--to repo): it lands
+			f.Block.ToRepo = true
 		}
 		liveRows[k] = f
 	}

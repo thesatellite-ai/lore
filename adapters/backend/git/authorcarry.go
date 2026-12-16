@@ -53,6 +53,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/logic/auditfill"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 )
@@ -83,6 +84,18 @@ type rowWriter struct {
 	UpdatedByID string `json:"updated_by_actor_id"`
 	CreatedBy   string `json:"created_by"`
 	CreatedByID string `json:"created_by_actor_id"`
+}
+
+// reservedWriter reports whether id is lore's reserved `unknown` actor
+// (auditfill), which a migration from lore 0.1.17 writes as the creator
+// and last writer of every row whose writer that version never recorded.
+// No store holds, or could ever hold, an actors row for it, and every
+// reader shows it as "unknown", so it is never a missing writer: the push
+// guard holding it kept the first sync after every upgrade from 0.1.17 on
+// the machine, with a repair nobody could run (devco:D-1094, H-358).
+func reservedWriter(id string) bool {
+	_, ok := auditfill.NameOf(id)
+	return ok
 }
 
 // writer is the actor that wrote this version of the row: who updated it,
@@ -135,8 +148,8 @@ func (b *Backend) missingWriters(ctx context.Context, remote, tip string) ([]mis
 			continue
 		}
 		id := w.writer()
-		if _, perr := ids.Parse[ids.Actor](id); perr != nil {
-			continue // not an actor id: no actors row could ever hold it
+		if _, perr := ids.Parse[ids.Actor](id); perr != nil || reservedWriter(id) {
+			continue // not an actor id, or the reserved `unknown`: no actors row could ever hold it
 		}
 		m := by[id]
 		p := strings.TrimPrefix(n, tip+":")
@@ -365,6 +378,13 @@ const (
 	movedSubject = "lore: move "
 )
 
+// layoutSubjects are the commits that move a store's rows to a new layout
+// (flatten.go, personalflatten.go): a migration's own commits, which
+// rename row files and change no writer. Without them the first sync
+// after an upgrade from lore 0.1.17 judged every moved row as written
+// here (devco:D-1094, H-358).
+var layoutSubjects = []string{FlattenSubject, StoreDirSubject, PersonalFlattenSubject}
+
 // registrationTables are the tables whose rows lore writes for a roster
 // registration, beside the actors rows themselves: the folder's project
 // row made at its first write and the machine's row.
@@ -382,8 +402,9 @@ var registrationTables = map[string]bool{projectsTable: true, "machines": true}
 // register:
 //   - a roster registration's own rows (registrationTables), written by an
 //     identity whose own actors row may live in another store;
-//   - a migration (`lore migrate run`), an adopt (`lore store adopt`) and a
-//     row move (`lore row move`): the rows keep their first writers;
+//   - a migration (`lore migrate run`) and the layout commits it makes
+//     (layoutSubjects), an adopt (`lore store adopt`) and a row move
+//     (`lore row move`): the rows keep their first writers;
 //   - a batch commit of lore's squash: its commits were judged before the
 //     fold (syncClone asks before squashOnto), so a batch a push could not
 //     send is not judged a second time without the subjects that said
@@ -397,7 +418,7 @@ func systemWrite(table, subject string) bool {
 	if registrationTables[table] || subject == "" {
 		return true
 	}
-	for _, p := range []string{migrateSubject, adoptSubject, rowMoveSubject, movedSubject} {
+	for _, p := range append([]string{migrateSubject, adoptSubject, rowMoveSubject, movedSubject}, layoutSubjects...) {
 		if strings.HasPrefix(subject, p) {
 			return true
 		}
@@ -538,7 +559,7 @@ func (b *Backend) OrphanWriters(ctx context.Context) ([]OrphanWriter, error) {
 			continue
 		}
 		id := strings.Trim(match[strings.LastIndex(match, ":")+1:], ` "`)
-		if held[id] {
+		if held[id] || reservedWriter(id) {
 			continue
 		}
 		if rows[id] == nil {

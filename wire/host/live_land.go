@@ -281,12 +281,19 @@ type landOutcome struct {
 	WaitCommit string
 	// Remote is the remote WaitCommit's push goes to (landLines' hint).
 	Remote string
-	// PRBranch is the branch a client repo's landing went to or waits in
-	// (Status LandBranch / LandBranchHeld), PRRows its rows and PRStep how
-	// to open the pull request (live_landpr.go, devco:D-1046).
+	// PRBranch is the branch a landing went to or waits in (Status
+	// LandBranch / LandBranchHeld), PRRows its rows, PRStep how to open
+	// the pull request and PRWhy why it went there (live_landpr.go,
+	// devco:D-1046, devco:D-1096).
 	PRBranch string
 	PRRows   int
 	PRStep   string
+	PRWhy    string
+	// LinkHeld counts the rows a repo linked to a store folder kept off
+	// its branch instead of landing them, LinkMove the command that moves
+	// them to the folder (live_linkheld.go, devco:D-1095).
+	LinkHeld int
+	LinkMove string
 }
 
 // liveNoteProtected records that the branch refused a direct landing.
@@ -330,6 +337,15 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 			}
 		}
 	}
+	// devco:D-1095/D-1097: a linked repo's rows from before the link
+	// belong in its store folder and never land on (or are pushed to) the
+	// code repo's branch; rows written to the repo since (to_repo) land
+	if keep := s.linkFilter(ctx); keep != nil {
+		items, out.LinkHeld = splitLinkHeld(items, keep)
+		if out.LinkHeld > 0 {
+			_, out.LinkMove = s.linkHeld(ctx)
+		}
+	}
 	items = withoutLoneSupporting(items)
 	items, out.WaitPush, out.WaitCommit = s.heldByLocalBranch(ctx, out.Branch, items)
 	out.Remote = s.ref.RemoteName
@@ -362,7 +378,7 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 				local = snap.Local
 			}
 		}
-		pr := s.landTarget(ctx, out.Branch, len(items))
+		pr, why := s.landTarget(ctx, out.Branch, len(items))
 		res, err := s.ref.Land(ctx, live.LandRequest{Branch: out.Branch, Items: items, Layout: s.layout(), Live: s.landLive, PRBranch: pr})
 		s.reportCarried(local, res.Live)
 		if err != nil {
@@ -389,7 +405,7 @@ func (s *liveSession) landPass(ctx context.Context, folder string, named landSel
 		case live.LandBranch, live.LandBranchHeld:
 			// devco:D-1046: the rows stay live until the default branch
 			// holds them (the pull request merged), then leave live
-			out.PRBranch, out.PRRows, out.PRStep = pr, res.Rows, s.prStep(ctx, out.Branch, pr)
+			out.PRBranch, out.PRRows, out.PRStep, out.PRWhy = pr, res.Rows, s.prStep(ctx, out.Branch, pr), why
 		case live.LandOffline, live.LandNoRemote, live.LandRetriesOut, live.LandRefused:
 			// nothing landed: the rows stay live and the next pass retries
 		}
@@ -441,13 +457,15 @@ func (s *liveSession) heldByLocalBranch(ctx context.Context, branch string, item
 // count "waiting to land" from it (devco N-14: a lone companion row was
 // reported as "1 row(s) waiting to land; the next live write or `lore
 // sync` lands them" right after a sync that, by design, did not land it).
-func landsNext(plan []landPlanRow, folder string) map[live.RowKey]bool {
+// keep is the linked repo's filter (liveSession.linkFilter; nil: none).
+func landsNext(plan []landPlanRow, folder string, keep func(live.File) bool) map[live.RowKey]bool {
 	var items []live.LandItem
 	for _, p := range plan {
 		if p.Decision.Action == live.LandFinal || p.Decision.Action == live.LandCopy {
 			items = append(items, live.LandItem{Folder: folder, Key: p.Key, File: p.File, Action: p.Decision.Action})
 		}
 	}
+	items, _ = splitLinkHeld(items, keep)
 	out := map[live.RowKey]bool{}
 	for _, it := range withoutLoneSupporting(items) {
 		out[it.Key] = true
@@ -504,6 +522,7 @@ func landLines(out landOutcome) []string {
 		lines = append(lines, prLines(out)...)
 	case live.LandNothing, live.LandNoRemote:
 	}
+	lines = append(lines, linkHeldLine(out, branch)...)
 	if out.WaitPush > 0 {
 		sha := out.WaitCommit
 		if len(sha) > shortSHALen {
@@ -547,19 +566,36 @@ func (s *liveSession) checkoutBranch(ctx context.Context, defaultBranch string) 
 	return name, name != defaultBranch
 }
 
+// landPlanPRLine is planLines' first line when the landing goes to the
+// pull request branch: rows, base, PR branch, folder, why (landRoute).
+const landPlanPRLine = "would land %d row(s) to %s through branch %s, for a pull request (%s/): %s"
+
 // planLines is `lore land --dry-run`'s plan (v0.1.17 printLandPlan text).
 func (s *liveSession) planLines(ctx context.Context, folder string, named landSelect) ([]string, error) {
 	plan, err := s.plan(ctx, folder, named)
 	if err != nil {
 		return nil, err
 	}
-	n := 0
+	keep := s.linkFilter(ctx)
+	n, held := 0, 0
 	for _, p := range plan {
-		if p.Decision.Action != live.LandStay {
+		switch {
+		case p.Decision.Action == live.LandStay:
+		case keep != nil && !keep(p.File):
+			held++ // devco:D-1095: from before the link, stays off the branch
+		default:
 			n++
 		}
 	}
 	lines := []string{fmt.Sprintf("would land %d row(s) to %s (%s/):", n, s.defaultBranch(ctx), folder)}
+	if why := s.landRoute(ctx); why != "" && n > 0 {
+		// devco:D-1096: say where the landing really goes
+		lines = []string{fmt.Sprintf(landPlanPRLine, n, s.defaultBranch(ctx), LandPRBranch, folder, why)}
+	}
+	if held > 0 {
+		_, move := s.linkHeld(ctx)
+		lines = append(lines, fmt.Sprintf(landLinkHeldLine, "", held, s.defaultBranch(ctx), move))
+	}
 	for _, p := range plan {
 		lines = append(lines, fmt.Sprintf("  %-40s %-5s %s", p.Key.ID, p.Decision.Action, p.Decision.Reason))
 	}

@@ -799,6 +799,17 @@ func (b *Backend) adoptEpoch(ctx context.Context, remote string) (adopted bool, 
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", backupRefNS + "epoch-" + strconv.Itoa(re) + "-" + h[:12], h}}); err != nil {
 		return false, nil, errs.Wrap(errs.Internal, "git: keep a backup of the local history", err)
 	}
+	if proof.resign {
+		// a re-signing (resign.go): the clone's own layers and lore refs
+		// are re-made with the rule the rewriter used, so they land on the
+		// ids the remote holds and name no agent either
+		f, rerr := b.resigner(ctx, proof.oldTip)
+		if rerr != nil {
+			return false, nil, rerr
+		}
+		ctx = withRemeta(ctx, f)
+		defer b.resignLeftRefs(ctx, proof.oldTip, proof.idMap, false, re)
+	}
 	layers, err := b.openLayerRefs(ctx, true)
 	if err != nil {
 		return false, nil, err

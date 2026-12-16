@@ -334,7 +334,9 @@ func (l liveSync) SyncStatus(ctx context.Context, _ opssync.StatusIn) (opssync.S
 	protected := s.noteText(liveNoteProtected)
 	branch := s.defaultBranch(ctx)
 	now := s.clk.Now()
-	lands := landsNext(plan, folder) // what the next sync lands (devco N-14)
+	keep := s.linkFilter(ctx)
+	lands := landsNext(plan, folder, keep) // what the next sync lands (devco N-14)
+	_, move := s.linkHeld(ctx)
 	for _, p := range plan {
 		if isConflict(p) {
 			out.Data.OpenConflicts++
@@ -343,6 +345,8 @@ func (l liveSync) SyncStatus(ctx context.Context, _ opssync.StatusIn) (opssync.S
 		switch {
 		case p.Leave:
 			why = "on " + branch + "; leaves live on the next sync"
+		case p.Decision.Action != live.LandStay && keep != nil && !keep(p.File):
+			why = fmt.Sprintf(linkHeldWhy, branch, move) // devco:D-1095
 		case p.Decision.Action != live.LandStay && !lands[p.Key]:
 			why = liveCompanionWaits
 		case p.Decision.Action != live.LandStay && protected != "":

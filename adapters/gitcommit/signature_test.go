@@ -51,7 +51,6 @@ var signerFiles = []string{
 // and the doctor check that finds old commits carrying them.
 var agentWordFiles = []string{
 	"adapters/gitcommit/signature.go",
-	"wire/doctor_agentcommits.go",
 }
 
 // TestNoSignatureBuiltAnotherWay is the guard of devco:D-983 (H-248): lore

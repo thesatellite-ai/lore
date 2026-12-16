@@ -165,6 +165,14 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.push() },
 	},
+	// devco:D-1096: an own repo's landing onto a shared main goes to branch
+	// lore/land for a pull request, never straight onto main
+	"landpr": {
+		Name: "landpr", Doc: "a task done in the unlinked own repo and lore sync run: the landing goes to branch lore/land for a pull request, the shared main does not move",
+		Ready: func(m lcModel) bool { return m.inited && !m.linked && !m.old && !m.done["landpr"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.landPR() },
+	},
 	"join": {
 		Name: "join", Doc: "the admin adds Bob (member add) and syncs, then Bob joins on his laptop",
 		Ready: func(m lcModel) bool { return m.linked },
@@ -255,6 +263,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// (where they wrote the code repo's .lore/data)
 	{"h355-linked-no-init-settings", "link,settings,sync"},
 	{"h355-init-link-settings", "init,link,settings,rows,sync"},
+	// devco:D-1096 (H-360, owner decision 20): an own repo on a shared
+	// remote lands through branch lore/land, before and after more rows
+	{"h360-own-repo-lands-through-pr", "init,rows,sync,landpr,rows2,sync"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -495,6 +506,27 @@ func (w *lcWorld) move() {
 func (w *lcWorld) push() {
 	w.app.Git("push", "-q", "origin", "HEAD:main")
 	w.sync(w.t(), w.alice, w.app)
+}
+
+// landPR finishes a task in the unlinked own repo and syncs: the landing
+// goes to branch lore/land on the shared remote, whose main does not move
+// (devco:D-1096).
+func (w *lcWorld) landPR() {
+	t := w.t()
+	w.app.Git("push", "-q", "origin", "HEAD:main")
+	id := lcRowID.FindString(w.lore("task", "add", "--title", "lc lands through a pull request", "--body", "lc", "--commitment", "accepted").OK(t).Out())
+	if id == "" {
+		t.Fatalf("%v: task add printed no id", w.order)
+	}
+	w.lore("task", "done", "--id", id).OK(t)
+	before := w.appR.Rev("refs/heads/main")
+	out := w.lore("sync", "run", "--yes").OK(t).Says(t, "went to branch lore/land, not main: main on a shared remote").Never(t, "landed on main").Out()
+	if now := w.appR.Rev("refs/heads/main"); now != before {
+		t.Fatalf("%v: an own repo's sync pushed to the shared main (%s -> %s):\n%s", w.order, before, now, out)
+	}
+	if !w.appR.Has("refs/heads/lore/land") {
+		t.Fatalf("%v: no lore/land branch on the remote:\n%s", w.order, out)
+	}
 }
 
 // join adds Bob to the roster and has him join on his laptop. early: Bob

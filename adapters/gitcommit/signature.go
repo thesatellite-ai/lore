@@ -15,6 +15,11 @@ const (
 	AgentEmailDomain = "lore.invalid"
 	// agentNameMark is the " via <tool>" of an agent's display name.
 	agentNameMark = " via "
+	// AgentTrailer starts the message trailer older lore versions added to
+	// name the agent a commit was made through. No commit lore makes
+	// carries it any more; lore doctor counts it and `lore store compact
+	// --agent-commits` drops it (devco:D-1092).
+	AgentTrailer = "Lore-Agent:"
 )
 
 // IsAgentSignature reports whether a commit author or committer is an

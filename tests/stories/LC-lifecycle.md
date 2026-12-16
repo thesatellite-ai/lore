@@ -14,6 +14,7 @@ A real repo reaches its state through history: `lore init` before or after a lin
 - `link`: the org store is made (`lore store init`, `lore org create`) and the repo linked to `acme/demo-app` as its default (`lore org link --own --default`).
 - `move`: `lore row move --from repo --to acme/demo-app`. After `link`, while the repo holds rows.
 - `sync`: the code repo pushed and `lore sync`. May come more than once.
+- `landpr` (devco:D-1096): a task done in the unlinked own repo and `lore sync`: on the shared remote the landing goes to branch `lore/land` for a pull request and `main` does not move. After `init`, before `link`.
 - `join`: Alice adds Bob (`lore member add`) and syncs, then Bob joins on his laptop with the guided setup and clones the repo.
 - `join-early` (#272): Bob imports the org and runs the join step before Alice's add is sent; the join is refused as "not a member … yet", never as one who left, and names Alice's `lore member add`, then her `lore sync`; after her sync the join passes.
 
@@ -42,6 +43,7 @@ Every named order below, plus a sample of the orders the generator makes from fo
 - `r349-teammate-ignored-init-link`: `init,link,ignore,rows,join,rows2` (H-349, devco:D-1086: a teammate's clone of a linked repo that keeps `/.lore/` out of git; dev before that fix fails it).
 - `h353-store-init-then-link-rows`: `init,link,rows,rows2,sync` (devco:D-1090: the `link` step runs `lore store init --name acme` in the repo before the link, so its stores.yaml attaches `acme` at the store root; every add with no `--to` must land in `acme/demo-app`).
 - `h355-linked-no-init-settings` and `h355-init-link-settings`: `link,settings,sync` and `init,link,settings,rows,sync` (devco:D-1090, owner decision 17: the `settings` step writes a resource kind, a field, a resource, a metadata key, a variable, a secret rule and a policy with no `--to` and reads each back; in a linked repo none may land in the code repo's `.lore/data`, with no lore data of its own or after `lore init`, where lore 0.1.91 wrote them all).
+- `h360-own-repo-lands-through-pr`: `init,rows,sync,landpr,rows2,sync` (devco:D-1096, owner decision 20: the `landpr` step finishes a task in the unlinked own repo and syncs; on the shared remote the landing goes to branch `lore/land` for a pull request and `main` does not move, where lore 0.1.92 pushed `lore: land N rows` straight onto it).
 
 lore 0.1.89 fails the first five; lore 0.1.90 passes `r271-linked-from-start` and `r272-join-before-add-sent` and fails the three reopened #271 shapes; today's lore passes every one. With the exact-folder check (devco:D-1090), a build without the default-target fix of devco:D-1086 fails `h353-store-init-then-link-rows`: its rows land in the root of store `acme`, and `lore doctor` names them (`linked_rows_in_store_root`).
 

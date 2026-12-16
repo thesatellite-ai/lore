@@ -219,6 +219,7 @@ func (s *liveSession) explainLines(ctx context.Context, folder, id string) (opss
 	}
 	if lf != nil {
 		if plan, perr := s.plan(ctx, folder, nil); perr == nil { // display only: no plan line when main's purge list is unreadable
+			keep := s.linkFilter(ctx)
 			for _, p := range plan {
 				if p.Key.ID != id {
 					continue
@@ -227,9 +228,15 @@ func (s *liveSession) explainLines(ctx context.Context, folder, id string) (opss
 				if p.Decision.Action == live.LandFinal {
 					what = explainLandsLine(branch, p.Decision.Reason)
 				}
-				if p.Leave {
+				switch {
+				case p.Leave:
 					what = explainLeaveLine(branch)
-				} else if p.Decision.Action != live.LandStay && s.noteText(liveNoteProtected) != "" {
+				case p.Decision.Action != live.LandStay && keep != nil && !keep(p.File):
+					// devco:D-1095: a linked repo never lands its rows from
+					// before the link; name the move, as sync status does
+					_, move := s.linkHeld(ctx)
+					what = fmt.Sprintf(linkHeldWhy, branch, move)
+				case p.Decision.Action != live.LandStay && s.noteText(liveNoteProtected) != "":
 					what = explainWaitsLine(branch)
 				}
 				lines = append(lines, "  land: "+what)

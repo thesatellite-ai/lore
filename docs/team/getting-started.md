@@ -104,7 +104,7 @@ Look at what `git status` and `git ls-remote` show. No file changed in your chec
 
 ## Step 5 — Your first landing
 
-Finishing a task marks it ready to land; nothing goes to the remote by itself. `lore sync` lands it: lore writes it to `main`'s `.lore/data` with a commit of its own and pushes that to the remote, and your local `main` is not touched. Your own `git push` of `main` lands it too: the pre-push hook adds the `lore: land N rows` commit to your `main` and asks you to push again, so the push carries it:
+Finishing a task marks it ready to land; nothing goes to the remote by itself. `lore sync` lands it: lore writes it to `main`'s `.lore/data` with a commit of its own and pushes that to the remote, and your local `main` is not touched. On a shared `main` (a remote on GitHub or any other host) that commit goes to the branch `lore/land` for a pull request by default, and the line names the command that opens it; the people in this guide have run `git config --global lore.landdirect true`, the opt-in for a team that lands straight on `main`, so the examples show `landed on main`. Your own `git push` of `main` lands it too: the pre-push hook adds the `lore: land N rows` commit to your `main` and asks you to push again, so the push carries it:
 
 <!-- example: getting-started#first-landing -->
 ```console
@@ -129,7 +129,7 @@ lore live: pushed waiting live writes commit df3a55c to origin refs/lore/live
 ```
 <!-- /example -->
 
-Right after the landing the rows are still live ("leaves live once main is fetched"). The next fetch (here a second `lore sync`) sees that `main` holds the same content and removes them from live. If your `main` is protected, `lore sync` cannot land them, and the landing rides along on your next commit instead. See [Small team in one repo](use-cases/small-team.md#when-main-is-protected). In a repo your org names a client repo, `lore sync` pushes the landing to the branch `lore/land` for a pull request instead of onto `main` (see [How it works › Landing](how-it-works.md#landing)).
+Right after the landing the rows are still live ("leaves live once main is fetched"). The next fetch (here a second `lore sync`) sees that `main` holds the same content and removes them from live. If your `main` is protected, `lore sync` cannot land them, and the landing rides along on your next commit instead. See [Small team in one repo](use-cases/small-team.md#when-main-is-protected). Without `lore.landdirect`, `lore sync` pushes the landing to the branch `lore/land` for a pull request instead of onto a shared `main`, in an own repo as in a client repo (see [How it works › Landing](how-it-works.md#landing)).
 
 ## Step 6 — A v0.1.17 identity file moves into config.yaml
 

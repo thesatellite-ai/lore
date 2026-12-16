@@ -660,6 +660,10 @@ func sotLiveCopies(t *testing.T) {
 	const url = "git@github.com:sotorg/sot-live.git"
 	sotBare(t, bare)
 	sotRewrite(t, m, bare, url)
+	// the row lands on main itself here (the copies and their winners): a
+	// github.com remote is a shared main, which lands through branch
+	// lore/land unless the person opts in (devco:D-1096)
+	sotGit(t, m, m.Home, "config", "--global", "lore.landdirect", "true")
 	code := filepath.Join(m.Home, "code")
 	sotGit(t, m, code, "clone", "-q", url, "sot-a")
 	a := filepath.Join(code, "sot-a")

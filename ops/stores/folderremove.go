@@ -140,7 +140,7 @@ func folderRemoveOp(m Manager) op.Entry {
 		if err := CheckStoreArg(in.Store); err != nil {
 			return FolderRemoveOut{}, err
 		}
-		if err := checkSnakeFolder("store folder remove", in.Folder); err != nil {
+		if err := checkLinkFolder("store folder remove", in.Folder); err != nil {
 			return FolderRemoveOut{}, err
 		}
 		if in.Folder == rowfs.FolderOrg {

@@ -101,7 +101,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.steps.outputs.matrix) }}
     steps:
-      # Full history with tags: the compatibility tests build lore v0.1.17 from its tag.
+      # Full history with tags. The public history starts at 0.1.18, so the tests that need lore
+      # v0.1.17 skip here with one warning per step (tests/oldlore); the release runs them
+      # (task lore:test:compat-v0117, docs/DEVELOPMENT.md "Compatibility tests").
       - uses: actions/checkout@v6
         with:
           ref: ${{ env.GATE_REF }}

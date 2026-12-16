@@ -43,7 +43,20 @@ type World struct {
 // NewWorld makes a World on the suite's binary (TestMain: JOURNEYS_LORE or a
 // loretest build) with the clock at JourneyStart. The binary must honour
 // LORE_NOW, or AdvanceDays would be a lie; NewWorld fails at once if not.
+// Its personas land straight on main (World.LandDirect): the journeys test
+// the landing itself; the route a shared main takes by default (branch
+// lore/land, devco:D-1096) is the stories' (NewWorldDefaultLanding).
 func NewWorld(t *testing.T) *World {
+	t.Helper()
+	w := NewWorldDefaultLanding(t)
+	w.LandDirect()
+	return w
+}
+
+// NewWorldDefaultLanding is NewWorld with lore's default landing route:
+// no lore.landdirect, so a landing onto the fake GitHub's main goes to
+// branch lore/land for a pull request (tests/stories).
+func NewWorldDefaultLanding(t *testing.T) *World {
 	t.Helper()
 	tw := teamharness.New(t, loreBin)
 	tw.RequireTestClock()

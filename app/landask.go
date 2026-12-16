@@ -13,9 +13,10 @@ import (
 	"github.com/thesatellite-ai/lore/wire"
 )
 
-// landAsk is LiveConfig.LandAsk (devco:D-1046): in a client repo, `lore
-// sync` and `lore land` ask the person at the terminal before pushing
-// rows straight onto the default branch. With no terminal on stdin and
+// landAsk is LiveConfig.LandAsk (devco:D-1046, devco:D-1096): where the
+// default branch is shared (a client repo, or a remote at a network
+// address), `lore sync` and `lore land` ask the person at the terminal
+// before pushing rows straight onto it. With no terminal on stdin and
 // stderr (an agent, a script, CI) nobody can answer: false, so the rows go
 // to the pull request branch without a question.
 func landAsk(_ context.Context, question string) bool {

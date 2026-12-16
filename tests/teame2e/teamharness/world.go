@@ -140,7 +140,19 @@ type World struct {
 	// lockTrace is the lock event file every lore process of the World
 	// appends to (adapters/locktrace, loretest builds; lockrank.go reads it).
 	lockTrace string
+	// landDirect puts lore.landdirect true in every actor's ~/.gitconfig
+	// (LandDirect).
+	landDirect bool
 }
+
+// LandDirect makes every actor of this World opt in to landing straight
+// on main (git config --global lore.landdirect true). The fake GitHub's
+// remotes are network addresses, whose main lore otherwise lands through
+// branch lore/land for a pull request (devco:D-1096); suites that test the
+// landing itself on main (claims, ride-along, read-through) call it right
+// after New, before any actor exists. Suites that test the route (stories
+// O and H360) leave it off.
+func (w *World) LandDirect() { w.landDirect = true }
 
 // New creates a World for one test. bin is the lore binary to drive; an empty
 // bin (the e2e binary is not built under -short) skips the test.

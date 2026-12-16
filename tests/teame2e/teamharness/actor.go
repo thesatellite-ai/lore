@@ -163,6 +163,9 @@ func (a *Actor) writeGitconfig(offline bool) {
 	insteadOf = https://%s/
 	insteadOf = git@%s:
 `, a.Email, a.gitName(), target, fakeHost, fakeHost)
+	if a.w.landDirect {
+		body += "[lore]\n\tlanddirect = true\n" // World.LandDirect
+	}
 	writeFile(a.w.T, filepath.Join(a.Home, ".gitconfig"), body)
 }
 

@@ -43,6 +43,12 @@ const (
 	// compaction requires the org's min_lore_version at its Since, so an
 	// older lore is read-only on the org's stores instead.
 	VerifiedEpochs = "verified_epochs"
+	// ResignedEpochs: the lore re-does a re-signing of a store's old
+	// agent-signed commits (`lore store compact --agent-commits`, devco
+	// D-1092) before it takes that epoch; an older one cannot verify it and
+	// would stay on the old history, so the run requires the org's
+	// min_lore_version at its Since.
+	ResignedEpochs = "resigned_epochs"
 )
 
 // since018 is the release that introduced the 0.1.18 features.
@@ -95,6 +101,7 @@ var releaseFeatures = []Feature{
 	{Name: PersonalFlat, Since: since018},
 	{Name: BranchLayers, Since: since018}, // branch layers ship in 0.1.18 (devco:V-1)
 	{Name: VerifiedEpochs, Since: "0.1.57"},
+	{Name: ResignedEpochs, Since: "0.1.93"},
 }
 
 // HideFeaturesFrom makes this binary know only the features listed before

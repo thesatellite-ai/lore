@@ -220,7 +220,7 @@ func adoptOp(m Manager) op.Entry {
 		if err := CheckStoreArg(st); st != "" && err != nil {
 			return AdoptOut{}, err
 		}
-		if err := checkSnakeFolder(verb, folder); err != nil {
+		if err := checkLinkFolder(verb, folder); err != nil {
 			return AdoptOut{}, err
 		}
 		if folder == rowfs.FolderOrg {

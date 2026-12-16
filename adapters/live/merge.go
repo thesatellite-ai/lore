@@ -374,6 +374,10 @@ func combineBlocks(a, b side) Block {
 	// A companion stays one only while every side says so: once anyone
 	// wrote the row on purpose it lands on its own.
 	out.Companion = (!a.present || a.block.Companion) && (!b.present || b.block.Companion)
+	// A row lands from a linked repo only while every side says it was
+	// written there on purpose (devco:D-1097): a side without the mark (an
+	// older lore's rewrite) keeps it off the branch, the safe way.
+	out.ToRepo = (!a.present || a.block.ToRepo) && (!b.present || b.block.ToRepo)
 	return out
 }
 

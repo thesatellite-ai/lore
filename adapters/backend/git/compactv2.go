@@ -137,7 +137,7 @@ func parseCheckpoint(msg string) (Checkpoint, bool) {
 	if json.Unmarshal([]byte(v), &cp) != nil || cp.V != checkpointVersion || cp.OldTip == "" || cp.Archive == "" {
 		return Checkpoint{}, false
 	}
-	if cp.Kind != CheckpointCompact && cp.Kind != CheckpointUndo {
+	if cp.Kind != CheckpointCompact && cp.Kind != CheckpointUndo && cp.Kind != CheckpointResign {
 		return Checkpoint{}, false
 	}
 	return cp, true
@@ -626,23 +626,62 @@ func (b *Backend) writeKept(ctx context.Context, kept []keptCommit, parents [][]
 	if err != nil {
 		return err
 	}
-	fc := make([]fastCommit, len(kept))
+	// a re-signing (resign.go) applies its rule to every commit it moves,
+	// and keeps a commit the rule leaves as it was (same parents, people
+	// and message) under its own id: only an agent's commit and the ones
+	// after it get new ids, as its dry run counts them. Without a rule
+	// every commit is made again, as a compaction always did.
+	remeta := remetaOf(ctx)
+	pos := make([]int, len(kept)) // index in fc; -1 = kept under its own id
+	resolve := func(p string) string {
+		n, ok := strings.CutPrefix(p, ":")
+		if !ok {
+			return p
+		}
+		i, err := strconv.Atoi(n)
+		if err != nil || i < 1 || i > len(kept) {
+			return p
+		}
+		if pos[i-1] < 0 {
+			return kept[i-1].id
+		}
+		return markOf(pos[i-1])
+	}
+	fc := make([]fastCommit, 0, len(kept))
 	for i, k := range kept {
-		m := metas[k.id]
+		orig := metas[k.id]
+		m := orig
 		if msg != nil {
 			m.msg = msg(m.msg)
 		}
-		fc[i] = fastCommit{tree: k.tree, parents: parents[i], meta: m}
-		if edits != nil {
-			fc[i].edits = edits[i]
+		ps := make([]string, len(parents[i]))
+		for j, p := range parents[i] {
+			ps[j] = resolve(p)
 		}
+		if remeta != nil {
+			m = remeta(m)
+			if (edits == nil || len(edits[i]) == 0) && slices.Equal(ps, k.parents) && m.msg == orig.msg && slices.Equal(m.env, orig.env) {
+				pos[i] = -1
+				continue
+			}
+		}
+		pos[i] = len(fc)
+		c := fastCommit{tree: k.tree, parents: ps, meta: m}
+		if edits != nil {
+			c.edits = edits[i]
+		}
+		fc = append(fc, c)
 	}
 	made, err := b.fastWrite(ctx, fc)
 	if err != nil {
 		return err
 	}
 	for i, k := range kept {
-		idMap[k.id] = made[i]
+		if pos[i] < 0 {
+			idMap[k.id] = k.id
+			continue
+		}
+		idMap[k.id] = made[pos[i]]
 	}
 	return nil
 }
@@ -917,6 +956,9 @@ func (b *Backend) findCheckpoint(ctx context.Context, tip string) (string, Check
 type epochProof struct {
 	oldTip string            // the replaced history's tip (this clone's line)
 	idMap  map[string]string // old ─▶ new id of every re-made commit
+	// resign: the newest epoch re-signed agent commits (resign.go), so the
+	// clone's own layers and lore refs are re-made with the same rule
+	resign bool
 }
 
 // epochRefusal is why an epoch does not verify, in a few words.
@@ -1005,9 +1047,12 @@ func (b *Backend) verifyEpoch(ctx context.Context, remote, own string, depth int
 	}
 	var proof epochProof
 	var why string
-	if cp.Kind == CheckpointCompact {
+	switch cp.Kind {
+	case CheckpointCompact:
 		proof, why, err = b.verifyCompact(ctx, cp, p, old, refuse)
-	} else {
+	case CheckpointResign:
+		proof, why, err = b.verifyResign(ctx, cp, p, refuse)
+	default:
 		proof, why, err = b.verifyUndo(ctx, cp, p, refuse)
 	}
 	if err != nil || why != "" || inner == nil {
@@ -1022,6 +1067,7 @@ func (b *Backend) verifyEpoch(ctx context.Context, remote, own string, depth int
 	}
 	maps.Copy(proof.idMap, inner.idMap)
 	proof.oldTip = inner.oldTip
+	proof.resign = proof.resign || inner.resign
 	return proof, "", nil
 }
 
@@ -1147,6 +1193,9 @@ func (b *Backend) epochCommitV2(ctx context.Context, tip string, m rowfs.Marker,
 		return "", err
 	}
 	subject := compactSubject + strconv.Itoa(m.Epoch) + ")"
+	if cp.Kind == CheckpointResign {
+		subject = resignSubject + strconv.Itoa(m.Epoch) + ")"
+	}
 	if cp.Kind == CheckpointUndo {
 		subject = undoSubject + strconv.Itoa(cp.FromEpoch-1) + ", epoch " + strconv.Itoa(m.Epoch) + ")"
 	}

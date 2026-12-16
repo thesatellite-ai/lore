@@ -908,6 +908,22 @@ tasks:
       - task: test:journeys:part
         vars: {PART: folders, FILTER: "-run '^TestJourneyFolders'"}
 
+  # The tests that run the real lore v0.1.17 beside the lore under test (devco D-1093): the upgrader
+  # journeys, story E and teame2e fin_compat. The public history starts at 0.1.18, so in a clone
+  # without the v0.1.17 tag (the public one, the GitHub gate) they skip with one notice
+  # (tests/oldlore); this task runs exactly them from a clone that has the tag (or LORE_OLD_BIN) and
+  # fails when the old lore is missing. The release runs it on the release commit. Its name is not
+  # test:journeys:<part> on purpose: tests/journeys/gate_parts_test.go reads those as gate parts.
+  test:compat-v0117:
+    desc: "The v0.1.17 compatibility tests (upgrader journeys, story E, teame2e fin_compat; list in tests/lib/compat-v0117.sh) with the old lore present: built from the v0.1.17 tag of this clone, or LORE_OLD_BIN; fails, never skips, when neither is there. A release step: the public history starts at 0.1.18, so the GitHub gate skips them (docs/DEVELOPMENT.md \"Compatibility tests\")"
+    cmds:
+      - '{{.TESTLOCK}} task lore:test:compat-v0117:run'
+
+  test:compat-v0117:run:
+    desc: "Body of lore:test:compat-v0117 WITHOUT the machine-wide test lock (a caller that already holds it); call lore:test:compat-v0117 instead"
+    cmds:
+      - tests/lib/compat-v0117.sh
+
   test:journeys:upgrader:
     desc: "Journey: Upgrader from v0.1.17: old lore.db, hooks and config, migrate, old and new binaries on two machines for a week; and from an earlier 0.1.18 build: old store clones and store trees moved to the plain layout on first run (oldlayout_test.go)"
     cmds:

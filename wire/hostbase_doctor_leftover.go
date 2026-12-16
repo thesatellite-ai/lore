@@ -53,3 +53,18 @@ func (a *App) leftoverMoveCommand(ctx context.Context, target string) string {
 	}
 	return cmd + " --yes"
 }
+
+// LinkedMoveCommand is the command that moves this repo's notes, live rows
+// included, to the store folder it is linked to ("" when no link names the
+// repo). The live landing prints it for rows a linked repo keeps off its
+// branch (wire/host live_linkheld.go, devco:D-1095), as doctor does here.
+func (a *App) LinkedMoveCommand(ctx context.Context) string {
+	if a.opts.RepoLinkTarget == nil {
+		return ""
+	}
+	target := a.opts.RepoLinkTarget(ctx)
+	if target == "" {
+		return ""
+	}
+	return a.leftoverMoveCommand(ctx, target)
+}
