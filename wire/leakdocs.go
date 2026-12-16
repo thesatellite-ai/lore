@@ -619,8 +619,7 @@ func leakRowsRead(ctx context.Context, a leakReader, client bool, expected []sto
 			return nil, nil, leakCannotCheckErr("store "+string(name)+": never read on this machine", nil)
 		}
 	}
-	var out []leakcheck.IndexRow
-	var read []leakStoreRead
+	var indexed []StoreIdentity
 	for _, si := range idents {
 		if si.Shareable || shared[si.Name] {
 			continue
@@ -629,9 +628,24 @@ func leakRowsRead(ctx context.Context, a leakReader, client bool, expected []sto
 		if err != nil {
 			return nil, nil, leakCannotCheckErr("", err)
 		}
-		if !leakIndexesClass(class, client) {
-			continue
+		if leakIndexesClass(class, client) {
+			indexed = append(indexed, si)
 		}
+	}
+	if p, ok := a.(leakPreloader); ok {
+		// devco:D-1110 (hunt H-374): a full build reads each store clone
+		// once instead of one store read per folder and table
+		names := make([]store.Source, 0, len(indexed))
+		for _, si := range indexed {
+			names = append(names, si.Name)
+		}
+		if err := p.preload(ctx, names); err != nil {
+			return nil, nil, err
+		}
+	}
+	var out []leakcheck.IndexRow
+	var read []leakStoreRead
+	for _, si := range indexed {
 		label := leakStoreLabelPrefix + string(si.Name)
 		keyRows, err := a.List(ctx, si.Name, schema.TableMetaKeys)
 		if err != nil {

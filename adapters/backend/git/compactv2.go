@@ -33,6 +33,7 @@ package git
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"slices"
@@ -1556,43 +1557,63 @@ const archivedRefPrefix = "refs/lore-archive/refs-epoch-"
 // remote copy it was made from, and moves each stuck one (a layer ref
 // that reaches the old history and cannot move) into the archive
 // namespace, deleting it from refs/lore/: one atomic push, so no ref the
-// remote keeps under refs/lore/ reaches the replaced history.
+// remote keeps under refs/lore/ reaches the replaced history. A
+// compaction sends the same refs in its branch's push (forcePushWith).
 func (b *Backend) pushMovedRefs(ctx context.Context, moved, stuck, was map[string]string, epoch int) error {
-	// one update per remote ref: the clone's own ref wins over its fetched copy
-	byDst := map[string]string{}
+	plan := b.planMovedRefs(moved, stuck, was, epoch)
+	if len(plan.refspecs) > 0 {
+		all := append(append([]string{"push", "--porcelain", "--no-verify", "--atomic"}, plan.leases...), "--", RemoteName)
+		if _, err := b.git.run(ctx, call{dir: b.work, args: append(all, plan.refspecs...)}); err != nil {
+			return errs.Wrap(errs.Contended, "git: push the lore refs moved onto the compacted history", err)
+		}
+	}
+	b.afterMovedRefs(ctx, plan, stuck, was)
+	return nil
+}
+
+// movedRefs is the push of moved and stuck lore refs (planMovedRefs).
+type movedRefs struct {
+	leases, refspecs []string
+	byDst            map[string]string // remote ref ─▶ new tip
+}
+
+// planMovedRefs is the leases and refspecs that put every moved lore ref
+// on the remote (the clone's own ref wins over its fetched copy) and move
+// every stuck one to the archive namespace.
+func (b *Backend) planMovedRefs(moved, stuck, was map[string]string, epoch int) movedRefs {
+	p := movedRefs{byDst: map[string]string{}}
 	for ref, tip := range moved {
 		dst := remoteRefOf(ref)
-		if _, own := byDst[dst]; !own || dst == ref {
-			byDst[dst] = tip
+		if _, own := p.byDst[dst]; !own || dst == ref {
+			p.byDst[dst] = tip
 		}
 	}
 	gone := map[string]string{}
 	for ref, tip := range stuck {
 		gone[remoteRefOf(ref)] = tip
 	}
-	var args, refspecs []string
-	for _, dst := range slices.Sorted(maps.Keys(byDst)) {
+	for _, dst := range slices.Sorted(maps.Keys(p.byDst)) {
 		lease := was[trackingOfLore(dst)]
 		if lease == "" {
 			continue // a ref the remote does not hold: its own sync pushes it
 		}
-		args = append(args, "--force-with-lease="+dst+":"+lease)
-		refspecs = append(refspecs, byDst[dst]+":"+dst)
+		p.leases = append(p.leases, "--force-with-lease="+dst+":"+lease)
+		p.refspecs = append(p.refspecs, p.byDst[dst]+":"+dst)
 	}
 	for _, dst := range slices.Sorted(maps.Keys(gone)) {
-		refspecs = append(refspecs, gone[dst]+":"+archivedRefPrefix+strconv.Itoa(epoch)+"/"+strings.TrimPrefix(dst, "refs/lore/"))
+		p.refspecs = append(p.refspecs, gone[dst]+":"+archivedRefPrefix+strconv.Itoa(epoch)+"/"+strings.TrimPrefix(dst, "refs/lore/"))
 		if lease := was[trackingOfLore(dst)]; lease != "" {
-			args = append(args, "--force-with-lease="+dst+":"+lease)
-			refspecs = append(refspecs, ":"+dst)
+			p.leases = append(p.leases, "--force-with-lease="+dst+":"+lease)
+			p.refspecs = append(p.refspecs, ":"+dst)
 		}
 	}
-	if len(refspecs) > 0 {
-		all := append(append([]string{"push", "--porcelain", "--no-verify", "--atomic"}, args...), "--", RemoteName)
-		if _, err := b.git.run(ctx, call{dir: b.work, args: append(all, refspecs...)}); err != nil {
-			return errs.Wrap(errs.Contended, "git: push the lore refs moved onto the compacted history", err)
-		}
-	}
-	for dst, tip := range byDst {
+	return p
+}
+
+// afterMovedRefs records a pushed plan in the clone: the fetched copies of
+// the moved refs at their new tips, the stuck refs deleted.
+func (b *Backend) afterMovedRefs(ctx context.Context, p movedRefs, stuck, was map[string]string) {
+	for dst, tip := range p.byDst {
 		if was[trackingOfLore(dst)] != "" {
 			_, _ = b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", trackingOfLore(dst), tip}})
 		}
@@ -1600,7 +1621,24 @@ func (b *Backend) pushMovedRefs(ctx context.Context, moved, stuck, was map[strin
 	for ref := range stuck {
 		_, _ = b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", "-d", ref}})
 	}
-	return nil
+}
+
+// restoreRefs puts every ref of was that moved back at its tip there (a
+// rewrite that pushed nothing leaves the clone's lore refs as they were,
+// also the ones a failed re-make moved before it stopped) and returns
+// cause with any failure joined.
+func (b *Backend) restoreRefs(ctx context.Context, was map[string]string, cause error) error {
+	all := []error{cause}
+	for _, ref := range slices.Sorted(maps.Keys(was)) {
+		cur, err := b.resolve(ctx, b.work, ref)
+		if err != nil || cur == "" || cur == was[ref] {
+			continue
+		}
+		if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, was[ref], cur}}); err != nil {
+			all = append(all, errs.Wrap(errs.Internal, "git: put "+ref+" back", err))
+		}
+	}
+	return errors.Join(all...)
 }
 
 // refusalOf is a verified-adoption refusal as a sync reports it.

@@ -159,6 +159,10 @@ type SyncReport struct {
 	// missing writer's actor row with the rows that name it says so here
 	// too (devco:D-1057).
 	Repair string
+	// Waiting, when not "", is one line about what this sync left for a
+	// later one without failing (devco:D-1108: branch layers whose remote
+	// copy still stands on the history a rewrite of the store replaced).
+	Waiting string
 }
 
 // FolderCount is what one sync sent and received for one data folder.

@@ -18,6 +18,7 @@ package git
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -296,21 +297,143 @@ func (b *Backend) cloneFilterFor(ctx context.Context) string {
 }
 
 // LocalOnlyCommits counts the commits a store clone holds that its remote
-// does not: on any local branch or layer ref, not reachable from what was
-// fetched. `lore store reclone` refuses a clone where it is not 0, since
-// a new clone would not have them.
+// does not and that no commit the remote holds stands for (LocalOnlyWork):
+// `lore store reclone` refuses a clone where it is not 0, since a new
+// clone would not have them.
 func (b *Backend) LocalOnlyCommits(ctx context.Context) (int, error) {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"rev-list", "--count",
-		"--branches", "--glob=" + branchlayer.RefPrefix + "*", "--glob=" + branchlayer.TrashPrefix + "*",
-		"--not", "--glob=" + trackingRefNS + "*", "--glob=" + LayerTrackingPrefix + "*", "--glob=" + LayerTrashTrackingPrefix + "*"}})
+	w, err := b.LocalOnlyWork(ctx)
+	return len(w.Commits), err
+}
+
+// Fetch updates the clone's copies of the remote's branch and layer refs
+// (nothing local changes): `lore store reclone` reads what the remote
+// holds now before it judges the clone's own work (devco:D-1108).
+func (b *Backend) Fetch(ctx context.Context) error { return b.fetch(ctx, b.work) }
+
+// replacedTips is the old tip of every history rewrite (compaction,
+// re-signing, undo) on tip's first-parent line that the clone holds,
+// newest first: each one reaches the history that rewrite replaced.
+func (b *Backend) replacedTips(ctx context.Context, tip string) []string {
+	var old []string
+	for len(old) < 64 {
+		e, cp, err := b.findCheckpoint(ctx, tip)
+		if err != nil || e == "" || cp.OldTip == "" || slices.Contains(old, cp.OldTip) || !b.hasCommit(ctx, cp.OldTip) {
+			break
+		}
+		old = append(old, cp.OldTip)
+		tip = cp.OldTip
+	}
+	return old
+}
+
+// onReplacedHistory reports whether commit reaches a commit of a history a
+// rewrite replaced: one an old tip (replacedTips) reaches and head, on the
+// new history, does not. A layer that only shares commits the rewrite kept
+// as they were is not on it.
+func (b *Backend) onReplacedHistory(ctx context.Context, commit, head string, old []string) bool {
+	for _, o := range old {
+		bases, err := b.lines(ctx, "compare with the replaced history", "merge-base", "--all", commit, o)
+		if err != nil {
+			continue
+		}
+		for _, mb := range bases {
+			if in, aerr := b.isAncestor(ctx, mb, head); aerr == nil && !in {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// LocalCommit is one commit of a store clone's own work (LocalWork).
+type LocalCommit struct {
+	ID      string
+	Subject string
+}
+
+// LocalWork is what a store clone holds that its remote does not.
+type LocalWork struct {
+	// Commits are the clone's own work, newest first: commits on a local
+	// branch or layer ref that nothing fetched reaches and no commit the
+	// remote holds stands for.
+	Commits []LocalCommit
+	// Replaced counts the commits on local refs that a history rewrite of
+	// the store (a compaction or a re-signing, a newer epoch) replaced:
+	// the archived old history holds them, or a re-made commit on the
+	// remote has their tree and dates. A new clone loses nothing of them.
+	Replaced int
+	// NewEpoch is true when the fetched store branch is on a newer epoch
+	// than the clone's own (a rewrite the clone has not adopted yet).
+	NewEpoch bool
+}
+
+// LocalOnlyWork is what a new clone of the store would not have
+// (`lore store reclone` refuses while Commits is not empty). Why
+// (devco:D-1108, bug hunt H-372): after the store's history was rewritten
+// to a new epoch, every commit of a clone still on the old epoch is
+// unreachable from what it fetched, so a count of those named thousands
+// of commits the remote "does not have" although the remote holds each
+// one re-made (same tree, same dates) or archived (refs/lore-archive/,
+// the checkpoint's old tip); only the commits left after taking those
+// away are the person's own work.
+func (b *Backend) LocalOnlyWork(ctx context.Context) (LocalWork, error) {
+	local := []string{"--branches", "--glob=" + branchlayer.RefPrefix + "*", "--glob=" + branchlayer.TrashPrefix + "*"}
+	fetched := []string{"--glob=" + trackingRefNS + "*", "--glob=" + LayerTrackingPrefix + "*", "--glob=" + LayerTrashTrackingPrefix + "*"}
+	var w LocalWork
+	all, err := b.lines(ctx, "count the clone's unpushed commits", append(append([]string{"rev-list", "--count"}, local...), append([]string{"--not"}, fetched...)...)...)
 	if err != nil {
-		return 0, errs.Wrap(errs.Internal, "git: count the clone's unpushed commits", err)
+		return LocalWork{}, err
 	}
-	n, perr := strconv.Atoi(trimmed(out))
-	if perr != nil {
-		return 0, errs.Wrap(errs.Internal, "git: count the clone's unpushed commits", perr)
+	total := 0
+	if len(all) == 1 {
+		if total, err = strconv.Atoi(all[0]); err != nil {
+			return LocalWork{}, errs.Wrap(errs.Internal, "git: count the clone's unpushed commits", err)
+		}
 	}
-	return n, nil
+	if total == 0 {
+		return w, nil
+	}
+	// the archived old tips of every rewrite on the fetched branch's line
+	// the clone holds: what they reach is history the remote archived
+	var old []string
+	if remote, rerr := b.resolve(ctx, b.work, trackingRefNS+b.branch); rerr == nil && remote != "" {
+		if h, herr := b.head(ctx); herr == nil && h != "" {
+			w.NewEpoch = b.epochAt(ctx, remote) > b.epochAt(ctx, h)
+		}
+		old = b.replacedTips(ctx, remote)
+	}
+	mine, err := b.lines(ctx, "list the clone's unpushed commits", append(append([]string{"log", "--format=%H%x00%T%x00%at%x00%ct%x00%s"}, local...), append(append([]string{"--not"}, fetched...), old...)...)...)
+	if err != nil {
+		return LocalWork{}, err
+	}
+	// a re-made commit keeps its tree and dates: the remote's commits the
+	// clone does not share, by that key
+	remade := map[string]bool{}
+	if len(mine) > 0 {
+		theirs, terr := b.lines(ctx, "list the remote's re-made commits", append(append([]string{"log", "--format=%T%x00%at%x00%ct"}, fetched...), append([]string{"--not"}, local...)...)...)
+		if terr != nil {
+			return LocalWork{}, terr
+		}
+		for _, k := range theirs {
+			remade[k] = true
+		}
+	}
+	for _, l := range mine {
+		f := strings.SplitN(l, "\x00", 5)
+		if len(f) < 4 {
+			continue
+		}
+		if remade[f[1]+"\x00"+f[2]+"\x00"+f[3]] {
+			continue
+		}
+		c := LocalCommit{ID: f[0]}
+		if len(f) == 5 {
+			c.Subject = f[4]
+		}
+		w.Commits = append(w.Commits, c)
+	}
+	w.Replaced = total - len(w.Commits)
+	return w, nil
 }
 
 // OwnClone reports whether b is a person's own clone (`lore store use`):
@@ -443,4 +566,51 @@ func FetchArgsIn(dir string, args []string) []string {
 		return args
 	}
 	return withNoFilter(args)
+}
+
+// adoptedLayersName is the file, under the clone's StateDir, of the
+// fetched layer copies an epoch adoption re-made (noteAdoptedLayers).
+const adoptedLayersName = "epoch-adopted-layers"
+
+// adoptedLayer is one fetched layer copy an epoch adoption re-made: the
+// tip the remote held (on the replaced history) and the re-made tip the
+// clone put in its place.
+type adoptedLayer struct{ remote, now string }
+
+// noteAdoptedLayers records, for every fetched layer copy an epoch
+// adoption moved (moved, out of refs before the move), the remote's tip:
+// the remote still holds that old-history tip until the rewriter moves it,
+// so the layer push of any folder of this clone holds the layer instead
+// of leasing on the re-made copy (devco:D-1108). The next successful
+// fetch removes the file (fetchSucceeded): the fetched copies are the
+// remote's own tips again and the push judges those. Best effort: without
+// the file the push is refused as before and the next sync holds it.
+func (b *Backend) noteAdoptedLayers(refs, moved map[string]string) {
+	var lines []string
+	for _, ref := range slices.Sorted(maps.Keys(moved)) {
+		if strings.HasPrefix(ref, LayerTrackingPrefix) || strings.HasPrefix(ref, LayerTrashTrackingPrefix) {
+			lines = append(lines, ref+" "+refs[ref]+" "+moved[ref])
+		}
+	}
+	p := filepath.Join(PathsOf(b.work).StateDir, adoptedLayersName)
+	if len(lines) == 0 {
+		_ = os.Remove(p) // best effort (above)
+		return
+	}
+	_ = os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600) // best effort (above)
+}
+
+// adoptedLayers reads noteAdoptedLayers' file: fetched copy ─▶ entry.
+func (b *Backend) adoptedLayers() map[string]adoptedLayer {
+	raw, err := os.ReadFile(filepath.Join(PathsOf(b.work).StateDir, adoptedLayersName)) // #nosec G304 -- lore's own clone state
+	if err != nil {
+		return nil
+	}
+	out := map[string]adoptedLayer{}
+	for l := range strings.SplitSeq(string(raw), "\n") {
+		if f := strings.Fields(l); len(f) == 3 {
+			out[f[0]] = adoptedLayer{remote: f[1], now: f[2]}
+		}
+	}
+	return out
 }

@@ -19,6 +19,7 @@ import (
 //	f.RejectPush(1, gitremote.StatusNonFastForward) // first push loses a race
 //	f.BeforePush(2, func(ctx context.Context) error { return otherClone.WriteAndPush(ctx) })
 //	f.SetOffline(true)                              // every call fails with ErrUnconfirmed
+//	f.UnconfirmFetch(1)                             // first fetch fails, ls-remote still answers
 type FaultRemote struct {
 	inner Remote
 
@@ -28,8 +29,11 @@ type FaultRemote struct {
 	protected map[string]bool
 	rejects   map[int]Status
 	before    map[int][]func(context.Context) error
-	pushes    int
-	fetches   int
+	// unconfirmed holds the numbers of the fetches ("fetch") and pushes
+	// ("push") that fail with no verdict while the remote still answers.
+	unconfirmed map[string]map[int]bool
+	pushes      int
+	fetches     int
 }
 
 // compile-time check.
@@ -37,7 +41,8 @@ var _ Remote = (*FaultRemote)(nil)
 
 // NewFaultRemote wraps inner with no faults configured.
 func NewFaultRemote(inner Remote) *FaultRemote {
-	return &FaultRemote{inner: inner, protected: map[string]bool{}, rejects: map[int]Status{}, before: map[int][]func(context.Context) error{}}
+	return &FaultRemote{inner: inner, protected: map[string]bool{}, rejects: map[int]Status{}, before: map[int][]func(context.Context) error{},
+		unconfirmed: map[string]map[int]bool{opFetch: {}, opPush: {}}}
 }
 
 // faultStderr is what an injected offline failure reports.
@@ -89,6 +94,25 @@ func (f *FaultRemote) BeforePush(n int, fn func(context.Context) error) {
 	f.before[n] = append(f.before[n], fn)
 }
 
+// raceStderr is what an injected unconfirmed transfer reports: git's
+// wording for a ref another process changed under it.
+const raceStderr = "error: cannot lock ref 'refs/lore/signals': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222"
+
+// UnconfirmFetch makes the nth fetch (1-based) fail with ErrUnconfirmed
+// without reaching the remote, while List keeps answering: a transfer that
+// raced another writer on a remote that is reachable (devco:D-1109), which
+// a caller must not report as offline.
+func (f *FaultRemote) UnconfirmFetch(n int) { f.unconfirm(opFetch, n) }
+
+// UnconfirmPush is UnconfirmFetch for the nth push: nothing is sent.
+func (f *FaultRemote) UnconfirmPush(n int) { f.unconfirm(opPush, n) }
+
+func (f *FaultRemote) unconfirm(op string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unconfirmed[op][n] = true
+}
+
 // Pushes returns how many pushes were attempted.
 func (f *FaultRemote) Pushes() int {
 	f.mu.Lock()
@@ -111,10 +135,13 @@ func (f *FaultRemote) offlineErr(op string) error {
 func (f *FaultRemote) Fetch(ctx context.Context, req FetchRequest) error {
 	f.mu.Lock()
 	f.fetches++
-	off := f.offline
+	off, raced := f.offline, f.unconfirmed[opFetch][f.fetches]
 	f.mu.Unlock()
 	if off {
 		return f.offlineErr(opFetch)
+	}
+	if raced {
+		return &TransportError{Op: opFetch, Err: ErrUnconfirmed, Stderr: raceStderr}
 	}
 	return f.inner.Fetch(ctx, req)
 }
@@ -139,6 +166,7 @@ func (f *FaultRemote) Push(ctx context.Context, req PushRequest) (PushResult, er
 	f.pushes++
 	n := f.pushes
 	off, noAtomic := f.offline, f.noAtomic
+	raced := f.unconfirmed[opPush][n]
 	reject, hasReject := f.rejects[n]
 	hooks := append([]func(context.Context) error(nil), f.before[n]...)
 	protected := map[string]bool{}
@@ -151,6 +179,9 @@ func (f *FaultRemote) Push(ctx context.Context, req PushRequest) (PushResult, er
 
 	if off {
 		return PushResult{}, f.offlineErr(opPush)
+	}
+	if raced {
+		return PushResult{}, &TransportError{Op: opPush, Err: ErrUnconfirmed, Stderr: raceStderr}
 	}
 	if req.Atomic && noAtomic {
 		return PushResult{}, &TransportError{Op: opPush, Err: ErrAtomicUnsupported, Stderr: "fatal: the receiving end does not support --atomic push"}

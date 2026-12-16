@@ -46,6 +46,7 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -157,18 +158,25 @@ func (a *App) leakStoredCached(ctx context.Context, client bool, expected []stor
 	}
 	scope := a.leakScopeKey(client, expected, shared, noMeta, repoKeys)
 	path := filepath.Join(a.opts.Home, cacheDir, leakRowsCacheDir, scope[:32]+".gob")
+	trace, start := leakTrace(os.Stderr), time.Now()
+	why := leakWhyNoFile
 	if f, ok := readLeakRowsFile(path, scope); ok {
+		why = leakWhyConfig
 		if d, ok := a.snapCompare(ctx, f.Snap); ok {
 			if d.Same {
+				trace("leak index: kept, 0 row files read")
 				return f.stored(), nil
 			}
-			if a.leakRowsUpdate(&f, d) {
+			n, ok := a.leakRowsUpdate(&f, d)
+			if ok {
 				writeLeakRowsFile(path, f)
+				trace("leak index: updated, " + strconv.Itoa(n) + " changed row files read")
 				return f.stored(), nil
 			}
+			why = leakWhyStores
 		}
 	}
-	f, ok, err := a.leakRowsFull(ctx, client, expected, shared, noMeta, repoKeys)
+	f, stats, ok, err := a.leakRowsFull(ctx, client, expected, shared, noMeta, repoKeys)
 	if err != nil {
 		return leakStored{}, err
 	}
@@ -176,7 +184,35 @@ func (a *App) leakStoredCached(ctx context.Context, client bool, expected []stor
 		f.Scope = scope
 		writeLeakRowsFile(path, f)
 	}
+	trace("leak index: full build (" + why + "), " + strconv.Itoa(stats.files) + " row files read from " + strconv.Itoa(stats.clones) +
+		" store clones, " + strconv.Itoa(stats.listed) + " store tables listed one by one, " + time.Since(start).Round(time.Millisecond).String())
 	return f.stored(), nil
+}
+
+// Why a leak check builds its index in full, as LORE_TRACE prints it.
+const (
+	leakWhyNoFile = "no kept index"
+	leakWhyConfig = "lore's setup changed"
+	leakWhyStores = "a store change only a full build reads"
+)
+
+// leakTrace is the leak index's LORE_TRACE=1 line printer (signalsTrace:
+// counts and timings only, never row content); a no-op when tracing is
+// off. Why: a slow commit hook says whether the index was kept, brought up
+// to date or built in full, and how much it read (devco:D-1110).
+func leakTrace(w io.Writer) func(string) {
+	if t := signalsTrace(w); t != nil {
+		return t
+	}
+	return func(string) {}
+}
+
+// leakBuildStats is what a full build read (leakTrace).
+type leakBuildStats struct {
+	// files and clones: the row files read and the store clones they came
+	// from (leakCloneReader); listed: the store tables read through the
+	// engine instead (a store that is not a git clone, or a staged read).
+	files, clones, listed int
 }
 
 // stored is the setup part f keeps.
@@ -219,7 +255,7 @@ func (a *App) leakScopeKey(client bool, expected []store.Source, shared, noMeta 
 // leakStoredBuild reads the setup part from the open stores, keeping
 // nothing (a read over an open stage).
 func (a *App) leakStoredBuild(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) (leakStored, error) {
-	f, _, err := a.leakRowsFull(ctx, client, expected, shared, noMeta, repoKeys)
+	f, _, _, err := a.leakRowsFull(ctx, client, expected, shared, noMeta, repoKeys)
 	if err != nil {
 		return leakStored{}, err
 	}
@@ -230,7 +266,7 @@ func (a *App) leakStoredBuild(ctx context.Context, client bool, expected []store
 // must not be kept (a store that is not a git clone, or a snapshot that
 // cannot be read). The snapshot is taken before the rows are read, so a
 // change during the build is a change for the next call.
-func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) (leakRowsFile, bool, error) {
+func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) (leakRowsFile, leakBuildStats, bool, error) {
 	f := leakRowsFile{Format: leakRowsFormat}
 	dirs, layered, cacheable := a.leakCloneDirs(ctx)
 	var snapOK bool
@@ -238,18 +274,28 @@ func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.So
 		f.Snap, snapOK = a.snapOf(ctx, dirs)
 	}
 	ctx = engine.WithMovedCopies(engine.EnsureReadSnapshot(ctx))
-	rows, read, err := leakRowsRead(ctx, a, client, expected, shared, noMeta)
-	if err != nil {
-		return leakRowsFile{}, false, err
+	var reader leakReader = a
+	var clones *leakCloneReader
+	if !engine.ReadsStage(ctx) {
+		clones = newLeakCloneReader(a, f.Snap) // leak_fullread.go (devco:D-1110): each store clone read once
+		reader = clones
 	}
-	raw, err := leakTextAllowsRaw(ctx, a, rows)
+	rows, read, err := leakRowsRead(ctx, reader, client, expected, shared, noMeta)
 	if err != nil {
-		return leakRowsFile{}, false, err
+		return leakRowsFile{}, leakBuildStats{}, false, err
+	}
+	raw, err := leakTextAllowsRaw(ctx, reader, rows)
+	if err != nil {
+		return leakRowsFile{}, leakBuildStats{}, false, err
+	}
+	var stats leakBuildStats
+	if clones != nil {
+		stats = clones.stats
 	}
 	if repoKeys {
 		keys, kerr := a.List(ctx, store.SourceRepo, schema.TableMetaKeys)
 		if kerr != nil {
-			return leakRowsFile{}, false, leakCannotCheckErr("the repo's key rows", kerr)
+			return leakRowsFile{}, leakBuildStats{}, false, leakCannotCheckErr("the repo's key rows", kerr)
 		}
 		f.RepoKeys = leakRepoKeysOf(keys)
 	}
@@ -270,7 +316,7 @@ func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.So
 		}
 		f.Stores = append(f.Stores, rec)
 	}
-	return f, cacheable && snapOK, nil
+	return f, stats, cacheable && snapOK, nil
 }
 
 // leakCloneDirs is the clone of every attached store (the repo's own
@@ -305,9 +351,9 @@ func (a *App) leakCloneDirs(ctx context.Context) (dirs []string, layered, cachea
 // leakRowsUpdate brings f up to date with the changes d names by reading
 // the changed row files alone; false when only a full build can (see the
 // file comment).
-func (a *App) leakRowsUpdate(f *leakRowsFile, d snapDelta) bool {
+func (a *App) leakRowsUpdate(f *leakRowsFile, d snapDelta) (read int, ok bool) {
 	if f.Layered && len(d.RefsMoved) > 0 {
-		return false
+		return 0, false
 	}
 	type place struct{ dir, folder string }
 	byPlace := map[place][]*leakStoreRec{}
@@ -326,7 +372,7 @@ func (a *App) leakRowsUpdate(f *leakRowsFile, d snapDelta) bool {
 		for _, p := range paths {
 			folder, rel, ok := rowfs.LayoutStore.SplitRowPath(p)
 			if !ok {
-				return false // a folder, store or setup file: what attaches or how may have changed
+				return 0, false // a folder, store or setup file: what attaches or how may have changed
 			}
 			recs := byPlace[place{dir, folder}]
 			if len(recs) == 0 {
@@ -334,22 +380,19 @@ func (a *App) leakRowsUpdate(f *leakRowsFile, d snapDelta) bool {
 			}
 			table, _, _ := rowfs.ParseRowPath(rel)
 			if !leakIncrementalTables[table.String()] {
-				return false
+				return 0, false
 			}
 			doc, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
 			if err != nil {
 				if os.IsNotExist(err) {
 					continue // removed: its rows stay until the next full build (see the file comment)
 				}
-				return false
+				return 0, false
 			}
-			sr, err := rowfs.DecodeRowFile(rel, doc)
+			read++
+			_, r, err := rowfs.DecodeRowFileRow(rel, doc)
 			if err != nil {
-				return false // a row file lore cannot read: the full build says why
-			}
-			r, err := sr.Decode()
-			if err != nil {
-				return false
+				return 0, false // a row file lore cannot read: the full build says why
 			}
 			for _, rec := range recs {
 				keys := make(map[string]leakKey, len(rec.Keys))
@@ -365,12 +408,12 @@ func (a *App) leakRowsUpdate(f *leakRowsFile, d snapDelta) bool {
 		}
 	}
 	if len(f.Rows)+len(added) > leakGrowthMax*max(f.Built, 1)+1000 {
-		return false // many edited notes: a full build drops their earlier versions
+		return 0, false // many edited notes: a full build drops their earlier versions
 	}
 	leakcheck.PrepareWindows(added)
 	f.Rows = append(f.Rows, added...)
 	f.Snap = d.Now
-	return true
+	return read, true
 }
 
 // sameIndexText reports whether two index rows of one note hold the same

@@ -501,7 +501,7 @@ func (b *storePush) sayHeld(ctx context.Context, rep store.SyncReport, err error
 // (store.SyncReport.Repair), once per clone and command: the first sync
 // of the clone repairs it, its other folders find nothing left.
 func (b *storePush) sayRepair(rep store.SyncReport) {
-	if rep.Repair == "" {
+	if rep.Repair == "" && rep.Waiting == "" {
 		return
 	}
 	dir := string(b.name)
@@ -509,7 +509,13 @@ func (b *storePush) sayRepair(rep store.SyncReport) {
 		dir = gb.Dir()
 	}
 	if b.res == nil || b.res.repairSaid.first(dir, b.req) {
-		_, _ = fmt.Fprintln(b.notes, "lore: store "+string(b.name)+": "+rep.Repair)
+		// store.SyncReport.Waiting (devco:D-1108) is said once per clone
+		// the same way: the clone's folders share one layer push
+		for _, l := range []string{rep.Repair, rep.Waiting} {
+			if l != "" {
+				_, _ = fmt.Fprintln(b.notes, "lore: store "+string(b.name)+": "+l)
+			}
+		}
 	}
 }
 

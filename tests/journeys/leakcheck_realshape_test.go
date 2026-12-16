@@ -23,6 +23,20 @@ package journeys
 //   - the teammate's note, a note written here and a row file edited by
 //     hand in the store clone still block a message that quotes them, and a
 //     clean message passes.
+//   - devco:D-1107 (hunt H-371): a refused commit costs what a passing one
+//     does: a secret in the message or a staged file, and a message quoting
+//     a note, warm and right after a sync, each under 2 s within a git
+//     process budget, with the refusal text unchanged (lore 0.1.95 opened
+//     every store for a refused secret's audit record and hint).
+//
+// devco:D-1110 (hunt H-374): the first check after an upgrade, with the
+// leak index cache empty, took 66 s on that shape (warm 0.3 s): the full
+// build listed every table of every folder as its own store read. The
+// journey now also times the full build (empty cache; and again with git
+// itself reading, where no folder may be listed table by table), checks
+// that a sync bringing one note reads that one file, and that each change
+// only a full build reads (a policy, a metadata key, a text allow, a team)
+// builds within 3 s. LORE_TRACE=1 names how the index answered.
 
 import (
 	"bufio"
@@ -31,6 +45,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +63,15 @@ const (
 	jShapeTrash   = 70
 	// jShapeBudget is H-370's budget for one check, warm or cold.
 	jShapeBudget = 2 * time.Second
+	// jShapeFullBudget is H-374's budget for a full build of the leak index
+	// (the first check after an upgrade, and after any change only a full
+	// build reads): 3 s on the real shape, the slowest laptop included.
+	jShapeFullBudget = 3 * time.Second
+	// jShapeIncrementalBudget is H-374's budget for a check right after a
+	// sync that brought one note.
+	jShapeIncrementalBudget = time.Second
+	// jShapeGitFastEnv turns lore's in-process git reader off ("0").
+	jShapeGitFastEnv = "LORE_GIT_FAST"
 	// jShapeWarmGits is how many git processes a warm commit-msg check may
 	// start: the store clone's status and the repo's config listing.
 	jShapeWarmGits = 2
@@ -93,6 +117,41 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		t.Helper()
 		if bar := testtime.SpeedBar(jShapeBudget); took > bar {
 			t.Errorf("%s took %s on a store of %d commits and %d layer refs, want under %s", what, took, jShapeCommits, jShapeLayers+jShapeTrash, bar)
+		}
+	}
+
+	withinFull := func(what string, took time.Duration) {
+		t.Helper()
+		if bar := testtime.SpeedBar(jShapeFullBudget); took > bar {
+			t.Errorf("%s took %s on a store of %d commits and %d layer refs, want under %s", what, took, jShapeCommits, jShapeLayers+jShapeTrash, bar)
+		}
+	}
+	// traceCheck is check under LORE_TRACE=1, with the leak index's line:
+	// how it answered and what it read
+	traceCheck := func(text string) (teamharness.Result, time.Duration, string) {
+		t.Helper()
+		lap.SetEnv(teamharness.EnvLoreTrace, "1")
+		defer lap.SetEnv(teamharness.EnvLoreTrace, "")
+		r, took := check(text)
+		m := jShapeTraceRe.FindStringSubmatch(r.Stderr)
+		if m == nil {
+			t.Fatalf("no leak index trace line in:\n%s", r.Out())
+		}
+		return r, took, m[1]
+	}
+	// wantFullBuild checks a full build's trace line: every indexed
+	// folder came from one read of the one store clone, none was listed
+	// table by table, and the notes were all read
+	wantFullBuild := func(line, why string) {
+		t.Helper()
+		m := jShapeFullRe.FindStringSubmatch(line)
+		if m == nil || m[1] != why {
+			t.Fatalf("want a full build (%s) of the leak index, got: %s", why, line)
+		}
+		files, _ := strconv.Atoi(m[2])
+		if files < jShapeCommits*9/10 || m[3] != "1" || m[4] != "0" {
+			t.Errorf("a full build read %s row files from %s store clones and listed %s store tables one by one, want ~%d files from 1 clone and none listed: %s",
+				m[2], m[3], m[4], jShapeCommits, line)
 		}
 	}
 
@@ -158,9 +217,16 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		mate.Git("commit", "-q", "-m", "lore: memory add")
 		mate.Git("push", "-q", "origin", "main")
 		lap.LoreIn(shop, "sync").OK(t)
-		r, cold := check("Fix the checkout page again")
+		r, cold, line := traceCheck("Fix the checkout page again")
 		r.OK(t)
 		within("a cold lore check leaks --commit-msg (right after a sync)", cold)
+		// H-374: the sync brought one row file, and only that file is read
+		if line != "updated, 1 changed row files read" {
+			t.Errorf("after a sync that brought one note the leak index was not updated from that file alone: %s", line)
+		}
+		if bar := testtime.SpeedBar(jShapeIncrementalBudget); cold > bar {
+			t.Errorf("a check right after a sync that brought one note took %s, want under %s", cold, bar)
+		}
 		r, _ = check("Note: " + teammate)
 		r.Refused(t, "E_LEAK_BLOCKED")
 
@@ -185,6 +251,72 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 			jShapeCommits, jShapeLayers+jShapeTrash, warm, warmPre, cold, coldPre, commit)
 	})
 
+	w.Step("day3/the-first-check-after-an-upgrade-reads-each-folder-once", func() {
+		// H-374: an upgrade (or a change of the cache's format) leaves the
+		// leak index cache empty, so the next check builds it in full
+		if err := os.RemoveAll(lap.LorePath("cache", "leakindex")); err != nil {
+			t.Fatal(err)
+		}
+		r, full, line := traceCheck("Fix the checkout page after the upgrade")
+		r.OK(t)
+		withinFull("the first lore check leaks --commit-msg with an empty leak index cache", full)
+		wantFullBuild(line, "no kept index")
+
+		// the same build with git itself reading (where the in-process
+		// reader declines): the notes come from one listing of the clone,
+		// never one listing per folder and table (lore 0.1.95: ~1,400 git
+		// processes for one check, 66 s on a laptop)
+		if err := os.RemoveAll(lap.LorePath("cache", "leakindex")); err != nil {
+			t.Fatal(err)
+		}
+		lap.SetEnv(jShapeGitFastEnv, "0")
+		lists := len(w.GitCalls(lap.Name, "ls-tree"))
+		r, _, line = traceCheck("Fix the checkout page after the upgrade, git reading")
+		lap.SetEnv(jShapeGitFastEnv, "")
+		r.OK(t)
+		wantFullBuild(line, "no kept index")
+		for _, c := range w.GitCalls(lap.Name, "ls-tree")[lists:] {
+			if strings.Contains(c, "/memories") {
+				t.Errorf("a full build of the leak index listed a folder's notes table by table: %s", c)
+				break
+			}
+		}
+		t.Logf("H-374 full build of the leak index on %d commits, %d layer refs: %s (%s)", jShapeCommits, jShapeLayers+jShapeTrash, full, line)
+	})
+
+	w.Step("day3/every-full-rebuild-trigger-stays-within-budget", func() {
+		secret := "the north gate code rotates every monday at dawn"
+		lap.LoreIn(shop, "memory", "add", "--to", jShapeOrg+"/client08", "--body", secret, "--yes").OK(t)
+		r, _ := check("Note: " + secret)
+		r.Refused(t, "E_LEAK_BLOCKED")
+		kept := func(when string) {
+			t.Helper()
+			if _, _, line := traceCheck("Fix the checkout page " + when); !strings.HasPrefix(line, "kept") && !strings.HasPrefix(line, "updated") {
+				t.Fatalf("%s the leak index was built again (%s), so the next check proves nothing", when, line)
+			}
+		}
+		for _, c := range []struct {
+			what string
+			args []string
+		}{
+			{"a policy row", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--to", jShapeOrg + "/client05", "--yes"}},
+			{"a metadata key row", []string{"meta", "add", "--name", "release_window", "--type", "text", "--to", jShapeOrg + "/client06", "--yes"}},
+			{"a text allow", []string{"leaks", "allow", "--from-refusal", "--reason", "the gate rota is posted at the gate"}},
+			{"a team of the roster", []string{"team", "add", "--handle", "@ops", "--name", "Ops", "--yes"}},
+		} {
+			kept("before " + c.what + " changes")
+			lap.LoreIn(shop, c.args...).OK(t)
+			r, took, line := traceCheck("Fix the checkout page after " + c.what)
+			r.OK(t)
+			withinFull("lore check leaks --commit-msg after "+c.what+" changed", took)
+			if !strings.HasPrefix(line, "full build") {
+				t.Errorf("after %s changed the leak index was not built again: %s", c.what, line)
+			}
+		}
+		r, _ = check("Note: " + secret) // allowed above
+		r.OK(t)
+	})
+
 	w.Step("day4/the-kept-index-follows-every-change-of-the-store", func() {
 		r, _ := check("Copy: imported note 4711: the nightly billing worker retries the export queue")
 		r.Refused(t, "E_LEAK_BLOCKED")
@@ -203,7 +335,67 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		r, _ = check("Fix the checkout page once more")
 		r.OK(t)
 	})
+
+	// devco:D-1107 (hunt H-371): a refused commit costs what a passing one
+	// does. Lore 0.1.95 opened every store for a refused secret check (its
+	// audit record and its hint); a refused note check reads the kept index.
+	w.Step("day5/a-refused-commit-stays-within-2s", func() {
+		key := "AKIA" + strings.Repeat("Q", 16)
+		refusedFast := func(what string, r teamharness.Result, took time.Duration, maxGits int, golden ...string) {
+			t.Helper()
+			r.Refused(t, "E_LEAK_BLOCKED")
+			within(what, took)
+			if gits > maxGits {
+				t.Errorf("%s started %d git processes, want at most %d", what, gits, maxGits)
+			}
+			for _, g := range golden {
+				if !strings.Contains(r.Out(), g) {
+					t.Errorf("%s: the refusal no longer says %q:\n%s", what, g, r.Out())
+				}
+			}
+		}
+		secretSays := []string{
+			"blocked, this commit carries a secret:",
+			"commit message:1",
+			"secret: rule aws_access_key match",
+			"fix: edit the commit message and remove the value, then commit again (git commit --amend if the commit is already made)",
+		}
+		noteSays := []string{
+			"blocked, this commit would share internal content with the client repo:",
+			"commit message:1",
+			"matches internal note mem_019a0000000070008000aa00000000b7 (13 words in a row; the check blocks a verbatim copy of 8 or more words)",
+			"lore leaks allow --from-refusal --reason",
+		}
+		quote := "Note: the harbor warehouse vendor is paid one week late on purpose every quarter"
+
+		r, took := check("Deploy with " + key)
+		refusedFast("a refused lore check leaks --commit-msg (a secret, warm)", r, took, jShapeWarmGits, secretSays...)
+		// + the upstream lookup and the remote's search of the quoted words
+		r, took = check(quote)
+		refusedFast("a refused lore check leaks --commit-msg (an internal note, warm)", r, took, jShapeWarmGits+2, noteSays...)
+
+		lap.LoreIn(shop, "sync").OK(t)
+		lap.LoreIn(shop, "memory", "add", "--to", jShapeOrg+"/client11", "--body", "the night shift rota lives in the blue binder by the loading bay", "--yes").OK(t)
+		r, took = check("Deploy with " + key)
+		refusedFast("a refused lore check leaks --commit-msg (a secret, after a sync and a write)", r, took, jShapeWarmGits, secretSays...)
+		r, took = check(quote)
+		refusedFast("a refused lore check leaks --commit-msg (an internal note, after a sync)", r, took, jShapeWarmGits+2, noteSays...)
+
+		jWrite(t, filepath.Join(shop.Dir, "deploy.txt"), "key "+key+"\n")
+		shop.Git("add", "deploy.txt")
+		r, took = preCommit()
+		refusedFast("a refused lore check leaks (pre-commit, a staged secret)", r, took, jShapeWarmGits+2,
+			"deploy.txt:1", "secret: rule aws_access_key match", "not a secret? lore secrets allow")
+		shop.Git("rm", "-q", "--cached", "deploy.txt")
+	})
 }
+
+// jShapeTraceRe finds the leak index's LORE_TRACE line (wire leakTrace).
+var jShapeTraceRe = regexp.MustCompile(`trace: leak index: ([^\n]*)`)
+
+// jShapeFullRe takes a full build's trace line apart: why, row files,
+// store clones, store tables listed one by one.
+var jShapeFullRe = regexp.MustCompile(`^full build \(([^)]*)\), (\d+) row files read from (\d+) store clones, (\d+) store tables listed one by one`)
 
 // jShapeRow is a seed row file rewritten as another note: its id and body
 // replaced.

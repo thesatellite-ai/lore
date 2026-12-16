@@ -124,7 +124,7 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 	}
 	// hooksecrets_kept.go (devco:D-1106): the stores' rules and the linked
 	// folder's allows as kept, read from the open stores only when changed
-	sc, linked, err := a.hookSecretInputs(ctx)
+	sc, linked, setUp, err := a.hookSecretInputs(ctx)
 	if err != nil {
 		return nil, errs.Wrap(errs.LeakBlocked, "cannot check for secrets: the scanner could not be built: "+err.Error(), err)
 	}
@@ -135,8 +135,9 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 	allows.entries = append(allows.entries, linked.entries...)
 	_, isGit, inStore := rowfs.StoreTop(root)
 	inStore = inStore && isGit
-	// asked only for a finding's hint: it opens the stores
-	saves := sync.OnceValue(func() bool { return a.secretsAllowSaves(ctx) })
+	// asked only for a finding's hint; known from the kept inputs when they
+	// were used, else it opens the stores (devco:D-1107)
+	saves := sync.OnceValue(func() bool { return setUp || a.secretsAllowSaves(ctx) })
 	paths := make([]string, 0, len(docs))
 	for p := range docs {
 		paths = append(paths, p)
@@ -680,8 +681,9 @@ func (a *App) auditHookRefused(ctx context.Context, where string, refused []stri
 	default:
 		return
 	}
+	record := a.hookAuditRecorder(ctx) // hookaudit_light.go: no store opened for it (devco:D-1107)
 	for _, r := range refused {
-		if err := a.AuditSecret(ctx, engine.ActionLeakHookRefused, engine.SecretAudit{Command: hook, Result: "hook=" + hook + " " + r}); err != nil {
+		if err := record(ctx, engine.ActionLeakHookRefused, engine.SecretAudit{Command: hook, Result: "hook=" + hook + " " + r}); err != nil {
 			a.notice("lore: warning: secret.hook_refused was not recorded: " + err.Error())
 		}
 	}

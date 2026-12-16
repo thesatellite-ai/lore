@@ -814,9 +814,11 @@ func (b *Backend) adoptEpoch(ctx context.Context, remote string) (adopted bool, 
 	if err != nil {
 		return false, nil, err
 	}
-	if _, _, err := b.rebaseLayers(ctx, layers, proof.idMap, proof.oldTip); err != nil {
+	movedLayers, _, err := b.rebaseLayers(ctx, layers, proof.idMap, proof.oldTip)
+	if err != nil {
 		return false, nil, err
 	}
+	b.noteAdoptedLayers(layers, movedLayers)
 	// this clone's own signals and live refs move the same way (their
 	// fetched copies come from the remote, which the compactor moved)
 	if err := b.moveOwnLoreRefs(ctx, remote, proof); err != nil {
@@ -1165,48 +1167,51 @@ func (b *Backend) publishRewrite(ctx context.Context, res CompactResult, h, remo
 	if err != nil {
 		return CompactResult{}, err
 	}
-	if err := b.forcePush(ctx, tip, remote); err != nil {
-		return CompactResult{}, err
+	// every layer and lore ref is re-made on the new ids BEFORE anything
+	// is pushed, and the store branch goes out with all of them in ONE
+	// atomic push (devco:D-1108, bug hunt H-372): pushed one after the
+	// other, a teammate who synced while 219 layer refs were still going
+	// out saw the branch on the new epoch beside layer refs on the old one,
+	// and its sync failed on them. A ref that cannot be re-made, or a push
+	// git refuses, changes nothing on the remote; the refs re-made here go
+	// back where they were.
+	was := maps.Clone(layers)
+	maps.Copy(was, others)
+	moved, stuck, err := b.rebaseLayers(ctx, layers, idMap, h)
+	if err != nil {
+		return CompactResult{}, b.restoreRefs(ctx, was, err)
+	}
+	names := map[string]bool{}
+	for ref := range moved {
+		names[layerName(ref)] = true
+	}
+	res.Layers = len(names)
+	// a trashed layer the new history cannot hold goes to the archive;
+	// an open one is never archived (devco:D-1098)
+	stuck, kept := splitStuck(moved, stuck)
+	res.Archived, res.KeptOpen = layerNames(stuck), layerNames(kept)
+	for _, ref := range slices.Sorted(maps.Keys(others)) {
+		t := others[ref]
+		n, ok, merr := b.moveOffHistory(ctx, t, h, snap, idMap)
+		if merr != nil {
+			return CompactResult{}, b.restoreRefs(ctx, was, merr)
+		}
+		if ok {
+			if _, uerr := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, n, t}}); uerr != nil {
+				return CompactResult{}, b.restoreRefs(ctx, was, errs.Wrap(errs.Internal, "git: move "+ref+" onto the compacted history", uerr))
+			}
+			moved[ref] = n
+		}
+	}
+	plan := b.planMovedRefs(moved, stuck, was, res.FromEpoch)
+	if err := b.forcePushWith(ctx, tip, remote, plan); err != nil {
+		return CompactResult{}, b.restoreRefs(ctx, was, err)
 	}
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", trackingRefNS + b.branch, tip}}); err != nil {
 		return CompactResult{}, errs.Wrap(errs.Internal, "git: record the pushed tip", err)
 	}
-	moved, stuck, err := b.rebaseLayers(ctx, layers, idMap, h)
-	var kept map[string]string
-	if err == nil {
-		names := map[string]bool{}
-		for ref := range moved {
-			names[layerName(ref)] = true
-		}
-		res.Layers = len(names)
-		// a trashed layer the new history cannot hold goes to the archive;
-		// an open one is never archived (devco:D-1098)
-		stuck, kept = splitStuck(moved, stuck)
-		res.Archived, res.KeptOpen = layerNames(stuck), layerNames(kept)
-		for ref, t := range others {
-			n, ok, merr := b.moveOffHistory(ctx, t, h, snap, idMap)
-			if merr != nil {
-				err = merr
-				break
-			}
-			if ok {
-				if _, uerr := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, n, t}}); uerr != nil {
-					err = errs.Wrap(errs.Internal, "git: move "+ref+" onto the compacted history", uerr)
-					break
-				}
-				moved[ref] = n
-			}
-		}
-	}
-	if err == nil {
-		was := maps.Clone(layers)
-		maps.Copy(was, others)
-		err = b.pushMovedRefs(ctx, moved, stuck, was, res.FromEpoch)
-		res.LayerNote = layerNoteOf(res.Archived, res.KeptOpen, res.FromEpoch)
-	}
-	if err != nil {
-		res.LayerNote = "not pushed (" + err.Error() + "): each one's next lore sync pushes it"
-	}
+	b.afterMovedRefs(ctx, plan, stuck, was)
+	res.LayerNote = layerNoteOf(res.Archived, res.KeptOpen, res.FromEpoch)
 	return res, b.resetTo(ctx, tip)
 }
 
@@ -1273,6 +1278,10 @@ func layerName(ref string) string {
 // commitMetaFields is the field count of metaOf's log format.
 const commitMetaFields = 7
 
+// atomicFailed is git's summary for a ref of a --atomic push that was
+// refused because another ref of the same push was.
+const atomicFailed = "atomic push failed"
+
 // leaseLost is git's refusal of a --force-with-lease whose expected value
 // no longer matches the remote.
 const leaseLost = "stale info"
@@ -1280,9 +1289,22 @@ const leaseLost = "stale info"
 // forcePush replaces the remote branch with tip if it still points at
 // expect (--force-with-lease); anything else changes nothing remote.
 func (b *Backend) forcePush(ctx context.Context, tip, expect string) error {
+	return b.forcePushWith(ctx, tip, expect, movedRefs{})
+}
+
+// forcePushWith is forcePush with the lore refs of plan in the same
+// atomic push: the remote takes the new store branch and every moved
+// lore ref together, or none of them (devco:D-1108).
+func (b *Backend) forcePushWith(ctx context.Context, tip, expect string, plan movedRefs) error {
 	b.pushed()
 	dst := headsPrefix + b.branch
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"push", "--porcelain", "--no-verify", "--force-with-lease=" + dst + ":" + expect, "--", RemoteName, tip + ":" + dst}})
+	args := []string{"push", "--porcelain", "--no-verify"}
+	if len(plan.refspecs) > 0 {
+		args = append(args, "--atomic")
+	}
+	args = append(append(args, "--force-with-lease="+dst+":"+expect), plan.leases...)
+	args = append(append(args, "--", RemoteName, tip+":"+dst), plan.refspecs...)
+	out, err := b.git.run(ctx, call{dir: b.work, args: args})
 	if err != nil {
 		if _, ran := exitCode(err); !ran {
 			return err
@@ -1298,7 +1320,8 @@ func (b *Backend) forcePush(ctx context.Context, tip, expect string) error {
 	case flag == flagForced || flag == flagFastForward:
 		b.recordPush(tip, true, pushStats{}) // a compaction rewrites every folder: named by the store
 		return nil
-	case strings.Contains(summary, leaseLost) || slices.ContainsFunc(lostRaceReasons, func(r string) bool { return strings.Contains(summary, r) }):
+	case strings.Contains(summary, leaseLost) || slices.ContainsFunc(lostRaceReasons, func(r string) bool { return strings.Contains(summary, r) }),
+		strings.Contains(summary, atomicFailed) && strings.Contains(string(out), leaseLost):
 		return errs.New(errs.Contended, "another clone pushed while the compaction ran; nothing was changed").
 			WithHint("run the compaction again")
 	default:

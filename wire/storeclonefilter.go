@@ -146,11 +146,16 @@ func (a *App) RecloneStore(ctx context.Context, e opsstores.Entry, filter string
 	case git.RemoteResetMarked(dir):
 		return refuse("lore marked this clone's store as deleted and made again", "settle it first: lore store push --store "+shown+" --restore, or lore store forget --url "+e.URL)
 	}
-	if n, cerr := gb.LocalOnlyCommits(ctx); cerr != nil {
-		_ = gb.Close()
-		return opsstores.RecloneOut{}, cerr
-	} else if n > 0 {
-		return refuse(dir+" holds "+strconv.Itoa(n)+" commit(s) the remote does not have, and a new clone would not", "push them first: lore sync, or lore store push --store "+shown)
+	gb, work, syncErr, err := a.placeLocalWork(ctx, gb, e)
+	if err != nil {
+		return opsstores.RecloneOut{}, err
+	}
+	if len(work.Commits) > 0 {
+		why := dir + " holds " + strconv.Itoa(len(work.Commits)) + " commit(s) the remote does not have, and a new clone would not: " + namedCommits(work.Commits)
+		if syncErr != nil {
+			why += " (the sync that replays them onto the store's new history failed: " + syncErr.Error() + ")"
+		}
+		return refuse(why, "push them first: lore sync, or lore store push --store "+shown)
 	}
 	if st, serr := liveGit(ctx, dir, "status", "--porcelain", "--untracked-files=normal"); serr != nil {
 		_ = gb.Close()
@@ -178,6 +183,67 @@ func (a *App) RecloneStore(ctx context.Context, e opsstores.Entry, filter string
 	}
 	after, _ := git.SizeOf(dir)
 	return opsstores.RecloneOut{Store: shown, Clone: dir, Old: old, Blobless: git.IsPartialClone(dir), BeforeBytes: before.GitBytes, AfterBytes: after.GitBytes}, nil
+}
+
+// placeLocalWork is the clone's own work a reclone would lose
+// (git.LocalOnlyWork), after a sync placed what it could. Why
+// (devco:D-1108, bug hunt H-372): when the store's history was rewritten
+// to a newer epoch the clone has not adopted, its commits on the old
+// history are the remote's (archived or re-made), and its own writes on
+// top are replayed onto the new history by a sync: the reclone runs that
+// sync (as `lore store push --store` does) and refuses only when work is
+// left that it could not place, naming it. gb is the clone, opened again
+// after the sync; syncErr is the sync's failure, if it ran and failed.
+func (a *App) placeLocalWork(ctx context.Context, gb *git.Backend, e opsstores.Entry) (_ *git.Backend, _ git.LocalWork, syncErr, err error) {
+	work, err := gb.LocalOnlyWork(ctx)
+	if err != nil {
+		_ = gb.Close()
+		return nil, git.LocalWork{}, nil, err
+	}
+	if len(work.Commits) == 0 {
+		return gb, work, nil, nil
+	}
+	if !work.NewEpoch && gb.Fetch(ctx) == nil {
+		// what the remote holds now: a rewrite since the clone's last fetch
+		if work, err = gb.LocalOnlyWork(ctx); err != nil {
+			_ = gb.Close()
+			return nil, git.LocalWork{}, nil, err
+		}
+	}
+	if len(work.Commits) == 0 || !work.NewEpoch {
+		return gb, work, nil, nil
+	}
+	_ = gb.Close()
+	_, _, syncErr = a.pushStoreNow(ctx, opsstores.PushIn{Store: e.URL, Branch: e.Branch}, nil)
+	if gb, err = a.gitStoreOf(ctx, "reclone", e); err != nil {
+		return nil, git.LocalWork{}, nil, err
+	}
+	if work, err = gb.LocalOnlyWork(ctx); err != nil {
+		_ = gb.Close()
+		return nil, git.LocalWork{}, nil, err
+	}
+	return gb, work, syncErr, nil
+}
+
+// namedCommits names a few of commits by short id and subject.
+func namedCommits(commits []git.LocalCommit) string {
+	const shown = 5
+	var b strings.Builder
+	for i, c := range commits {
+		if i == shown {
+			b.WriteString(", and " + strconv.Itoa(len(commits)-shown) + " more")
+			break
+		}
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		id := c.ID
+		if len(id) > 12 {
+			id = id[:12]
+		}
+		b.WriteString(id + " " + strconv.Quote(c.Subject))
+	}
+	return b.String()
 }
 
 // moveCloneAside moves the clone at dir under git.ReplacedClonesDir,

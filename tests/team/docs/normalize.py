@@ -11,8 +11,8 @@ Times are already stable: run-examples.sh runs every section on the test clock.
 
 Machine ids (mch_ + 64 hex) depend on the host that runs the examples, so they get
 stand-ins too, and so do their short forms (`mch_fac0df3a`, the first 8 hex): a short
-id on the same transcript as its full id gets the full id's stand-in cut to 8, the same
-way tests/docs/normalize.py does it.
+id on the same transcript as its full id gets the full id's stand-in cut to 8 (the nearest
+one printed before it when two share that part), the same way tests/docs/normalize.py does it.
 """
 
 import hashlib
@@ -118,6 +118,27 @@ def sort_ties(lines: list[str]) -> list[str]:
     return out
 
 
+def short_targets(text: str) -> list[tuple[str, str] | None]:
+    """For each short id (SHORT_ID, in order) the full id it names, as a key of main's `seen`
+    (("row" | "row64", hex)), or None when no full id with its prefix and its head or tail is on
+    the transcript. The tail is 4 random hex digits and the head of a time-first id is the same
+    for every id made in the same minute or so, so in some runs two full ids share it: the
+    short form then names the nearest full id printed before it (lore prints a row's full id,
+    "wrote …/res_<id>.json", right before the short one), else the nearest after it. A rule by
+    position, not by count, so a run where two ids happen to share a tail prints the same
+    transcript as a run where they do not (devco:D-1111: `created res_…a5b0` came out as a
+    short stand-in of its own in one CI run)."""
+    fulls = [(m.start(), m.group("row"), m.group("rowhex")) for m in TOKEN.finditer(text) if m.group("row")]
+    out: list[tuple[str, str] | None] = []
+    for m in SHORT_ID.finditer(text):
+        p, head, tail = m.group("p"), m.group("head"), m.group("tail")
+        hits = [(at, v) for (at, q, v) in fulls if q == p and (v.startswith(head) if head else v.endswith(tail))]
+        before = [h for h in hits if h[0] < m.start()]
+        pick = before[-1] if before else (hits[0] if hits else None)
+        out.append(None if pick is None else ("row" if len(pick[1]) == 32 else "row64", pick[1]))
+    return out
+
+
 def main(path: str) -> None:
     seen: dict[tuple[str, str], str] = {}
     counts: dict[str, int] = {}
@@ -156,14 +177,14 @@ def main(path: str) -> None:
         return prefix + seen[key]
 
     def short_repl(m: re.Match) -> str:
-        # The full id this short form names: same prefix, matching head or tail. When none
-        # (or more than one) is on the transcript, the short form gets a stand-in of its own.
+        # The full id this short form names (resolved by short_targets on the raw text, in
+        # the same order). When none is on the transcript, the short form gets a stand-in of
+        # its own.
         p, head, tail = m.group("p"), m.group("head"), m.group("tail")
         part = head or tail
-        fulls = [(k, v) for (k, v) in seen if k in ("row", "row64") and full_prefix.get(v) == p
-                 and (v.startswith(part) if head else v.endswith(part))]
-        if len(fulls) == 1:
-            full = seen[fulls[0]]
+        target = next(targets)
+        if target is not None:
+            full = seen[target]
         else:
             key = ("short", p + "_" + ("" if head else "…") + part)
             if key not in seen:
@@ -173,9 +194,9 @@ def main(path: str) -> None:
         return f"{p}_{full[:8]}" if head else f"{p}_…{full[-4:]}"
 
     text = open(path, encoding="utf-8").read()
-    # The prefix (tsk, act, mch, …) each full id was printed with, for short_repl.
-    full_prefix = {m.group("rowhex"): m.group("row") for m in TOKEN.finditer(text) if m.group("row")}
-    text = TOKEN.sub(lambda m: repl(m), "\n".join(sort_ties(text.split("\n"))))
+    text = "\n".join(sort_ties(text.split("\n")))
+    targets = iter(short_targets(text))
+    text = TOKEN.sub(lambda m: repl(m), text)
     text = SHORT_ID.sub(lambda m: short_repl(m), text)
     text = sort_by_id(text)
     times: dict[str, str] = {}

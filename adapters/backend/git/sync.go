@@ -281,6 +281,13 @@ func (b *Backend) syncClone(ctx context.Context, o SyncOptions) (rep store.SyncR
 		for _, r := range lr.Refused {
 			rep.Refused = append(rep.Refused, store.Refusal{Code: errs.Refused, Reason: "branch notes not pushed: " + r})
 		}
+		if len(lr.Held) > 0 {
+			more := ""
+			if len(lr.Held) > 1 {
+				more = " and " + strconv.Itoa(len(lr.Held)-1) + " more"
+			}
+			rep.Waiting = strconv.Itoa(len(lr.Held)) + " branch layer(s) wait (" + layerName(lr.Held[0]) + more + "): the store's history was rewritten and the remote still holds them on the old history; a later lore sync pushes them once the rewrite has moved them"
+		}
 	}
 	// the store branch's own push is counted over the remote tip it went
 	// onto; a push of branch layers alone adds the rows those layers
