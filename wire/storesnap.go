@@ -277,6 +277,13 @@ var snapHomeFiles = []string{
 	filepath.Join("state", "store-addresses.json"),
 }
 
+// snapOutputOnlyEnv are the LORE_* variables that change what a command
+// prints and nothing it reads, so a kept answer still holds under them.
+// Why (devco:D-1110): LORE_TRACE=1, turned on to see why a commit hook is
+// slow, threw the kept leak index away and made the hook build it in full,
+// so the trace showed a different hook from the one it was asked about.
+var snapOutputOnlyEnv = map[string]bool{envTrace: true}
+
 // configStamp hashes everything besides the store clones that decides
 // what the attached stores are for this App: lore's binary, the lore home
 // and the repo, the LORE_* variables, the home's config files and the
@@ -287,7 +294,7 @@ func (a *App) configStamp() string {
 	b.WriteString("binary " + a.opts.Version + " " + executableStamp() + "\nhome " + a.opts.Home + "\nrepo " + a.projectDir() + "\n")
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "LORE_") {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(kv, "LORE_") && !snapOutputOnlyEnv[name] {
 			env = append(env, kv)
 		}
 	}

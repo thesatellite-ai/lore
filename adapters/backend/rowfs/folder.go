@@ -178,19 +178,28 @@ func (f *Folder) problem(rel string, err error) Problem {
 // same table and id as its path: a file copied under another name would
 // otherwise shadow a different row.
 func DecodeRowFile(rel string, doc []byte) (store.Row, error) {
+	sr, _, err := DecodeRowFileRow(rel, doc)
+	return sr, err
+}
+
+// DecodeRowFileRow is DecodeRowFile that also returns the decoded row, so
+// a caller that needs its fields does not decode the document a second
+// time (devco:D-1110: a full build of the leak index decodes ~10,000 row
+// files, and decoding is most of its time).
+func DecodeRowFileRow(rel string, doc []byte) (store.Row, row.Row, error) {
 	table, id, ok := ParseRowPath(rel)
 	if !ok {
-		return store.Row{}, errs.New(errs.BadPath, "rowfs: "+quote(rel)+" is not <table>/<id>.json")
+		return store.Row{}, row.Row{}, errs.New(errs.BadPath, "rowfs: "+quote(rel)+" is not <table>/<id>.json")
 	}
 	doc = row.TrimBOM(doc) // I-15: Notepad's BOM; the next write drops it, doctor --fix and the pre-commit strip it
 	r, err := row.Decode(doc)
 	if err != nil {
-		return store.Row{}, undecodable(rel, doc, err)
+		return store.Row{}, row.Row{}, undecodable(rel, doc, err)
 	}
 	if r.Table != table || r.ID != id {
-		return store.Row{}, wrongID(rel, RowPath(r.Table, r.ID))
+		return store.Row{}, row.Row{}, wrongID(rel, RowPath(r.Table, r.ID))
 	}
-	return store.Row{Table: r.Table, ID: r.ID, HLC: r.HLC, Deleted: r.Deleted, Doc: doc}, nil
+	return store.Row{Table: r.Table, ID: r.ID, HLC: r.HLC, Deleted: r.Deleted, Doc: doc}, r, nil
 }
 
 // Get reads one row; a tombstone is returned as a row, a missing file is
