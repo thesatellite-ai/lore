@@ -82,6 +82,10 @@ type liveScanner struct {
 	// lazy build inside a scan, which has no error return.
 	lazy     bool
 	buildErr error
+	// fixed are rule rows read before (the commit hook's kept rules,
+	// hooksecrets_kept.go), used instead of reading backends when hasFixed.
+	fixed    []ruleEntry
+	hasFixed bool
 }
 
 // ToolSessionSource is an optional capability of the repo audit sink
@@ -179,7 +183,7 @@ func (s *liveScanner) refresh(ctx context.Context, strictSessions bool) error {
 	if err := s.refreshSessions(ctx); err != nil && strictSessions {
 		return err
 	}
-	entries, key, err := ruleRows(ctx, s.backends, s.folders)
+	entries, key, err := s.ruleEntries(ctx)
 	if err != nil {
 		return err
 	}
@@ -433,6 +437,20 @@ func ruleRows(ctx context.Context, backends map[store.Source]store.Backend, fold
 	}
 	slices.Sort(keys)
 	return out, strings.Join(keys, "\n"), nil
+}
+
+// ruleEntries is the rule rows the scanner builds from: the fixed ones,
+// else every backend's (ruleRows), with the key that changes with them.
+func (s *liveScanner) ruleEntries(ctx context.Context) ([]ruleEntry, string, error) {
+	if !s.hasFixed {
+		return ruleRows(ctx, s.backends, s.folders)
+	}
+	keys := make([]string, 0, len(s.fixed))
+	for _, e := range s.fixed {
+		keys = append(keys, string(e.store)+"/"+e.row.RuleID+"@"+e.row.State+"@"+e.row.Regex)
+	}
+	slices.Sort(keys)
+	return slices.Clone(s.fixed), strings.Join(keys, "\n"), nil
 }
 
 // ruleLevel is the settings level of a store's rows (O1): the repo, the

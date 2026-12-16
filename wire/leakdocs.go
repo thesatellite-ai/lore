@@ -222,27 +222,22 @@ func (a *App) leakDocsSetupOf(ctx context.Context, res *OrgResolution) (*leakDoc
 	// org's internal stores and none of the stores shared with the
 	// client's team (leakscope.go)
 	scope := a.leakScopeOf(s, client, a.leakAttached(ctx, expected))
-	var rows []leakcheck.IndexRow
-	var allows []leakcheck.TextAllow
+	var stored leakStored
 	ctx = engine.EnsureReadSnapshot(ctx) // devco:D-1105: each store read once for the index and the allows
 	err = a.withExtra(scope.Extra, func() error {
+		// leak_rowcache.go (devco:D-1105, D-1106): kept per store version,
+		// told and brought up to date without opening a store; the #129
+		// allows are read before the repo's own key rows join the rows
 		var rerr error
-		rows, rerr = a.leakRows(ctx, client, names, scope.Shared, scope.NoMeta)
-		if rerr != nil {
-			return rerr
-		}
-		allows, rerr = leakTextAllows(ctx, a, rows) // #129, before the repo's own key rows join rows
+		stored, rerr = a.leakStoredCached(ctx, client, names, scope.Shared, scope.NoMeta, client)
 		return rerr
 	})
 	if err != nil {
 		return nil, err
 	}
+	rows, allows := stored.rows, stored.allows
 	if client {
-		keys, kerr := a.List(ctx, store.SourceRepo, schema.TableMetaKeys)
-		if kerr != nil {
-			return nil, leakCannotCheckErr("the repo's key rows", kerr)
-		}
-		rows = withRepoKeys(rows, keys)
+		rows = withRepoKeyRecs(rows, stored.repoKeys)
 	}
 	return &leakDocsSetup{situation: s, rows: rows, idx: leakcheck.NewIndex(rows, nil),
 		opts: leakcheck.Options{RepoProjectID: s.ProjectID, ClientRepo: client, TextAllows: allows}}, nil
@@ -582,7 +577,8 @@ var _ leakReader = (*App)(nil)
 // org stores the repo is not linked to (leakScope.NoMeta): indexed without
 // their metadata values (#138).
 func (a *App) leakRows(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, error) {
-	return a.leakRowsCached(ctx, client, expected, shared, noMeta) // leak_rowcache.go (devco:D-1105): built once per store version
+	s, err := a.leakStoredCached(ctx, client, expected, shared, noMeta, false) // leak_rowcache.go (devco:D-1105, D-1106): kept per store version
+	return s.rows, err
 }
 
 // leakRowsFrom is leakRows over any leakReader; a read that fails refuses
@@ -593,9 +589,26 @@ func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []sto
 	// leftovers re-read each table of every other store per list (stores x
 	// tables x stores reads), and a leftover copy is still internal text
 	ctx = engine.WithMovedCopies(engine.EnsureReadSnapshot(ctx))
+	rows, _, err := leakRowsRead(ctx, a, client, expected, shared, noMeta)
+	return rows, err
+}
+
+// leakStoreRead is one store leakRowsRead indexed, as it read it: the
+// cache keeps it to index a changed row file of that store alone
+// (leak_rowcache.go).
+type leakStoreRead struct {
+	name     store.Source
+	label    string
+	withMeta bool
+	keys     map[string]leakKey
+}
+
+// leakRowsRead is leakRowsFrom on a context that already reads one
+// snapshot with the moved copies, also naming every store it indexed.
+func leakRowsRead(ctx context.Context, a leakReader, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, []leakStoreRead, error) {
 	idents, err := a.StoreIdentities(ctx)
 	if err != nil {
-		return nil, leakCannotCheckErr("", err)
+		return nil, nil, leakCannotCheckErr("", err)
 	}
 	attached := make(map[store.Source]bool, len(idents))
 	for _, si := range idents {
@@ -603,17 +616,18 @@ func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []sto
 	}
 	for _, name := range expected {
 		if !attached[name] {
-			return nil, leakCannotCheckErr("store "+string(name)+": never read on this machine", nil)
+			return nil, nil, leakCannotCheckErr("store "+string(name)+": never read on this machine", nil)
 		}
 	}
 	var out []leakcheck.IndexRow
+	var read []leakStoreRead
 	for _, si := range idents {
 		if si.Shareable || shared[si.Name] {
 			continue
 		}
 		class, err := a.StoreClass(ctx, si.Name)
 		if err != nil {
-			return nil, leakCannotCheckErr("", err)
+			return nil, nil, leakCannotCheckErr("", err)
 		}
 		if !leakIndexesClass(class, client) {
 			continue
@@ -621,14 +635,15 @@ func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []sto
 		label := leakStoreLabelPrefix + string(si.Name)
 		keyRows, err := a.List(ctx, si.Name, schema.TableMetaKeys)
 		if err != nil {
-			return nil, leakCannotCheckErr("store "+string(si.Name), err)
+			return nil, nil, leakCannotCheckErr("store "+string(si.Name), err)
 		}
 		keys := leakKeysOf(keyRows)
 		withMeta := !noMeta[si.Name] // #138: no metadata values of a store the repo is not linked to
+		read = append(read, leakStoreRead{name: si.Name, label: label, withMeta: withMeta, keys: keys})
 		for _, t := range CoreTables() {
 			rows, err := a.List(ctx, si.Name, t)
 			if err != nil {
-				return nil, leakCannotCheckErr("store "+string(si.Name), err)
+				return nil, nil, leakCannotCheckErr("store "+string(si.Name), err)
 			}
 			out = append(out, leakIndexRows(rows, t, si.Name, label, keys, withMeta)...)
 		}
@@ -640,11 +655,11 @@ func leakRowsFrom(ctx context.Context, a leakReader, client bool, expected []sto
 		}
 		roster, err := leakRosterRows(ctx, a, si.Name, label)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, roster...)
 	}
-	return out, nil
+	return out, read, nil
 }
 
 // leakRosterRows is the store's roster as actor index rows: each actor's
@@ -710,14 +725,17 @@ func leakIndexesClass(class direction.Class, client bool) bool {
 // foreign-key rule) and drops their names from the internal key names (a
 // key name the client repo defines itself is not a leak there).
 func withRepoKeys(out []leakcheck.IndexRow, repoKeys []row.Row) []leakcheck.IndexRow {
+	return withRepoKeyRecs(out, leakRepoKeysOf(repoKeys))
+}
+
+// withRepoKeyRecs is withRepoKeys over the live key rows as the leak cache
+// keeps them (leakRepoKey).
+func withRepoKeyRecs(out []leakcheck.IndexRow, repoKeys []leakRepoKey) []leakcheck.IndexRow {
 	own := map[string]bool{}
 	for _, k := range repoKeys {
-		if k.Deleted {
-			continue
-		}
-		own[fieldText(k, leakKeyName)] = true
-		out = append(out, leakcheck.IndexRow{ID: k.ID.String(), Table: string(schema.TableMetaKeys), Source: string(store.SourceRepo),
-			RepoKey: true, RepoKeyScope: fieldText(k, leakKeyScope)})
+		own[k.Name] = true
+		out = append(out, leakcheck.IndexRow{ID: k.ID, Table: string(schema.TableMetaKeys), Source: string(store.SourceRepo),
+			RepoKey: true, RepoKeyScope: k.Scope})
 	}
 	for i := range out {
 		if len(out[i].KeyNames) > 0 {

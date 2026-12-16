@@ -1,7 +1,7 @@
 package wire
 
 // leak_rowcache.go — the leak check's index rows, kept between commands
-// (devco:D-1105, hunt H-369).
+// (devco:D-1105, hunt H-369; devco:D-1106, hunt H-370).
 //
 // Why: every `lore check leaks` (the pre-commit hook, and the commit-msg
 // hook even for a one-line message) listed every core table of every
@@ -9,16 +9,32 @@ package wire
 // clones, and normalised every row's text again. In a client repo linked
 // to a team store of ~10k rows that was minutes per call on a laptop, so
 // every commit took two of them. The rows only change when a store does,
-// so they are built once per store version and read back from one file.
+// so they are kept in one file per repo and its choices (D-1105).
 //
-// The key holds everything the rows are built from: lore's index format
-// and binary, whether the repo is a client repo, the stores the check
-// leaves out (shared, without metadata), and per attached store its name,
-// id, folder, class and version. A store's version is its clone's HEAD
-// commit plus every file `git status` lists in it with its size and
-// modification time, so a row written, pulled, hand-edited or deleted
-// rebuilds the rows. A store that is not a git clone, or a read that lays
-// an open stage over the store, is never cached: it is read as before.
+// H-370: telling whether the kept rows still held opened every attached
+// store (to list them, with their branch layers and history), and every
+// sync that brought one teammate's note built all the rows again: ~7 s
+// warm and ~38 s cold on a store of ~10,600 commits and ~220 layer refs.
+// Now the kept file records what it was built from (storesnap.go: the
+// config files and one `git status` per store clone) and the stores it
+// read (clone, folder, label, metadata keys), so:
+//
+//	same snapshot            the kept rows, no store opened, no row read
+//	a clone moved or edited  the row files that changed (git diff between
+//	                         the two HEADs, and what git status lists) are
+//	                         read from the clone and their rows added; a
+//	                         changed file of another kind (metadata keys,
+//	                         allows, roster, policies, a folder or store
+//	                         file) or a branch layer that moved under a
+//	                         read through it builds everything again
+//	config changed           everything built again, from the open stores
+//
+// A changed note keeps its earlier version in the index next to the new
+// one until the next full build: an earlier text was internal too, and an
+// edit lore holds back (the store's authority) still shows that text to
+// everyone, so dropping it could let it through. A store that is not a git
+// clone, or a read that lays an open stage over the store, is never kept:
+// it is read as before.
 //
 // The file is written through a temporary file and a rename, so two hooks
 // running at once never read half a file; one that cannot be read or
@@ -33,13 +49,17 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
+	"github.com/thesatellite-ai/lore/model/row"
+	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -53,124 +73,321 @@ const leakRowsCacheDir = "leakindex"
 const leakRowsKeep = 16 // homelayout.go names the number
 
 // leakRowsFormat is the layout of a cached file and of the rows in it;
-// raise it whenever leakIndexRows, leakRosterRows or leakcheck.IndexRow
-// change what they hold, so an old file is never read as a new one.
-const leakRowsFormat = 1
+// raise it whenever leakIndexRows, leakRosterRows, leakcheck.IndexRow or
+// leakRowsFile change what they hold, so an old file is never read as a
+// new one.
+const leakRowsFormat = 2
 
-// leakRowsFile is one cached file: the key it was built for and the rows.
+// leakGrowthMax is how many times the rows of the last full build the
+// kept rows may grow to by added versions of changed notes before the next
+// change builds them all again (the earlier versions go then).
+const leakGrowthMax = 2
+
+// leakRowsFile is one cached file: the scope it was built for, what it was
+// built from, the stores it read and the rows.
 type leakRowsFile struct {
 	Format int
-	Key    string
-	Rows   []leakcheck.IndexRow
+	Scope  string
+	Snap   storeSnap
+	// Stores are the stores the rows were read from (indexed ones only).
+	Stores []leakStoreRec
+	// Layered: some indexed store was read through a branch layer, so a
+	// moved layer ref changes its rows.
+	Layered bool
+	// Built is how many rows the last full build made (leakGrowthMax).
+	Built int
+	Rows  []leakcheck.IndexRow
+	// Allows are the text allows of the indexed stores before
+	// leakcheck.ResolveTextAllows (which reads Rows), RepoKeys the repo's
+	// live key rows (a client repo only).
+	Allows   []leakcheck.TextAllow
+	RepoKeys []leakRepoKey
 }
 
-// leakRowsCached is leakRowsFrom read through the on-disk cache: the rows
-// of the last call when no attached store changed since, else built again
-// and kept for the next call.
-func (a *App) leakRowsCached(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) ([]leakcheck.IndexRow, error) {
-	key, ok := a.leakRowsKey(ctx, client, expected, shared, noMeta)
-	if !ok {
-		return leakRowsFrom(ctx, a, client, expected, shared, noMeta)
-	}
-	path := a.leakRowsCachePath(key)
-	if rows, hit := readLeakRowsFile(path, key.full); hit {
-		return rows, nil
-	}
-	rows, err := leakRowsFrom(ctx, a, client, expected, shared, noMeta)
-	if err != nil {
-		return nil, err
-	}
-	leakcheck.PrepareWindows(rows) // kept with the rows: the next call never normalises their text again
-	writeLeakRowsFile(path, key.full, rows)
-	return rows, nil
+// leakStoreRec is one indexed store as the rows were read from it.
+type leakStoreRec struct {
+	Name     store.Source
+	Dir      string // the store clone
+	Folder   string // the folder attached, rowfs.FolderRoot for the root
+	Label    string
+	WithMeta bool
+	Keys     map[string]leakKeyRec
 }
 
-// leakRowsKeyed is a cache key: scope names the file (the repo, its
-// choices and the set of stores, without their versions; two repos never
-// overwrite each other's file), full is checked against the file's own key
-// (scope plus every store's version).
-type leakRowsKeyed struct {
-	scope string
-	full  string
+// leakKeyRec is leakKey as the cache file keeps it.
+type leakKeyRec struct {
+	Type                string
+	Internal, Sensitive bool
 }
 
-// leakRowsKey is the cache key of a leakRowsFrom call; ok is false when
-// the call must not be cached (a store that is not a git clone, an
-// expected store that is not attached, a read over an open stage, or a
-// state that cannot be read).
-func (a *App) leakRowsKey(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool) (leakRowsKeyed, bool) {
-	if engine.ReadsStage(ctx) {
-		return leakRowsKeyed{}, false
-	}
-	idents, err := a.StoreIdentities(ctx)
-	if err != nil {
-		return leakRowsKeyed{}, false
-	}
-	attached := make(map[store.Source]bool, len(idents))
-	for _, si := range idents {
-		attached[si.Name] = true
-	}
-	for _, name := range expected {
-		if !attached[name] {
-			return leakRowsKeyed{}, false // leakRowsFrom refuses it
-		}
-	}
-	var scope strings.Builder
-	scope.WriteString("repo " + a.projectDir() + "\nclient " + strconv.FormatBool(client) + "\n")
-	versions := map[string]string{} // clone folder -> its version, read once per clone
-	var full strings.Builder
-	full.WriteString("format " + strconv.Itoa(leakRowsFormat) + "\nbinary " + a.opts.Version + " " + executableStamp() + "\n")
-	for _, si := range idents {
-		class, err := a.StoreClass(ctx, si.Name)
-		if err != nil {
-			return leakRowsKeyed{}, false
-		}
-		dir, branch, folder, isGit := a.storeClone(ctx, si.Name)
-		if !isGit {
-			return leakRowsKeyed{}, false
-		}
-		v, seen := versions[dir]
-		if !seen {
-			if v, ok := cloneVersion(ctx, dir); ok {
-				versions[dir] = v
-			} else {
-				return leakRowsKeyed{}, false
-			}
-			v = versions[dir]
-		}
-		scope.WriteString("store " + string(si.Name) + " " + si.ID + " " + si.Folder + " " + strconv.FormatBool(si.Shareable) +
-			" " + string(class) + " " + dir + " " + branch + " " + folder +
-			" shared=" + strconv.FormatBool(shared[si.Name]) + " nometa=" + strconv.FormatBool(noMeta[si.Name]) + "\n")
-		full.WriteString(dir + " " + v + "\n")
-	}
-	full.WriteString("repo " + repoDataStamp(a.projectDir()) + "\n")
-	s := scope.String()
-	return leakRowsKeyed{scope: hashHex(s), full: hashHex(s + full.String())}, true
+// leakRepoKey is one live key row of the checked repo (withRepoKeys).
+type leakRepoKey struct {
+	ID, Name, Scope string
 }
 
-// cloneVersion is the version of the git clone at dir: its HEAD commit and
-// every path `git status` lists (changed, staged, untracked) with its size
-// and modification time, hashed. ok is false when git cannot answer.
-func cloneVersion(ctx context.Context, dir string) (string, bool) {
-	head, err := gitRun{dir: dir, args: []string{"rev-parse", "--verify", "-q", "HEAD"}}.output(ctx)
-	if err != nil {
-		return "", false
-	}
-	st, err := gitRun{dir: dir, args: []string{"--no-optional-locks", "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z",
-		"--untracked-files=all", "--no-renames", "--ignore-submodules=all"}}.output(ctx)
-	if err != nil {
-		return "", false
-	}
-	var b strings.Builder
-	b.WriteString(strings.TrimSpace(string(head)) + "\n")
-	for _, ent := range bytes.Split(st, []byte{0}) {
-		if len(ent) < 4 {
+// leakStored is what a leak setup reads from the stores, kept or built.
+type leakStored struct {
+	rows     []leakcheck.IndexRow
+	allows   []leakcheck.TextAllow // resolved against rows
+	repoKeys []leakRepoKey
+}
+
+// leakIncrementalTables are the tables whose changed rows are read alone:
+// their rows add text to the index and nothing else. A change in any other
+// table (metadata keys, allows, policies, the roster) builds everything.
+var leakIncrementalTables = func() map[string]bool {
+	out := map[string]bool{}
+	for _, t := range CoreTables() {
+		switch t {
+		case schema.TableMetaKeys, schema.TableSecretAllows, schema.TablePolicies:
 			continue
 		}
-		p := string(ent[3:])
-		b.WriteString(string(ent) + " " + fileStamp(filepath.Join(dir, filepath.FromSlash(p))) + "\n")
+		out[t.String()] = true
 	}
-	return hashHex(b.String()), true
+	return out
+}()
+
+// leakStoredCached is the store-derived part of a leak setup (see the file
+// comment): kept, brought up to date from the changed row files, or built
+// from the open stores. repoKeys reads the repo's own key rows too (a
+// client repo).
+func (a *App) leakStoredCached(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) (leakStored, error) {
+	if engine.ReadsStage(ctx) {
+		return a.leakStoredBuild(ctx, client, expected, shared, noMeta, repoKeys)
+	}
+	scope := a.leakScopeKey(client, expected, shared, noMeta, repoKeys)
+	path := filepath.Join(a.opts.Home, cacheDir, leakRowsCacheDir, scope[:32]+".gob")
+	if f, ok := readLeakRowsFile(path, scope); ok {
+		if d, ok := a.snapCompare(ctx, f.Snap); ok {
+			if d.Same {
+				return f.stored(), nil
+			}
+			if a.leakRowsUpdate(&f, d) {
+				writeLeakRowsFile(path, f)
+				return f.stored(), nil
+			}
+		}
+	}
+	f, ok, err := a.leakRowsFull(ctx, client, expected, shared, noMeta, repoKeys)
+	if err != nil {
+		return leakStored{}, err
+	}
+	if ok {
+		f.Scope = scope
+		writeLeakRowsFile(path, f)
+	}
+	return f.stored(), nil
+}
+
+// stored is the setup part f keeps.
+func (f leakRowsFile) stored() leakStored {
+	return leakStored{rows: f.Rows, allows: leakcheck.ResolveTextAllows(slices.Clone(f.Allows), f.Rows), repoKeys: f.RepoKeys}
+}
+
+// leakScopeKey names a call's file: the repo and the call's own choices
+// (what the stores are and their versions are in the file's snapshot).
+func (a *App) leakScopeKey(client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) string {
+	var b strings.Builder
+	b.WriteString("format " + strconv.Itoa(leakRowsFormat) + "\nrepo " + a.projectDir() + "\nclient " + strconv.FormatBool(client) + "\nrepokeys " + strconv.FormatBool(repoKeys) + "\n")
+	names := make([]string, 0, len(expected))
+	for _, n := range expected {
+		names = append(names, string(n))
+	}
+	sort.Strings(names)
+	b.WriteString("expected " + strings.Join(names, ",") + "\n")
+	for _, m := range []struct {
+		label string
+		set   map[store.Source]bool
+	}{{"shared", shared}, {"nometa", noMeta}} {
+		var on []string
+		for n, v := range m.set {
+			if v {
+				on = append(on, string(n))
+			}
+		}
+		sort.Strings(on)
+		b.WriteString(m.label + " " + strings.Join(on, ",") + "\n")
+	}
+	a.mu.Lock()
+	for _, x := range a.extra {
+		b.WriteString("extra " + string(x.Name) + " " + x.URL + " " + x.Folder + " " + x.Branch + "\n")
+	}
+	a.mu.Unlock()
+	return hashHex(b.String())
+}
+
+// leakStoredBuild reads the setup part from the open stores, keeping
+// nothing (a read over an open stage).
+func (a *App) leakStoredBuild(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) (leakStored, error) {
+	f, _, err := a.leakRowsFull(ctx, client, expected, shared, noMeta, repoKeys)
+	if err != nil {
+		return leakStored{}, err
+	}
+	return f.stored(), nil
+}
+
+// leakRowsFull builds the file from the open stores; ok is false when it
+// must not be kept (a store that is not a git clone, or a snapshot that
+// cannot be read). The snapshot is taken before the rows are read, so a
+// change during the build is a change for the next call.
+func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.Source, shared, noMeta map[store.Source]bool, repoKeys bool) (leakRowsFile, bool, error) {
+	f := leakRowsFile{Format: leakRowsFormat}
+	dirs, layered, cacheable := a.leakCloneDirs(ctx)
+	var snapOK bool
+	if cacheable {
+		f.Snap, snapOK = a.snapOf(ctx, dirs)
+	}
+	ctx = engine.WithMovedCopies(engine.EnsureReadSnapshot(ctx))
+	rows, read, err := leakRowsRead(ctx, a, client, expected, shared, noMeta)
+	if err != nil {
+		return leakRowsFile{}, false, err
+	}
+	raw, err := leakTextAllowsRaw(ctx, a, rows)
+	if err != nil {
+		return leakRowsFile{}, false, err
+	}
+	if repoKeys {
+		keys, kerr := a.List(ctx, store.SourceRepo, schema.TableMetaKeys)
+		if kerr != nil {
+			return leakRowsFile{}, false, leakCannotCheckErr("the repo's key rows", kerr)
+		}
+		f.RepoKeys = leakRepoKeysOf(keys)
+	}
+	leakcheck.PrepareWindows(rows) // kept with the rows: the next call never normalises their text again
+	f.Rows, f.Allows, f.Built, f.Layered = rows, raw, len(rows), layered
+	for _, r := range read {
+		dir, _, folder, isGit := a.storeClone(ctx, r.name)
+		if !isGit {
+			cacheable = false
+			break
+		}
+		if folder == "" {
+			folder = rowfs.FolderRoot
+		}
+		rec := leakStoreRec{Name: r.name, Dir: dir, Folder: folder, Label: r.label, WithMeta: r.withMeta, Keys: map[string]leakKeyRec{}}
+		for id, k := range r.keys {
+			rec.Keys[id] = leakKeyRec{Type: k.typ, Internal: k.internal, Sensitive: k.sensitive}
+		}
+		f.Stores = append(f.Stores, rec)
+	}
+	return f, cacheable && snapOK, nil
+}
+
+// leakCloneDirs is the clone of every attached store (the repo's own
+// checkout aside: the config stamp covers its .lore files), whether some
+// store is read through an isolated branch layer, and whether every store
+// is a git clone (cacheable).
+func (a *App) leakCloneDirs(ctx context.Context) (dirs []string, layered, cacheable bool) {
+	st, err := a.state(ctx)
+	if err != nil {
+		return nil, false, false
+	}
+	for _, name := range st.eng.Stores() {
+		if name == store.SourceRepo {
+			continue
+		}
+		b := st.byName[name]
+		gb := gitOf(b)
+		if gb == nil || !gb.CloneMode() {
+			return nil, false, false
+		}
+		dirs = append(dirs, gb.Dir())
+		if lb := layerOf(b); lb != nil {
+			if iso, ierr := lb.isolated(ctx); ierr != nil || iso {
+				layered = true
+			}
+		}
+	}
+	slices.Sort(dirs)
+	return slices.Compact(dirs), layered, true
+}
+
+// leakRowsUpdate brings f up to date with the changes d names by reading
+// the changed row files alone; false when only a full build can (see the
+// file comment).
+func (a *App) leakRowsUpdate(f *leakRowsFile, d snapDelta) bool {
+	if f.Layered && len(d.RefsMoved) > 0 {
+		return false
+	}
+	type place struct{ dir, folder string }
+	byPlace := map[place][]*leakStoreRec{}
+	for i := range f.Stores {
+		s := &f.Stores[i]
+		byPlace[place{s.Dir, s.Folder}] = append(byPlace[place{s.Dir, s.Folder}], s)
+	}
+	type have struct{ src, table, id string }
+	known := map[have][]int{}
+	for i, r := range f.Rows {
+		k := have{r.Source, r.Table, r.ID}
+		known[k] = append(known[k], i)
+	}
+	var added []leakcheck.IndexRow
+	for dir, paths := range d.Paths {
+		for _, p := range paths {
+			folder, rel, ok := rowfs.LayoutStore.SplitRowPath(p)
+			if !ok {
+				return false // a folder, store or setup file: what attaches or how may have changed
+			}
+			recs := byPlace[place{dir, folder}]
+			if len(recs) == 0 {
+				continue // a folder no indexed store reads
+			}
+			table, _, _ := rowfs.ParseRowPath(rel)
+			if !leakIncrementalTables[table.String()] {
+				return false
+			}
+			doc, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue // removed: its rows stay until the next full build (see the file comment)
+				}
+				return false
+			}
+			sr, err := rowfs.DecodeRowFile(rel, doc)
+			if err != nil {
+				return false // a row file lore cannot read: the full build says why
+			}
+			r, err := sr.Decode()
+			if err != nil {
+				return false
+			}
+			for _, rec := range recs {
+				keys := make(map[string]leakKey, len(rec.Keys))
+				for id, k := range rec.Keys {
+					keys[id] = leakKey{typ: k.Type, internal: k.Internal, sensitive: k.Sensitive}
+				}
+				for _, ir := range leakIndexRows([]row.Row{r}, table, rec.Name, rec.Label, keys, rec.WithMeta) {
+					if !slices.ContainsFunc(known[have{ir.Source, ir.Table, ir.ID}], func(i int) bool { return sameIndexText(f.Rows[i], ir) }) {
+						added = append(added, ir)
+					}
+				}
+			}
+		}
+	}
+	if len(f.Rows)+len(added) > leakGrowthMax*max(f.Built, 1)+1000 {
+		return false // many edited notes: a full build drops their earlier versions
+	}
+	leakcheck.PrepareWindows(added)
+	f.Rows = append(f.Rows, added...)
+	f.Snap = d.Now
+	return true
+}
+
+// sameIndexText reports whether two index rows of one note hold the same
+// text and tokens (an unchanged note whose file was only touched).
+func sameIndexText(a, b leakcheck.IndexRow) bool {
+	return slices.Equal(a.Texts, b.Texts) && slices.Equal(a.Tokens, b.Tokens) && slices.Equal(a.KeyNames, b.KeyNames)
+}
+
+// leakRepoKeysOf is the live key rows of the repo as the cache keeps them.
+func leakRepoKeysOf(keys []row.Row) []leakRepoKey {
+	var out []leakRepoKey
+	for _, k := range keys {
+		if !k.Deleted {
+			out = append(out, leakRepoKey{ID: k.ID.String(), Name: fieldText(k, leakKeyName), Scope: fieldText(k, leakKeyScope)})
+		}
+	}
+	return out
 }
 
 // fileStamp is a file's size and modification time ("-" when it is gone),
@@ -200,30 +417,25 @@ func hashHex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// leakRowsCachePath is the cached file of a key's scope.
-func (a *App) leakRowsCachePath(k leakRowsKeyed) string {
-	return filepath.Join(a.opts.Home, cacheDir, leakRowsCacheDir, k.scope[:32]+".gob")
-}
-
-// readLeakRowsFile reads the rows cached at path for key; hit is false for
-// a missing, unreadable, older or other-key file.
-func readLeakRowsFile(path, key string) ([]leakcheck.IndexRow, bool) {
+// readLeakRowsFile reads the file kept at path for scope; ok is false for
+// a missing, unreadable, older or other-scope file.
+func readLeakRowsFile(path, scope string) (leakRowsFile, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return leakRowsFile{}, false
 	}
 	var f leakRowsFile
-	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&f); err != nil || f.Format != leakRowsFormat || f.Key != key {
-		return nil, false
+	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&f); err != nil || f.Format != leakRowsFormat || f.Scope != scope {
+		return leakRowsFile{}, false
 	}
-	return f.Rows, true
+	return f, true
 }
 
-// writeLeakRowsFile keeps rows for key at path. Best effort: a cache that
-// cannot be written only makes the next call build the rows again.
-func writeLeakRowsFile(path, key string, rows []leakcheck.IndexRow) {
+// writeLeakRowsFile keeps f at path. Best effort: a cache that cannot be
+// written only makes the next call build the rows again.
+func writeLeakRowsFile(path string, f leakRowsFile) {
 	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(leakRowsFile{Format: leakRowsFormat, Key: key, Rows: rows}); err != nil {
+	if err := gob.NewEncoder(&buf).Encode(f); err != nil {
 		return
 	}
 	if writeFileAtomic(path, buf.Bytes(), 0o600) == nil { // best effort, see above

@@ -122,7 +122,9 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 	if len(docs) == 0 {
 		return nil, nil
 	}
-	sc, err := a.HookScanner(ctx)
+	// hooksecrets_kept.go (devco:D-1106): the stores' rules and the linked
+	// folder's allows as kept, read from the open stores only when changed
+	sc, linked, err := a.hookSecretInputs(ctx)
 	if err != nil {
 		return nil, errs.Wrap(errs.LeakBlocked, "cannot check for secrets: the scanner could not be built: "+err.Error(), err)
 	}
@@ -130,11 +132,11 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 	if err != nil {
 		return nil, err
 	}
-	linked := a.linkedAllows(ctx)
 	allows.entries = append(allows.entries, linked.entries...)
 	_, isGit, inStore := rowfs.StoreTop(root)
 	inStore = inStore && isGit
-	saves := a.secretsAllowSaves(ctx)
+	// asked only for a finding's hint: it opens the stores
+	saves := sync.OnceValue(func() bool { return a.secretsAllowSaves(ctx) })
 	paths := make([]string, 0, len(docs))
 	for p := range docs {
 		paths = append(paths, p)
@@ -167,7 +169,7 @@ func (a *App) hookSecrets(ctx context.Context, root, where string, docs map[stri
 			case isCommitMessageDoc(p):
 				k.message = true
 				lines = append(lines, "      fix: "+messageFix(where))
-			case l != "" && !saves && !isRowDocPath(p, inStore):
+			case l != "" && !isRowDocPath(p, inStore) && !saves():
 				// devco D-870: lore is not set up here, so `lore secrets
 				// allow` refuses (E_NOT_A_STORE); the repo's .gitleaksignore,
 				// which this check reads from the index, is the way

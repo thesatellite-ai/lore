@@ -55,6 +55,65 @@ func ancestors(objs *objectStore, starts []string) (map[string]bool, bool) {
 	return seen, true
 }
 
+// isAncestor reports whether commit a is an ancestor of commit b (a != b),
+// walking from both ends one commit at a time: the walk from b ends when
+// it meets a (yes); the walk from a ends when it meets b, since then b is
+// an ancestor of a and a cannot be one of b (no). ok is false past
+// maxWalk or on an unreadable commit (git answers then).
+//
+// Why (devco:D-1106, hunt H-370): the org lookup of every commit hook asks
+// whether a store clone's branch is behind its remote copy; while a write
+// waits to be pushed it is ahead, and the walk from b alone visited the
+// whole history (10,600 commits in the reported store, ~0.1 s here and a
+// git process past maxWalk) to say no. Ahead or behind by a few commits,
+// both walks now stop after a few.
+func isAncestor(objs *objectStore, a, b string) (yes, ok bool) {
+	type walk struct {
+		seen  map[string]bool
+		queue []string
+	}
+	fromA := &walk{seen: map[string]bool{a: true}, queue: []string{a}}
+	fromB := &walk{seen: map[string]bool{b: true}, queue: []string{b}}
+	step := func(w *walk, target string) (found, done, ok bool) {
+		if len(w.queue) == 0 {
+			return false, true, true
+		}
+		id := w.queue[0]
+		w.queue = w.queue[1:]
+		ps, ok := parents(objs, id)
+		if !ok {
+			return false, false, false
+		}
+		for _, p := range ps {
+			if p == target {
+				return true, false, true
+			}
+			if !w.seen[p] {
+				w.seen[p] = true
+				w.queue = append(w.queue, p)
+			}
+		}
+		return false, false, true
+	}
+	for len(fromA.seen)+len(fromB.seen) <= 2*maxWalk {
+		found, doneB, ok := step(fromB, a)
+		switch {
+		case !ok:
+			return false, false
+		case found:
+			return true, true
+		case doneB:
+			return false, true // every ancestor of b seen, a not among them
+		}
+		if found, _, ok = step(fromA, b); !ok {
+			return false, false
+		} else if found {
+			return false, true // b is below a
+		}
+	}
+	return false, false
+}
+
 // commitArg resolves a full id or ref to a commit id.
 func commitArg(r *repo, a string) (string, bool) {
 	res := r.resolve(a + "^{commit}")
@@ -136,11 +195,11 @@ func mergeBase(r *repo, args []string) (Reply, bool) {
 		if a == b {
 			return Reply{}, true
 		}
-		anc, ok := ancestors(objs, []string{b})
-		if !ok {
+		yes, ok := isAncestor(objs, a, b)
+		switch {
+		case !ok:
 			return Reply{}, false
-		}
-		if anc[a] {
+		case yes:
 			return Reply{}, true
 		}
 		return Reply{Code: 1}, true
