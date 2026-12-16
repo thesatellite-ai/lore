@@ -327,7 +327,9 @@ func (f *retryEnv) FixIn(_ context.Context, root string, _ bool, p Prep) RepoRes
 // (the shared-key merge, beside other repos writing the same store) runs
 // once more after the others, alone, still confirmed and fetching its own
 // store clones; its second block replaces the first and says so. A dry
-// run and --jobs 1 never run a repo twice.
+// run and --jobs 1 never run a repo twice. The runs side by side wait
+// their turn for a store lock (Prep.Beside, devco:D-1102); alone they do
+// not need to.
 func TestAllRetriesFailedRepairAlone(t *testing.T) {
 	env := &retryEnv{fakeEnv: fakeEnv{roots: []string{"/w/a", "/w/shared", "/w/c"}}, calls: map[string][]Prep{}}
 	out, err := Run(op.WithConfirmed(context.Background(), true), env, RunIn{All: true, Jobs: 3})
@@ -336,6 +338,11 @@ func TestAllRetriesFailedRepairAlone(t *testing.T) {
 	}
 	if got := env.calls["/w/shared"]; len(got) != 2 || !got[1].Yes || got[1].NoFetch || !got[0].NoFetch {
 		t.Fatalf("/w/shared runs %+v; want two, the second confirmed and fetching for itself", got)
+	}
+	// devco:D-1102: the first runs, side by side, wait their turn for a
+	// store lock (Beside); the second, alone, keeps the normal wait
+	if got := env.calls["/w/shared"]; !got[0].Beside || got[1].Beside || !env.calls["/w/a"][0].Beside {
+		t.Fatalf("/w/shared runs %+v, /w/a %+v; want Beside on the runs side by side only", got, env.calls["/w/a"])
 	}
 	if len(env.calls["/w/a"]) != 1 || len(env.calls["/w/c"]) != 1 {
 		t.Fatalf("other repos ran again: %+v", env.calls)
@@ -359,6 +366,9 @@ func TestAllRetriesFailedRepairAlone(t *testing.T) {
 		}
 		if n := len(env.calls["/w/shared"]); n != 1 {
 			t.Fatalf("%+v ran the repo %d times", in, n)
+		}
+		if env.calls["/w/shared"][0].Beside {
+			t.Fatalf("%+v: one repo or --jobs 1 runs nothing beside it, yet Beside is set", in)
 		}
 	}
 }

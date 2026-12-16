@@ -974,6 +974,9 @@ func (a *App) unreachableGuard(ctx context.Context, st *state, target store.Sour
 	if err, ok := st.unreachable[target]; ok {
 		return err
 	}
+	if first, ok := onlyGoneStores(st.unreachable); ok {
+		return goneGuard(ctx, a.opts, target, st.unreachable[first])
+	}
 	names := make([]string, 0, len(st.unreachable))
 	for n := range st.unreachable {
 		names = append(names, string(n))

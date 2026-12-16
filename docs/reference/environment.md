@@ -125,6 +125,7 @@ rul_2537…6bbb [must/always] Posts go out on Tuesdays [shared/blog]
 | `LORE_READ_ONLY` | `1` refuses every write in this shell with `E_READ_ONLY`, like `--read-only`; lore also takes no lock and changes no git settings. Useful in CI |
 | `LORE_ALLOW_ROOT` | `1` lets lore run as the root user. Refused by default, because files made as root stay unwritable for you (`E_ROOT_REFUSED`) |
 | `LORE_ALLOW_NETWORK_FS` | `1` lets the database sit on a network or cloud-synced drive. Refused by default, because the database file can break silently there (`E_NETWORK_FS`) |
+| `LORE_LOCK_WAIT` | a longer wait for a store lock (a Go duration up to `10m`, e.g. `5m`), for every store this command opens: when it is longer than `store.lock_timeout` (30 s by default) the command waits that long for another lore command's turn before `E_STORE_LOCKED`; a shorter or invalid value changes nothing. `lore fix --all` sets `5m` for the repos it runs side by side, which share your personal store and the org stores and take their locks in turns |
 | `LORE_NO_STALE_WARN` | ignored in 0.1.18: there is no "run `lore setup` again" warning to hide (the local cache is kept in step by lore itself); still accepted so older CI scripts run |
 
 <!-- example: reference#read-only only=1 -->

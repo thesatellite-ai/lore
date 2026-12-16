@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/lockholder"
@@ -17,6 +18,30 @@ import (
 // failing with E_STORE_LOCKED (`store.lock_timeout`, spec 6.2).
 // ds:def id=sync-locktimeout-yztbqwrs owner=@khanakia stability=stable desc="how long a write waits for the store lock (store.lock_timeout default)"
 const DefaultLockTimeout = 30 * time.Second
+
+// EnvLockWait lengthens every store lock wait of this process (never a
+// try, WithTryWait) to the duration it names, when that is longer than
+// the wait the store or store.lock_timeout gives. Why (devco:D-1102): lore
+// fix --all runs each repo in its own lore process beside the others, and
+// repos sharing a store (the personal store, an org store) take its lock
+// in turns; a repo whose turn came after 30 s failed E_STORE_LOCKED
+// although nothing was wrong. The parent sets it for its children; a
+// person can set it for one command too.
+const EnvLockWait = "LORE_LOCK_WAIT"
+
+// MaxLockWait caps LORE_LOCK_WAIT, as store.lock_timeout is capped: a typo
+// must not hang a command for hours behind a stuck lock.
+const MaxLockWait = 10 * time.Minute
+
+// EnvLockWaitOf is the wait LORE_LOCK_WAIT's value v names: a Go duration
+// in (0, MaxLockWait]; anything else is 0 (no change).
+func EnvLockWaitOf(v string) time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil || d <= 0 || d > MaxLockWait {
+		return 0
+	}
+	return d
+}
 
 // lockPoll is how often a waiting writer retries the OS lock. Short,
 // because writers in one process are already queued on the in-process gate

@@ -34,18 +34,27 @@ func LockClone(ctx context.Context, dir string) (context.Context, func(), error)
 }
 
 // TryLockClone is LockClone waiting at most wait (a reader that can use
-// the clone as it is when a writer holds it: the org link index's fetch).
+// the clone as it is when a writer holds it: the org link index's fetch,
+// an early fetch, the maintenance pass). Unlike LockClone it never makes
+// the clone's folders: a reader of a clone that is gone (a failed first
+// clone removed it after the reader listed it) gets E_NOT_FOUND instead
+// of an empty .git made again under the stores folder (devco:D-1104).
 func TryLockClone(ctx context.Context, dir string, wait time.Duration) (context.Context, func(), error) {
+	if !isDir(PathsOf(dir).GitDir) {
+		return ctx, nil, errs.New(errs.NotFound, "git: "+dir+" is no store clone (no .git folder), so there is nothing to lock")
+	}
 	return lockClone(ctx, dir, wait)
 }
 
-// lockClone is LockClone with a wait (0 = rowfs's default lock timeout).
+// lockClone is LockClone with a try wait (0 = rowfs's default lock
+// timeout, which LORE_LOCK_WAIT may lengthen).
 func lockClone(ctx context.Context, dir string, wait time.Duration) (context.Context, func(), error) {
 	p := PathsOf(dir)
 	if err := os.MkdirAll(p.StateDir, cloneDirMode); err != nil {
 		return ctx, nil, errs.FileIO("create the clone state folder", p.StateDir, err)
 	}
-	root, err := rowfs.Open(dir, rowfs.WithLockPath(p.Lock), rowfs.WithAllowNetworkFS(true), rowfs.WithLockTimeout(wait))
+	// a wait given is a try (TryLockClone): LORE_LOCK_WAIT leaves it short
+	root, err := rowfs.Open(dir, rowfs.WithLockPath(p.Lock), rowfs.WithAllowNetworkFS(true), rowfs.WithTryWait(wait))
 	if err != nil {
 		return ctx, nil, err
 	}

@@ -179,7 +179,12 @@ func OpenClone(ctx context.Context, remote, dir, folder string, o store.OpenOpti
 	if err != nil {
 		return nil, err
 	}
-	err = b.setup(ctx, remote)
+	// asked under the lock: no HEAD yet means this open makes the clone,
+	// and a failed first clone leaves no folder behind (failedclone.go)
+	first := !cfg.own && !exists(filepath.Join(dir, gitDirName, headFileName))
+	if err = b.setup(ctx, remote); err != nil && first {
+		dropFailedClone(dir)
+	}
 	if err = releaseKeep(err, lock); err != nil {
 		return nil, err
 	}
@@ -478,7 +483,14 @@ func (b *Backend) ensureRemote(ctx context.Context, remote string) error {
 // no commit for an empty store. The branch tracks origin, so a plain
 // `git pull` in the clone works.
 func (b *Backend) checkout(ctx context.Context) error {
-	head, fetchErr := b.openFetch(ctx, b.work)
+	head, fetchErr := b.openFetch(context.WithValue(ctx, firstOpenKey{}, true), b.work)
+	if fetchErr == nil && fetchesNothing(ctx) && !CloneFetched(b.work) {
+		// devco:D-1104: a run that fetches nothing (offline, a CI read) knows
+		// nothing of a store this clone never fetched; reading the skipped
+		// fetch as "the store is empty" would make an empty clone with a
+		// new branch of a store that was never reached
+		fetchErr = errs.Wrap(errs.Offline, "git: this run fetches nothing, and the store was never fetched here", errOffline)
+	}
 	if fetchErr != nil && !isOffline(fetchErr) {
 		return fetchErr
 	}
@@ -632,16 +644,17 @@ func (b *Backend) fetchSucceeded(ctx context.Context, dir string) {
 // its result the way fetch documents: stamp on success or on a missing
 // remote ref, errOffline for any other failure git reported.
 func (b *Backend) runFetch(ctx context.Context, dir string, args ...string) error {
-	if gitenv.NoStoreFetch(os.Environ()) || NoFetch(ctx) {
-		// LORE_NO_STORE_FETCH (or LORE_NO_FETCH): the parent fetched this
-		// clone moments ago;
-		// LORE_OFFLINE, or a CI read (WithNoFetch, devco O-7): this run
-		// reads what is on disk. Either way the
-		// tracking refs there are what the store reads, and no stamp is
-		// written (nothing was fetched by this process).
+	if fetchSkipped(ctx, dir) {
+		// LORE_NO_STORE_FETCH: the parent fetched this clone moments ago;
+		// a CI read (WithNoFetch, devco O-7): this run reads what is on
+		// disk. Either way the tracking refs there are what the store
+		// reads, and no stamp is written (nothing was fetched by this
+		// process).
 		return nil
 	}
-	_, err := b.git.run(ctx, call{dir: dir, args: args})
+	// a clone's first fetch is not one the parent of a fix --all child
+	// made: the runner lets it through LORE_NO_STORE_FETCH (only)
+	_, err := b.git.run(ctx, call{dir: dir, args: args, firstFetch: firstOpenFetch(ctx, dir)})
 	if err == nil {
 		b.fetchSucceeded(ctx, dir)
 		return nil
@@ -654,6 +667,34 @@ func (b *Backend) runFetch(ctx context.Context, dir string, args ...string) erro
 		return nil
 	}
 	return errs.Wrap(errs.Offline, "git: fetch the store", errors.Join(errOffline, err))
+}
+
+// fetchSkipped reports whether this run makes no fetch of the clone at
+// dir: a run that fetches nothing (fetchesNothing), or LORE_NO_STORE_FETCH
+// (a `lore fix --all` child: the parent fetched every clone once) except
+// for the first open of a clone that never fetched: that is no clone the
+// parent fetched, so its fetch runs (devco:D-1104: skipping it read the
+// store as empty and made an empty clone with a new branch).
+func fetchSkipped(ctx context.Context, dir string) bool {
+	return fetchesNothing(ctx) || (gitenv.NoStoreFetch(os.Environ()) && !firstOpenFetch(ctx, dir))
+}
+
+// firstOpenKey marks the fetch of a clone's first open (checkout).
+type firstOpenKey struct{}
+
+// firstOpenFetch reports the fetch of a first open (checkout, the clone's
+// HEAD still on the pending branch) of a clone that never fetched: the one
+// fetch LORE_NO_STORE_FETCH lets through.
+func firstOpenFetch(ctx context.Context, dir string) bool {
+	first, _ := ctx.Value(firstOpenKey{}).(bool)
+	return first && !CloneFetched(dir)
+}
+
+// fetchesNothing reports a run that reaches no remote at all: LORE_OFFLINE,
+// LORE_NO_FETCH or a CI read (WithNoFetch). Such a run reads what is on
+// disk, and has nothing to read of a store it never fetched.
+func fetchesNothing(ctx context.Context) bool {
+	return gitenv.NoFetch(os.Environ()) || NoFetch(ctx)
 }
 
 // headsRefspec maps every remote branch onto its tracking branch.

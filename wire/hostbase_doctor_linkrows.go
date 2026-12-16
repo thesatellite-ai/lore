@@ -26,6 +26,11 @@ package wire
 //	                                the folder's has the same value: the
 //	                                repo copy goes; another value: kept,
 //	                                and doctor says so (never overwritten)
+//	     tags/<id>                  the folder has a live tag of its name
+//	                                (a move points the rows it moves at
+//	                                the folder's tag of that name, engine
+//	                                placeTags, and leaves the place's own
+//	                                tag): the repo copy goes (D-1100)
 //	     any other row              the folder holds it (by id; an actor's
 //	                                id is its stable key, GlobalKey, and
 //	                                any store the repo reads may hold it):
@@ -59,7 +64,7 @@ import (
 
 // doctorLinkedRowsWarning is the plain doctor line; %[1]s counts the rows,
 // %[2]s is the linked folder.
-const doctorLinkedRowsWarning = "this repo is linked to %[2]s and holds no notes of its own, but its .lore/data still holds %[1]s the folder already holds or that belong there (its project and repos rows, actors, comments, deletion records, policies); they reach the repo's pull requests. Remove them (the policies the folder lacks move there) with: lore doctor --fix"
+const doctorLinkedRowsWarning = "this repo is linked to %[2]s and holds no notes of its own, but its .lore/data still holds %[1]s the folder already holds or that belong there (its project and repos rows, actors, tags, comments, deletion records, policies); they reach the repo's pull requests. Remove them (the policies the folder lacks move there) with: lore doctor --fix"
 
 // policy row fields compared with the folder's.
 const (
@@ -76,6 +81,8 @@ type linkedRowFile struct {
 	// Policy key, scope and value (policies rows only).
 	PolicyKey, PolicyScope string
 	PolicyValue            value.Value
+	// TagName is a live tags row's name (tags rows only).
+	TagName string
 }
 
 // path is f's "<table>/<id>", the order doctor names rows in.
@@ -90,6 +97,8 @@ type linkedRowFacts struct {
 	// FolderPolicy is the folder's live policy value of key and scope; ok
 	// is false when the folder sets none.
 	FolderPolicy func(key, scope string) (value.Value, bool)
+	// FolderTag reports whether the folder has a live tag named name.
+	FolderTag func(name string) bool
 }
 
 // linkedRowPlan is what doctor --fix does in a linked repo.
@@ -132,6 +141,11 @@ func planLinkedRows(files []linkedRowFile, metaProject, metaRepo, target string,
 				p.Kept = append(p.Kept, "policies/"+id+" ("+rf.PolicyKey+") stays: "+target+" sets "+rf.PolicyKey+" to another value, and lore never overwrites a folder's policy; `lore policy show` shows the one in force")
 			}
 		case f.Holds(k, rf.Deleted):
+			p.Remove = append(p.Remove, k)
+		case k.Table == schema.TableTags && !rf.Deleted && rf.TagName != "" && f.FolderTag != nil && f.FolderTag(rf.TagName):
+			// devco:D-1100 (H-364): the place's own tag a bulk move left
+			// behind, whose name the folder holds (the moved rows point at
+			// that one); moving it by id would make a second tag of the name
 			p.Remove = append(p.Remove, k)
 		case rf.Deleted:
 			p.Kept = append(p.Kept, string(k.Table)+"/"+id+" stays: a deletion record "+target+" has no copy of")
@@ -181,6 +195,11 @@ func readLinkedRowFiles(top string) ([]linkedRowFile, error) {
 				rf.PolicyValue = r.Fields[policyValueField]
 			}
 		}
+		if sr.Table == schema.TableTags && !sr.Deleted {
+			if r, rerr := row.Decode(sr.Doc); rerr == nil {
+				rf.TagName = fieldText(r, tagFieldName)
+			}
+		}
 		out = append(out, rf)
 		return nil
 	})
@@ -225,7 +244,7 @@ func (a *App) linkedFolderSource(ctx context.Context, eng *engine.Engine, target
 // the folder's --to (what doctor prints), to the engine's name for it.
 func (a *App) linkedRowsHere(ctx context.Context, eng *engine.Engine) (top, name string, to store.Source, plan linkedRowPlan, ok bool, err error) {
 	top = a.ownLinkedTop(ctx)
-	if top == "" || orgcfg.HoldsNotes(top, isRoutedTable) {
+	if top == "" || orgcfg.HoldsNotes(top, isLeftoverNote) {
 		return "", "", "", plan, false, nil
 	}
 	name = a.linkedFolderTarget(ctx, top)
@@ -234,6 +253,10 @@ func (a *App) linkedRowsHere(ctx context.Context, eng *engine.Engine) (top, name
 		return "", "", "", plan, false, nil // the folder is not open in this command
 	}
 	folderPolicies, lerr := eng.List(ctx, to, schema.TablePolicies)
+	if lerr != nil {
+		return "", "", "", plan, false, nil
+	}
+	folderTags, lerr := eng.List(ctx, to, schema.TableTags)
 	if lerr != nil {
 		return "", "", "", plan, false, nil
 	}
@@ -277,6 +300,9 @@ func (a *App) linkedRowsHere(ctx context.Context, eng *engine.Engine) (top, name
 				}
 			}
 			return nil, false
+		},
+		FolderTag: func(name string) bool {
+			return slices.ContainsFunc(folderTags, func(r row.Row) bool { return !r.Deleted && fieldText(r, tagFieldName) == name })
 		},
 	}
 	return top, name, to, planLinkedRows(files, metaProject, metaRepo, name, facts), true, nil

@@ -212,6 +212,15 @@ type CompactOut struct {
 	Held      int    `json:"held,omitempty"`
 	Layers    int    `json:"layers,omitempty"`
 	LayerNote string `json:"layer_note,omitempty"`
+	// Archived is the layer refs the rewrite moves (a dry run: would move)
+	// to refs/lore-archive/refs-epoch-<from>/, trashed layers only;
+	// KeptOpen the open layers it cannot re-make and leaves as they are
+	// (never archived); a dry run names exactly what the real run does
+	// (devco:D-1098). Restored (--agent-commits) is the layers an earlier
+	// re-signing moved to the archive that this run brings back.
+	Archived []string `json:"archived,omitempty"`
+	KeptOpen []string `json:"kept_open,omitempty"`
+	Restored []string `json:"restored,omitempty"`
 	// Verify answers --verify: Verified, else Reason; OldTip is the
 	// archived tip the newest checkpoint names.
 	Verify   bool   `json:"verify,omitempty"`
@@ -296,12 +305,40 @@ func (o CompactOut) agentText() string {
 	switch {
 	case o.Nothing:
 		return fmt.Sprintf("nothing to re-sign in %s: no commit on its %d ref(s) names an agent\n", o.Store, len(o.AgentRefs)) + o.refuseLine()
+	case agent == 0:
+		return fmt.Sprintf("no commit on the %d ref(s) of %s names an agent\n", len(o.AgentRefs), o.Store) + o.restoredLine()
 	case o.DryRun:
 		return fmt.Sprintf("would sign the agent commits of %s as their people: %d agent-signed commit(s), %d commit(s) re-made over %d ref(s); trees and dates stay, every clone adopts the new history on its next sync; epoch %d → %d\n",
-			o.Store, agent, changed, len(o.AgentRefs), o.FromEpoch, o.ToEpoch) + o.agentTable() + o.refuseLine()
+			o.Store, agent, changed, len(o.AgentRefs), o.FromEpoch, o.ToEpoch) + o.agentTable() + o.restoredLine() + o.planLine() + o.refuseLine()
 	}
 	return fmt.Sprintf("✓ signed the agent commits of %s as their people: %d agent-signed commit(s), %d commit(s) of the store branch re-made, all %d row file(s) kept; epoch %d → %d (old history archived as %s)\n",
-		o.Store, agent, o.Resigned, o.Rows, o.FromEpoch, o.ToEpoch, o.Archive) + o.agentTable() + o.pushedLine() + o.layerLine()
+		o.Store, agent, o.Resigned, o.Rows, o.FromEpoch, o.ToEpoch, o.Archive) + o.agentTable() + o.restoredLine() + o.pushedLine() + o.layerLine()
+}
+
+// restoredLine names the layers an earlier re-signing moved to the
+// archive that this run brings back (devco:D-1098); "" when none.
+func (o CompactOut) restoredLine() string {
+	if len(o.Restored) == 0 {
+		return ""
+	}
+	if o.DryRun {
+		return fmt.Sprintf("  would bring back %d layer(s) an earlier run moved to the archive, re-made on the current history: %s\n", len(o.Restored), strings.Join(o.Restored, ", "))
+	}
+	return fmt.Sprintf("  brought back %d layer(s) an earlier run moved to the archive, re-made on the current history: %s\n", len(o.Restored), strings.Join(o.Restored, ", "))
+}
+
+// planLine is a dry run's word on the layers the real run cannot re-make:
+// the trashed ones it would archive and the open ones it leaves as they
+// are (devco:D-1098); "" when it re-makes every layer.
+func (o CompactOut) planLine() string {
+	var b strings.Builder
+	if len(o.Archived) > 0 {
+		fmt.Fprintf(&b, "  would move %d trashed layer(s) to refs/lore-archive/refs-epoch-%d/: %s\n", len(o.Archived), o.FromEpoch, strings.Join(o.Archived, ", "))
+	}
+	if len(o.KeptOpen) > 0 {
+		fmt.Fprintf(&b, "  %d open layer(s) cannot be re-made on the new history and would stay as they are (never archived): %s\n", len(o.KeptOpen), strings.Join(o.KeptOpen, ", "))
+	}
+	return b.String()
 }
 
 // Text prints the compaction.
@@ -327,7 +364,7 @@ func (o CompactOut) Text() string {
 		return fmt.Sprintf("nothing to compact in %s: no history before %s beyond one commit\n", o.Store, o.Before) + o.refuseLine()
 	case o.DryRun:
 		return fmt.Sprintf("would squash %d commit(s) of %s before %s into one snapshot, keep %d later commit(s) and every one of its %d row file(s); epoch %d → %d\n",
-			o.Squashed, o.Store, o.Before, o.Kept, o.Rows, o.FromEpoch, o.ToEpoch) + o.refuseLine()
+			o.Squashed, o.Store, o.Before, o.Kept, o.Rows, o.FromEpoch, o.ToEpoch) + o.planLine() + o.refuseLine()
 	}
 	held := ""
 	if o.Held > 0 {

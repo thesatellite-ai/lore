@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -64,6 +65,7 @@ type lcModel struct {
 	inited, old, upgraded, ignored, linked bool
 	repoRows, joined                       bool
 	teamStore, bobAdmin                    bool // devco:D-1087
+	deadAttach                             bool // devco:D-1101: stores.yaml attaches a folder that is gone
 }
 
 func (m lcModel) clone() lcModel {
@@ -79,7 +81,7 @@ func (m lcModel) clone() lcModel {
 // takes it today: the repo's own data (after init or the upgrade) or the
 // store folder the repo is linked to.
 func (m lcModel) writable() bool {
-	return (m.inited || m.upgraded || m.linked) && (!m.old || m.upgraded)
+	return (m.inited || m.upgraded || m.linked) && (!m.old || m.upgraded) && !m.deadAttach
 }
 
 // lcStep is one thing that happens in a repo's life.
@@ -105,6 +107,21 @@ var lcSteps = map[string]lcStep{
 		Ready: func(m lcModel) bool { return m.old && !m.upgraded },
 		Apply: func(m *lcModel) { m.upgraded = true },
 		Run:   func(w *lcWorld) { w.migrate() },
+	},
+	// devco:D-1101 (H-366): the 0.1.17 repo's stores.yaml attaches another
+	// repo's folder store, and that folder is removed (the other repo was
+	// migrated or deleted) before this one migrates
+	"deadattach": {
+		Name: "deadattach", Doc: "the repo's .lore/stores.yaml attaches another repo's folder store as shared, and that folder is removed, committed",
+		Ready: func(m lcModel) bool { return m.old && !m.upgraded && !m.done["deadattach"] },
+		Apply: func(m *lcModel) { m.deadAttach = true },
+		Run:   func(w *lcWorld) { w.deadAttach() },
+	},
+	"dropattach": {
+		Name: "dropattach", Doc: "the step doctor prints for the dead attach: lore store remove --name shared --yes, committed",
+		Ready: func(m lcModel) bool { return m.deadAttach && m.upgraded },
+		Apply: func(m *lcModel) { m.deadAttach = false },
+		Run:   func(w *lcWorld) { w.dropAttach() },
 	},
 	"init": {
 		Name: "init", Doc: "lore init",
@@ -199,6 +216,28 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) { m.bobAdmin = true },
 		Run:   func(w *lcWorld) { w.promote() },
 	},
+	// devco:D-1098 (H-362): a store branch rewritten by hand (the old
+	// printed filter-repo line) leaves an open layer on the old fork; the
+	// admin's `lore store compact --agent-commits` must re-make it, never
+	// archive it
+	"branch": {
+		Name: "branch", Doc: "Alice writes a memory on code branch feat/h362 (an open layer of the linked folder) and syncs it, then switches back to main",
+		Ready: func(m lcModel) bool { return m.linked && !m.done["branch"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.branch() },
+	},
+	"rewrite": {
+		Name: "rewrite", Doc: "the store branch is rewritten by hand from the open layer's base on (same trees, new ids) and force-pushed, and Alice's store clone reset to it, as the printed filter-repo line did: the layer's base is off the branch",
+		Ready: func(m lcModel) bool { return m.done["branch"] && !m.done["rewrite"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.rewrite() },
+	},
+	"resign": {
+		Name: "resign", Doc: "an older lore's agent-signed commit is on the store branch; the admin's lore store compact --agent-commits dry run and run re-make every layer (none archived) and the branch's memory is still read on feat/h362",
+		Ready: func(m lcModel) bool { return m.linked && !m.done["resign"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.resign() },
+	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
 		Ready: func(m lcModel) bool { return m.bobAdmin },
@@ -257,6 +296,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// acme/demo-app: every add with no --to must land in demo-app/, not
 	// the store root's _store/
 	{"h353-store-init-then-link-rows", "init,link,rows,rows2,sync"},
+	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
+	// hand under it, then the agent-commits clean-up
+	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
 	// devco:D-1090 (H-355, owner decision 17): every settings kind written
 	// with no --to in a linked repo lands in the linked folder and reads
 	// back from there: with no lore data of its own, and after lore init
@@ -266,6 +308,17 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1096 (H-360, owner decision 20): an own repo on a shared
 	// remote lands through branch lore/land, before and after more rows
 	{"h360-own-repo-lands-through-pr", "init,rows,sync,landpr,rows2,sync"},
+	// devco:D-1100 (H-364, drawn by seed 20261216): a 0.1.17 project with a
+	// tag, migrated, linked, a teammate joins, every row moved, then tagged
+	// rows: the tag the move left in the repo kept the repo on its own
+	// project, so tag attach missed the tag tag add had just written in
+	// the folder; the narrow order without the teammate fails the same way
+	{"h364-old-migrate-link-join-move-rows", "old,sync,migrate,link,join,move,rows,ignore"},
+	{"h364-old-migrate-link-move-rows", "old,migrate,link,move,rows"},
+	// devco:D-1101 (H-366): a 0.1.17 repo whose stores.yaml attaches a
+	// removed folder migrates (the dead attach a doctor warning, every
+	// read on), then the person drops the attach and writes again
+	{"h366-dead-attach-migrate", "old,deadattach,migrate,sync,dropattach,rows,sync"},
 }
 
 // lcOrders lists every order of set that respects the steps' dependencies.
@@ -335,7 +388,14 @@ type lcState struct {
 	bob                                    *journeys.Machine
 	bobApp                                 *teamharness.Clone
 	rows                                   []*lcRow
+	layerRow                               string // the memory the branch step wrote on lcBranch (D-1098)
 }
+
+// lcBranch is the code branch the branch step writes on (D-1098).
+const lcBranch = "feat/h362"
+
+// lcLayerFact is the memory the branch step writes on lcBranch.
+const lcLayerFact = "the h362 branch keeps its layer through a history rewrite"
 
 // lcWorld is one lifecycle's world: Alice's laptop with the code repo, the
 // org store's remote, and Bob once he joins.
@@ -467,6 +527,36 @@ func (w *lcWorld) old() {
 	w.app.CommitAll("notes from lore 0.1.17")
 }
 
+// lcDeadStore is the folder the deadattach step attaches and removes:
+// another repo's in-repo folder store (devco:D-1101).
+const lcDeadStore = "code/other-app/.lore/stores"
+
+// deadAttach attaches another repo's folder store as shared in the old
+// project's stores.yaml, then removes that folder (the other repo was
+// migrated or deleted since), and commits the file.
+func (w *lcWorld) deadAttach() {
+	t := w.t()
+	dir := filepath.Join(w.alice.Home, filepath.FromSlash(lcDeadStore))
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(w.app.Dir, ".lore", "stores.yaml"), "stores:\n  - name: shared\n    url: file://"+filepath.ToSlash(dir)+"\n")
+	if err := os.RemoveAll(filepath.Dir(filepath.Dir(dir))); err != nil {
+		t.Fatal(err)
+	}
+	w.app.CommitAll("attach the other repo's notes")
+}
+
+// dropAttach runs the step doctor names for the dead attach and commits
+// the file; doctor has no warning about it afterwards.
+func (w *lcWorld) dropAttach() {
+	t := w.t()
+	w.lore("doctor").Says(t, "store shared is attached by this repo's .lore/stores.yaml").Says(t, "lore store remove --name shared")
+	w.lore("store", "remove", "--name", "shared", "--yes").OK(t)
+	w.app.CommitAll("drop the dead store attach")
+	w.lore("doctor").Never(t, "store shared is attached")
+}
+
 func (w *lcWorld) migrate() {
 	w.lore("migrate", "run").OK(w.t())
 	w.st.upgraded = true
@@ -496,10 +586,27 @@ func (w *lcWorld) link() {
 
 // move moves every repo row to the linked folder.
 func (w *lcWorld) move() {
-	w.lore("row", "move", "--from", "repo", "--to", lcFolder, "--yes").OK(w.t())
+	t := w.t()
+	w.lore("row", "move", "--from", "repo", "--to", lcFolder, "--yes").OK(t)
 	for _, r := range w.st.rows {
 		r.InStore = true
 	}
+	if !w.st.old {
+		return
+	}
+	// devco:D-1100 (H-364): the 0.1.17 tag stays in the repo (a move
+	// leaves a place's tags; the moved task took the folder's tag of its
+	// name). The repo holds no notes of its own then, doctor never offers
+	// a move that would make a second tag of the name, and the tag is
+	// found by name for another moved task.
+	w.lore("doctor").Never(t, "still holds notes of its own", "lore move --id tag_")
+	for _, r := range w.st.rows {
+		if strings.HasPrefix(r.ID, "tsk_") && r.ID != w.st.rows[0].ID {
+			w.lore("tag", "attach", "--on-id", r.ID, "--tag", "legacy").OK(t)
+			break
+		}
+	}
+	w.lore("tag", "list").OK(t).Says(t, "legacy")
 }
 
 // push pushes the code repo and runs lore sync.
@@ -527,6 +634,105 @@ func (w *lcWorld) landPR() {
 	if !w.appR.Has("refs/heads/lore/land") {
 		t.Fatalf("%v: no lore/land branch on the remote:\n%s", w.order, out)
 	}
+}
+
+// branch writes a memory on lcBranch: an open layer of the linked folder,
+// pushed by lore sync; then back on main (devco:D-1098).
+func (w *lcWorld) branch() {
+	t := w.t()
+	w.app.Git("switch", "-q", "-c", lcBranch)
+	r := w.lore("memory", "add", "--body", lcLayerFact).OK(t).Says(t, lcBranch)
+	w.st.layerRow = lcRowID.FindString(r.Out())
+	if w.st.layerRow == "" {
+		t.Fatalf("%v: memory add on %s printed no id:\n%s", w.order, lcBranch, r)
+	}
+	w.lore("sync").OK(t)
+	w.app.Git("switch", "-q", "main")
+	if len(w.store.Refs("refs/lore/layer/")) == 0 {
+		t.Fatalf("%v: no open layer on the store remote after the branch step's sync", w.order)
+	}
+}
+
+// lcGit runs git in dir with extra environment and returns its trimmed
+// output (the lifecycle's own hand edits of the store remote).
+func lcGit(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s in %s: %v\n%s", strings.Join(args, " "), dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// rewrite makes the store branch again by hand from the open layer's base
+// on (each commit with its tree and dates, another message) and resets
+// Alice's store clone to it: the layer's base is no longer on the branch,
+// as the filter-repo line an older lore printed left it (devco:D-1098).
+func (w *lcWorld) rewrite() {
+	t := w.t()
+	layers := w.store.Refs("refs/lore/layer/")
+	if len(layers) == 0 {
+		t.Fatalf("%v: no open layer to rewrite under", w.order)
+	}
+	base := ""
+	for l := range strings.SplitSeq(lcGit(t, w.store.Dir, nil, "log", "--format=%B", layers[0]), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "Lore-Layer-Store-Base: "); ok && base == "" {
+			base = v
+		}
+	}
+	clones := w.alice.ClonesOfStore(w.store)
+	if len(clones) != 1 {
+		t.Fatalf("%v: Alice has %d clones of the store, want 1", w.order, len(clones))
+	}
+	dir := clones[0] // made there (it holds every object) and pushed by path
+	line := strings.Fields(lcGit(t, dir, nil, "rev-list", "--first-parent", "--reverse", "HEAD"))
+	from := slices.Index(line, base)
+	if base == "" || from < 1 {
+		t.Fatalf("%v: the layer's base %q is not on the store branch's first-parent line", w.order, base)
+	}
+	parent := line[from-1]
+	for _, id := range line[from:] {
+		date := lcGit(t, dir, nil, "log", "-1", "--format=%cI", id)
+		parent = lcGit(t, dir, []string{"GIT_AUTHOR_NAME=" + lcAlice.Name, "GIT_AUTHOR_EMAIL=" + lcAlice.Email, "GIT_AUTHOR_DATE=" + date,
+			"GIT_COMMITTER_NAME=" + lcAlice.Name, "GIT_COMMITTER_EMAIL=" + lcAlice.Email, "GIT_COMMITTER_DATE=" + date},
+			"commit-tree", id+"^{tree}", "-p", parent, "-m", "lore: rewritten by hand")
+	}
+	lcGit(t, dir, nil, "reset", "-q", "--hard", parent)
+	lcGit(t, dir, nil, "push", "-q", "--force", "--no-verify", w.store.Dir, "HEAD:refs/heads/main")
+}
+
+// resign puts an older lore's agent-signed commit on the store branch and
+// runs the admin's agent-commits clean-up: the dry run names no layer for
+// the archive, the run archives none, and the open layer's memory is read
+// on its branch after it (devco:D-1098).
+func (w *lcWorld) resign() {
+	t := w.t()
+	tip := w.store.Rev("refs/heads/main")
+	agent := lcGit(t, w.store.Dir, []string{"GIT_AUTHOR_NAME=" + lcAlice.Name + " via codex", "GIT_AUTHOR_EMAIL=agent.auto/codex/abc123@lore.invalid",
+		"GIT_COMMITTER_NAME=" + lcAlice.Name + " via codex", "GIT_COMMITTER_EMAIL=agent.auto/codex/abc123@lore.invalid"},
+		"commit-tree", tip+"^{tree}", "-p", tip, "-m", "lore: memory add")
+	w.store.SetRef("refs/heads/main", agent)
+	w.lore("sync").OK(t)
+	w.lore("org", "config", "set", "--org", lcOrg, "--key", "min_lore_version", "--value", "0.1.93", "--push", "--yes").OK(t)
+	w.lore("store", "compact", "--store", lcOrg, "--agent-commits", "--dry-run").OK(t).
+		Says(t, "would sign the agent commits of "+lcOrg).Never(t, "would move", "would stay as they are")
+	w.lore("store", "compact", "--store", lcOrg, "--agent-commits", "--yes").OK(t).
+		Says(t, "signed the agent commits of "+lcOrg).Never(t, "gone (moved to the archive)", "trashed layer", "could not be re-made")
+	if gone := w.store.Refs("refs/lore-archive/refs-epoch-"); len(gone) > 0 {
+		t.Fatalf("%v: the clean-up moved layers to the archive: %v", w.order, gone)
+	}
+	if w.st.layerRow == "" {
+		return
+	}
+	if len(w.store.Refs("refs/lore/layer/")) == 0 {
+		t.Fatalf("%v: the open layer is gone from the store remote after the clean-up", w.order)
+	}
+	w.app.Git("switch", "-q", lcBranch)
+	w.lore("memory", "show", "--id", w.st.layerRow).OK(t).Says(t, lcLayerFact)
+	w.app.Git("switch", "-q", "main")
 }
 
 // join adds Bob to the roster and has him join on his laptop. early: Bob

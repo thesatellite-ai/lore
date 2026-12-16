@@ -77,7 +77,7 @@ func (a *App) doctorLinkedProject(ctx context.Context, fix bool, warn, fixed fun
 		return
 	}
 	top := a.ownLinkedTop(ctx)
-	if top == "" || orgcfg.HoldsNotes(top, isRoutedTable) {
+	if top == "" || orgcfg.HoldsNotes(top, isLeftoverNote) {
 		return // notes still in .lore/data: the D-729 warning moves them first
 	}
 	if a.mayBeClientRepo(ctx) {

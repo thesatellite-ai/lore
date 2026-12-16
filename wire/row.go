@@ -41,7 +41,14 @@ func (a *App) MoveWith(ctx context.Context, ref engine.Ref, to store.Source, opt
 			return engine.Written{}, perr
 		}
 		fromRepo := movedFromRepo(ctx, st, []engine.Ref{ref})
+		srcs := moveSources(ctx, st, to, []engine.Ref{ref})
 		w, err := st.eng.MoveWith(ctx, ref, to, opt)
+		if err == nil { // devco:D-1099: the moved rows' writers travel with them
+			err = a.carryMovedWriters(ctx, st, to, append([]row.Row{w.Row}, alsoRows(w.Also)...))
+		}
+		if err == nil { // devco:D-1103: and the source's deletion records name the mover
+			err = a.ensureMoveSourceActors(ctx, st, srcs)
+		}
 		if err == nil {
 			// #226: what kept rows of a client repo share with it is not internal
 			fromRepo[w.Row.ID.String()] = fromRepo[ref.ID.String()]
@@ -103,12 +110,21 @@ func (a *App) MoveMany(ctx context.Context, refs []engine.Ref, to store.Source, 
 		}
 		var merr error
 		fromRepo := movedFromRepo(ctx, st, refs)
+		srcs := moveSources(ctx, st, to, refs)
 		out, merr = st.eng.MoveMany(ctx, refs, to, opt)
 		if merr == nil && !opt.Plan && len(out.Rows) > 0 {
+			// devco:D-1103: the deletion records left in each source name the mover
+			if merr = a.ensureMoveSourceActors(ctx, st, srcs); merr != nil {
+				return engine.Written{}, merr
+			}
 			// #226: what kept rows of a client repo share with them is not internal
 			moved := make([]row.Row, 0, len(out.Rows))
 			for _, w := range out.Rows {
 				moved = append(moved, w.Row)
+			}
+			// devco:D-1099: the moved rows' writers travel with them
+			if merr = a.carryMovedWriters(ctx, st, to, moved); merr != nil {
+				return engine.Written{}, merr
 			}
 			var line string
 			if line, merr = a.stageMovedOverlap(ctx, st, to, moved, fromRepo); line != "" {

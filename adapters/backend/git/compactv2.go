@@ -775,6 +775,24 @@ func (b *Backend) closedCut(ctx context.Context, chain []chainCommit, cut int, h
 				bases = append(bases, base)
 			}
 		}
+		// where the layer's commits outside h's history (an old fork of the
+		// store branch under it included, devco:D-1098) attach to it: the
+		// cut keeps them, so the layer is re-made and never archived
+		_, chain, err := b.offHistory(ctx, tip, h)
+		if err != nil {
+			return -1, err
+		}
+		in := map[string]bool{}
+		for _, c := range chain {
+			in[c.id] = true
+		}
+		for _, c := range chain {
+			for _, p := range c.parents {
+				if !in[p] && !slices.Contains(bases, p) {
+					bases = append(bases, p)
+				}
+			}
+		}
 	}
 	pos := make(map[string]int, len(chain))
 	for i, c := range chain {
@@ -816,76 +834,277 @@ func (b *Backend) closedCut(ctx context.Context, chain []chainCommit, cut int, h
 	return -1, nil
 }
 
-// rebaseLayers moves every layer ref (refs, own or fetched, open or
-// trashed) onto the new ids: a tip the rewrite re-made (a landed layer's
-// commits are in the store branch's history) points at its new commit;
-// a layer whose base idMap maps is re-made on the new base (same trees,
-// the base trailer naming the new base). h is the old tip. It returns
-// ref ─▶ new tip for the refs it moved; a ref it cannot move (a trashed
-// layer older than the cut) stays where it was.
-func (b *Backend) rebaseLayers(ctx context.Context, refs map[string]string, idMap map[string]string, h string) (map[string]string, error) {
-	moved := map[string]string{}
-	for _, ref := range slices.Sorted(func(yield func(string) bool) {
-		for r := range refs {
-			if !yield(r) {
+// layerMove is how a history rewrite can place one layer ref (layerChain):
+// the dry run and the real run of a compaction or a re-signing ask the
+// same question, so the plan names exactly the refs the run archives.
+type layerMove int
+
+const (
+	// layerUntouched: the ref shares no commit with the old history.
+	layerUntouched layerMove = iota
+	// layerMoves: the ref is re-made (or pointed) on the new history.
+	layerMoves
+	// layerStuck: the ref reaches the old history through a commit the
+	// rewrite did not re-make (one older than a compaction's cut).
+	layerStuck
+)
+
+// layerChain is how tip moves off h's history when mapped says which
+// commits of h's history the rewrite re-makes, with the commits to re-make
+// (tip's history outside h's, oldest first): a layer's own commits and,
+// for a layer based on a fork the store branch left behind by an earlier
+// rewrite (devco:D-1098), the fork's commits too. Every parent outside
+// that chain must be mapped, else the ref is stuck.
+func (b *Backend) layerChain(ctx context.Context, tip, h string, mapped func(string) bool) (layerMove, []keptCommit, error) {
+	if mapped(tip) {
+		return layerMoves, nil, nil
+	}
+	shares, chain, err := b.offHistory(ctx, tip, h)
+	if err != nil || !shares {
+		return layerUntouched, nil, err
+	}
+	if len(chain) == 0 {
+		return layerStuck, nil, nil // a commit of h's history the rewrite dropped
+	}
+	in := map[string]bool{}
+	for _, c := range chain {
+		in[c.id] = true
+	}
+	for _, c := range chain {
+		for _, p := range c.parents {
+			if !in[p] && !mapped(p) {
+				return layerStuck, nil, nil
+			}
+		}
+	}
+	return layerMoves, chain, nil
+}
+
+// offHistory is tip's history outside h's, oldest first, and whether tip
+// shares any commit with h's history at all.
+func (b *Backend) offHistory(ctx context.Context, tip, h string) (bool, []keptCommit, error) {
+	if mb, _ := b.lines(ctx, "compare a layer", "merge-base", tip, h); len(mb) == 0 {
+		return false, nil, nil
+	}
+	ls, err := b.lines(ctx, "list a layer", "log", "--reverse", "--topo-order", "--format=%H %T %P", tip, "--not", h)
+	if err != nil {
+		return false, nil, err
+	}
+	chain := make([]keptCommit, 0, len(ls))
+	for _, l := range ls {
+		f := strings.Fields(l)
+		if len(f) < 2 {
+			continue
+		}
+		chain = append(chain, keptCommit{id: f[0], tree: f[1], parents: f[2:]})
+	}
+	return true, chain, nil
+}
+
+// remakeLayer re-makes tip on the new history (idMap: old ─▶ new id of
+// every commit the rewrite re-made; h the old tip): its new tip, or ok
+// false when it shares nothing with h's history or cannot be placed. Trees
+// and dates stay; every base trailer names its base's new id. The commits
+// a trailer names as base (an old fork's) are made first, so the layer's
+// own commits can name their new ids.
+func (b *Backend) remakeLayer(ctx context.Context, tip, h string, idMap map[string]string) (string, layerMove, error) {
+	if n, ok := idMap[tip]; ok {
+		return n, layerMoves, nil
+	}
+	move, chain, err := b.layerChain(ctx, tip, h, func(id string) bool { _, ok := idMap[id]; return ok })
+	if err != nil || move != layerMoves {
+		return "", move, err
+	}
+	in := map[string]bool{}
+	for _, c := range chain {
+		in[c.id] = true
+	}
+	metas, err := b.metasOf(ctx, slices.Collect(func(yield func(string) bool) {
+		for _, c := range chain {
+			if !yield(c.id) {
 				return
 			}
 		}
-	}) {
-		tip := refs[ref]
-		if n, ok := idMap[tip]; ok {
-			if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, n, tip}}); err != nil {
-				return nil, errs.Wrap(errs.Internal, "git: move the layer "+ref+" onto the compacted history", err)
-			}
-			moved[ref] = n
-			continue
+	}))
+	if err != nil {
+		return "", layerUntouched, err
+	}
+	var bases []string
+	for _, c := range chain {
+		if v := trailerValue(metas[c.id].msg, TrailerStoreBase); in[v] && !slices.Contains(bases, v) {
+			bases = append(bases, v)
 		}
-		base := b.layerBase(ctx, tip, h)
-		nb, ok := idMap[base]
-		if base == "" || !ok {
-			continue
-		}
-		commits, err := b.keptAfter(ctx, base, tip)
+	}
+	first := map[string]bool{}
+	if len(bases) > 0 {
+		ids, err := b.lines(ctx, "list a layer's fork", append(append([]string{"rev-list"}, bases...), "--not", h)...)
 		if err != nil {
-			return nil, err
+			return "", layerUntouched, err
 		}
-		m := map[string]string{base: nb}
+		for _, id := range ids {
+			first[id] = true
+		}
+	}
+	m := map[string]string{}
+	rebase := func(msg string) string {
+		v := trailerValue(msg, TrailerStoreBase)
+		n, ok := m[v]
+		if !ok || strings.HasPrefix(n, ":") {
+			n, ok = idMap[v]
+		}
+		if v == "" || !ok || strings.HasPrefix(n, ":") {
+			return msg
+		}
+		return strings.ReplaceAll(msg, TrailerStoreBase+": "+v, TrailerStoreBase+": "+n)
+	}
+	for _, phase := range []bool{true, false} {
 		var made []keptCommit
 		var parents [][]string
-		for _, c := range commits {
-			var ps []string
+		for _, c := range chain {
+			if first[c.id] != phase {
+				continue
+			}
+			ps := make([]string, 0, len(c.parents))
 			for _, p := range c.parents {
 				np, ok := m[p]
 				if !ok {
-					np, ok = idMap[p]
-				}
-				if !ok {
-					ps = nil
-					break
+					np = idMap[p]
 				}
 				ps = append(ps, np)
-			}
-			if ps == nil {
-				break // a parent outside the layer and the rewrite: the rest stays
 			}
 			m[c.id] = markOf(len(made))
 			made = append(made, c)
 			parents = append(parents, ps)
 		}
-		rebase := func(msg string) string {
-			return strings.ReplaceAll(msg, TrailerStoreBase+": "+base, TrailerStoreBase+": "+nb)
-		}
 		if err := b.writeKept(ctx, made, parents, nil, rebase, m); err != nil {
-			return nil, err
-		}
-		if n, ok := m[tip]; ok {
-			if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, n, tip}}); err != nil {
-				return nil, errs.Wrap(errs.Internal, "git: move the layer "+ref+" onto the compacted history", err)
-			}
-			moved[ref] = n
+			return "", layerUntouched, err
 		}
 	}
-	return moved, nil
+	return m[tip], layerMoves, nil
+}
+
+// isOpenLayerRef reports whether ref is an open layer (the clone's own or
+// its fetched copy), not a trashed one: an open layer's rows land when its
+// code branch merges, so a rewrite never archives one (devco:D-1098).
+func isOpenLayerRef(ref string) bool {
+	return strings.HasPrefix(ref, branchlayer.RefPrefix) || strings.HasPrefix(ref, LayerTrackingPrefix)
+}
+
+// planLayers is what a rewrite of h would do with refs (mapped: the
+// commits of h's history it re-makes), decided as rebaseLayers decides it:
+// ref ─▶ tip of the refs it would move and of the ones it could not. A
+// dry run reports splitStuck of it; the real run splits rebaseLayers'
+// answer the same way, so the plan names exactly the refs the run
+// archives (devco:D-1098).
+func (b *Backend) planLayers(ctx context.Context, refs map[string]string, h string, mapped func(string) bool) (moved, stuck map[string]string, err error) {
+	moved, stuck = map[string]string{}, map[string]string{}
+	for ref, tip := range refs {
+		move, _, err := b.layerChain(ctx, tip, h, mapped)
+		if err != nil {
+			return nil, nil, err
+		}
+		switch move {
+		case layerMoves:
+			moved[ref] = tip
+		case layerStuck:
+			stuck[ref] = tip
+		}
+	}
+	return moved, stuck, nil
+}
+
+// splitStuck sorts the refs a rewrite could not move: a trashed layer
+// goes to the archive; an open one is left as it is (devco:D-1098: its
+// rows land when its code branch merges, so it is never archived); one
+// whose other copy (own ref or fetched copy) moved is neither.
+func splitStuck(moved, stuck map[string]string) (archived, keptOpen map[string]string) {
+	names := map[string]bool{}
+	for ref := range moved {
+		names[layerName(ref)] = true
+	}
+	archived, keptOpen = map[string]string{}, map[string]string{}
+	for ref, t := range stuck {
+		switch {
+		case names[layerName(ref)]:
+		case isOpenLayerRef(ref):
+			keptOpen[ref] = t
+		default:
+			archived[ref] = t
+		}
+	}
+	return archived, keptOpen
+}
+
+// layerNames is the remote names (refs/lore/…) of refs, sorted, each once.
+func layerNames(refs map[string]string) []string {
+	var out []string
+	for ref := range refs {
+		out = append(out, remoteRefOf(ref))
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// layerNoteOf says which layers a rewrite of epoch archived (trashed
+// ones) or left on the old history (open ones), truthfully: "" when every
+// layer moved.
+func layerNoteOf(archived, keptOpen []string, epoch int) string {
+	var parts []string
+	if len(archived) > 0 {
+		parts = append(parts, strconv.Itoa(len(archived))+" trashed layer(s) older than the cut moved to "+archivedRefPrefix+strconv.Itoa(epoch)+"/")
+	}
+	if len(keptOpen) > 0 {
+		parts = append(parts, strconv.Itoa(len(keptOpen))+" open layer(s) could not be re-made on the new history and were left as they were (never archived): "+strings.Join(keptOpen, ", "))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// planRewrite fills a dry run's Archived and KeptOpen: the remote's
+// layers fetched as the real run fetches them, then planLayers and
+// splitStuck, the real run's own decision.
+func (b *Backend) planRewrite(ctx context.Context, res *CompactResult, h string, mapped func(string) bool) error {
+	b.fetchLoreRefs(ctx)
+	layers, err := b.openLayerRefs(ctx, true)
+	if err != nil {
+		return err
+	}
+	moved, stuck, err := b.planLayers(ctx, layers, h, mapped)
+	if err != nil {
+		return err
+	}
+	archived, kept := splitStuck(moved, stuck)
+	res.Archived, res.KeptOpen = layerNames(archived), layerNames(kept)
+	return nil
+}
+
+// rebaseLayers moves every layer ref (refs, own or fetched, open or
+// trashed) onto the new ids (remakeLayer): a tip the rewrite re-made
+// points at its new commit; any other ref that shares history with h (the
+// old tip) is re-made on the new ids, an old fork of the store branch
+// under it included. It returns ref ─▶ new tip for the refs it moved and
+// ref ─▶ tip of the ones it could not (planLayers' answer: a layer that
+// reaches a commit the rewrite dropped).
+func (b *Backend) rebaseLayers(ctx context.Context, refs map[string]string, idMap map[string]string, h string) (moved, stuck map[string]string, err error) {
+	moved, stuck = map[string]string{}, map[string]string{}
+	for _, ref := range slices.Sorted(maps.Keys(refs)) {
+		tip := refs[ref]
+		n, move, err := b.remakeLayer(ctx, tip, h, idMap)
+		if err != nil {
+			return nil, nil, err
+		}
+		switch move {
+		case layerStuck:
+			stuck[ref] = tip
+			continue
+		case layerUntouched:
+			continue
+		}
+		if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", ref, n, tip}}); err != nil {
+			return nil, nil, errs.Wrap(errs.Internal, "git: move the layer "+ref+" onto the compacted history", err)
+		}
+		moved[ref] = n
+	}
+	return moved, stuck, nil
 }
 
 // pushArchive puts tip at the archive ref without force: an archive is

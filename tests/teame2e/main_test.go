@@ -30,7 +30,11 @@ var e2eBin string
 
 // TestMain builds cmd/lore once into a temp dir unless LORE_TEAM_BIN names
 // a binary already, then runs the suite.
-func TestMain(m *testing.M) { os.Exit(runMain(m)) }
+func TestMain(m *testing.M) {
+	// devco:D-1104: no lore run of this package reaches the real ~/.lore (testenv.GuardHome)
+	finish := testenv.GuardHome("lore-teame2e-")
+	os.Exit(finish(runMain(m)))
+}
 
 func runMain(m *testing.M) int {
 	flag.Parse()

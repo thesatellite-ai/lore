@@ -66,12 +66,29 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 			othersOnly = func(o gitbackend.OrphanWriter) bool { return !o.InHistory && !own[o.Actor] }
 		}
 		mineToFix := slices.ContainsFunc(orphans, func(o gitbackend.OrphanWriter) bool { return !othersOnly(o) })
+		// devco:D-1099: a writer another attached store still holds (the
+		// repo or store rows were moved from) is copied by --fix
+		known := map[string]bool{}
+		var copyable []string
+		for _, o := range orphans {
+			if !o.InHistory && a.knownWriter(ctx, st, src, o.Actor) {
+				known[o.Actor] = true
+				copyable = append(copyable, o.Actor)
+			}
+		}
 		restored, failed := false, ""
 		if fix && mineToFix {
 			note, rerr := gb.RestoreWriters(ctx)
 			restored = rerr == nil && note != ""
 			if rerr != nil {
 				failed = "; putting it back failed: " + rerr.Error()
+			}
+		}
+		if fix && len(copyable) > 0 {
+			if cerr := a.restoreKnownWriters(ctx, src, copyable); cerr != nil {
+				failed = "; copying it failed: " + cerr.Error()
+			} else {
+				restored = true
 			}
 		}
 		left := orphans
@@ -91,14 +108,14 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 			if !strings.Contains(who, o.Actor) {
 				who += " (" + o.Actor + ")" // the namer's own "unnamed writer act_…" already shows the id
 			}
-			if othersOnly(o) && !(fix && !still[o.Actor]) {
+			if othersOnly(o) && !known[o.Actor] && !(fix && !still[o.Actor]) {
 				out = append(out, DoctorFinding{Check: DoctorCheckAuthorActor, Level: DoctorNote, Store: src,
 					Message: "store " + string(src) + ": " + strconv.Itoa(o.Rows) + " row(s) name " + who + " as their writer and the store holds no actor row for it; " + authorActorOthersLine(org)})
 				continue
 			}
 			f := DoctorFinding{Check: DoctorCheckAuthorActor, Level: DoctorWarning, Store: src,
 				Message: "store " + string(src) + ": " + strconv.Itoa(o.Rows) + " row(s) name " + who + " as their writer and the store holds no actor row for it, so everyone reading them sees that id instead of a name",
-				Fix:     authorActorFix(o)}
+				Fix:     authorActorFix(o, known[o.Actor])}
 			if fix && still[o.Actor] {
 				f.Message += failed
 			}
@@ -119,10 +136,14 @@ func authorActorOthersLine(org string) string {
 }
 
 // authorActorFix is the repair line for one orphan writer: what the
-// person reading it runs, or who has to.
-func authorActorFix(o gitbackend.OrphanWriter) string {
+// person reading it runs, or who has to. known: another attached store
+// holds the actor's row and it is the reader's to copy (knownWriter).
+func authorActorFix(o gitbackend.OrphanWriter, known bool) string {
 	if o.InHistory {
 		return "lore doctor --fix (this machine's copy of the store still has that actor's row in its history: it is committed again), then lore sync"
+	}
+	if known {
+		return "lore doctor --fix (another store this repo reads still has that actor's row, as when rows were moved here without it: it is copied), then lore sync"
 	}
 	return "on the machine of the person it belongs to: " + gitbackend.AuthorFix
 }

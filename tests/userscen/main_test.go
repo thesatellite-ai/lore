@@ -20,6 +20,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesatellite-ai/lore/internal/testenv"
 	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
 )
 
@@ -30,7 +31,11 @@ const envScenBin = "LORE_SCEN_BIN"
 // scenBin is the binary under test ("" under -short: every World skips).
 var scenBin string
 
-func TestMain(m *testing.M) { os.Exit(runMain(m)) }
+func TestMain(m *testing.M) {
+	// devco:D-1104: no lore run of this package reaches the real ~/.lore (testenv.GuardHome)
+	finish := testenv.GuardHome("lore-userscen-")
+	os.Exit(finish(runMain(m)))
+}
 
 func runMain(m *testing.M) int {
 	flag.Parse()

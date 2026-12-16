@@ -234,6 +234,15 @@ func TestJourneyTeamLeadCommittedOutsideStore(t *testing.T) {
 		if clones := lee.StoreClones(t); strings.Contains(strings.Join(clones, " "), "personal") {
 			t.Fatalf("lore cloned the store before anyone trusted it: %v", clones)
 		}
+		// devco:D-1104 (H-368): lore fix and a machine-wide lore fix --all
+		// over the setup's folders open every store the repo attaches (the
+		// migrate step looks for 0.1.17 rows); they cloned this one, with no
+		// yes, through an open that asked by url with no store name
+		tt.lore(tlLee, "fix")
+		tt.lore(tlLee, "fix", "--all")
+		if clones := lee.StoreClones(t); strings.Contains(strings.Join(clones, " "), "personal") {
+			t.Fatalf("lore fix cloned the store before anyone trusted it: %v", clones)
+		}
 		tt.lore(tlLee, "store", "trust", "--name", "notes").OK(t).Says(t, "is trusted on this machine")
 		tt.lore(tlLee, "sync").OK(t).Never(t, "lore store trust --name notes")
 		tt.lore(tlLee, "search", "OUTSIDENOTE").OK(t).Says(t, "always run the setup script")

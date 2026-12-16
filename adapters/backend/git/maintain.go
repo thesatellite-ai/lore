@@ -352,6 +352,9 @@ func writeStamp(path string, t time.Time) {
 // one lore just made (its first fetch left one pack), or a small one wire
 // finds due with no repack to do. Its next pass is a day away.
 func MarkMaintained(dir string, now time.Time) {
+	if !isFile(filepath.Join(dir, gitDirName, headFileName)) {
+		return // gone since it was listed (a failed first clone removed, devco:D-1104): never made again here
+	}
 	if err := os.MkdirAll(StateDirOf(dir), cloneDirMode); err != nil {
 		return // best effort: the next command asks again
 	}

@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/logic/gitenv"
 	"github.com/thesatellite-ai/lore/model/fspath"
 	opsdoctor "github.com/thesatellite-ai/lore/ops/doctor"
@@ -45,6 +47,30 @@ func TestFixChildEnvKeepsRepoRemote(t *testing.T) {
 	}
 	if fenv := (fixChild{}).env(parent); gitenv.NoStoreFetch(fenv) {
 		t.Fatalf("a child whose stores were not all fetched skips store fetches: %v", fenv)
+	}
+}
+
+// TestFixChildBesideWaitsForStoreLocks (devco:D-1102, H-367): a child of
+// lore fix --all that runs beside others waits up to fixBesideLockWait for
+// a store lock a sibling holds (LORE_LOCK_WAIT), below fixRepoTimeout so
+// a stuck holder is named, not a stopped run; a person's longer
+// LORE_LOCK_WAIT is kept; a child alone (the second runs, --jobs 1) keeps
+// the normal wait. Break-verified: without the env line the first check
+// fails.
+func TestFixChildBesideWaitsForStoreLocks(t *testing.T) {
+	parent := []string{"PATH=/bin", "HOME=/h"}
+	if got := rowfs.EnvLockWaitOf(lookupEnv((fixChild{beside: true}).env(parent), rowfs.EnvLockWait)); got != fixBesideLockWait {
+		t.Fatalf("a child beside others waits %v for a store lock, want %v", got, fixBesideLockWait)
+	}
+	if fixBesideLockWait >= fixRepoTimeout {
+		t.Fatalf("the lock wait %v reaches the repo limit %v", fixBesideLockWait, fixRepoTimeout)
+	}
+	if v := lookupEnv((fixChild{}).env(parent), rowfs.EnvLockWait); v != "" {
+		t.Fatalf("a child alone got %s=%s", rowfs.EnvLockWait, v)
+	}
+	longer := append(slices.Clone(parent), rowfs.EnvLockWait+"=8m")
+	if got := rowfs.EnvLockWaitOf(lookupEnv((fixChild{beside: true}).env(longer), rowfs.EnvLockWait)); got != 8*time.Minute {
+		t.Fatalf("the person's LORE_LOCK_WAIT=8m became %v", got)
 	}
 }
 

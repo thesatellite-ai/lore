@@ -232,7 +232,7 @@ func (b *Backend) repairSwallowed(ctx context.Context, remote string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if _, err := b.rebaseLayers(ctx, layers, idMap, h); err != nil {
+	if _, _, err := b.rebaseLayers(ctx, layers, idMap, h); err != nil {
 		return "", err
 	}
 	if err := b.resetTo(ctx, next); err != nil {

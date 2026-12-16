@@ -3,6 +3,8 @@ package live
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -102,6 +104,9 @@ func FetchFailed(stateDir string) time.Time {
 // so the next commands back off (BackingOff) instead of waiting for the
 // network again.
 func WriteFetchFailed(stateDir string, now time.Time) error {
+	if gitDirGone(stateDir) {
+		return nil
+	}
 	return writeState(filepath.Join(stateDir, fetchFailedFile), []byte(now.UTC().Format(time.RFC3339Nano)+"\n"))
 }
 
@@ -110,6 +115,16 @@ func WriteFetchFailed(stateDir string, now time.Time) error {
 // stamp, which BackingOff ignores.
 func ClearFetchFailed(stateDir string) {
 	_ = os.Remove(filepath.Join(stateDir, fetchFailedFile))
+}
+
+// gitDirGone reports whether the git folder holding stateDir (its .git
+// or git common dir: a state dir is always <git dir>/lore) no longer
+// exists. A fetch stamp is then not written: creating the folders would
+// make a store clone that a failed first clone just removed reappear as
+// an empty .git (devco:D-1104).
+func gitDirGone(stateDir string) bool {
+	_, err := os.Stat(filepath.Dir(stateDir))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // fetchStampFile is the shared fetch stamp (§1: .git/lore/, shared by all
@@ -130,6 +145,9 @@ func FetchStamp(stateDir string) time.Time {
 // failure stamp goes.
 func WriteFetchStamp(stateDir string, now time.Time) error {
 	ClearFetchFailed(stateDir)
+	if gitDirGone(stateDir) {
+		return nil
+	}
 	return writeState(filepath.Join(stateDir, fetchStampFile), []byte(now.UTC().Format(time.RFC3339Nano)+"\n"))
 }
 

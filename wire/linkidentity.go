@@ -124,7 +124,7 @@ func (a *App) ownLinkedFolderProject(ctx context.Context, eng *engine.Engine) (i
 	if top == "" {
 		return ids.ID[ids.Project]{}, false, nil
 	}
-	if orgcfg.HoldsNotes(top, isRoutedTable) {
+	if orgcfg.HoldsNotes(top, isLeftoverNote) {
 		return ids.ID[ids.Project]{}, false, nil
 	}
 	if a.mayBeClientRepo(ctx) {

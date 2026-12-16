@@ -6,7 +6,7 @@
 
 ## What it is and when you want it
 
-Plain [`lore doctor`](doctor.md) checks the repo you are in: hooks, cache, sync. It cannot tell you that the ssh key your agency setup uses now logs in as your personal GitHub account, or that a folder one of your setups points at was deleted. `lore doctor --all` checks the setups themselves, the ones the [guided setup](../team/guided-setup.md) and [`lore setup` commands](../team/setup-cli.md) write to `~/.lore/config.yaml`.
+Plain [`lore doctor`](doctor.md) checks the repo you are in: hooks, cache, sync. It cannot tell you that the ssh key your agency setup uses now logs in as your personal GitHub account, or that a folder one of your setups points at was deleted. `lore doctor --all` checks the setups themselves, the ones the [guided setup](../team/guided-setup.md) and [`lore setup` commands](../team/setup-cli.md) write to `~/.lore/config.yaml`. It also reads the history of every store clone on the machine for commits an older lore signed as an agent (`agent_commits`), not only the stores of the repo you run it in, so it reports them from any folder.
 
 You want it after you set up a new machine, after you change `~/.ssh/config` or log in to `gh` as someone else, when a push to a store suddenly fails, and before you ask a teammate why lore "does not work". It writes nothing.
 

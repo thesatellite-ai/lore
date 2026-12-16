@@ -79,6 +79,27 @@ func (e *Engine) staleCopyOf(ctx context.Context, at store.Source, r row.Row, ot
 	return slices.Index(order, other) < slices.Index(order, at)
 }
 
+// movedCopiesKey marks a context whose List keeps every copy of a row
+// (WithMovedCopies).
+type movedCopiesKey struct{}
+
+// WithMovedCopies makes List under ctx return each store's rows as the
+// store holds them: the copy a move left behind and a stale copy stay
+// (no hideMoveLeftovers). Why (devco:D-1105, hunt H-369): the leak index
+// lists every table of every attached store, and hiding leftovers read
+// that table of every other store again for each list, stores x tables x
+// stores reads per `lore check leaks` (minutes with ~20 store folders);
+// and a leftover copy is still internal text the check must catch.
+func WithMovedCopies(ctx context.Context) context.Context {
+	return context.WithValue(ctx, movedCopiesKey{}, true)
+}
+
+// everyMovedCopy reports whether ctx is WithMovedCopies.
+func everyMovedCopy(ctx context.Context) bool {
+	v, _ := ctx.Value(movedCopiesKey{}).(bool)
+	return v
+}
+
 // everyCopyKey marks a context whose list reads keep every copy.
 type everyCopyKey struct{}
 

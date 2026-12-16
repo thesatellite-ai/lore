@@ -102,6 +102,9 @@ func (e *Engine) List(ctx context.Context, source store.Source, table row.Table)
 		out = withStaged(ctx, a.Name, table, out)
 	}
 	slices.SortFunc(out, func(a, b row.Row) int { return strings.Compare(a.ID.String(), b.ID.String()) })
+	if everyMovedCopy(ctx) {
+		return out, nil // WithMovedCopies: every copy, the leftovers of a move too
+	}
 	return e.hideMoveLeftovers(ctx, a.Name, table, out), nil // devco:D-749: listed once, at the moved copy
 }
 

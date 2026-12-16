@@ -244,8 +244,11 @@ func committedStoreKnown(home string, cfg *orgconf.Config, trusted trustedStores
 		}
 	}
 	if dir, _, derr := gitbackend.CloneDirFor(home, gitbackend.Remote{Norm: norm}, ""); derr == nil {
-		if _, serr := os.Stat(filepath.Join(dir, ".git")); serr == nil {
-			return true // attached on this machine before (by the person, or trusted)
+		// attached on this machine before (by the person, or trusted): a
+		// clone that fetched; the empty .git a failed clone left by an
+		// older lore is no such clone (devco:D-1104)
+		if gitbackend.CloneFetched(dir) {
+			return true
 		}
 	}
 	return false
@@ -358,7 +361,10 @@ func (a *App) DoctorStoreTrust(ctx context.Context) ([]DoctorFinding, error) {
 // the repo's committed stores.yaml that open leaves out until the person
 // trusts it (heldCommittedStores): opening it here would clone it (devco
 // R-9: `lore doctor` cloned it through the push-mode view). nil for every
-// other store.
+// other store. The entry is matched by its url alone (devco:D-1104): lore
+// fix's migrate step asked with no store name, so the check never matched
+// and a machine-wide `lore fix --all` cloned the stores test fixtures in a
+// setup folder named on other hosts.
 func (a *App) untrustedStoreErr(ctx context.Context, src attach.Store) error {
 	top, err := a.repoTop(ctx)
 	if err != nil || top == "" {
@@ -369,7 +375,7 @@ func (a *App) untrustedStoreErr(ctx context.Context, src attach.Store) error {
 		return nil
 	}
 	for _, s := range cfg.Stores {
-		if s.Name != src.Name || !storeaddr.Same(s.URL, src.URL) {
+		if !storeaddr.Same(s.URL, src.URL) {
 			continue
 		}
 		if _, held := heldCommittedStores(ctx, a.opts.Home, top, []attach.Store{s}); len(held) > 0 {

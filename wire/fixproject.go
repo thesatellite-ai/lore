@@ -300,6 +300,11 @@ func (a *App) fixMigrateStep(ctx context.Context, top string, dry, teamLock bool
 		st.Failed, st.Result = true, withHint(err)
 		return st, false
 	}
+	if a.migrateCurrentOnDisk(ctx, top) {
+		// devco:D-1102: nothing to migrate, told from the files on disk;
+		// Status would open (and lock) every store only to say so
+		return st, false
+	}
 	status, err := a.Status(ctx)
 	if err != nil && a.noLoreRefusal(ctx, err) {
 		st.Result = noLoreStepResult(ctx, top, err)
@@ -794,7 +799,7 @@ func (a *App) FixPrepare(ctx context.Context, dry bool, jobs int) opsfix.Prep {
 
 // FixIn runs lore fix in root in its own process (opsfix.Env).
 func (a *App) FixIn(ctx context.Context, root string, dry bool, p opsfix.Prep) opsfix.RepoResult {
-	return runFixIn(ctx, root, fixChild{dry: dry, noStoreFetch: p.NoFetch, yes: p.Yes, migrate: p.Migrate})
+	return runFixIn(ctx, root, fixChild{dry: dry, noStoreFetch: p.NoFetch, yes: p.Yes, migrate: p.Migrate, beside: p.Beside})
 }
 
 // fixChild is how one repo's lore fix process of --all runs.
@@ -811,6 +816,9 @@ type fixChild struct {
 	yes bool
 	// migrate: lore fix --all --migrate (D15), so the child migrates too.
 	migrate bool
+	// beside: the child runs beside its siblings (opsfix.Prep.Beside), so
+	// it waits up to fixBesideLockWait for a store lock (LORE_LOCK_WAIT).
+	beside bool
 	// exe, timeout and grace replace this binary, fixRepoTimeout and
 	// fixChildGrace (tests: a fake child, a short limit).
 	exe            string
@@ -840,6 +848,9 @@ func (c fixChild) env(environ []string) []string {
 		env = append(env, gitenv.EnvOffline+"="+gitenv.On) // (already on under the CLI; a REST run too)
 	case c.noStoreFetch:
 		env = append(env, gitenv.EnvNoStoreFetch+"="+gitenv.On)
+	}
+	if c.beside && rowfs.EnvLockWaitOf(lookupEnv(env, rowfs.EnvLockWait)) < fixBesideLockWait {
+		env = append(env, rowfs.EnvLockWait+"="+fixBesideLockWait.String())
 	}
 	return env
 }
@@ -926,6 +937,24 @@ func runFixIn(ctx context.Context, root string, c fixChild) opsfix.RepoResult {
 // fixRepoTimeout bounds one repo's lore fix under --all, so a child that
 // hangs is named with this error and the others still run.
 const fixRepoTimeout = 10 * time.Minute
+
+// fixBesideLockWait is how long a child of --all that runs beside others
+// waits for a store lock (devco:D-1102): its siblings share the personal
+// store and the org stores and take their locks in turns, so a turn may
+// come after store.lock_timeout. Below fixRepoTimeout, so a lock another
+// program keeps fails with the error naming its holder, not a stopped run.
+const fixBesideLockWait = 5 * time.Minute
+
+// lookupEnv is the last value of name in env ("" when unset).
+func lookupEnv(env []string, name string) string {
+	v := ""
+	for _, kv := range env {
+		if k, val, ok := strings.Cut(kv, "="); ok && k == name {
+			v = val
+		}
+	}
+	return v
+}
 
 // fixChildGrace is how long a stopped child gets after SIGTERM to release
 // its locks and exit before SIGKILL.
