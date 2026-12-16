@@ -247,7 +247,7 @@ func (a *App) makeStore(ctx context.Context, canon, raw string, m rowfs.Marker) 
 		}
 		return m, storeMade{}, err
 	}
-	b, err := a.openStore(ctx, canon, raw)
+	b, err := a.openStoreAsked(ctx, canon, raw) // the url this store init was given
 	if err != nil {
 		return rowfs.Marker{}, storeMade{}, err
 	}
@@ -595,8 +595,22 @@ func storeOpeners(reg *schema.Registry, origins map[string]string, opts Options)
 
 // openStore opens the store at a canonical url with this App's backends.
 // raw is the url as the person wrote it (canonical's input): a git clone's
-// origin keeps that spelling (originsOf).
+// origin keeps that spelling (originsOf). A store the repo's committed
+// stores.yaml names that waits for `lore store trust` is refused here,
+// before any clone (devco:D-1104): every command that opens a store by url
+// (fix's migrate step, store push, set-url, the clone filter, …) goes
+// through this one check. The commands where the person types the url
+// (store add, store init) use openStoreAsked.
 func (a *App) openStore(ctx context.Context, canon, raw string) (store.Backend, error) {
+	if err := a.untrustedStoreErr(ctx, attach.Store{URL: raw}); err != nil {
+		return nil, err
+	}
+	return a.openStoreAsked(ctx, canon, raw)
+}
+
+// openStoreAsked is openStore without the trust check: for a url the
+// person gave in this command, which is their go-ahead to clone it.
+func (a *App) openStoreAsked(ctx context.Context, canon, raw string) (store.Backend, error) {
 	reg, err := builtinRegistry()
 	if err != nil {
 		return nil, err
@@ -640,7 +654,7 @@ func (a *App) AddStore(ctx context.Context, in opsstores.AddIn) (opsstores.Entry
 	if err = a.checkNewPlace(ctx, s); err != nil { // after canonical: a credential in the url is refused first
 		return opsstores.Entry{}, err
 	}
-	b, err := a.openStore(ctx, canon, s.URL)
+	b, err := a.openStoreAsked(ctx, canon, s.URL) // the url this store add was given
 	if err != nil {
 		return opsstores.Entry{}, err
 	}

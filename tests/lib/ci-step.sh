@@ -6,7 +6,8 @@
 #
 # Runs `task --taskfile Taskfile.lore.yml <task> <vars>` with its output in tmp/check/<step>.log, then
 # fails the step when it left a tracked or new untracked file changed (a gate step must leave the tree
-# as it found it; the local gate's check:stamp refuses the same). Writes tmp/check/result-<step>.tsv:
+# as it found it; the local gate's check:stamp refuses the same), or changed the runner account's own
+# ~/.lore (tests/lib/realhome-guard.sh, devco:D-1104). Writes tmp/check/result-<step>.tsv:
 # "<step> TAB PASS|FAIL TAB <wall seconds> TAB <note>", the note being the recall report's summary line.
 set -uo pipefail
 
@@ -20,6 +21,9 @@ mkdir -p tmp/check
 log="tmp/check/$step.log"
 echo "step $step: task $spec (cores $(getconf _NPROCESSORS_ONLN), test time factor $(tests/lib/testtime.sh --factor), GATE_SLOTS ${GATE_SLOTS:-from the cores})"
 start=$(date +%s)
+# devco:D-1104: the step must leave the runner account's own ~/.lore as it found it (tests/lib/realhome-guard.sh)
+homesnap="tmp/check/realhome-$step.snap"
+tests/lib/realhome-guard.sh snap "$homesnap"
 # The local gate's build stage first (lore:build:test, tmp/bin/lore): the shell scenarios and chaos
 # runs use that binary, and the local gate builds it once before any step starts.
 task --taskfile Taskfile.lore.yml build:test >/dev/null 2>&1 || task --taskfile Taskfile.lore.yml build:test
@@ -46,6 +50,12 @@ if [ -n "$dirty" ]; then
   git --no-pager diff | head -300
   rc=1
 fi
+
+if ! tests/lib/realhome-guard.sh check "$homesnap"; then
+  echo "::error::step $step changed the runner account's own ~/.lore (a lore run without a home of its own; the lines above name what changed)"
+  rc=1
+fi
+rm -f "$homesnap"
 
 note=""
 if [ "$step" = "recall" ]; then

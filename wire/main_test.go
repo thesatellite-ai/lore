@@ -31,7 +31,9 @@ func TestMain(m *testing.M) {
 	// is a symlink to the real folder, as macOS /var links to
 	// /private/var, so a path compared without model/fspath fails here too
 	cleanup := testenv.LinkTemp("lore-wire-")
-	code := m.Run()
+	// devco:D-1104: no lore run of this package reaches the real ~/.lore (testenv.GuardHome)
+	finish := testenv.GuardHome("lore-wire-")
+	code := finish(m.Run())
 	cleanup()
 	os.Exit(code)
 }

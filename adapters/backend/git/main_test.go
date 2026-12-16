@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesatellite-ai/lore/internal/testenv"
 	"github.com/thesatellite-ai/lore/tests/fakeexec"
 )
 
@@ -41,7 +42,11 @@ var (
 	refusingSSHBin string
 )
 
-func TestMain(m *testing.M) { os.Exit(runMain(m)) }
+func TestMain(m *testing.M) {
+	// devco:D-1104: no lore run of this package reaches the real ~/.lore (testenv.GuardHome)
+	finish := testenv.GuardHome("lore-gitbackend-")
+	os.Exit(finish(runMain(m)))
+}
 
 // runMain writes the fakes into a package temp folder, runs the tests and
 // removes the folder (a deferred call would not run past os.Exit, hence the

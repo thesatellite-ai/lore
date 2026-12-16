@@ -5,6 +5,7 @@ package setupe2e
 import (
 	"context"
 	"fmt"
+	"github.com/thesatellite-ai/lore/internal/testenv"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,7 +29,9 @@ const (
 var loreBin string
 
 func TestMain(m *testing.M) {
-	os.Exit(runMain(m))
+	// devco:D-1104: no lore run of this package reaches the real ~/.lore (testenv.GuardHome)
+	finish := testenv.GuardHome("lore-setupe2e-")
+	os.Exit(finish(runMain(m)))
 }
 
 func runMain(m *testing.M) int {

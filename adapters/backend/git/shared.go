@@ -34,8 +34,15 @@ func LockClone(ctx context.Context, dir string) (context.Context, func(), error)
 }
 
 // TryLockClone is LockClone waiting at most wait (a reader that can use
-// the clone as it is when a writer holds it: the org link index's fetch).
+// the clone as it is when a writer holds it: the org link index's fetch,
+// an early fetch, the maintenance pass). Unlike LockClone it never makes
+// the clone's folders: a reader of a clone that is gone (a failed first
+// clone removed it after the reader listed it) gets E_NOT_FOUND instead
+// of an empty .git made again under the stores folder (devco:D-1104).
 func TryLockClone(ctx context.Context, dir string, wait time.Duration) (context.Context, func(), error) {
+	if !isDir(PathsOf(dir).GitDir) {
+		return ctx, nil, errs.New(errs.NotFound, "git: "+dir+" is no store clone (no .git folder), so there is nothing to lock")
+	}
 	return lockClone(ctx, dir, wait)
 }
 

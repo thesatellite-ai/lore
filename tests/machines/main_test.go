@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/thesatellite-ai/lore/internal/testenv"
 	"github.com/thesatellite-ai/lore/tests/tmpworld"
 )
 
@@ -24,7 +25,9 @@ const userUmask = 0o022
 var loreBin string
 
 func TestMain(m *testing.M) {
-	os.Exit(runMain(m))
+	// devco:D-1104: no lore run of this package reaches the real ~/.lore (testenv.GuardHome)
+	finish := testenv.GuardHome("lore-machines-")
+	os.Exit(finish(runMain(m)))
 }
 
 func runMain(m *testing.M) int {

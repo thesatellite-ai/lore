@@ -72,6 +72,7 @@ func TestFetchStampNeverReadEmpty(t *testing.T) {
 // must see the old time or the new one.
 func TestMaintStampNeverReadEmpty(t *testing.T) {
 	dir := t.TempDir()
+	gitT(t, dir, "init", "--quiet", dir) // a clone: MarkMaintained never makes one (devco:D-1104)
 	now := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
 	MarkMaintained(dir, now)
 	p := filepath.Join(StateDirOf(dir), MaintStampFile)

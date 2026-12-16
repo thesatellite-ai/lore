@@ -106,6 +106,11 @@ type call struct {
 	// in-process inflate (bug hunt H-279, devco:D-1017: a first sync of a
 	// 100k-commit store spent 92% of its CPU inflating row versions there)
 	bulk bool
+	// firstFetch is the first fetch of a clone that never fetched: it is
+	// refused under LORE_OFFLINE and LORE_NO_FETCH but not under
+	// LORE_NO_STORE_FETCH, which says the parent fetched the clones that
+	// existed (devco:D-1104)
+	firstFetch bool
 }
 
 // run runs git and returns stdout. A fetch, push or ls-remote whose
@@ -197,7 +202,11 @@ func (r runner) runOnce(ctx context.Context, c call) ([]byte, error) {
 	args := r.argsOf(c)
 	// LORE_OFFLINE / LORE_NO_FETCH / LORE_NO_STORE_FETCH (gitenv.StoreNetRefused): the call is not
 	// run, and answers as git does when the remote is not there
-	if why, refused := gitenv.StoreNetRefused(os.Environ(), c.args); refused {
+	refuse := gitenv.StoreNetRefused
+	if c.firstFetch {
+		refuse = gitenv.NetRefused
+	}
+	if why, refused := refuse(os.Environ(), c.args); refused {
 		return nil, &gitError{cmd: gitenv.Subcommand(c.args), code: netRefusedExit, stderr: why}
 	}
 	// gitfast (devco:D-418): a read the process's Session answers from the
