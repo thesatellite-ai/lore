@@ -39,13 +39,15 @@ func TryLockClone(ctx context.Context, dir string, wait time.Duration) (context.
 	return lockClone(ctx, dir, wait)
 }
 
-// lockClone is LockClone with a wait (0 = rowfs's default lock timeout).
+// lockClone is LockClone with a try wait (0 = rowfs's default lock
+// timeout, which LORE_LOCK_WAIT may lengthen).
 func lockClone(ctx context.Context, dir string, wait time.Duration) (context.Context, func(), error) {
 	p := PathsOf(dir)
 	if err := os.MkdirAll(p.StateDir, cloneDirMode); err != nil {
 		return ctx, nil, errs.FileIO("create the clone state folder", p.StateDir, err)
 	}
-	root, err := rowfs.Open(dir, rowfs.WithLockPath(p.Lock), rowfs.WithAllowNetworkFS(true), rowfs.WithLockTimeout(wait))
+	// a wait given is a try (TryLockClone): LORE_LOCK_WAIT leaves it short
+	root, err := rowfs.Open(dir, rowfs.WithLockPath(p.Lock), rowfs.WithAllowNetworkFS(true), rowfs.WithTryWait(wait))
 	if err != nil {
 		return ctx, nil, err
 	}

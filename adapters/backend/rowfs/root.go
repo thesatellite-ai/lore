@@ -22,7 +22,10 @@ type Root struct {
 	dir      string
 	lockPath string
 	lockWait time.Duration
-	now      func() time.Time
+	// try marks a wait that only takes a lock free at once or soon
+	// (WithTryWait): LORE_LOCK_WAIT never lengthens it.
+	try bool
+	now func() time.Time
 	// gate serialises this Root's own writers before they touch the OS
 	// lock, so goroutines of one process queue instead of polling flock.
 	gate chan struct{}
@@ -47,6 +50,18 @@ func WithLockTimeout(d time.Duration) Option {
 	return func(r *Root) {
 		if d > 0 {
 			r.lockWait = d
+		}
+	}
+}
+
+// WithTryWait sets a short wait for a lock taken only when it is free at
+// once or soon (store maintenance, a prefetch, the link index's fetch):
+// unlike WithLockTimeout, LORE_LOCK_WAIT never lengthens it, so such a
+// pass still steps aside for a writer instead of queueing behind it.
+func WithTryWait(d time.Duration) Option {
+	return func(r *Root) {
+		if d > 0 {
+			r.lockWait, r.try = d, true
 		}
 	}
 }
@@ -108,6 +123,9 @@ func Open(dir string, opts ...Option) (*Root, error) {
 	r := &Root{dir: real, lockWait: DefaultLockTimeout, now: time.Now, gate: make(chan struct{}, 1), modes: privateModes}
 	for _, o := range opts {
 		o(r)
+	}
+	if w := EnvLockWaitOf(os.Getenv(EnvLockWait)); !r.try && w > r.lockWait {
+		r.lockWait = w // devco:D-1102: a parent run's siblings take turns, never fail on each other
 	}
 	if !r.allowNetworkFS {
 		if err := CheckLocal(real); err != nil {

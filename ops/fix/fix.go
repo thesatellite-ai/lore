@@ -200,6 +200,12 @@ type Prep struct {
 	// Migrate: lore fix --all --migrate, so every child runs with
 	// --migrate (D15); set by runAll.
 	Migrate bool `json:"-"`
+	// Beside: the repos run beside each other (--jobs above 1, more than
+	// one repo), so each child waits its turn for a store lock a sibling
+	// holds instead of failing after store.lock_timeout (devco:D-1102:
+	// repos sharing the personal or an org store failed E_STORE_LOCKED);
+	// set by runAll, off for the second runs alone.
+	Beside bool `json:"-"`
 	// Fetched counts the store clones fetched.
 	Fetched int `json:"stores_fetched,omitempty"`
 	// Failed names the store clones whose fetch failed (the children then
@@ -668,6 +674,7 @@ func runAll(ctx context.Context, env Env, in RunIn) (Out, error) {
 	prep := env.FixPrepare(ctx, in.DryRun, jobs)
 	prep.Yes = op.Confirmed(ctx) // --yes reaches each repo's own run
 	prep.Migrate = in.Migrate    // D15: only --migrate migrates, in each repo
+	prep.Beside = jobs > 1 && len(roots) > 1
 	out := Out{DryRun: in.DryRun, Jobs: jobs, Prep: prep, Skipped: found.Skipped, NoLore: found.NoLore, Verbose: in.Verbose, Note: found.Note}
 	var emit func(RepoResult)
 	if w := env.FixProgress(); w != nil {
@@ -711,7 +718,7 @@ func runAll(ctx context.Context, env Env, in RunIn) (Out, error) {
 // the first and is printed too, marked as the second run.
 func retryAlone(ctx context.Context, env Env, repos []RepoResult, prep Prep, emit func(RepoResult)) {
 	again := prep
-	again.NoFetch = false
+	again.NoFetch, again.Beside = false, false
 	for i, r := range repos {
 		if !r.NeedsAloneRun() {
 			continue
