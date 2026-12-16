@@ -144,7 +144,7 @@ lore's home: ~/.lore
   cache/gitfast
       git answers kept between commands so an everyday command starts few git processes: each repo folder's git config with the files it came from, and the history and org checks of each store at one commit; an answer is dropped when a config file or git itself changes, and the oldest go past 256 files
   cache/leakindex
-      the leak check's index of the internal notes a repo's commits are checked against (leakindex/<hash of the repo and the stores it reads>.gob, one per repo), built once per version of those stores so a commit hook does not read every note of a large store again; a store that changes builds it again, and the oldest go past 16 files
+      what the commit hooks read from the stores, kept with what it was read from so a hook opens no store while it holds: the leak check's index of the internal notes a repo's commits are checked against (leakindex/<hash of the repo and the stores it reads>.gob) and the secret check's rules and allows (leakindex/secrets-<hash of the repo>.gob), one of each per repo; a note that changed is read alone, a change to a store's setup reads them all again, and the oldest go past 16 files
   cache/machine-store.db
       the cache of state/machine.db, arranged for search
   cache/machine-store.db.stamp

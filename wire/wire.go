@@ -414,6 +414,13 @@ type App struct {
 	// lensOpens counts lensFor calls (devco:D-808: a search names its
 	// resource hits' kinds without opening the SQL lens; tests read it).
 	lensOpens atomic.Int64
+	// stateOpens counts the opens of the stores (openState, configStateLocked):
+	// a warm commit hook opens none (devco:D-1106; tests read it).
+	stateOpens atomic.Int64
+	// snapMu guards snaps, the stamps of the stores' clones this command
+	// read once (storesnap.go).
+	snapMu sync.Mutex
+	snaps  snapMemo
 
 	// watchPlaces (ServeAsPerson): each request checks whether a store
 	// moved since the state opened (servestale.go); placeFiles/placesAt
@@ -912,6 +919,7 @@ func (a *App) openState(ctx context.Context, rowsOnly bool) (st *state, finish b
 	}
 	if !a.opened {
 		a.opened = true
+		a.stateOpens.Add(1)
 		// one read of each store's small tables for the open and its
 		// notices (engine.WithTableSnapshot, bug hunt H-214); later reads
 		// of the command read afresh
@@ -1021,6 +1029,7 @@ func (a *App) configStateLocked(ctx context.Context) (*state, error) {
 	}
 	if !a.cfgOpened {
 		a.cfgOpened = true
+		a.stateOpens.Add(1)
 		a.cfg, a.cfgErr = open(ctx, a.opts, nil, true)
 		if a.cfgErr == nil {
 			a.healedNotices(a.cfg)

@@ -1,0 +1,298 @@
+//go:build journeys && !windows
+
+package journeys
+
+// leakcheck_realshape_test.go — devco:D-1106 (hunt H-370, a reopen of
+// H-369): after the leak index was kept between commands, `lore check
+// leaks` still took ~7 s warm and ~38 s right after a sync in a client
+// repo linked to a team store of the real shape: ~10,000 notes in ~20
+// folders, but also ~10,600 commits of history and ~220 open and trashed
+// branch layers. H-369's journey had one commit and no layers, so it never
+// saw the cost: the cache key itself opened every attached store (the
+// layer reads, the commit log, the pick-up of hand edits walking every row
+// file), and the secret check of the same hook opened them again. The
+// check now answers a warm hook from git refs and a few files, and a cold
+// one (a sync brought a teammate's note) rebuilds only from the changed
+// files. This journey keeps it within the 2 s budget on that shape:
+//
+//   - a store of 22 folders, ~10,000 notes, 10,600+ commits and 220 layer
+//     refs (open and trashed);
+//   - the commit-msg and the pre-commit check, warm and cold (right after
+//     a sync that brought a teammate's note), and a real git commit that
+//     runs lore's commit-msg hook, each under 2 s;
+//   - the teammate's note, a note written here and a row file edited by
+//     hand in the store clone still block a message that quotes them, and a
+//     clean message passes.
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesatellite-ai/lore/internal/testtime"
+	"github.com/thesatellite-ai/lore/logic/branchlayer"
+	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
+)
+
+const (
+	jShapeOrg     = "acme"
+	jShapeFolders = 21 // + the client's own folder: 22 attached folders
+	jShapeCommits = 10600
+	jShapeLayers  = 150 // open layer refs; jShapeTrash more trashed ones
+	jShapeTrash   = 70
+	// jShapeBudget is H-370's budget for one check, warm or cold.
+	jShapeBudget = 2 * time.Second
+	// jShapeWarmGits is how many git processes a warm commit-msg check may
+	// start: the store clone's status and the repo's config listing.
+	jShapeWarmGits = 2
+)
+
+func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
+	t.Parallel()
+	w := NewWorld(t)
+	ada := w.Persona("Ada Lund", "ada@acme.example")
+	lap := ada.Laptop()
+	desk := ada.NewLaptop("desk") // the teammate side: another clone of the store
+	notes := w.Remote("github.com/acme-co/notes")
+	shop := lap.Clone(w.Remote("github.com/globex/shop"), "shop")
+	msg := filepath.Join(t.TempDir(), "COMMIT_EDITMSG")
+	idRe := regexp.MustCompile(`mem_[0-9a-f]{32}`)
+	var store *teamharness.Clone
+	seeds := map[string]string{} // folder -> its seed row file
+
+	gits := 0 // git processes the last check started
+	timed := func(args ...string) (teamharness.Result, time.Duration) {
+		t.Helper()
+		before := len(w.GitCalls(lap.Name))
+		start := time.Now()
+		r := lap.LoreIn(shop, args...)
+		took := time.Since(start)
+		calls := w.GitCalls(lap.Name)[before:]
+		gits = len(calls)
+		if os.Getenv("LORE_JOURNEY_GITLOG") != "" {
+			t.Logf("%v: %s, %d git processes:\n  %s", args, took, gits, strings.Join(calls, "\n  "))
+		}
+		return r, took
+	}
+	check := func(text string) (teamharness.Result, time.Duration) {
+		t.Helper()
+		jWrite(t, msg, text+"\n")
+		return timed("check", "leaks", "--commit-msg", msg)
+	}
+	preCommit := func() (teamharness.Result, time.Duration) {
+		t.Helper()
+		return timed("check", "leaks")
+	}
+	within := func(what string, took time.Duration) {
+		t.Helper()
+		if bar := testtime.SpeedBar(jShapeBudget); took > bar {
+			t.Errorf("%s took %s on a store of %d commits and %d layer refs, want under %s", what, took, jShapeCommits, jShapeLayers+jShapeTrash, bar)
+		}
+	}
+
+	w.Step("day1/an-org-store-with-22-folders-and-a-linked-client-repo", func() {
+		lap.LoreIn(shop, "store", "init", "--name", jShapeOrg, "--url", notes.SSHURL(), "--yes").OK(t)
+		lap.LoreIn(shop, "org", "create", "--org", jShapeOrg, "--store", notes.SSHURL(), "--own", "github.com/acme-co/*",
+			"--key", "human:ada@acme.example", "--name", "Ada Lund", "--yes").OK(t)
+		for i := 1; i <= jShapeFolders; i++ {
+			f := fmt.Sprintf("client%02d", i)
+			lap.LoreIn(shop, "store", "folder", "add", jShapeOrg, f).OK(t)
+			out := lap.LoreIn(shop, "memory", "add", "--to", jShapeOrg+"/"+f, "--body", "seed note of folder "+f+" about the quarterly plan", "--yes").OK(t)
+			id := idRe.FindString(out.Out())
+			if id == "" {
+				t.Fatalf("no memory id in: %s", out.Out())
+			}
+			seeds[f] = strings.TrimSpace(lap.LoreIn(shop, "path", "--id", id).OK(t).Stdout)
+		}
+		lap.LoreIn(shop, "store", "folder", "add", jShapeOrg, "shop").OK(t)
+		lap.LoreIn(shop, "org", "link", "--org", jShapeOrg, "--project", "shop", "--yes").OK(t)
+		store = &teamharness.Clone{A: lap.Actor, Dir: filepath.Dir(filepath.Dir(filepath.Dir(seeds["client01"])))}
+	})
+
+	w.Step("day2/years-of-history-and-220-branch-layers-arrive", func() {
+		jShapeHistory(t, store.Dir, seeds)
+		store.Git("reset", "-q", "--hard", "main")
+		store.Git("push", "-q", "origin", "main", "+refs/lore/layer/*:refs/lore/layer/*", "+refs/lore/layer-trash/*:refs/lore/layer-trash/*")
+		lap.LoreIn(shop, "sync").OK(t)
+		if n := strings.Count(store.Git("for-each-ref", "refs/lore/"), "\n") + 1; n < jShapeLayers+jShapeTrash {
+			t.Fatalf("the store clone holds %d layer refs, want %d", n, jShapeLayers+jShapeTrash)
+		}
+	})
+
+	w.Step("day3/warm-and-cold-checks-stay-within-2s", func() {
+		r, _ := check("Warm the caches of this repo")
+		r.OK(t) // the first command builds the store caches
+		r, warm := check("Fix the checkout page")
+		r.OK(t)
+		within("a warm lore check leaks --commit-msg", warm)
+		// a warm check reads the store clone with one git status and opens
+		// no store (lore 0.1.94: 4 processes, every store opened)
+		if gits > jShapeWarmGits {
+			t.Errorf("a warm lore check leaks --commit-msg started %d git processes, want at most %d", gits, jShapeWarmGits)
+		}
+		jWrite(t, filepath.Join(shop.Dir, "main.go"), "package main\n\nfunc main() {}\n")
+		shop.Git("add", "main.go")
+		r, warmPre := preCommit()
+		r.OK(t)
+		within("a warm lore check leaks (pre-commit)", warmPre)
+		if gits > jShapeWarmGits+2 { // + the two reads of the staged files
+			t.Errorf("a warm lore check leaks (pre-commit) started %d git processes, want at most %d", gits, jShapeWarmGits+2)
+		}
+
+		// a teammate's note arrives with a sync: the next check is cold
+		mate := desk.Clone(notes, "notes")
+		teammate := "the harbor warehouse vendor is paid one week late on purpose every quarter"
+		row := filepath.Join(mate.Dir, "client04", "memories", "mem_019a0000000070008000aa00000000b7.json")
+		seed, err := os.ReadFile(seeds["client04"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		jWrite(t, row, jShapeRow(string(seed), filepath.Base(seeds["client04"]), "mem_019a0000000070008000aa00000000b7", "seed note of folder client04 about the quarterly plan", teammate))
+		mate.Git("add", "-A")
+		mate.Git("commit", "-q", "-m", "lore: memory add")
+		mate.Git("push", "-q", "origin", "main")
+		lap.LoreIn(shop, "sync").OK(t)
+		r, cold := check("Fix the checkout page again")
+		r.OK(t)
+		within("a cold lore check leaks --commit-msg (right after a sync)", cold)
+		r, _ = check("Note: " + teammate)
+		r.Refused(t, "E_LEAK_BLOCKED")
+
+		lap.LoreIn(shop, "sync").OK(t)
+		lap.LoreIn(shop, "memory", "add", "--to", jShapeOrg+"/client07", "--body", "the lighthouse cluster backup keys sit in the night desk drawer", "--yes").OK(t)
+		r, coldPre := preCommit()
+		r.OK(t)
+		within("a cold lore check leaks (pre-commit, after a write)", coldPre)
+
+		// a real commit: git runs lore's commit-msg hook (inside the
+		// commit, as a person's commit does), right after a sync
+		hook, err := os.ReadFile(filepath.Join(shop.Dir, ".git", "hooks", "commit-msg"))
+		if err != nil || !strings.Contains(string(hook), "lore check leaks") {
+			t.Fatalf("the client repo has no commit-msg hook running lore check leaks (%v):\n%s", err, hook)
+		}
+		lap.LoreIn(shop, "sync").OK(t)
+		start := time.Now()
+		shop.Git("commit", "-q", "-m", "Add the entry point")
+		commit := time.Since(start)
+		within("a git commit in the client repo (its commit-msg hook)", commit)
+		t.Logf("lore check leaks on %d commits, %d layer refs: warm msg %s, warm pre-commit %s, cold msg %s, cold pre-commit %s, git commit %s",
+			jShapeCommits, jShapeLayers+jShapeTrash, warm, warmPre, cold, coldPre, commit)
+	})
+
+	w.Step("day4/the-kept-index-follows-every-change-of-the-store", func() {
+		r, _ := check("Copy: imported note 4711: the nightly billing worker retries the export queue")
+		r.Refused(t, "E_LEAK_BLOCKED")
+		r, _ = check("FYI the lighthouse cluster backup keys sit in the night desk drawer")
+		r.Refused(t, "E_LEAK_BLOCKED")
+
+		doc, err := os.ReadFile(seeds["client09"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := "the spare badge for the loading dock hangs behind the second fridge"
+		jWrite(t, seeds["client09"], strings.Replace(string(doc), "seed note of folder client09 about the quarterly plan", edited, 1))
+		r, _ = check("FYI " + edited)
+		r.Refused(t, "E_LEAK_BLOCKED")
+
+		r, _ = check("Fix the checkout page once more")
+		r.OK(t)
+	})
+}
+
+// jShapeRow is a seed row file rewritten as another note: its id and body
+// replaced.
+func jShapeRow(seed, seedFile, id, seedBody, body string) string {
+	old := strings.TrimSuffix(seedFile, ".json")
+	return strings.ReplaceAll(strings.Replace(seed, seedBody, body, 1), old, id)
+}
+
+// jShapeHistory writes, with one git fast-import into the store clone at
+// dir, jShapeCommits commits on main (each a new note in one folder, every
+// tenth an edit of an earlier one) and the layer refs a busy store has:
+// jShapeLayers open layers and jShapeTrash trashed ones, each one commit
+// on top of main that changes a note of its folder, with real trailers.
+func jShapeHistory(t *testing.T, dir string, seeds map[string]string) {
+	t.Helper()
+	folders := make([]string, 0, len(seeds))
+	for i := 1; i <= jShapeFolders; i++ {
+		folders = append(folders, fmt.Sprintf("client%02d", i))
+	}
+	tpl := map[string]string{}
+	for _, f := range folders {
+		b, err := os.ReadFile(seeds[f])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpl[f] = string(b)
+	}
+	cmd := exec.Command("git", "-C", dir, "fast-import", "--quiet", "--done")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	bw := bufio.NewWriterSize(in, 1<<20)
+	at := time.Now().Add(-jShapeCommits * 3 * time.Minute).Unix()
+	rowAt := func(f string, n int, text string) (string, string) {
+		seedFile := filepath.Base(seeds[f])
+		seed := strings.TrimSuffix(seedFile, ".json")
+		id := fmt.Sprintf("%s%012x", seed[:len(seed)-12], 0x100000+n)
+		path := f + "/memories/" + id + ".json"
+		return path, jShapeRow(tpl[f], seedFile, id, "seed note of folder "+f+" about the quarterly plan", text)
+	}
+	commit := func(ref, from, subject string, files map[string]string) {
+		fmt.Fprintf(bw, "commit %s\nauthor Ada Lund <ada@acme.example> %d +0000\ncommitter Ada Lund <ada@acme.example> %d +0000\ndata %d\n%s\n", ref, at, at, len(subject), subject)
+		if from != "" {
+			fmt.Fprintf(bw, "from %s\n", from)
+		}
+		for p, body := range files {
+			fmt.Fprintf(bw, "M 100644 inline %s\ndata %d\n%s\n", p, len(body), body)
+		}
+		at += 180
+	}
+	first := true
+	for i := range jShapeCommits {
+		from := ""
+		if first {
+			from = "refs/heads/main^0"
+			first = false
+		}
+		n, verb := i, "add"
+		if i%10 == 9 {
+			n, verb = i/2, "edit" // an edit of an earlier note
+		}
+		f := folders[n%len(folders)]
+		p, body := rowAt(f, n, fmt.Sprintf("imported note %d: the nightly billing worker retries the export queue before deploy %d of %s (rev %d)", n, n, f, i))
+		commit("refs/heads/main", from, "lore: memory "+verb, map[string]string{p: body})
+	}
+	repoKeys := []string{branchlayer.RepoKey("github.com/acme-co/app"), branchlayer.RepoKey("github.com/acme-co/web"), branchlayer.RepoKey("github.com/acme-co/api")}
+	for j := range jShapeLayers + jShapeTrash {
+		f := folders[j%len(folders)]
+		key := branchlayer.Key{StoreBranch: "main", Folder: f, RepoKey: repoKeys[j%len(repoKeys)], Branch: fmt.Sprintf("feat/change-%03d", j)}
+		ref := key.Ref()
+		if j >= jShapeLayers {
+			ref = key.TrashRef(time.Unix(at, 0))
+		}
+		facts := branchlayer.Facts{Repo: "github.com/acme-co/app", Folder: f, Branch: key.Branch, BaseBranch: "main", Started: time.Unix(at, 0)}
+		p, body := rowAt(f, 900000+j, fmt.Sprintf("layer note %d of branch %s", j, key.Branch))
+		commit(ref, "refs/heads/main", "lore: memory add\n\n"+facts.Trailers(), map[string]string{p: body})
+	}
+	fmt.Fprint(bw, "done\n")
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	_ = in.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("git fast-import: %v: %s", err, stderr.String())
+	}
+}

@@ -38,6 +38,19 @@ const (
 // from; an allow counts only for a note of its own store. A store that
 // cannot be read refuses ("cannot check"), as the index itself does.
 func leakTextAllows(ctx context.Context, a leakReader, rows []leakcheck.IndexRow) ([]leakcheck.TextAllow, error) {
+	out, err := leakTextAllowsRaw(ctx, a, rows)
+	if err != nil {
+		return nil, err
+	}
+	// #226: each allow covers its passage as the note holds it, so a
+	// re-render or a small edit of the shipped text keeps it
+	return leakcheck.ResolveTextAllows(out, rows), nil
+}
+
+// leakTextAllowsRaw is leakTextAllows before the allows are resolved
+// against rows: what the leak cache keeps (leak_rowcache.go), since rows
+// it adds later resolve them again.
+func leakTextAllowsRaw(ctx context.Context, a leakReader, rows []leakcheck.IndexRow) ([]leakcheck.TextAllow, error) {
 	notes := map[store.Source]map[string]bool{}
 	for _, r := range rows {
 		src := store.Source(r.Source)
@@ -75,9 +88,7 @@ func leakTextAllows(ctx context.Context, a leakReader, rows []leakcheck.IndexRow
 				Path: fieldText(r, textAllowPath), Reason: fieldText(r, textAllowReason), By: by})
 		}
 	}
-	// #226: each allow covers its passage as the note holds it, so a
-	// re-render or a small edit of the shipped text keeps it
-	return leakcheck.ResolveTextAllows(out, rows), nil
+	return out, nil
 }
 
 // textAllowHashOf reads match_hash as the uint32 PassageHash.
