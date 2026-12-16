@@ -814,7 +814,7 @@ func (b *Backend) adoptEpoch(ctx context.Context, remote string) (adopted bool, 
 	if err != nil {
 		return false, nil, err
 	}
-	if _, err := b.rebaseLayers(ctx, layers, proof.idMap, proof.oldTip); err != nil {
+	if _, _, err := b.rebaseLayers(ctx, layers, proof.idMap, proof.oldTip); err != nil {
 		return false, nil, err
 	}
 	// this clone's own signals and live refs move the same way (their
@@ -973,6 +973,13 @@ type CompactResult struct {
 	// still reach the old history ("" = all moved and pushed, or none).
 	Layers    int
 	LayerNote string
+	// Archived is the layer refs (remote names) the rewrite moves (a dry
+	// run: would move) to refs/lore-archive/refs-epoch-<from>/: trashed
+	// layers only. KeptOpen is the open layers it cannot re-make and leaves
+	// as they are: never archived (devco:D-1098). A dry run and the real run
+	// decide both the same way (planLayers, splitStuck).
+	Archived []string
+	KeptOpen []string
 }
 
 // chainCommit is one commit of the first-parent history.
@@ -1077,7 +1084,16 @@ func (b *Backend) compactLocked(ctx context.Context, req CompactRequest) (Compac
 	res.ToEpoch = res.FromEpoch + 1
 	res.Archive = archiveRef(res.FromEpoch)
 	if req.DryRun {
-		return res, nil
+		kept := map[string]bool{chain[cut].id: true}
+		after, err := b.keptAfter(ctx, chain[cut].id, h)
+		if err != nil {
+			return CompactResult{}, err
+		}
+		for _, k := range after {
+			kept[k.id] = true
+		}
+		err = b.planRewrite(ctx, &res, h, func(id string) bool { return kept[id] })
+		return res, err
 	}
 	env, tipReplay, err := b.compactorCheck(ctx, h)
 	if err != nil {
@@ -1155,22 +1171,18 @@ func (b *Backend) publishRewrite(ctx context.Context, res CompactResult, h, remo
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", trackingRefNS + b.branch, tip}}); err != nil {
 		return CompactResult{}, errs.Wrap(errs.Internal, "git: record the pushed tip", err)
 	}
-	moved, err := b.rebaseLayers(ctx, layers, idMap, h)
-	stuck := map[string]string{}
+	moved, stuck, err := b.rebaseLayers(ctx, layers, idMap, h)
+	var kept map[string]string
 	if err == nil {
 		names := map[string]bool{}
 		for ref := range moved {
 			names[layerName(ref)] = true
 		}
 		res.Layers = len(names)
-		for ref, t := range layers {
-			if _, ok := moved[ref]; ok || names[layerName(ref)] {
-				continue
-			}
-			if mb, _ := b.lines(ctx, "compare a layer", "merge-base", t, h); len(mb) > 0 {
-				stuck[ref] = t // a trashed layer older than the cut: into the archive
-			}
-		}
+		// a trashed layer the new history cannot hold goes to the archive;
+		// an open one is never archived (devco:D-1098)
+		stuck, kept = splitStuck(moved, stuck)
+		res.Archived, res.KeptOpen = layerNames(stuck), layerNames(kept)
 		for ref, t := range others {
 			n, ok, merr := b.moveOffHistory(ctx, t, h, snap, idMap)
 			if merr != nil {
@@ -1190,13 +1202,7 @@ func (b *Backend) publishRewrite(ctx context.Context, res CompactResult, h, remo
 		was := maps.Clone(layers)
 		maps.Copy(was, others)
 		err = b.pushMovedRefs(ctx, moved, stuck, was, res.FromEpoch)
-		if err == nil && len(stuck) > 0 {
-			stuckNames := map[string]bool{}
-			for ref := range stuck {
-				stuckNames[layerName(ref)] = true
-			}
-			res.LayerNote = strconv.Itoa(len(stuckNames)) + " trashed layer(s) older than the cut moved to " + archivedRefPrefix + strconv.Itoa(res.FromEpoch) + "/"
-		}
+		res.LayerNote = layerNoteOf(res.Archived, res.KeptOpen, res.FromEpoch)
 	}
 	if err != nil {
 		res.LayerNote = "not pushed (" + err.Error() + "): each one's next lore sync pushes it"

@@ -385,7 +385,8 @@ func (a *App) CompactStore(ctx context.Context, in opsstores.CompactIn) (opsstor
 	}
 	out := opsstores.CompactOut{Store: in.Store, DryRun: in.DryRun, Before: cutoff.UTC().Format(time.DateOnly), Nothing: res.Nothing,
 		Squashed: res.Squashed, Kept: res.Kept, Rows: res.Rows, FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, Backup: res.Backup,
-		Archive: res.Archive, Held: res.Held, Layers: res.Layers, LayerNote: res.LayerNote}
+		Archive: res.Archive, Held: res.Held, Layers: res.Layers, LayerNote: res.LayerNote,
+		Archived: res.Archived, KeptOpen: res.KeptOpen}
 	if wasDry && gap != "" {
 		out.WouldRefuse, out.Raise = gap, raise
 	}
@@ -418,7 +419,8 @@ func (a *App) undoCompaction(ctx context.Context, gb *git.Backend, in opsstores.
 		writeStamp(git.StateDirOf(gb.Dir()), pushStampFile, a.opts.Wall())
 	}
 	out := opsstores.CompactOut{Store: in.Store, DryRun: in.DryRun, Undo: true, UndoEpoch: n, Kept: res.Kept, FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch,
-		Backup: res.Backup, Archive: res.Archive, Layers: res.Layers, LayerNote: res.LayerNote}
+		Backup: res.Backup, Archive: res.Archive, Layers: res.Layers, LayerNote: res.LayerNote,
+		Archived: res.Archived, KeptOpen: res.KeptOpen}
 	if pushes := gb.TakePushes(); len(pushes) > 0 {
 		last := pushes[len(pushes)-1]
 		out.Commit, out.Branch = last.Short(), last.Branch
@@ -483,7 +485,8 @@ func (a *App) resignAgentCommits(ctx context.Context, gb *git.Backend, in opssto
 	}
 	dry := in.DryRun && !res.Nothing // nothing to do is an answer, not a plan
 	out := opsstores.CompactOut{Store: in.Store, AgentCommits: true, DryRun: dry, Nothing: res.Nothing, Rows: res.Rows,
-		FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, Backup: res.Backup, Archive: res.Archive, Layers: res.Layers, LayerNote: res.LayerNote, Resigned: res.Commits}
+		FromEpoch: res.FromEpoch, ToEpoch: res.ToEpoch, Backup: res.Backup, Archive: res.Archive, Layers: res.Layers, LayerNote: res.LayerNote, Resigned: res.Commits,
+		Archived: res.Archived, KeptOpen: res.KeptOpen, Restored: res.Restored}
 	for _, r := range res.Refs {
 		out.AgentRefs = append(out.AgentRefs, opsstores.AgentRef{Ref: r.Ref, Commits: r.Commits, Agent: r.Agent, Changed: r.Changed})
 	}

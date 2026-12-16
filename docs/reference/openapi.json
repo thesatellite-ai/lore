@@ -93622,6 +93622,12 @@
                     "archive": {
                       "type": "string"
                     },
+                    "archived": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "backup": {
                       "type": "string"
                     },
@@ -93646,6 +93652,12 @@
                     "kept": {
                       "type": "integer"
                     },
+                    "kept_open": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "layer_note": {
                       "type": "string"
                     },
@@ -93666,6 +93678,12 @@
                     },
                     "resigned": {
                       "type": "integer"
+                    },
+                    "restored": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
                     },
                     "rows": {
                       "type": "integer"

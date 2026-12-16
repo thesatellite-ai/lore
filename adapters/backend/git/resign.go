@@ -23,6 +23,7 @@ package git
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,6 +77,11 @@ type ResignResult struct {
 	// Commits is how many commits of the store branch the rewrite re-made
 	// (every commit from the first agent-signed one on gets a new id).
 	Commits int
+	// Restored is the layer refs (refs/lore/…) an earlier re-signing
+	// (v0.1.93, devco:D-1098) moved to refs/lore-archive/refs-epoch-N/
+	// that this run brings back as live layers on the current history (a
+	// dry run: would bring back).
+	Restored []string
 }
 
 // remetaKey carries the commit-metadata rewrite of a re-signing through
@@ -138,6 +144,13 @@ func (b *Backend) resignLocked(ctx context.Context, req ResignRequest) (ResignRe
 	// the plan counts every ref the real run rewrites (a fetch, never a push)
 	b.fetchLoreRefs(ctx)
 	var res ResignResult
+	if h != "" && remote != "" {
+		// layers an earlier re-signing archived come back first, so the
+		// counts and the rewrite below cover them (devco:D-1098)
+		if res.Restored, err = b.restoreArchivedLayers(ctx, h, req.DryRun); err != nil {
+			return ResignResult{}, err
+		}
+	}
 	if res.Refs, err = b.scanRefs(ctx, b.resignRefNames(ctx)); err != nil {
 		return ResignResult{}, err
 	}
@@ -146,7 +159,9 @@ func (b *Backend) resignLocked(ctx context.Context, req ResignRequest) (ResignRe
 		agent += r.Agent
 	}
 	if h == "" || remote == "" || agent == 0 {
-		res.Nothing = true
+		res.Nothing = len(res.Restored) == 0
+		res.FromEpoch = b.epochAt(ctx, h)
+		res.ToEpoch = res.FromEpoch
 		return res, nil
 	}
 	if !req.DryRun && h != remote {
@@ -164,7 +179,10 @@ func (b *Backend) resignLocked(ctx context.Context, req ResignRequest) (ResignRe
 		res.Rows += n
 	}
 	if req.DryRun {
-		return res, nil
+		// a re-signing re-makes every commit of h's history: the plan is
+		// the real run's own layer decision on that map
+		err := b.planRewrite(ctx, &res.CompactResult, h, func(string) bool { return true })
+		return res, err
 	}
 	if _, _, err := b.compactorCheck(ctx, h); err != nil {
 		return ResignResult{}, err
@@ -217,6 +235,152 @@ func (b *Backend) resignLocked(ctx context.Context, req ResignRequest) (ResignRe
 	}
 	res.After, _ = b.scanRefs(ctx, names)
 	return res, nil
+}
+
+// archivedLayer is one layer ref a re-signing moved to the archive.
+type archivedLayer struct {
+	archive, live, tip string
+	cp                 Checkpoint
+}
+
+// archivedLayers lists the remote's layer refs under
+// refs/lore-archive/refs-epoch-N/ whose epoch N a re-signing on h's
+// first-parent line ended and whose live name (refs/lore/…) the remote
+// does not hold: what v0.1.93's `--agent-commits` archived though a
+// re-signing re-makes every commit, so every such layer can come back
+// (devco:D-1098). A compaction's archived trashed layers stay archived.
+// Offline it lists none.
+func (b *Backend) archivedLayers(ctx context.Context, h string) ([]archivedLayer, error) {
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-remote", "--", RemoteName}})
+	if err != nil {
+		return nil, nil // offline: nothing to restore now; the next run does it
+	}
+	remote := map[string]string{}
+	for l := range strings.SplitSeq(trimmed(out), "\n") {
+		if tip, ref, ok := strings.Cut(l, "\t"); ok {
+			remote[ref] = tip
+		}
+	}
+	ids, err := b.lines(ctx, "find the re-signing checkpoints", "log", "--first-parent", "--format=%H", "--grep=^"+TrailerCheckpoint+": ", h)
+	if err != nil {
+		return nil, err
+	}
+	resigned := map[int]Checkpoint{}
+	for _, id := range ids {
+		m, err := b.metaOf(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if cp, ok := parseCheckpoint(m.msg); ok && cp.Kind == CheckpointResign {
+			resigned[cp.FromEpoch] = cp
+		}
+	}
+	var res []archivedLayer
+	for _, ref := range slices.Sorted(maps.Keys(remote)) {
+		rest, ok := strings.CutPrefix(ref, archivedRefPrefix)
+		if !ok {
+			continue
+		}
+		n, name, ok := strings.Cut(rest, "/")
+		epoch, err := strconv.Atoi(n)
+		if !ok || err != nil || !(strings.HasPrefix(name, "layer/") || strings.HasPrefix(name, "layer-trash/")) {
+			continue
+		}
+		cp, ok := resigned[epoch]
+		live := "refs/lore/" + name
+		if _, held := remote[live]; !ok || held {
+			continue
+		}
+		res = append(res, archivedLayer{archive: ref, live: live, tip: remote[ref], cp: cp})
+	}
+	return res, nil
+}
+
+// restoreArchivedLayers brings back every layer archivedLayers lists: its
+// old tip re-made on the re-signed history (the epoch's own map, which
+// verifyResign rebuilds bit for bit from the archived old history),
+// re-signed with the same rule, pushed to its live name in one atomic
+// push that also deletes only the archive refs it restored. A dry run
+// only names them. It returns the live names (sorted).
+func (b *Backend) restoreArchivedLayers(ctx context.Context, h string, dry bool) ([]string, error) {
+	list, err := b.archivedLayers(ctx, h)
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	if dry {
+		var names []string
+		for _, a := range list {
+			names = append(names, a.live)
+		}
+		return names, nil
+	}
+	fetch := []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", RemoteName}
+	for _, a := range list {
+		fetch = append(fetch, "+"+a.archive+":"+a.archive)
+	}
+	if _, err := b.git.run(ctx, call{dir: b.work, args: fetch}); err != nil {
+		return nil, errs.Wrap(errs.Internal, "git: fetch the archived layers", err)
+	}
+	type epochMap struct {
+		ctx   context.Context
+		idMap map[string]string
+		ok    bool
+	}
+	epochs := map[int]epochMap{}
+	args := []string{"push", "--porcelain", "--no-verify", "--atomic"}
+	var refspecs, names []string
+	made := map[string]string{}
+	for _, a := range list {
+		em, seen := epochs[a.cp.FromEpoch]
+		if !seen {
+			em = epochMap{}
+			if b.haveOrFetch(ctx, a.cp.OldTip, a.cp) {
+				f, err := b.resigner(ctx, a.cp.OldTip)
+				if err != nil {
+					return nil, err
+				}
+				em.ctx = withRemeta(ctx, f)
+				tip, idMap, err := b.resignAll(em.ctx, a.cp.OldTip)
+				if err != nil {
+					return nil, err
+				}
+				// a later rewrite replaced that history again: not placeable
+				em.idMap, em.ok = idMap, false
+				if anc, _ := b.isAncestor(ctx, tip, h); anc {
+					em.ok = true
+				}
+			}
+			epochs[a.cp.FromEpoch] = em
+		}
+		if !em.ok {
+			continue
+		}
+		n, move, err := b.remakeLayer(em.ctx, a.tip, a.cp.OldTip, em.idMap)
+		if err != nil {
+			return nil, err
+		}
+		if move != layerMoves {
+			continue
+		}
+		args = append(args, "--force-with-lease="+a.live+":")
+		refspecs = append(refspecs, n+":"+a.live, ":"+a.archive)
+		names = append(names, a.live)
+		made[a.live] = n
+	}
+	if len(refspecs) == 0 {
+		return nil, nil
+	}
+	if _, err := b.git.run(ctx, call{dir: b.work, args: append(append(args, "--", RemoteName), refspecs...)}); err != nil {
+		return nil, errs.Wrap(errs.Contended, "git: push the restored layers", err)
+	}
+	for _, a := range list {
+		if n, ok := made[a.live]; ok {
+			_, _ = b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", trackingOfLore(a.live), n}})
+			_, _ = b.git.run(ctx, call{dir: b.work, args: []string{"update-ref", "-d", a.archive}})
+		}
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 // fetchLoreRefs fetches the remote's refs/lore/* refs into the clone's
