@@ -179,7 +179,7 @@ ERROR: [E_OFFLINE] could not confirm the coordination write (remote unreachable)
 
 `lore actor register` answers `E_OFFLINE` the same way when the org's store cannot be reached: it needs the latest roster (someone who left is refused) and never decides on the local copy.
 
-Fix: reconnect and run the command again. Ordinary writes behave differently:
+Fix: reconnect and run the command again. A fetch or push that fails while the remote still answers (it lost a race with a teammate's write) is not reported this way: lore checks with an `ls-remote`, fetches again and decides again, and only three such failures in a row end in `E_OFFLINE`, naming git's own line instead of "remote unreachable". Ordinary writes behave differently:
 
 - A memory or task written while the store is unreachable is committed in the local clone and pushed by a later command ("1 file(s) offline: committed in the local clone, pushed by the next command").
 - Live writes in a code repo wait as "(live, not pushed yet: N waiting)".

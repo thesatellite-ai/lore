@@ -19,6 +19,11 @@ package teame2e
 //	                            a run whose lock push loses to a release
 //	                            deleting the empty signals ref retries and
 //	                            takes the lock (devco:D-967)
+//	TestMigrateRaceRacedFetchIsNotOffline
+//	                            the lock's fetch fails once on a reachable
+//	                            remote (a transfer that lost a race): the run
+//	                            retries and takes the lock or stops
+//	                            E_MIGRATE_LOCKED, never E_OFFLINE (devco:D-1109)
 //
 // The rows that stop a run at a named point (crash, pause) are in
 // team_e2e_migrate_hooks_test.go; TestMigrateRaceLiveWritesAndClaims is in
@@ -31,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -380,4 +386,74 @@ func TestMigrateRaceReleaseDropsSignals(t *testing.T) {
 		t.Fatalf("the run did not take the team lock:\n%s", out.String())
 	}
 	assertMigrated(t, "alice", memoryFiles(t, c))
+}
+
+// failOnceHook is an uploadpack.packObjectsHook that fails the first pack
+// the remote is asked for and serves every later one: a fetch that lost a
+// race on a remote that still answers (H-373: under contention a racing
+// `lore migrate run --team-lock` printed E_OFFLINE "remote unreachable"
+// against a local bare remote). %s is the marker file.
+const failOnceHook = `#!/bin/sh
+if [ ! -e '%s' ]; then
+  : > '%s'
+  echo "simulated: the pack lost a race with another push" >&2
+  exit 1
+fi
+exec "$@"
+`
+
+// armFailOnce makes the next fetch that needs a pack from any remote fail
+// once for actor a: the hook goes into a's ~/.gitconfig (git honours
+// packObjectsHook only from global config) and a local remote's
+// upload-pack runs with a's HOME.
+func armFailOnce(t *testing.T, a *th.Actor) string {
+	t.Helper()
+	marker := filepath.Join(a.Home, "pack-failed-once")
+	hook := filepath.Join(a.Home, "fail-once-pack.sh")
+	if err := os.WriteFile(hook, fmt.Appendf(nil, failOnceHook, marker, marker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(a.Home, ".gitconfig"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := fmt.Fprintf(f, "[uploadpack]\n\tpackObjectsHook = %s\n", hook); err != nil {
+		t.Fatal(err)
+	}
+	return marker
+}
+
+// TestMigrateRaceRacedFetchIsNotOffline (devco:D-1109, H-373): the race of
+// TestMigrateRaceNClones made deterministic. A teammate's signal is on the
+// remote's signals ref, so the team lock's first fetch needs a pack; that
+// pack fails once while the remote keeps answering. The run fetches again:
+// with only another hold on the board it takes the lock and migrates; with
+// a teammate holding the migration lock it stops E_MIGRATE_LOCKED. Before
+// the fix both printed E_OFFLINE "remote unreachable".
+func TestMigrateRaceRacedFetchIsNotOffline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fail-once pack hook is a POSIX shell script")
+	}
+	for _, held := range []string{"full-suite", "lore-migrate"} {
+		t.Run(held, func(t *testing.T) {
+			w, app, alice := migrateFixture(t)
+			bob := w.Human("bob", "bob@acme.example").Clone(app, "app")
+			bob.MustLore("hold", "claim", held, "--ttl", "30m")
+			marker := armFailOnce(t, alice.A)
+			r := alice.Lore("migrate", "run", "--team-lock", "--push")
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("setup: the run's fetch never asked the remote for a pack (%v):\n%s", err, r)
+			}
+			r.Never(t, "E_OFFLINE")
+			if held == "lore-migrate" {
+				if raceOutcome(t, r) != "locked" {
+					t.Fatalf("bob holds the migration lock, want %s:\n%s", migrateLockedCode, r)
+				}
+				return
+			}
+			r.OK(t)
+			assertMigrated(t, "alice", memoryFiles(t, alice))
+		})
+	}
 }

@@ -258,7 +258,13 @@ func migrateLockError(err error, now time.Time) error {
 		return errs.Wrap(errs.Contended, "migrate: the team lock on "+signals.CodeRepoRef+" could not be taken: "+off.Reason, err).
 			WithHint("other writers kept winning the signals ref (a teammate's migration or claims); run `lore migrate run` again in a moment")
 	case errors.As(err, &off):
-		return errs.Wrap(errs.Offline, "migrate: the team lock on "+signals.CodeRepoRef+" could not be taken: "+off.Reason, err).
+		// git's own line too (devco:D-1109): "remote unreachable" alone
+		// hid what failed when a raced transfer was reported as offline
+		msg := "migrate: the team lock on " + signals.CodeRepoRef + " could not be taken: " + off.Reason
+		if off.Err != nil {
+			msg += " (" + signals.ShortCause(off.Err) + ")"
+		}
+		return errs.Wrap(errs.Offline, msg, err).
 			WithHint("reconnect and run again, or `lore migrate run --offline` (branch files only) / `--no-push`")
 	}
 	var typed *errs.Error

@@ -298,6 +298,8 @@ Compaction runs by itself past `live.compact_after` (1000) commits, at most once
    fetch refs/lore/signals ─▶ copy every unexpired file, apply the change
    ─▶ commit with NO parent ("lore: signals") ─▶ push --force-with-lease=<what I fetched>
         rejected (someone else wrote) → decide again from a fresh fetch (never merge)
+        fetch or push failed, but the remote answers ls-remote
+                                      → decide again from a fresh fetch (3 in a row: E_OFFLINE naming git's line)
         remote unreachable            → E_OFFLINE, exit 15 (never queued)
         lost the race on every retry  → E_CONTENDED, exit 11 (never queued)
 ```

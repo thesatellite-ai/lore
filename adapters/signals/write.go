@@ -234,6 +234,79 @@ func firstLine(s string) string {
 // Unwrap lets errors.Is(err, ErrOffline) match.
 func (e *OfflineError) Unwrap() error { return ErrOffline }
 
+// transientError is a fetch or push of the signals ref that git could not
+// confirm while the remote still answered an ls-remote of that ref right
+// after (devco:D-1109). The remote is reachable, so the failure is not
+// "offline": under contention git can fail a transfer that raced another
+// writer's update of the same ref (the v0.1.95 gate saw a racing
+// `lore migrate run --team-lock` print E_OFFLINE "remote unreachable"
+// against a local bare remote, H-373). Write treats it like a lost race:
+// fetch again and decide again, under the lease, a few times
+// (maxTransient); Read falls back to the last fetched copy.
+type transientError struct {
+	// Op is "fetch" or "push".
+	Op  string
+	Err error
+}
+
+func (e *transientError) Error() string {
+	return "signals: the " + e.Op + " of the signals ref failed although the remote answers: " + ShortCause(e.Err)
+}
+
+func (e *transientError) Unwrap() error { return e.Err }
+
+// asTransient returns the *transientError err is, unless err is an
+// ErrPartial: a companion that failed after the signals write landed is
+// that partial write, never a reason to decide again.
+func asTransient(err error) (*transientError, bool) {
+	var tr *transientError
+	if errors.Is(err, ErrPartial) || !errors.As(err, &tr) {
+		return nil, false
+	}
+	return tr, true
+}
+
+// maxTransient is how many fetches or pushes in a row a write lets fail
+// while the remote still answers before it gives up with E_OFFLINE naming
+// git's line: enough to outlast a raced transfer, few enough that a remote
+// that answers ls-remote but fails every transfer is reported quickly.
+// Lost races (stale lease, non-fast-forward) do not count here; they have
+// their own budget (Retry).
+const maxTransient = 3
+
+// remoteDown reports whether git's stderr already says the remote could
+// not be reached or refused this machine (remoteRefusedText), so no
+// ls-remote is spent to find out.
+func remoteDown(err error) bool {
+	var te *gitremote.TransportError
+	if !errors.As(err, &te) {
+		return false
+	}
+	low := strings.ToLower(te.Stderr)
+	for _, w := range remoteRefusedText {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// unconfirmed classifies a fetch or push (op) of the signals ref that git
+// could not confirm: a *transientError when the remote still answers an
+// ls-remote of the ref, else the *OfflineError ("remote unreachable") it
+// always was. Never a guess (fixed rule 11): the push is retried under a
+// lease on the value fetched again, so a push that did land is seen by the
+// next decide and never applied twice.
+func (s *Store) unconfirmed(ctx context.Context, op string, err error) error {
+	if !remoteDown(err) && !RemoteMissing(err) {
+		if _, lerr := s.Remote.List(ctx, s.Ref); lerr == nil {
+			s.trace(fmt.Sprintf("signals: %s of %s failed but the remote answers ls-remote, retrying: %s", op, s.Ref, ShortCause(err)))
+			return &transientError{Op: op, Err: err}
+		}
+	}
+	return &OfflineError{Reason: "remote unreachable", Err: err}
+}
+
 // Store is one signals ref of one repository plus everything a write needs.
 //
 // Invariant: every write is one parentless commit holding the full state,
@@ -339,7 +412,7 @@ func (s *Store) fetchState(ctx context.Context) (string, map[string][]byte, erro
 		}
 		return "", map[string][]byte{}, nil
 	case errors.Is(err, gitremote.ErrUnconfirmed):
-		return "", nil, &OfflineError{Reason: "remote unreachable", Err: err}
+		return "", nil, s.unconfirmed(ctx, "fetch", err)
 	case err != nil:
 		return "", nil, fmt.Errorf("signals: fetch %s: %w", s.Ref, err)
 	}
@@ -392,7 +465,7 @@ func (s *Store) Read(ctx context.Context) (View, error) {
 	if s.Autopush {
 		_, tree, err = s.fetchState(ctx)
 	}
-	if !s.Autopush || errors.Is(err, ErrOffline) {
+	if _, raced := asTransient(err); !s.Autopush || raced || errors.Is(err, ErrOffline) {
 		_, tree, err = s.readTracking(ctx)
 	}
 	if err != nil {
@@ -435,9 +508,19 @@ func (s *Store) Write(ctx context.Context, decide Decide) (Result, error) {
 	}
 	budget := s.NewBudget()
 	var last string
+	transient := 0 // fetches or pushes in a row that failed while the remote answered
 	for attempt := 1; ; attempt++ {
 		res, again, err := s.attempt(ctx, decide)
 		res.Attempts = attempt
+		if tr, ok := asTransient(err); ok {
+			transient++
+			if transient >= maxTransient {
+				return res, &OfflineError{Reason: fmt.Sprintf("the remote answers, but %d %ses of %s in a row failed", transient, tr.Op, s.Ref), Err: tr.Err}
+			}
+			again, err = true, nil
+		} else if again {
+			transient = 0
+		}
 		if err != nil || !again {
 			return res, err
 		}
@@ -629,7 +712,7 @@ func (s *Store) push(ctx context.Context, updates []gitremote.RefUpdate, atomic 
 	case errors.Is(err, gitremote.ErrAtomicUnsupported):
 		return false, err
 	case errors.Is(err, gitremote.ErrUnconfirmed):
-		return false, &OfflineError{Reason: "remote unreachable", Err: err}
+		return false, s.unconfirmed(ctx, "push", err)
 	case err != nil:
 		return false, fmt.Errorf("signals: push: %w", err)
 	}
@@ -687,13 +770,17 @@ func (s *Store) changes(v View, bad []string, ch Change) (gitref.Changes, error)
 // ref stayed on origin after "team lock released"). The delete is leased
 // on the commit just read: a teammate who wrote a signal meanwhile wins
 // and the ref stays. dropped is false when the board is not empty, the
-// ref is absent, or the race was lost; offline or autopush off is an
+// ref is absent, or the race was lost (a fetch or push that failed while
+// the remote still answered counts as one, devco:D-1109); offline or autopush off is an
 // *OfflineError like Write.
 func (s *Store) DropIfEmpty(ctx context.Context) (dropped bool, err error) {
 	if !s.Autopush {
 		return false, &OfflineError{Reason: "autopush is off (live.autopush / LORE_LIVE_AUTOPUSH=0)"}
 	}
 	old, tree, err := s.fetchState(ctx)
+	if _, raced := asTransient(err); raced {
+		return false, nil // the remote answers: the ref stays, as after a lost race (the next release drops it)
+	}
 	if err != nil || old == "" {
 		return false, err
 	}
@@ -702,6 +789,9 @@ func (s *Store) DropIfEmpty(ctx context.Context) (dropped bool, err error) {
 		return false, nil // a signal (even an expired or unreadable one) is still there: leave it to its owner
 	}
 	again, err := s.push(ctx, []gitremote.RefUpdate{{Dst: s.Ref, Mode: gitremote.ModeLease, Expect: old}}, false)
+	if _, raced := asTransient(err); raced {
+		return false, nil // unconfirmed delete, remote reachable: treated as a lost race, the ref may stay
+	}
 	if err != nil || again {
 		return false, err
 	}
