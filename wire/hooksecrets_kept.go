@@ -76,19 +76,23 @@ type keptAllow struct {
 }
 
 // hookSecretInputs are the scanner and the linked folder's allows of the
-// commit check, kept or read from the open stores.
-func (a *App) hookSecretInputs(ctx context.Context) (scan.Scanner, linkedAllowSet, error) {
+// commit check, kept or read from the open stores. setUp is true when lore
+// is known to be set up here (the kept file is written only after the
+// stores opened, and is used only while nothing it was read from changed),
+// so a refusal's hint knows `lore secrets allow` saves without opening the
+// stores to ask (secretsAllowSaves, devco:D-1107); false is "not known".
+func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked linkedAllowSet, setUp bool, err error) {
 	scope := hashHex("format 1\nrepo " + a.projectDir())
 	path := filepath.Join(a.opts.Home, cacheDir, leakRowsCacheDir, hookSecretsPrefix+scope[:32]+".gob")
 	if k, ok := readHookSecrets(path, scope); ok {
 		if d, ok := a.snapCompare(ctx, k.Snap); ok && (d.Same || hookSecretsStillHold(k, d)) {
-			sc, err := k.scanner(ctx)
-			if err == nil {
+			kept, kerr := k.scanner(ctx)
+			if kerr == nil {
 				if !d.Same {
 					k.Snap = d.Now
 					writeHookSecrets(path, k)
 				}
-				return sc, k.linked(), nil
+				return kept, k.linked(), true, nil
 			}
 		}
 	}
@@ -97,21 +101,21 @@ func (a *App) hookSecretInputs(ctx context.Context) (scan.Scanner, linkedAllowSe
 	if cacheable {
 		snap, cacheable = a.snapOf(ctx, dirs)
 	}
-	sc, err := a.HookScanner(ctx)
+	sc, err = a.HookScanner(ctx)
 	if err != nil {
-		return nil, linkedAllowSet{}, err
+		return nil, linkedAllowSet{}, false, err
 	}
-	linked := a.linkedAllows(ctx)
+	linked = a.linkedAllows(ctx)
 	if !cacheable {
-		return sc, linked, nil
+		return sc, linked, false, nil
 	}
 	st, err := a.state(ctx)
 	if err != nil {
-		return sc, linked, nil // HookScanner's fallback for a repo lore is not set up in: nothing to keep
+		return sc, linked, false, nil // HookScanner's fallback for a repo lore is not set up in: nothing to keep
 	}
 	entries, _, err := ruleRows(ctx, st.byName, st.folders)
 	if err != nil {
-		return sc, linked, nil
+		return sc, linked, true, nil
 	}
 	k := hookSecretsKept{Format: hookSecretsFormat, Scope: scope, Snap: snap, Layered: layered, RepoTop: st.repoTop, LinkedHome: linked.home}
 	for _, e := range entries {
@@ -121,7 +125,7 @@ func (a *App) hookSecretInputs(ctx context.Context) (scan.Scanner, linkedAllowSe
 		k.Linked = append(k.Linked, keptAllow{RowID: al.RowID.String(), Field: al.Field, RuleID: al.RuleID, MatchHash: al.MatchHash})
 	}
 	writeHookSecrets(path, k)
-	return sc, linked, nil
+	return sc, linked, true, nil
 }
 
 // hookSecretsStillHold reports whether the kept rules and allows hold over

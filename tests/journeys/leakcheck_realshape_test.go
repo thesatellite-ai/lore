@@ -23,6 +23,11 @@ package journeys
 //   - the teammate's note, a note written here and a row file edited by
 //     hand in the store clone still block a message that quotes them, and a
 //     clean message passes.
+//   - devco:D-1107 (hunt H-371): a refused commit costs what a passing one
+//     does: a secret in the message or a staged file, and a message quoting
+//     a note, warm and right after a sync, each under 2 s within a git
+//     process budget, with the refusal text unchanged (lore 0.1.95 opened
+//     every store for a refused secret's audit record and hint).
 
 import (
 	"bufio"
@@ -202,6 +207,59 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 
 		r, _ = check("Fix the checkout page once more")
 		r.OK(t)
+	})
+
+	// devco:D-1107 (hunt H-371): a refused commit costs what a passing one
+	// does. Lore 0.1.95 opened every store for a refused secret check (its
+	// audit record and its hint); a refused note check reads the kept index.
+	w.Step("day5/a-refused-commit-stays-within-2s", func() {
+		key := "AKIA" + strings.Repeat("Q", 16)
+		refusedFast := func(what string, r teamharness.Result, took time.Duration, maxGits int, golden ...string) {
+			t.Helper()
+			r.Refused(t, "E_LEAK_BLOCKED")
+			within(what, took)
+			if gits > maxGits {
+				t.Errorf("%s started %d git processes, want at most %d", what, gits, maxGits)
+			}
+			for _, g := range golden {
+				if !strings.Contains(r.Out(), g) {
+					t.Errorf("%s: the refusal no longer says %q:\n%s", what, g, r.Out())
+				}
+			}
+		}
+		secretSays := []string{
+			"blocked, this commit carries a secret:",
+			"commit message:1",
+			"secret: rule aws_access_key match",
+			"fix: edit the commit message and remove the value, then commit again (git commit --amend if the commit is already made)",
+		}
+		noteSays := []string{
+			"blocked, this commit would share internal content with the client repo:",
+			"commit message:1",
+			"matches internal note mem_019a0000000070008000aa00000000b7 (13 words in a row; the check blocks a verbatim copy of 8 or more words)",
+			"lore leaks allow --from-refusal --reason",
+		}
+		quote := "Note: the harbor warehouse vendor is paid one week late on purpose every quarter"
+
+		r, took := check("Deploy with " + key)
+		refusedFast("a refused lore check leaks --commit-msg (a secret, warm)", r, took, jShapeWarmGits, secretSays...)
+		// + the upstream lookup and the remote's search of the quoted words
+		r, took = check(quote)
+		refusedFast("a refused lore check leaks --commit-msg (an internal note, warm)", r, took, jShapeWarmGits+2, noteSays...)
+
+		lap.LoreIn(shop, "sync").OK(t)
+		lap.LoreIn(shop, "memory", "add", "--to", jShapeOrg+"/client11", "--body", "the night shift rota lives in the blue binder by the loading bay", "--yes").OK(t)
+		r, took = check("Deploy with " + key)
+		refusedFast("a refused lore check leaks --commit-msg (a secret, after a sync and a write)", r, took, jShapeWarmGits, secretSays...)
+		r, took = check(quote)
+		refusedFast("a refused lore check leaks --commit-msg (an internal note, after a sync)", r, took, jShapeWarmGits+2, noteSays...)
+
+		jWrite(t, filepath.Join(shop.Dir, "deploy.txt"), "key "+key+"\n")
+		shop.Git("add", "deploy.txt")
+		r, took = preCommit()
+		refusedFast("a refused lore check leaks (pre-commit, a staged secret)", r, took, jShapeWarmGits+2,
+			"deploy.txt:1", "secret: rule aws_access_key match", "not a secret? lore secrets allow")
+		shop.Git("rm", "-q", "--cached", "deploy.txt")
 	})
 }
 

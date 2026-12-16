@@ -472,23 +472,12 @@ func (st *state) readFormats(ctx context.Context, opts Options) error {
 // notice prints the 10.4 stale-marker line (once per command: the full
 // open, never the repo-only one too).
 func (st *state) resolveActor(ctx context.Context, opts Options, notice bool) error {
-	switch {
-	case !opts.Actor.IsZero():
-		st.actor = opts.Actor
-	case opts.ResolveActor != nil:
-		a, err := opts.ResolveActor(ctx)
-		if err != nil {
-			return err
-		}
-		st.actor = a
-	default:
-		who, err := resolveIdentity(ctx, opts)
-		if err != nil {
-			return err
-		}
-		if st.actor, err = who.ActorID(); err != nil { // the first key's id after an email change
-			return err
-		}
+	actor, who, err := actorOfOptions(ctx, opts) // hookaudit_light.go builds the same actor without an open
+	if err != nil {
+		return err
+	}
+	st.actor = actor
+	if opts.Actor.IsZero() && opts.ResolveActor == nil {
 		st.who = who
 		if who.Detection != nil && who.Detection.Note != "" && opts.Notice != nil && notice {
 			opts.Notice(who.Detection.Note)
