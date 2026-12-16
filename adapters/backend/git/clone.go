@@ -638,6 +638,9 @@ func storeFetchArgs() []string {
 func (b *Backend) fetchSucceeded(ctx context.Context, dir string) {
 	b.stampFetch(ctx, dir)   // RES 3.6: the remote answered (fresh.go)
 	b.noteRemoteTip(ctx, "") // remotereset.go: what the remote held, kept past a later prune
+	// the fetched layer copies are the remote's own tips again: an epoch
+	// adoption's note of the ones it re-made no longer holds (devco:D-1108)
+	_ = os.Remove(filepath.Join(PathsOf(dir).StateDir, adoptedLayersName)) // best effort: a stale note only holds a layer one sync longer
 }
 
 // runFetch runs one git fetch (args are the whole command line) and maps

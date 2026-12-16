@@ -926,6 +926,10 @@ type LayerPushReport struct {
 	// Retired are local layer refs a teammate's landing or drop already
 	// holds in the trash: removed here, never pushed back.
 	Retired []string
+	// Held are local layer refs not pushed yet because their remote copy
+	// or their own tip still stands on a history the store's newest
+	// rewrite replaced (devco:D-1108): a later sync pushes them.
+	Held    []string
 	Offline bool
 	// Rows counts the row files the pushed layer refs carried over the
 	// remote's copy (a new layer: over the store commit it started from),
@@ -987,6 +991,25 @@ func (b *Backend) layerPushLocked(ctx context.Context, prefix string) (LayerPush
 	if err != nil {
 		return rep, err
 	}
+	// devco:D-1108 (bug hunt H-372): after this clone adopted a rewrite of
+	// the store's history, a layer whose remote copy (or own tip) still
+	// stands on the replaced history waits: the rewriter moves it (an older
+	// lore pushed the layers one by one after the branch), and a
+	// merge or lease against that copy would fail the sync or put the old
+	// history back. It is held with a note; a later sync pushes it.
+	adopted := b.adoptedLayers()
+	var head string
+	var old []string
+	oldRead := false
+	replaced := func(c string) bool {
+		if !oldRead {
+			oldRead = true
+			if head, _ = b.head(ctx); head != "" {
+				old = b.replacedTips(ctx, head)
+			}
+		}
+		return c != "" && len(old) > 0 && b.onReplacedHistory(ctx, c, head, old)
+	}
 	for _, ref := range refs {
 		local, err := b.resolve(ctx, b.work, ref)
 		if err != nil {
@@ -995,6 +1018,14 @@ func (b *Backend) layerPushLocked(ctx context.Context, prefix string) (LayerPush
 		remote, err := b.resolve(ctx, b.work, trackingOf(ref))
 		if err != nil {
 			return rep, err
+		}
+		if was, ok := adopted[trackingOf(ref)]; ok && was.now == remote && local != remote && replaced(was.remote) {
+			rep.Held = append(rep.Held, ref) // the remote's copy is the old one this process re-made
+			continue
+		}
+		if local != remote && (replaced(remote) || replaced(local)) {
+			rep.Held = append(rep.Held, ref)
+			continue
 		}
 		switch {
 		case local == remote:
