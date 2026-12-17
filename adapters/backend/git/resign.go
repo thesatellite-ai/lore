@@ -216,7 +216,6 @@ func (b *Backend) resignLocked(ctx context.Context, req ResignRequest) (ResignRe
 	if err != nil {
 		return ResignResult{}, err
 	}
-	old, _ := b.replayAt(ctx, h)
 	root := ""
 	if roots, rerr := b.lines(ctx, "find the root", "rev-list", "--max-parents=0", newTip); rerr == nil && len(roots) == 1 {
 		root = roots[0]
@@ -232,7 +231,11 @@ func (b *Backend) resignLocked(ctx context.Context, req ResignRequest) (ResignRe
 	if note := b.resignLeftRefs(ctx, h, idMap, true, res.FromEpoch); note != "" {
 		res.LayerNote = strings.TrimPrefix(res.LayerNote+"; "+note, "; ")
 	}
-	b.carryReplay(ctx, old, h, root, idMap)
+	// no carryReplay (devco:D-1114, bug hunt H-378): the old replay judged
+	// each agent commit by its agent signature, and a re-signing changes
+	// exactly that author, so its verdicts do not carry over. Every commit
+	// is kept, so the next read replays the re-signed history in full and
+	// reaches what a fresh clone reaches (resignNoCarry).
 	names := make([]string, 0, len(res.Refs))
 	for _, r := range res.Refs {
 		names = append(names, r.Ref)

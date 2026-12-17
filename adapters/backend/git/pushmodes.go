@@ -828,13 +828,21 @@ func (b *Backend) adoptEpoch(ctx context.Context, remote string) (adopted bool, 
 	// before anything on the new history replaces the saved one: it is
 	// carried over the old ─▶ new map once the clone stands on the new
 	// history, so rows from before the cut keep their verdicts and credit
-	// (spec 9)
-	oldReplay, _ := b.replayAt(ctx, proof.oldTip)
+	// (spec 9); a re-signing's is not read: its verdicts are judged again
+	var oldReplay *authority
+	if !proof.resign {
+		oldReplay, _ = b.replayAt(ctx, proof.oldTip)
+	}
 	snap := ""
 	if roots, rerr := b.lines(ctx, "find the snapshot", "rev-list", "--max-parents=0", remote); rerr == nil && len(roots) == 1 {
 		snap = roots[0]
 	}
-	carry := func() { b.carryReplay(ctx, oldReplay, proof.oldTip, snap, proof.idMap) }
+	carry := func() {
+		if proof.resign {
+			return // a re-signing's verdicts are judged again (resign.go, devco:D-1114)
+		}
+		b.carryReplay(ctx, oldReplay, proof.oldTip, snap, proof.idMap)
+	}
 	if anc, aerr := b.isAncestor(ctx, h, proof.oldTip); aerr != nil {
 		return false, nil, aerr
 	} else if anc {

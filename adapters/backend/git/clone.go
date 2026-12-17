@@ -346,12 +346,12 @@ func (b *Backend) setup(ctx context.Context, remote string) error {
 	} else {
 		b.identityRemote = remote // a read writes no identity (owner bug 6); the first write does
 	}
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"symbolic-ref", "--short", "HEAD"}})
+	branch, err := b.headBranch(ctx) // once per clone while HEAD is the same (clonereads.go)
 	if err != nil {
 		return errs.Wrap(errs.Internal, "git: the store clone is not on a branch", err).
 			WithHint("check a branch out in " + b.work + " (`git -C " + b.work + " switch <branch>`)")
 	}
-	if b.branch = trimmed(out); b.branch == pendingBranch {
+	if b.branch = branch; b.branch == pendingBranch {
 		return b.checkout(ctx)
 	}
 	if b.cfg.branch != "" && b.branch != b.cfg.branch {
@@ -448,23 +448,27 @@ func (b *Backend) ensureAttributes() error {
 func (b *Backend) ensureRemote(ctx context.Context, remote string) error {
 	// the url as configured, not `git remote get-url` (which applies the
 	// person's url.<base>.insteadOf rules and so never equals remote)
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"config", "--get", "remote." + RemoteName + ".url"}})
-	if err == nil && trimmed(out) == remote {
+	// once per clone while .git/config is the same file (clonereads.go)
+	cur, set, err := b.originURL(ctx)
+	if err != nil {
+		return errs.Wrap(errs.Internal, "git: read the store remote", err)
+	}
+	if set && cur == remote {
 		return nil
 	}
-	if err != nil {
+	defer b.forgetOriginURL() // what follows may change origin
+	if !set {
 		if _, aerr := b.git.run(ctx, call{dir: b.work, args: []string{"remote", "add", "--", RemoteName, remote}}); aerr != nil {
 			return errs.Wrap(errs.Internal, "git: add the store remote", aerr)
 		}
 		return nil
 	}
-	if sameStore(trimmed(out), remote) && (b.cfg.own || b.cfg.keepSpelling) {
+	if sameStore(cur, remote) && (b.cfg.own || b.cfg.keepSpelling) {
 		return nil // the same store spelled another way: the clone's own spelling stays
 	} else if b.cfg.own {
 		return errs.New(errs.InvalidInput, "git: your clone "+b.work+" now points origin at another repository than the store").
 			WithHint("point it back (`git -C " + b.work + " remote set-url origin <store url>`), or go back to lore's own clone: lore store use --default <store>")
 	}
-	cur := trimmed(out)
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"remote", "set-url", "--", RemoteName, remote}}); err != nil {
 		return errs.Wrap(errs.Internal, "git: update the store remote", err)
 	}
@@ -879,6 +883,10 @@ func (b *Backend) pushed() { b.openScope.Store(nil) }
 
 // resolve returns the commit a ref names, "" when it does not exist.
 func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) {
+	own := dir == b.work && isOID(ref)
+	if own && b.knownCommit(ref) {
+		return ref, nil // a commit id stays one (clonereads.go): asked once per clone, not per folder
+	}
 	out, err := b.git.run(ctx, call{dir: dir, args: []string{"rev-parse", "--verify", "--quiet", ref + "^{commit}"}})
 	if err != nil {
 		if _, ran := exitCode(err); ran {
@@ -886,7 +894,11 @@ func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) 
 		}
 		return "", err
 	}
-	return trimmed(out), nil
+	id := trimmed(out)
+	if own && id == ref {
+		b.keepCommitID(id)
+	}
+	return id, nil
 }
 
 // head is the worktree's HEAD commit, "" on an unborn branch.
@@ -910,12 +922,16 @@ func (b *Backend) checkMarker(ctx context.Context) error {
 	if err != nil || h == "" {
 		return err
 	}
-	name := h + ":" + rowfs.MarkerFile
-	blobs, err := b.readBlobs(ctx, []string{name})
-	if err != nil {
-		return err
+	raw, ok, kept := b.keptMarker(h) // read once per clone and commit (clonereads.go)
+	if !kept {
+		name := h + ":" + rowfs.MarkerFile
+		blobs, err := b.readBlobs(ctx, []string{name})
+		if err != nil {
+			return err
+		}
+		raw, ok = blobs[name]
+		b.keepMarker(h, raw, ok)
 	}
-	raw, ok := blobs[name]
 	if !ok {
 		// OV59: a repo holding only hosting starter files (README, LICENSE,
 		// .gitignore) is adopted like an empty one; anything else is refused
@@ -1225,6 +1241,13 @@ func copyRows(rows []store.Row, shared bool) []store.Row {
 // changedPaths lists the files under pathspecs added or modified between
 // from and to (every file at to when from is ""), root-relative.
 func (b *Backend) changedPaths(ctx context.Context, from, to string, pathspecs []string) ([]string, error) {
+	if b.byProcess(ctx) {
+		// each read a git process: cut from the clone's one listing or diff
+		// (clonereads.go, devco:D-1112), not one per folder and table
+		if paths, ok, err := b.keptChangedPaths(ctx, from, to, pathspecs); err != nil || ok {
+			return paths, err
+		}
+	}
 	if from == "" {
 		out, err := b.git.run(ctx, call{dir: b.work, args: append([]string{"ls-tree", "-r", "-z", "--name-only", to, "--"}, pathspecs...)})
 		if err != nil {
@@ -1236,14 +1259,32 @@ func (b *Backend) changedPaths(ctx context.Context, from, to string, pathspecs [
 	if err != nil {
 		return nil, errs.Wrap(errs.Internal, "git: diff row files", err)
 	}
-	fields := splitZ(out)
+	return notDeleted(splitZ(out)), nil
+}
+
+// keptChangedPaths is changedPaths from the clone's shared reads; ok false
+// when they cannot answer it.
+func (b *Backend) keptChangedPaths(ctx context.Context, from, to string, pathspecs []string) ([]string, bool, error) {
+	if from == "" {
+		return b.listedUnder(ctx, to, pathspecs)
+	}
+	fields, ok, err := b.diffUnder(ctx, from, to, pathspecs)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return notDeleted(fields), true, nil
+}
+
+// notDeleted is the paths of `git diff --name-status` fields that were not
+// removed.
+func notDeleted(fields []string) []string {
 	var paths []string
 	for i := 0; i+1 < len(fields); i += 2 {
 		if fields[i] != statusDeleted {
 			paths = append(paths, fields[i+1])
 		}
 	}
-	return paths, nil
+	return paths
 }
 
 // statusDeleted is `git diff --name-status`'s letter for a removed file.

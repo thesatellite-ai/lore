@@ -271,7 +271,7 @@ func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.So
 	dirs, layered, cacheable := a.leakCloneDirs(ctx)
 	var snapOK bool
 	if cacheable {
-		f.Snap, snapOK = a.snapOf(ctx, dirs)
+		f.Snap, snapOK = a.snapBuild(ctx, dirs)
 	}
 	ctx = engine.WithMovedCopies(engine.EnsureReadSnapshot(ctx))
 	var reader leakReader = a

@@ -385,6 +385,20 @@ func Try(ctx context.Context, dir string, args, env []string, stdin []byte) (Rep
 	return From(ctx).Answer(ctx, dir, args, env, stdin)
 }
 
+// InProcess reports whether the Session in ctx answers reads of the
+// repository at dir from its files, without a git process. Why
+// (devco:D-1112, bug hunt H-376): a caller that asks many small questions
+// of one repository (each folder of a store clone listing its tables)
+// asks git one bigger question instead when every answer would cost a
+// process (LORE_GIT_FAST=0, or a repository layout read only by git).
+func InProcess(ctx context.Context, dir string) bool {
+	s := From(ctx)
+	if s == nil || s.disabled {
+		return false
+	}
+	return s.repoFor(dir) != nil
+}
+
 // Note is Record on the Session in ctx (nothing without one).
 func Note(ctx context.Context, dir string, args, env []string, stdin, out []byte, code int, exited bool) {
 	From(ctx).Record(dir, args, env, stdin, out, code, exited)

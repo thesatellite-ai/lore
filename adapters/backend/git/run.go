@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -191,10 +192,88 @@ func (r runner) argsOf(c call) []string {
 		// config held both get them here.
 		args = append([]string{"-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + r.noHooks, "-c", "core.autocrlf=false", "-c", ownDriverOff, "-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)
 	}
-	if len(r.routeArgs) > 0 {
+	if len(r.routeArgs) > 0 && r.routed(c) {
 		args = append(append([]string(nil), r.routeArgs...), args...)
 	}
 	return args
+}
+
+// routed reports whether c goes through the store's ssh route (WithRoute):
+// only a call that may reach the remote does. Why (devco:D-1112, bug hunt
+// H-376): the route's options (`-c url.<alias>.insteadOf`, a credential
+// helper, GIT_SSH_COMMAND) change nothing a local read prints, but a call
+// carrying them is never answered by gitfast, so on a machine whose setup
+// routes the team store every listing, blob read and ref read of every
+// folder of it started its own git: ~400 processes for one leak check
+// with an empty leak index, 15.7 s on a laptop.
+func (r runner) routed(c call) bool {
+	if len(r.routeArgs) == 0 && len(r.routeEnv) == 0 {
+		return false
+	}
+	return reachesRemote(c)
+}
+
+// reachesRemote reports whether c may talk to the remote (or read the
+// route's own options back): a network command, a config read that is
+// not one plain key outside the route's keys, and in a blobless clone
+// every command that may read a blob the clone lacks (git fetches it from
+// the remote on its own) unless the call forbids that fetch.
+func reachesRemote(c call) bool {
+	sub := subcommand(c.args)
+	switch {
+	case localSubcommands[sub]:
+		return false
+	case sub == "config":
+		return !plainConfigGet(c.args)
+	case remoteSubcommands[sub]:
+		return true
+	}
+	return partialCloneAt(c.dir) && !slices.Contains(c.env, noLazyFetchEnv)
+}
+
+// localSubcommands read refs, trees or the index only: no remote, and no
+// blob a blobless clone could lack.
+var localSubcommands = map[string]bool{
+	"rev-parse": true, "symbolic-ref": true, "for-each-ref": true, "show-ref": true, "check-ref-format": true,
+	"ls-tree": true, "ls-files": true, "merge-base": true, "update-ref": true,
+}
+
+// remoteSubcommands may reach the remote whatever the clone holds.
+var remoteSubcommands = map[string]bool{
+	"fetch": true, "push": true, "ls-remote": true, "clone": true, "pull": true,
+	"remote": true, "submodule": true, "archive": true, "maintenance": true,
+}
+
+// plainConfigGet reports whether args read one config key with --get that
+// no route option sets (url.*, credential.*, http.*, core.sshCommand): the
+// answer is the same with the route or without it.
+func plainConfigGet(args []string) bool {
+	get, key := false, ""
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-c" || a == "-C":
+			i++
+		case a == "config":
+		case a == "--get":
+			get = true
+		case a == "--local" || a == "--global" || a == "--show-scope" || a == "--includes":
+		case strings.HasPrefix(a, "-"):
+			return false
+		case key != "":
+			return false // a value or a second key
+		default:
+			key = strings.ToLower(a)
+		}
+	}
+	if !get || key == "" {
+		return false
+	}
+	for _, p := range []string{"url.", "credential.", "http.", "core.sshcommand"} {
+		if strings.HasPrefix(key, p) {
+			return false
+		}
+	}
+	return true
 }
 
 // runOnce is one try of run.
@@ -211,7 +290,8 @@ func (r runner) runOnce(ctx context.Context, c call) ([]byte, error) {
 	}
 	// gitfast (devco:D-418): a read the process's Session answers from the
 	// clone's files starts no git
-	if len(r.routeArgs) == 0 && len(r.routeEnv) == 0 && !c.bulk {
+	routed := r.routed(c)
+	if !routed && !c.bulk {
 		if rep, ok := gitfast.Try(ctx, c.dir, args, c.env, c.stdin); ok {
 			if rep.Code != 0 {
 				return rep.Out, &gitError{cmd: subcommand(c.args), code: rep.Code, stderr: rep.Stderr}
@@ -225,7 +305,9 @@ func (r runner) runOnce(ctx context.Context, c call) ([]byte, error) {
 	// shell ever parses them), and cancellation is wired below.
 	cmd := &exec.Cmd{Path: r.bin, Args: append([]string{r.bin}, args...), Dir: c.dir}
 	cmd.Env = append(gitenv.Clean(os.Environ()), envLocale, envNoPrompt)
-	cmd.Env = append(cmd.Env, r.routeEnv...)
+	if routed {
+		cmd.Env = append(cmd.Env, r.routeEnv...)
+	}
 	cmd.Env = append(cmd.Env, c.env...)
 	if c.stdin != nil {
 		cmd.Stdin = bytes.NewReader(c.stdin)
@@ -237,7 +319,7 @@ func (r runner) runOnce(ctx context.Context, c call) ([]byte, error) {
 	if trace := gitref.TracerFrom(ctx); trace != nil && tracedSubcommands[subcommand(c.args)] {
 		trace(gitref.TraceCall{Args: args, Remote: r.remote, Env: append(append([]string(nil), r.routeEnv...), c.env...), Took: time.Since(start), Err: err})
 	}
-	if len(r.routeArgs) == 0 && len(r.routeEnv) == 0 && !c.bulk {
+	if !routed && !c.bulk {
 		code, exited := 0, err == nil
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ctx.Err() == nil {

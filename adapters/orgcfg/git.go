@@ -40,6 +40,11 @@ func gitRun(ctx context.Context, args ...string) (string, error) {
 // gitRunEnv is gitRun with extra KEY=VALUE environment entries (nil: the
 // inherited environment, minus gitenv.RepoLocating, only).
 func gitRunEnv(ctx context.Context, env []string, args ...string) (string, error) {
+	return gitRunIn(ctx, env, nil, args...)
+}
+
+// gitRunIn is gitRunEnv with stdin (nil: none).
+func gitRunIn(ctx context.Context, env []string, stdin []byte, args ...string) (string, error) {
 	bin, err := exec.LookPath(gitBin)
 	if err != nil {
 		return "", fmt.Errorf("orgcfg: git is not installed: %w", err)
@@ -47,7 +52,7 @@ func gitRunEnv(ctx context.Context, env []string, args ...string) (string, error
 	if why, refused := gitenv.StoreNetRefused(os.Environ(), args); refused {
 		return "", errors.New(why) // LORE_OFFLINE / LORE_NO_FETCH / LORE_NO_STORE_FETCH: not run (orgcfg git reaches store clones only)
 	}
-	if rep, ok := gitfast.Try(ctx, "", args, env, nil); ok {
+	if rep, ok := gitfast.Try(ctx, "", args, env, stdin); ok {
 		// gitfast (devco:D-418): answered from the repository files; a
 		// non-zero status is a quiet "no" (git printed nothing either)
 		if rep.Code != 0 {
@@ -60,6 +65,9 @@ func gitRunEnv(ctx context.Context, env []string, args ...string) (string, error
 	// GIT_DIR and friends, and `git -C <dir> ...` would act on the hook's
 	// repository instead of dir (issue #6). gitenv documents what is kept.
 	cmd.Env = append(gitenv.Clean(os.Environ()), env...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := ctx.Err(); err != nil {
@@ -84,7 +92,7 @@ func gitRunEnv(ctx context.Context, env []string, args ...string) (string, error
 	if errors.As(werr, &ee) && ctx.Err() == nil {
 		code, exited = ee.ExitCode(), true
 	}
-	gitfast.Note(ctx, "", args, env, nil, stdout.Bytes(), code, exited)
+	gitfast.Note(ctx, "", args, env, stdin, stdout.Bytes(), code, exited)
 	if werr != nil {
 		return stdout.String(), fmt.Errorf("orgcfg: git %s: %w: %s", strings.Join(args, " "), werr, strings.TrimSpace(stderr.String()))
 	}

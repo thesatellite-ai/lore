@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -554,13 +555,14 @@ func readLinks(ctx context.Context, dir, rev string) ([]indexedLink, error) {
 	if err != nil {
 		return nil, err
 	}
+	docs, err := blobsAt(ctx, dir, rev, metas)
+	if err != nil {
+		return nil, err
+	}
 	var links []indexedLink
 	for _, p := range metas {
 		folder, _ := metaFolder(p)
-		raw, rerr := gitRun(ctx, "-C", dir, "cat-file", "blob", rev+":"+p)
-		if rerr != nil {
-			return nil, rerr
-		}
+		raw := docs[p]
 		var m storeMeta
 		if json.Unmarshal([]byte(raw), &m) != nil {
 			continue
@@ -573,6 +575,64 @@ func readLinks(ctx context.Context, dir, rev string) ([]indexedLink, error) {
 		}
 	}
 	return links, nil
+}
+
+// blobsAt reads the files paths at rev of the clone at dir with ONE `git
+// cat-file --batch` (and keeps each as the memo's `cat-file blob` answer).
+// Why (devco:D-1112, bug hunt H-376): the folders' _meta.json were read
+// one git process each, 22 for a store of 22 folders on every command
+// where gitfast does not read the clone. A path rev does not hold fails,
+// as `cat-file blob` did.
+func blobsAt(ctx context.Context, dir, rev string, paths []string) (map[string]string, error) {
+	out := make(map[string]string, len(paths))
+	var ask []string
+	for _, p := range paths {
+		if doc, ok := memoRun(catFileArgs(dir, rev, p)); ok {
+			out[p] = doc
+			continue
+		}
+		if strings.ContainsAny(p, "\n\r") {
+			return nil, fmt.Errorf("orgcfg: read %s: a path with a line break", p)
+		}
+		ask = append(ask, p)
+	}
+	if len(ask) == 0 {
+		return out, nil
+	}
+	var in strings.Builder
+	for _, p := range ask {
+		in.WriteString(rev + ":" + p + "\n")
+	}
+	raw, err := gitRunIn(ctx, nil, []byte(in.String()), "-C", dir, "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range ask {
+		nl := strings.IndexByte(raw, '\n')
+		if nl < 0 {
+			return nil, fmt.Errorf("orgcfg: git cat-file --batch: the output ended early")
+		}
+		header := strings.Fields(raw[:nl])
+		raw = raw[nl+1:]
+		if len(header) != 3 || header[1] != "blob" {
+			return nil, fmt.Errorf("orgcfg: git cat-file blob %s:%s: %s", rev, p, strings.Join(header, " "))
+		}
+		size, perr := strconv.Atoi(header[2])
+		if perr != nil || size < 0 || size+1 > len(raw) {
+			return nil, fmt.Errorf("orgcfg: git cat-file --batch: an unexpected object size")
+		}
+		out[p] = raw[:size]
+		if immutableRead(catFileArgs(dir, rev, p)) {
+			keepRun(catFileArgs(dir, rev, p), raw[:size])
+		}
+		raw = raw[size+1:]
+	}
+	return out, nil
+}
+
+// catFileArgs is the argv of `git cat-file blob <rev>:<p>` in dir.
+func catFileArgs(dir, rev, p string) []string {
+	return []string{"-C", dir, "cat-file", "blob", rev + ":" + p}
 }
 
 // metaFiles lists the project markers at rev (every path metaFolder

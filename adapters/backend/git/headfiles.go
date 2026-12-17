@@ -36,6 +36,12 @@ func (b *Backend) TreeFiles(ctx context.Context, commit string) ([]string, error
 	if !commitIDPattern.MatchString(commit) {
 		return nil, errs.New(errs.InvalidInput, "git: list files: "+quoteArg(commit)+" is not a commit id")
 	}
+	if b.byProcess(ctx) {
+		// the listing the clone's folders cut theirs from (clonereads.go)
+		if files, ok, err := b.treeFilesKept(ctx, commit); err != nil || ok {
+			return files, err
+		}
+	}
 	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", "--name-only", commit}})
 	if err != nil {
 		return nil, errs.Wrap(errs.Internal, "git: list the clone's files", err)
