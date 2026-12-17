@@ -30,12 +30,14 @@ package git
 // store: its folders list themselves as before).
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -163,21 +165,47 @@ func fileKey(p string) string { return "\x00" + p }
 // held). A listing past cloneListMax marks the commit too big instead.
 func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string) error {
 	// with each file's object id (devco:D-1117): the same one listing
-	// also turns a bulk read's paths into blob ids (blobids.go)
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", commit}})
-	if err != nil {
-		return errs.Wrap(errs.Internal, "git: list the clone's files", err)
-	}
-	files, blobs, ok := parseTreeEntries(out)
-	if !ok {
-		return errs.New(errs.Internal, "git: unexpected ls-tree output")
-	}
-	if len(files) > cloneListMax {
+	// also turns a bulk read's paths into blob ids (blobids.go). Not read
+	// at all for a clone whose index is past cloneListMax entries, and its
+	// entries kept only up to cloneListMax (bug hunt H-385, devco:D-1123):
+	// a store of 1.25M row files held its whole listing (~155 MB, then a
+	// path and a blob id per file, ~440 MB in all) only to find it too big
+	// to keep.
+	if b.indexPastListMax(ctx) {
+		// gitfast answers a listing whole, in process: a clone whose index
+		// already holds more files than a kept listing may is not listed
 		if cr.tooBig == nil {
 			cr.tooBig = map[string]bool{}
 		}
 		cr.tooBig[commit] = true
 		return nil
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", commit}})
+	if err != nil {
+		return errs.Wrap(errs.Internal, "git: list the clone's files", err)
+	}
+	var files []string
+	blobs := map[string]string{}
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		listingEntries.Add(1)
+		path, blob, ok := parseTreeEntry(entry)
+		if !ok {
+			return errs.New(errs.Internal, "git: unexpected ls-tree output")
+		}
+		if len(files) >= cloneListMax {
+			if cr.tooBig == nil {
+				cr.tooBig = map[string]bool{}
+			}
+			cr.tooBig[commit] = true
+			return nil
+		}
+		files = append(files, path)
+		if blob != "" {
+			blobs[path] = blob
+		}
 	}
 	under := make(map[string][]int, len(files)/8+1)
 	for i, p := range files {
@@ -194,6 +222,28 @@ func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string
 	cr.listAt, cr.list, cr.under, cr.blobs = commit, files, under, blobs
 	return nil
 }
+
+// indexEntryMax is more than an index entry of a store's row file takes
+// (62 bytes of stat data and id, the path, padding): an index of more
+// than cloneListMax times this many bytes holds more files than a kept
+// listing may.
+const indexEntryMax = 256
+
+// indexPastListMax reports whether the clone's index file is bigger than
+// cloneListMax entries could make it: its listing at any commit near HEAD
+// is past cloneListMax, and is not read to find that out. A guess on the
+// cheap side only: a clone whose index cannot be read is listed.
+func (b *Backend) indexPastListMax(ctx context.Context) bool {
+	files := b.statusFiles(ctx)
+	if len(files) == 0 {
+		return false
+	}
+	fi, err := os.Stat(files[0])
+	return err == nil && fi.Size() > int64(cloneListMax)*indexEntryMax
+}
+
+// listingEntries counts the entries keepListing read, for the tests.
+var listingEntries atomic.Int64
 
 // treeFilesKept is TreeFiles from the clone's kept listing (read now when
 // not kept); ok false when the listing is too big to keep.

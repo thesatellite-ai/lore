@@ -251,7 +251,7 @@ func (b *Backend) repoStatus(ctx context.Context) ([]byte, error) {
 	}
 	// across commands: kept while the data folder's files did not change
 	// (statusstamp.go, bug hunt H-215)
-	out, err := statusKept(key, func() stampInput { return b.repoStatusStamp(ctx) }, func() ([]byte, error) {
+	out, err := statusKept(key, "", func() stampInput { return b.repoStatusStamp(ctx) }, func() ([]byte, error) {
 		return b.git.run(ctx, call{dir: b.work, args: args})
 	})
 	if err != nil {

@@ -18,7 +18,9 @@ const DoctorCheckAuthorActor DoctorCheck = "author_actor"
 // that name an actor as their creator or last writer while no folder of
 // the store holds that actor's row: every reader of the store sees a bare
 // act_ id where a name belongs. It reads the clone's row files (one git
-// grep, gitbackend.OrphanWriters), so it sees a store an older lore
+// grep, gitbackend.OrphanWriters; kept per clone in the lore home's
+// cache/writerscan, so a later run reads only the rows changed since:
+// OrphanWritersKept, devco:D-1123), so it sees a store an older lore
 // already pushed that way, whatever cache the repo uses. The finding
 // names the count and the repair: `lore doctor --fix` commits the row
 // again when this clone's history still holds it (RestoreWriters; the
@@ -50,7 +52,8 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 			continue // one check per clone: its folders share the actors rows
 		}
 		seen[gb.Dir()] = true
-		orphans, oerr := gb.OrphanWriters(ctx)
+		keep := gitbackend.WriterScanFile(a.opts.Home, gb.Dir()) // devco:D-1123: a later run reads only the rows changed since
+		orphans, oerr := gb.OrphanWritersKept(ctx, keep)
 		if oerr != nil {
 			return nil, oerr
 		}
@@ -93,7 +96,7 @@ func (a *App) DoctorAuthorActors(ctx context.Context, fix bool) ([]DoctorFinding
 		}
 		left := orphans
 		if restored {
-			if left, oerr = gb.OrphanWriters(ctx); oerr != nil {
+			if left, oerr = gb.OrphanWritersKept(ctx, keep); oerr != nil {
 				return nil, oerr
 			}
 		}

@@ -68,15 +68,15 @@ func TestCacheFinding(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "c.db")
-	if got := cacheFinding(ctx, p); got != "" {
+	if got := cacheFinding(ctx, p, ""); got != "" {
 		t.Fatalf("absent: %q", got)
 	}
 	soundCache(t, p)
-	if got := cacheFinding(ctx, p); got != "" {
+	if got := cacheFinding(ctx, p, ""); got != "" {
 		t.Fatalf("sound: %q", got)
 	}
 	damagePastHeader(t, p)
-	if got := cacheFinding(ctx, p); !strings.Contains(got, "cache "+p+" is damaged; delete it") || !strings.Contains(got, "rebuilds it from .lore/data") {
+	if got := cacheFinding(ctx, p, ""); !strings.Contains(got, "cache "+p+" is damaged; delete it") || !strings.Contains(got, "rebuilds it from .lore/data") {
 		t.Fatalf("damaged: %q", got)
 	}
 }
@@ -165,7 +165,7 @@ func TestDoctorCachesHeldCacheIsNotBroken(t *testing.T) {
 		time.Sleep(5500 * time.Millisecond) // past the cache's busy_timeout (5 s)
 		_, _ = conn.ExecContext(ctx, "COMMIT")
 	}()
-	if got := cacheFinding(ctx, held); got != "" {
+	if got := cacheFinding(ctx, held, ""); got != "" {
 		t.Fatalf("a held cache: %q", got)
 	}
 	r, err := opsdoctor.Run(opsdoctor.WithMachineSweep(ctx), a, opsdoctor.RunIn{}) // the sweep reaches the held file

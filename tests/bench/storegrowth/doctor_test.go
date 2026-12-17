@@ -7,7 +7,9 @@ package storegrowth
 // 3.3 GB RSS, because some checks walked or loaded the whole history.
 // Doctor must stay cheap whatever the history length (spec §8: no
 // full-history walks): at 1M commits under 30 s, and under 350 MB RSS
-// at any size (bug hunt H-278: 100k commits under 8 s).
+// at any size (bug hunt H-278: 100k commits under 8 s). A warm doctor
+// (the third run over the same store) stays under 10 s at 100k commits,
+// 30 s at 1M, and under 300 MB of its own (bug hunt H-385).
 //
 // Per size it seeds and generates the store, clones it with lore sync,
 // then times lore doctor (and its peak RSS) and checks the two planted
@@ -32,6 +34,30 @@ import (
 // doctorMaxRSS is the most memory doctor may hold at any size (H-274;
 // H-278, devco:D-1016: 350 MB, from ~500 MB at 100k commits).
 const doctorMaxRSS = 350 << 20
+
+// doctorWarmOwnRSS is the most memory lore itself (its own VmHWM, not its
+// git children) may hold in a warm doctor, one run after another over an
+// unchanged store, at any size. Why (bug hunt H-385, devco:D-1123): what
+// a warm doctor read grew with the store's rows (every row file listed,
+// grepped and read, the whole cache quick-checked): ~600 MB at 1.25M rows.
+const doctorWarmOwnRSS = 300 << 20
+
+// doctorWarmMax is the longest a warm doctor may take at n commits:
+// 10 s up to 100k commits, 30 s up to 1M (bug hunt H-385). A run with
+// STOREGROWTH_DOCTOR_WARM_MAX=<duration> sets it for every size.
+func doctorWarmMax(t *testing.T, n int) time.Duration {
+	if s := os.Getenv("STOREGROWTH_DOCTOR_WARM_MAX"); s != "" {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			t.Fatalf("STOREGROWTH_DOCTOR_WARM_MAX: %v", err)
+		}
+		return d
+	}
+	if n <= 100_000 {
+		return 10 * time.Second
+	}
+	return 30 * time.Second
+}
 
 func TestBenchDoctor(t *testing.T) {
 	bin := os.Getenv("LORE_BENCH_BIN")
@@ -58,7 +84,7 @@ func TestBenchDoctor(t *testing.T) {
 		limit = d
 	}
 	var b strings.Builder
-	b.WriteString("| Commits | Generate | First clone (lore sync) | First lore doctor | Its peak RSS | lore doctor | Peak RSS | Held back |\n|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| Commits | Generate | First clone (lore sync) | First lore doctor | Its peak RSS | lore doctor | Peak RSS | Warm lore doctor | lore's own peak | Held back |\n|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, n := range sizes {
 		w := newWorld(t, bin)
 		plan := w.seed(n)
@@ -78,8 +104,18 @@ func TestBenchDoctor(t *testing.T) {
 		// first doctor would; it is bound like the second (devco:D-1118).
 		first, firstRSS := w.doctorRSS()
 		r, rss := w.doctorRSS()
+		// a third run over the same store: everything a doctor keeps
+		// between runs is kept now, so it reads nothing that did not change
+		// (devco:D-1123); lore's own peak, its git children apart
+		warm, warmOwn := w.timedOwnRSS(w.app, w.loreBin(), "doctor")
 		held := w.held()
-		fmt.Fprintf(&b, "| %d | %s | %s | %s | %.0f MB | %s | %.0f MB | %s |\n", n, FormatDuration(gen), FormatDuration(clone.wall), FormatDuration(first.wall), float64(firstRSS)/(1<<20), FormatDuration(r.wall), float64(rss)/(1<<20), held.Value)
+		fmt.Fprintf(&b, "| %d | %s | %s | %s | %.0f MB | %s | %.0f MB | %s | %.0f MB | %s |\n", n, FormatDuration(gen), FormatDuration(clone.wall), FormatDuration(first.wall), float64(firstRSS)/(1<<20), FormatDuration(r.wall), float64(rss)/(1<<20), FormatDuration(warm.wall), float64(warmOwn)/(1<<20), held.Value)
+		if max := doctorWarmMax(t, n); warm.over || warm.wall > max {
+			t.Errorf("%d commits: a warm lore doctor took %s (limit %s)", n, FormatDuration(warm.wall), max)
+		}
+		if warmOwn > doctorWarmOwnRSS {
+			t.Errorf("%d commits: a warm lore doctor peaked at %.0f MB of its own (limit %d MB)", n, float64(warmOwn)/(1<<20), doctorWarmOwnRSS>>20)
+		}
 		for _, run := range []struct {
 			name string
 			r    result

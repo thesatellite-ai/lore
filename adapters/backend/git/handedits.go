@@ -124,7 +124,7 @@ func (b *Backend) HandChanges(ctx context.Context) (HandReport, error) {
 		// (statusstamp.go, bug hunt H-215): a read server ran it per store
 		// on every warm read
 		args := []string{"-c", "core.quotePath=false", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"}
-		out, err = statusKept(b.work+"\x00"+strings.Join(args, "\x00"), func() stampInput { return b.cloneStatusStamp(ctx) }, func() ([]byte, error) {
+		out, err = statusKept(b.work+"\x00"+strings.Join(args, "\x00"), b.statusFilePath(), func() stampInput { return b.cloneStatusStamp(ctx) }, func() ([]byte, error) {
 			return b.git.run(ctx, call{dir: b.work, args: args})
 		})
 	}

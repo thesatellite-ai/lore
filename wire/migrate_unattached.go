@@ -25,8 +25,11 @@ package wire
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -161,7 +164,11 @@ func (a *App) unattachedFolders(st *state) ([]unattachedFolder, error) {
 // are not counted: they are no v1 row lore can rewrite. Only a file that
 // declares an older format is decoded (rowfs OldRows, devco:D-1016: lore
 // doctor decoded every row file of every unattached folder each run).
-func unattachedV1(ctx context.Context, u unattachedFolder) (map[row.Table]int, int, error) {
+//
+// keep is where the counts are kept between runs (oldRowsKeep; "" keeps
+// nothing): a table folder whose files did not change is not read again
+// (devco:D-1123).
+func unattachedV1(ctx context.Context, u unattachedFolder, keep string) (map[row.Table]int, int, error) {
 	root, err := rowfs.Open(u.dir)
 	if err != nil {
 		return nil, 0, err
@@ -170,7 +177,7 @@ func unattachedV1(ctx context.Context, u unattachedFolder) (map[row.Table]int, i
 	if err != nil {
 		return nil, 0, err
 	}
-	v1, err := f.OldRows(ctx, row.FormatVersion)
+	v1, err := f.OldRowsKept(ctx, row.FormatVersion, keep)
 	if err != nil {
 		return nil, 0, errs.Prefix("migrate: read "+u.place, err)
 	}
@@ -179,6 +186,26 @@ func unattachedV1(ctx context.Context, u unattachedFolder) (map[row.Table]int, i
 		n += c
 	}
 	return v1, n, nil
+}
+
+// OldRowsCacheDir is the folder under the lore home's cache that keeps
+// one rowfs.OldRowsKept file per unattached store folder (devco:D-1123).
+const OldRowsCacheDir = "oldrows"
+
+// oldRowsKeep is where the v1 counts of the unattached folder u are kept
+// between runs: <home>/cache/oldrows/<folder>-<hash of the clone and
+// folder>.gob ("" without a lore home). In the home's cache, never in the
+// clone (devco:D-812).
+func (a *App) oldRowsKeep(u unattachedFolder) string {
+	if a.opts.Home == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(u.dir)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs) + "\x00" + u.src.Folder))
+	return filepath.Join(a.opts.Home, cacheDir, OldRowsCacheDir, filepath.Base(abs)+"-"+hex.EncodeToString(sum[:8])+".gob")
 }
 
 // unattachedPending is the pending line of an unattached folder with v1
@@ -211,7 +238,7 @@ func (a *App) rewriteUnattached(ctx context.Context, st *state, tables []row.Tab
 		if u.readOnly {
 			continue
 		}
-		if _, n, cerr := unattachedV1(ctx, u); cerr != nil || n == 0 {
+		if _, n, cerr := unattachedV1(ctx, u, a.oldRowsKeep(u)); cerr != nil || n == 0 {
 			continue // nothing to rewrite (an unreadable folder is status's to name)
 		}
 		got, err := a.rewriteFolder(ctx, u, tables, dryRun)
@@ -257,7 +284,7 @@ func (a *App) statusUnattached(ctx context.Context, st *state, out *opsmigrate.S
 		return err
 	}
 	for _, u := range folders {
-		v1, n, cerr := unattachedV1(ctx, u)
+		v1, n, cerr := unattachedV1(ctx, u, a.oldRowsKeep(u))
 		if cerr != nil {
 			out.Notes = append(out.Notes, cerr.Error())
 			continue

@@ -29,9 +29,7 @@ package git
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/gob"
-	"encoding/hex"
 	"errors"
 	"maps"
 	"os"
@@ -81,15 +79,7 @@ type tipAgents struct {
 // home's cache, never in dir: a read must not write into a repo or clone a
 // person owns (devco:D-812).
 func AgentScanFile(home, dir string) string {
-	if home == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
-	return filepath.Join(home, homeCacheDir, AgentScanCacheDir, filepath.Base(abs)+"-"+hex.EncodeToString(sum[:authorityHashLen])+".gob")
+	return keptFileFor(home, AgentScanCacheDir, dir)
 }
 
 // AgentRefsKept is AgentRefsAt with its counts kept in the file keep
@@ -368,16 +358,5 @@ func writeAgentScan(p string, tips map[string]tipAgents) {
 	if gob.NewEncoder(&buf).Encode(&f) != nil {
 		return
 	}
-	if os.MkdirAll(filepath.Dir(p), 0o700) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".tmp-*")
-	if err != nil {
-		return
-	}
-	_, werr := tmp.Write(buf.Bytes())
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil || os.Rename(tmp.Name(), p) != nil {
-		_ = os.Remove(tmp.Name()) // the temp file only: the kept file stays as it was
-	}
+	writeKeptFile(p, buf.Bytes())
 }

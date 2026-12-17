@@ -43,8 +43,12 @@ const doctorGCPercent = 100
 // once the heap nears it (~340 MB RSS, same wall time). It is a floor: a
 // store whose doctor keeps more than this gets a limit a quarter above
 // what it keeps (followLiveHeap, bug hunt H-280: under the fixed limit a
-// 1.26M-row store's doctor spent 45+ minutes collecting).
-const doctorMemLimit = 256 << 20
+// 1.26M-row store's doctor spent 45+ minutes collecting). 192 MiB since
+// bug hunt H-385 (devco:D-1123): once doctor stopped reading every row of
+// the store each run, what it keeps fell well below the limit, and a warm
+// doctor's own peak (~310 MB at 100k commits) was the limit plus the
+// process's other memory, not its data.
+const doctorMemLimit = 192 << 20
 
 // paceDoctorGC sets doctorGCPercent and doctorMemLimit for `lore doctor`
 // unless the environment chose its own GOGC or GOMEMLIMIT (the person's

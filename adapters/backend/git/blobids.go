@@ -142,24 +142,16 @@ func plainTreePath(p string) bool {
 	return p != "" && !strings.HasPrefix(p, "./") && !strings.HasPrefix(p, "../") && !strings.ContainsAny(p, "\n\r")
 }
 
-// parseTreeEntries reads `git ls-tree -r -z` output: every path in git's
-// order and, for a blob, its id; ok false for output it cannot read.
-func parseTreeEntries(out []byte) (files []string, blobs map[string]string, ok bool) {
-	blobs = make(map[string]string, bytes.Count(out, []byte{0}))
-	for entry := range bytes.SplitSeq(out, []byte{0}) {
-		if len(entry) == 0 {
-			continue
-		}
-		meta, p, cut := bytes.Cut(entry, []byte{'\t'})
-		f := strings.Fields(string(meta))
-		if !cut || len(f) != 3 || len(p) == 0 {
-			return nil, nil, false
-		}
-		path := string(p)
-		files = append(files, path)
-		if f[1] == typeBlob {
-			blobs[path] = f[2]
-		}
+// parseTreeEntry is one `git ls-tree -z` entry ("<mode> <type> <id>\t<path>"):
+// its path, and its blob id ("" for a submodule or other non-blob).
+func parseTreeEntry(entry []byte) (path, blob string, ok bool) {
+	meta, p, cut := bytes.Cut(entry, []byte{'\t'})
+	f := strings.Fields(string(meta))
+	if !cut || len(f) != 3 || len(p) == 0 {
+		return "", "", false
 	}
-	return files, blobs, true
+	if f[1] == typeBlob {
+		blob = f[2]
+	}
+	return string(p), blob, true
 }

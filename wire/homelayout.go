@@ -17,8 +17,10 @@ import (
 	"strings"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"github.com/thesatellite-ai/lore/adapters/identity"
+	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	opscache "github.com/thesatellite-ai/lore/ops/cache"
 )
 
@@ -92,8 +94,17 @@ var homeLayout = []homeEntry{
 	{Pattern: "cache/**/*.corrupt-*", What: whatCorruptBak, ByHand: "safe to delete"},
 	{Pattern: "cache/" + machineCacheFile + "*", What: "the cache of state/machine.db, arranged for search", ByHand: byHandRebuilt, Readme: true},
 	// devco:D-812: the roster replay of a clone lore does not own
-	{Pattern: "cache/" + gitbackend.AuthorityCacheDir, Dir: true, Collapse: true, What: "the store history check of each store clone lore does not own (your own clone set with `lore store use`, a clone lore may not write), one file per clone (<folder>-<hash of its path>.gob, with a small <file>.rows beside it that a row read uses instead and a <file>.view the org file check uses), so a read never writes into that clone; lore's own clones keep it in their .git folder (lore-authority.gob, lore-authority.gob.rows, lore-authority.gob.view, and lore-authority.gob.base: the check at the remote tip a push builds on)", ByHand: "safe to delete: the next command checks the store history again and writes it back", Readme: true},
+	{Pattern: "cache/" + gitbackend.AuthorityCacheDir, Dir: true, Collapse: true, What: "the store history check of each store clone lore does not own (your own clone set with `lore store use`, a clone lore may not write), one file per clone (<folder>-<hash of its path>.gob, with a small <file>.rows beside it that a row read uses instead, and a <file>.view the org file check uses), so a read never writes into that clone; lore's own clones keep it in their .git folder (lore-authority.gob, lore-authority.gob.rows, lore-authority.gob.view, and lore-authority.gob.base: the check at the remote tip a push builds on); every clone, lore's own too, keeps its last git status here (<file>.status, with the stat of its files, so a command over an unchanged clone runs no git status: devco:D-1123)", ByHand: "safe to delete: the next command checks the store history again and writes it back", Readme: true},
 	{Pattern: "cache/" + gitbackend.AgentScanCacheDir, Dir: true, Collapse: true, What: "lore doctor's count of old agent-signed commits (agent_commits) per ref of each repo and store clone it checked, one file per git folder (<folder>-<hash of its path>.gob), so a later run reads only the commits made since (devco:D-1118)", ByHand: "safe to delete: the next lore doctor reads the refs' whole history once and writes it back", Readme: true},
+	// devco:D-1123: lore doctor's author_actor counts per store clone
+	{Pattern: "cache/" + gitbackend.WriterScanCacheDir, Dir: true, Collapse: true, What: "lore doctor's count of the rows naming each writer and of the actors rows (author_actor) of each store clone it checked, at the commit it read, one file per clone (<folder>-<hash of its path>.gob), so a later run reads only the rows changed since (devco:D-1123)", ByHand: "safe to delete: the next lore doctor reads every row of the store once and writes it back", Readme: true},
+	// devco:D-1123: lore doctor's ok quick_check answers per cache file
+	{Pattern: "cache/" + sqlite.QuickCheckKeptFile, What: "lore doctor's last ok integrity check (quick_check) of each cache file, with the file's size and time, so an unchanged cache is not read again (each is read again after a week)", ByHand: "safe to delete: the next lore doctor checks every cache again", Readme: true},
+	{Pattern: "cache/" + sqlite.QuickCheckKeptFile + ".tmp-*", What: "a half-written " + sqlite.QuickCheckKeptFile, ByHand: byHandTemp},
+	// devco:D-1123: lore doctor's count of old-format rows per unattached store folder
+	{Pattern: "cache/" + OldRowsCacheDir, Dir: true, Collapse: true, What: "lore doctor's count of rows in an older row format (row_format) in each store folder this repo does not attach, per table with the size and time of its files, one file per folder (<clone>-<hash of the clone and folder>.gob), so a later run reads only the tables whose files changed (devco:D-1123)", ByHand: "safe to delete: the next lore doctor reads those folders once and writes it back", Readme: true},
+	// devco:D-1123: the check that a store clone holds only lore files, per commit
+	{Pattern: "cache/" + orgcfg.StoreScanCacheDir, Dir: true, Collapse: true, What: "the check that each store clone lore made holds only lore files (its marker and any file a store may not hold), at the commit it read, one file per clone (<folder>-<hash of its path>.json), so a later command reads only the files changed since (devco:D-1123)", ByHand: "safe to delete: the next command lists the store's files once and writes it back", Readme: true},
 	// devco:D-1001: the clone `lore store reclone` replaced, kept a week
 	{Pattern: "cache/" + gitbackend.ReplacedClonesName, Dir: true, Collapse: true, What: "store clones `lore store reclone` replaced (<folder>-<time>), kept a week in case the new clone misses something; the daily maintenance pass removes each after that", ByHand: "safe to delete once the new clone works", Readme: true},
 	// B4-7: 0.1.17 mirrored each store folder's checkout here

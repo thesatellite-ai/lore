@@ -107,7 +107,16 @@ func (a *App) DoctorCaches(ctx context.Context) ([]DoctorFinding, error) {
 	if top == "" {
 		return a.DoctorAllCaches(ctx)
 	}
-	return cacheFindings(ctx, a.repoCacheFiles(top)), nil
+	return cacheFindings(ctx, a.repoCacheFiles(top), a.quickCheckKeep()), nil
+}
+
+// quickCheckKeep is the file that keeps the caches' ok quick_check answers
+// (sqlite.QuickCheckKept), "" without a lore home.
+func (a *App) quickCheckKeep() string {
+	if a.opts.Home == "" {
+		return ""
+	}
+	return filepath.Join(a.opts.Home, cacheDir, sqlite.QuickCheckKeptFile)
 }
 
 // DoctorAllCaches integrity-checks every cache file lore keeps: every *.db
@@ -122,7 +131,7 @@ func (a *App) DoctorAllCaches(ctx context.Context) ([]DoctorFinding, error) {
 			return nil // an unreadable folder is skipped, never fatal
 		})
 	}
-	return cacheFindings(ctx, files), nil
+	return cacheFindings(ctx, files, a.quickCheckKeep()), nil
 }
 
 // FixCacheSweep is the machine-wide cache sweep of `lore fix --all`, run
@@ -181,7 +190,10 @@ const cacheCheckSlots = 4
 // The files are checked at once (D-110): quick_check reads every page of a
 // file, and a repo with sibling checkouts has several 50 MB caches, so the
 // sum was a large part of doctor on a laptop. Findings keep files' order.
-func cacheFindings(ctx context.Context, files []string) []DoctorFinding {
+//
+// keep is where the ok answers are kept (quickCheckKeep; devco:D-1123): a
+// file nobody wrote since its last ok check is not read again.
+func cacheFindings(ctx context.Context, files []string, keep string) []DoctorFinding {
 	msgs := make([]string, len(files))
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, cacheCheckSlots) // the machine-wide sweep may list a hundred files
@@ -191,7 +203,7 @@ func cacheFindings(ctx context.Context, files []string) []DoctorFinding {
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			msgs[i] = cacheFinding(ctx, f)
+			msgs[i] = cacheFinding(ctx, f, keep)
 		}()
 	}
 	wg.Wait()
@@ -215,12 +227,12 @@ func cacheFindings(ctx context.Context, files []string) []DoctorFinding {
 // by a live command (a sibling `lore fix --all` child writing its own
 // repo's cache), which says nothing about damage; the next doctor checks
 // it. Only a file doctor truly cannot read is reported.
-func cacheFinding(ctx context.Context, p string) string {
+func cacheFinding(ctx context.Context, p, keep string) string {
 	if _, err := os.Stat(p); err != nil {
 		return "" // absent: the next command creates it
 	}
 	fix := "cache " + p + " is damaged; delete it (and its -wal/-shm files): the next lore command rebuilds it from .lore/data, nothing is lost"
-	res, err := sqlite.QuickCheck(ctx, p)
+	res, err := sqlite.QuickCheckKept(ctx, p, keep)
 	switch {
 	case err != nil && sqlite.IsCorrupt(err):
 		return fix + " (" + err.Error() + ")"

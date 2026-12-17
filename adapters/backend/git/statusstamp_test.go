@@ -5,10 +5,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/model/hlc"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -176,5 +178,146 @@ func TestStatusStampMissesEveryChange(t *testing.T) {
 	unknown.index = ""
 	if stampOf(unknown, now).settled {
 		t.Error("a stamp with no index is settled")
+	}
+}
+
+// TestWalkStampIsOrderFree is devco:D-1123 (bug hunt H-385): the stamp
+// walk reads folders on several workers; its sum is the same on every run
+// over a deep tree (whichever worker read which folder), moves with a
+// change in any folder, is unsettled by a fresh file deep down, and leaves
+// a ".git" folder out.
+func TestWalkStampIsOrderFree(t *testing.T) {
+	root := t.TempDir()
+	var files []string
+	for f := range 6 {
+		for tb := range 5 {
+			for r := range 20 {
+				p := filepath.Join(root, "folder"+strconv.Itoa(f), "table"+strconv.Itoa(tb), "row"+strconv.Itoa(r)+".json")
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, p)
+			}
+		}
+	}
+	ageTree(t, root)
+	now := time.Now()
+	base, ok := walkStamp(root, now)
+	if !ok {
+		t.Fatal("an aged tree is not settled")
+	}
+	for i := range 30 {
+		if again, _ := walkStamp(root, now); again != base {
+			t.Fatalf("run %d: the same tree summed %x, first run %x", i, again, base)
+		}
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitDir := filepath.Join(root, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "index"), []byte("i"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Minute)
+	_ = os.Chtimes(gitDir, old, old)
+	_ = os.Chtimes(filepath.Join(gitDir, "index"), old, old)
+	_ = os.Chtimes(root, rootInfo.ModTime(), rootInfo.ModTime()) // the root's own time as before: only .git is new
+	withGit, _ := walkStamp(root, now)
+	if withGit != base {
+		t.Fatal("a .git folder moved the sum: it must be left out")
+	}
+	deep := files[len(files)-7]
+	if err := os.Chtimes(deep, old.Add(time.Second), old.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if moved, _ := walkStamp(root, now); moved == withGit {
+		t.Fatalf("a changed file deep in the tree (%s) left the sum as it was", deep)
+	}
+	if err := os.WriteFile(deep, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := walkStamp(root, time.Now()); ok {
+		t.Fatal("a file written just now deep in the tree left the walk settled")
+	}
+}
+
+// forgetKeptStatuses empties the in-memory kept statuses: the next command
+// is a new process.
+func forgetKeptStatuses() {
+	keptStatuses.mu.Lock()
+	clear(keptStatuses.by)
+	keptStatuses.mu.Unlock()
+}
+
+// TestHandChangesKeepsGitStatusAcrossCommands is devco:D-1123 (bug hunt
+// H-385): a one-shot command found no kept status in memory and ran git
+// status over the whole clone (~3 s and ~260 MB of git at 1.25M row
+// files). Kept beside the clone's saved replay, a new process over an
+// unchanged clone runs none; a settled hand edit or a fresh file is still
+// seen, by git.
+func TestHandChangesKeepsGitStatusAcrossCommands(t *testing.T) {
+	g, ctx := newGen(t), context.Background()
+	home := t.TempDir()
+	b, err := OpenClone(ctx, newRemote(t, true), filepath.Join(t.TempDir(), "clones", "host", "store"), rowfs.FolderRoot, store.OpenOptions{Home: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	r := g.row(newID(t), "first", hlc.HLC{})
+	write(t, b, store.Change{Row: r})
+	ageTree(t, b.Dir())
+	// kept in the lore home, never in the clone: a read writes nothing there
+	if p := b.statusFilePath(); p == "" || !strings.HasPrefix(p, home+string(filepath.Separator)) {
+		t.Fatalf("the kept status of a clone lore owns is kept at %q, want under the lore home %s", p, home)
+	}
+	if _, err := b.HandChanges(ctx); err != nil { // takes the aged stat into the index
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-30 * time.Minute)
+	if err := os.Chtimes(b.statusFiles(ctx)[0], old, old); err != nil {
+		t.Fatal(err)
+	}
+	calls := countGit(t, b)
+	for i := range 3 {
+		forgetKeptStatuses()
+		rep, err := b.HandChanges(ctx)
+		if err != nil || len(rep.Rows) != 0 {
+			t.Fatalf("command %d: %+v %v", i, rep, err)
+		}
+	}
+	if n := calls(" status "); n != 1 {
+		t.Fatalf("three commands over an unchanged clone ran git status %d times, want 1", n)
+	}
+	if _, err = os.Stat(b.statusFilePath()); err != nil {
+		t.Fatalf("the status was not kept on disk: %v", err)
+	}
+	p := filepath.Join(b.Dir(), filepath.FromSlash(rootRowPath(r.ID)))
+	if err := os.WriteFile(p, []byte(strings.Replace(string(r.Doc), "first", "fir5t", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	forgetKeptStatuses()
+	rep, err := b.HandChanges(ctx)
+	if err != nil || len(rep.Rows) != 1 || rep.Rows[0].Kind != HandModified {
+		t.Fatalf("a new command did not see the hand edit: %+v %v", rep, err)
+	}
+	if err := os.WriteFile(filepath.Join(b.Dir(), "notes.txt"), []byte("mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	forgetKeptStatuses()
+	if rep, err = b.HandChanges(ctx); err != nil || len(rep.Strays) != 1 {
+		t.Fatalf("a new command did not see the fresh file: %+v %v", rep, err)
+	}
+	if n := calls(" status "); n != 3 {
+		t.Fatalf("git status ran %d times, want 3 (the first, after the edit, over the fresh file)", n)
 	}
 }
