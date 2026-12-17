@@ -23,7 +23,9 @@ package git
 //	                      each folder's changed files are cut from it
 //
 // and in every mode a full commit id is resolved once, the marker file is
-// read once per commit, origin's url is read once while .git/config is the
+// read once per commit, the oldest unpushed commit once per HEAD and
+// tracking tip (each folder's batch-push check asked it: 21 `git log` on
+// a store of 21 folders, devco:D-1130, bug hunt H-392), origin's url is read once while .git/config is the
 // same file, and the branch once while HEAD holds the same text. Listings
 // and diffs are keyed by object ids, so a kept answer never goes stale; a
 // listing past cloneListMax paths is not kept (bounded memory on a huge
@@ -38,6 +40,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -84,6 +87,10 @@ type cloneReads struct {
 	// batches are the clone's kept cat-file processes, by git binary and
 	// arguments (catbatch.go).
 	batches map[string]*keptBatch
+	// oldestFor is the "<head> <tracking tip>" pair oldest (OldestUnpushed)
+	// was read for: commits never change, so the pair names the answer.
+	oldestFor string
+	oldest    time.Time
 }
 
 // cloneReadsByDir holds every clone's shared reads, by clean clone path.
@@ -333,6 +340,27 @@ func (b *Backend) keepCommitID(id string) {
 		clear(cr.commits)
 	}
 	cr.commits[id] = true
+}
+
+// keptOldest is OldestUnpushed's answer for HEAD h and tracking tip
+// remote, if kept.
+func (b *Backend) keptOldest(h, remote string) (time.Time, bool) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.oldestFor == "" || cr.oldestFor != h+" "+remote {
+		return time.Time{}, false
+	}
+	return cr.oldest, true
+}
+
+// keepOldest keeps OldestUnpushed's answer for HEAD h and tracking tip
+// remote.
+func (b *Backend) keepOldest(h, remote string, oldest time.Time) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.oldestFor, cr.oldest = h+" "+remote, oldest
 }
 
 // keptMarker is the marker file read at commit h, if kept.

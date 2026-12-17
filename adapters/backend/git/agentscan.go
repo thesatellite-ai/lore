@@ -12,9 +12,12 @@ package git
 // kept tip reaches:
 //
 //	refs ─▶ tips ─▶ kept tip?            ─▶ its agent commits, as kept
-//	                 new tip, and no kept tip reaches an agent commit
-//	                                    ─▶ git log <tip> --not <kept tips>
-//	                                       (the new commits only)
+//	                 new tips, and no kept tip reaches an agent commit
+//	                                    ─▶ ONE git log <new tips> --not
+//	                                       <kept tips> (the new commits
+//	                                       only): none names an agent =
+//	                                       every new tip reaches none; one
+//	                                       new tip = its agent commits
 //	                 new tip, agent commits known
 //	                                    ─▶ one log of the new tips, --not
 //	                                       the kept tips that reach none,
@@ -111,14 +114,26 @@ func AgentRefsKept(ctx context.Context, dir, keep string, namespaces ...string) 
 		}
 	}
 	slices.Sort(fresh)
-	for len(fresh) > 0 && !anyAgents(known) {
-		t := fresh[0]
-		found, err := b.agentsOnlyIn(ctx, t, slices.Sorted(maps.Keys(known)))
+	if len(fresh) > 0 && !anyAgents(known) {
+		// no kept tip reaches an agent commit: ONE log of every new tip,
+		// --not the kept tips, tells whether any new one does, and for a
+		// single new tip which (a log per tip was ~100 git processes on a
+		// store with ~100 refs and an empty cache, devco:D-1130, bug hunt
+		// H-392); new tips that reach some are walked below
+		found, err := b.agentsOnlyIn(ctx, fresh, slices.Sorted(maps.Keys(known)))
 		if err != nil {
 			return nil, 0, err
 		}
-		known[t] = found
-		fresh = fresh[1:]
+		switch {
+		case len(found.ids) == 0:
+			for _, t := range fresh {
+				known[t] = tipAgents{}
+			}
+			fresh = nil
+		case len(fresh) == 1:
+			known[fresh[0]] = found // one new tip: what it alone reaches
+			fresh = nil
+		}
 	}
 	if len(fresh) > 0 {
 		// agent commits are known: a new tip may reach one a kept tip
@@ -226,10 +241,11 @@ func parseAgentRecord(rec []byte) (agentLogRecord, bool) {
 	return r, true
 }
 
-// agentsOnlyIn is the agent commits of tip that none of not reaches, read
-// as a stream (one commit in memory at a time), newest first.
-func (b *Backend) agentsOnlyIn(ctx context.Context, tip string, not []string) (tipAgents, error) {
-	args := []string{"log", agentLogFormat, tip}
+// agentsOnlyIn is the agent commits that tips reach and none of not
+// reaches, read as a stream (one commit in memory at a time), newest
+// first: ONE git log however many tips.
+func (b *Backend) agentsOnlyIn(ctx context.Context, tips, not []string) (tipAgents, error) {
+	args := append([]string{"log", agentLogFormat}, tips...)
 	if len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
@@ -246,8 +262,8 @@ func (b *Backend) agentsOnlyIn(ctx context.Context, tip string, not []string) (t
 	})
 	if err != nil && len(not) > 0 && ctx.Err() == nil {
 		// a kept tip git no longer has (a rewritten history, pruned): the
-		// tip's whole history, which counts the same
-		return b.agentsOnlyIn(ctx, tip, nil)
+		// tips' whole history, which counts the same
+		return b.agentsOnlyIn(ctx, tips, nil)
 	}
 	if err != nil {
 		return tipAgents{}, errs.Wrap(errs.Internal, "git: read the refs' history", err)

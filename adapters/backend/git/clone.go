@@ -1152,14 +1152,35 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		}
 		hidden = tombs
 	}
-	blobs, err := b.readBlobs(ctx, names)
+	// a full or table read takes each row file the row mirror holds under
+	// its blob id from the mirror, and reads and decodes only the others
+	// (mirrorRows, devco:D-1130)
+	var mirrored mirroredRead
+	toRead := names
+	if from == "" {
+		mirrored = b.mirrorRows(ctx, h, names, rels, roots)
+		if len(mirrored.rows) > 0 {
+			toRead = make([]string, 0, len(names)-len(mirrored.rows))
+			for _, name := range names {
+				if _, ok := mirrored.rows[name]; !ok {
+					toRead = append(toRead, name)
+				}
+			}
+		}
+	}
+	blobs, err := b.readBlobs(ctx, toRead)
 	if err != nil {
 		return nil, "", err
 	}
 	heldDone()
-	rows := make([]store.Row, 0, len(blobs)+len(hidden))
+	rows := make([]store.Row, 0, len(blobs)+len(mirrored.rows)+len(hidden))
 	rows = append(rows, hidden...)
+	var keep []store.MirrorEntry
 	for _, name := range names {
+		if r, ok := mirrored.rows[name]; ok {
+			rows = append(rows, auth.creditRow(roots[name], r))
+			continue
+		}
 		doc, ok := blobs[name]
 		if !ok || len(doc) > rowfs.MaxFileSize {
 			continue
@@ -1168,7 +1189,13 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		if derr != nil {
 			continue // reported by Problems
 		}
+		if blob := mirrored.blobOf[name]; blob != "" {
+			keep = append(keep, store.MirrorEntry{Path: rels[name], Blob: blob, Row: r})
+		}
 		rows = append(rows, auth.creditRow(roots[name], r)) // C35: the committer named as the writer
+	}
+	if mirrored.m != nil {
+		_ = mirrored.m.Keep(ctx, keep) // best effort: a read-only cache keeps nothing, the next read decodes again
 	}
 	if hinted {
 		b.keepTables(h, tables, rows, store.SharedDocs(ctx))

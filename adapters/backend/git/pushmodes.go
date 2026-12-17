@@ -195,9 +195,14 @@ func (b *Backend) OldestUnpushed(ctx context.Context) (time.Time, error) {
 	if err != nil || h == "" {
 		return time.Time{}, err
 	}
-	remote, err := b.resolve(ctx, b.work, trackingRefNS+b.branch)
+	remote, err := b.trackingTip(ctx)
 	if err != nil {
 		return time.Time{}, err
+	}
+	// every folder of a store asks it (batchDue): read once per HEAD and
+	// tracking tip in a process (clonereads.go, devco:D-1130)
+	if t, ok := b.keptOldest(h, remote); ok {
+		return t, nil
 	}
 	// %at too: a batch commit a push squashed but could not send keeps its
 	// first write's author date (squashOnto)
@@ -219,6 +224,7 @@ func (b *Backend) OldestUnpushed(ctx context.Context) (time.Time, error) {
 			oldest = t
 		}
 	}
+	b.keepOldest(h, remote, oldest)
 	return oldest, nil
 }
 

@@ -140,7 +140,13 @@ var jRSModes = []string{"in-process", "git"}
 //   - F2 lore doctor: on A 5.5 s wall and 11.5 s CPU with caches empty
 //     (6.6-6.9 s CPU after an upgrade), 80-224 git processes; with git
 //     reading 950-1,070 processes and 10-14 s CPU; on B 5.9 s CPU and 100
-//     processes, 340-390 with git reading;
+//     processes, 340-390 with git reading. Since devco:D-1130 (H-392) 20-27
+//     git processes in process (the agent scan reads every new ref in one
+//     log, the oldest waiting commit once per clone, attached store rows
+//     from the row mirror); left: CPU 5.3 s on A after an upgrade, 8.8 s
+//     on A and 5.7 s on B with caches empty (the cache's first build), and
+//     with git reading 150-160 processes (location and config questions
+//     asked again by each layer, which gitfast's memo answers in process);
 //   - F3 the post-checkout, post-merge and post-rewrite hooks with git
 //     reading: 204-231 git processes on A (78-87 on B), 3.9-4.2 s CPU on A
 //     with caches empty (in process: 0-4);
