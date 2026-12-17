@@ -38,7 +38,9 @@ func (e *Engine) Refresh(ctx context.Context, source store.Source) (int, error) 
 // its next open).
 func (e *Engine) RefreshAll(ctx context.Context, sources []store.Source) (store.Source, error) {
 	ctx, session := store.WithBuildSession(ctx)
-	failed, err := e.refreshAll(ctx, sources)
+	var hold buildHold
+	defer hold.end()
+	failed, err := e.refreshAll(ctx, sources, &hold)
 	if ctx.Err() != nil {
 		return failed, err
 	}
@@ -51,8 +53,35 @@ func (e *Engine) RefreshAll(ctx context.Context, sources []store.Source) (store.
 	return failed, err
 }
 
-// refreshAll is RefreshAll's refreshes, before the session finishes.
-func (e *Engine) refreshAll(ctx context.Context, sources []store.Source) (store.Source, error) {
+// buildHold keeps a cache-build phase (CacheBuildPace) from the first
+// source read from nothing until the build session has finished. Why (bug
+// hunt H-391, devco:D-1129): each source's phase ended once its rows were
+// applied, so the session's end, which builds the indexes and the task
+// closure the fill left (about a sixth of a big store's first build), ran
+// with the command's own cores and collector pace again.
+type buildHold struct{ stop func() }
+
+// begin starts the hold once (ctx's CacheBuildPace, if any).
+func (h *buildHold) begin(ctx context.Context) {
+	if h.stop == nil {
+		h.stop = beginCacheBuild(ctx)
+		if h.stop == nil {
+			h.stop = func() {}
+		}
+	}
+}
+
+// end ends the hold, if it began.
+func (h *buildHold) end() {
+	if h.stop != nil {
+		h.stop()
+		h.stop = nil
+	}
+}
+
+// refreshAll is RefreshAll's refreshes, before the session finishes; the
+// first source read from nothing begins hold.
+func (e *Engine) refreshAll(ctx context.Context, sources []store.Source, hold *buildHold) (store.Source, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	readers := e.refreshReaders(len(sources))
@@ -108,6 +137,9 @@ func (e *Engine) refreshAll(ctx context.Context, sources []store.Source) (store.
 			return sources[done], ctx.Err()
 		}
 		rr := <-slots[i]
+		if rr.endBuild != nil {
+			hold.begin(ctx) // while rr's own phase still runs: no gap
+		}
 		_, err := e.applyRefresh(ctx, rr)
 		<-window
 		if err != nil {

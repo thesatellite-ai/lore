@@ -10,7 +10,7 @@ package gitfast
 // (~30% of the server's time per call on a 6,000-row store). An object's
 // content is fixed by its id, so a store's decoded objects stay true for
 // as long as the process lives; a lookup that misses already re-reads the
-// pack list (readLocked), so objects written since are found too.
+// pack list (readPackedShared), so objects written since are found too.
 //
 // A kept store is dropped (and its packs closed) when one of its packs is
 // gone (a repack: its open file would pin the deleted pack's disk space),
@@ -129,10 +129,13 @@ func openObjectStore(dir string) (s *objectStore, shared bool, err error) {
 // its decoded objects hold no more than objPoolMaxBytes.
 func (s *objectStore) current() bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.bytes > objPoolMaxBytes {
+	over := s.bytes > objPoolMaxBytes
+	s.mu.Unlock()
+	if over {
 		return false
 	}
+	s.files.RLock()
+	defer s.files.RUnlock()
 	for _, p := range s.packs {
 		if _, err := os.Stat(p.path); err != nil {
 			return false

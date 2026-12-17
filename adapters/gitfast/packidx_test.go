@@ -44,13 +44,13 @@ func TestBigPackIndexIsReadOnDisk(t *testing.T) {
 			t.Fatalf("%s reads as a %s of %d bytes, git has a %s of %s", id, o.typ, len(o.data), typ, size)
 		}
 	}
-	objs.mu.Lock()
+	objs.files.RLock()
 	for _, p := range objs.packs {
 		if p.idx == nil || p.ids != nil || p.offsets != nil {
 			t.Errorf("pack %s: its index was loaded into memory, want it read in its file", p.path)
 		}
 	}
-	objs.mu.Unlock()
+	objs.files.RUnlock()
 	if _, err := objs.read(strings.Repeat("f", 40)); err == nil {
 		t.Error("an id the pack lacks was found")
 	}

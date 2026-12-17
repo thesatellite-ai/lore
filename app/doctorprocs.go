@@ -3,6 +3,8 @@ package app
 import (
 	"runtime"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 
 	opsdoctor "github.com/thesatellite-ai/lore/ops/doctor"
 )
@@ -22,8 +24,55 @@ func capDoctorProcs(args []string) {
 		return
 	}
 	if n := opsdoctor.MaxParallel(); runtime.GOMAXPROCS(0) > n {
-		runtime.GOMAXPROCS(n)
+		uncappedProcs.Store(int32(runtime.GOMAXPROCS(n)))
 	}
+}
+
+// uncappedProcs is the GOMAXPROCS capDoctorProcs lowered (0: none
+// lowered). A cache build from nothing gets the cores back while it runs
+// (buildProcs).
+var uncappedProcs atomic.Int32
+
+// buildProcsMax bounds the cores a capped command's cache build takes: the
+// one cache writer, the store readers (engine refreshReaders, at most
+// four), the decoders a chunk ahead and the collector.
+const buildProcsMax = 8
+
+// buildProcs is told when a cache build from nothing starts in this
+// process and returns its end. Why (bug hunt H-391, devco:D-1129): lore
+// doctor's cap of four cores also held its first run's cache build, the
+// one part of it that reads and writes every row: on a 1.26M-row store
+// the four store readers, the decoders, the cache writer and the
+// collector shared four cores for minutes. While a build runs a capped
+// process uses up to buildProcsMax of the cores it had; the cap comes back
+// when the last build ends, before doctor's own checks.
+func buildProcs() (end func()) {
+	from := int(uncappedProcs.Load())
+	if from == 0 {
+		return func() {}
+	}
+	procsPace.Lock()
+	defer procsPace.Unlock()
+	if procsPace.running == 0 {
+		procsPace.capped = runtime.GOMAXPROCS(max(runtime.GOMAXPROCS(0), min(from, buildProcsMax)))
+	}
+	procsPace.running++
+	return sync.OnceFunc(func() {
+		procsPace.Lock()
+		defer procsPace.Unlock()
+		procsPace.running--
+		if procsPace.running == 0 {
+			runtime.GOMAXPROCS(procsPace.capped)
+		}
+	})
+}
+
+// procsPace counts the builds running under buildProcs and keeps the cap
+// to put back.
+var procsPace struct {
+	sync.Mutex
+	running int
+	capped  int
 }
 
 // doctorGCPercent is `lore doctor`'s GOGC: the Go default, not the CLI's

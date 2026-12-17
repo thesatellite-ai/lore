@@ -73,3 +73,63 @@ func TestPaceDoctorGC(t *testing.T) {
 		t.Fatal("GOMEMLIMIT in the environment: memory limit changed")
 	}
 }
+
+// TestCacheBuildGetsTheCoresBack is devco:D-1129 (bug hunt H-391): lore
+// doctor's cap of min(4, CPUs) cores also held the cache build of its
+// first run, which reads and writes every row: a 1.26M-row store's four
+// readers, decoders, cache writer and collector shared four cores for
+// minutes. While a build from nothing runs, a capped process uses up to
+// buildProcsMax of the cores it had, and the cap is back once the last
+// overlapping build ends; an uncapped command is left as it is. Not
+// parallel: GOMAXPROCS is the process's.
+func TestCacheBuildGetsTheCoresBack(t *testing.T) {
+	prev := runtime.GOMAXPROCS(0)
+	prevFrom := uncappedProcs.Load()
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev); uncappedProcs.Store(prevFrom) })
+
+	capped := opsdoctor.MaxParallel()
+	had := buildProcsMax + 8
+	runtime.GOMAXPROCS(had)
+	uncappedProcs.Store(0)
+	capDoctorProcs([]string{"doctor"})
+	if got := runtime.GOMAXPROCS(0); got != capped {
+		t.Fatalf("doctor: GOMAXPROCS %d, want the cap %d", got, capped)
+	}
+	endA := buildProcs()
+	if got := runtime.GOMAXPROCS(0); got != buildProcsMax {
+		t.Fatalf("during a cache build: GOMAXPROCS %d, want %d (the cores the process had, at most buildProcsMax)", got, buildProcsMax)
+	}
+	endB := buildProcs() // a second build overlapping the first
+	endA()
+	if got := runtime.GOMAXPROCS(0); got != buildProcsMax {
+		t.Fatalf("one of two builds ended: GOMAXPROCS %d, want %d until the last ends", got, buildProcsMax)
+	}
+	endB()
+	endB() // an end called twice changes nothing
+	if got := runtime.GOMAXPROCS(0); got != capped {
+		t.Fatalf("after the builds: GOMAXPROCS %d, want the cap %d back", got, capped)
+	}
+
+	// a process with few cores keeps what it had
+	runtime.GOMAXPROCS(capped + 1)
+	uncappedProcs.Store(0)
+	capDoctorProcs([]string{"doctor"})
+	end := buildProcs()
+	if got := runtime.GOMAXPROCS(0); got != capped+1 {
+		t.Fatalf("a process that had %d cores: GOMAXPROCS %d during the build", capped+1, got)
+	}
+	end()
+
+	// an uncapped command keeps its cores during a build
+	runtime.GOMAXPROCS(had)
+	uncappedProcs.Store(0)
+	capDoctorProcs([]string{"memory", "list"})
+	end = buildProcs()
+	if got := runtime.GOMAXPROCS(0); got != had {
+		t.Fatalf("lore memory list during a build: GOMAXPROCS %d, want it left at %d", got, had)
+	}
+	end()
+	if got := runtime.GOMAXPROCS(0); got != had {
+		t.Fatalf("lore memory list after a build: GOMAXPROCS %d, want %d", got, had)
+	}
+}

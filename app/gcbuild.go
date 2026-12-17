@@ -72,8 +72,14 @@ func buildPercent() int {
 // after the next collection). Without the live-heap follower (a
 // person's GOMEMLIMIT) it changes nothing.
 func beginCacheBuild() (end func()) {
+	return beginCacheBuildPace(buildProcs())
+}
+
+// beginCacheBuildPace is beginCacheBuild once the build's cores are set
+// (buildProcs); procs ends them, with the pace.
+func beginCacheBuildPace(procs func()) (end func()) {
 	if heapFloor.Load() <= 0 {
-		return func() {}
+		return procs
 	}
 	buildPace.Lock()
 	if buildPace.running == 0 {
@@ -86,6 +92,7 @@ func beginCacheBuild() (end func()) {
 	buildPace.running++
 	buildPace.Unlock()
 	return sync.OnceFunc(func() {
+		procs()
 		buildPace.Lock()
 		defer buildPace.Unlock()
 		buildPace.running--

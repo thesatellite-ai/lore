@@ -32,7 +32,8 @@ type baseEntry struct {
 }
 
 // deltaBases is a least-recently-used cache of decoded pack entries; the
-// zero value is ready. Its owner's lock guards it (objectStore.mu).
+// zero value is ready. Its owner's lock guards it (objectStore.mu, held
+// for each get and put, never across the read of an entry).
 type deltaBases struct {
 	order *list.List // front = most recently used *baseEntry
 	byKey map[baseKey]*list.Element
