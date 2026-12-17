@@ -143,10 +143,12 @@ var jRSModes = []string{"in-process", "git"}
 //     processes, 340-390 with git reading. Since devco:D-1130 (H-392) 20-27
 //     git processes in process (the agent scan reads every new ref in one
 //     log, the oldest waiting commit once per clone, attached store rows
-//     from the row mirror); left: CPU 5.3 s on A after an upgrade, 8.8 s
-//     on A and 5.7 s on B with caches empty (the cache's first build), and
-//     with git reading 150-160 processes (location and config questions
-//     asked again by each layer, which gitfast's memo answers in process);
+//     from the row mirror). Since devco:D-1133 (H-395) after an upgrade
+//     ~3.6 s CPU on A in process and 110-116 git processes with git
+//     reading (the doctor's context rows share its read, kept table reads
+//     are not copied, git's location and config answers are kept); left:
+//     7.0 s CPU on A and 5.2-5.5 s on B with caches empty (the cache's
+//     first build, H-394);
 //   - F3 the post-checkout, post-merge and post-rewrite hooks with git
 //     reading: 204-231 git processes on A (78-87 on B), 3.9-4.2 s CPU on A
 //     with caches empty (in process: 0-4);
@@ -166,11 +168,8 @@ var jRSModes = []string{"in-process", "git"}
 var jRSPending = map[string]string{
 	"A/lore sync/empty cache/git":            "H-386 F1",
 	"A/lore sync/empty cache/in-process":     "H-386 F1",
-	"A/lore doctor/after upgrade/git":        "H-386 F2",
-	"A/lore doctor/after upgrade/in-process": "H-386 F2",
 	"A/lore doctor/empty cache/git":          "H-386 F2",
 	"A/lore doctor/empty cache/in-process":   "H-386 F2",
-	"B/lore doctor/after upgrade/git":        "H-386 F2",
 	"B/lore doctor/empty cache/git":          "H-386 F2",
 	"B/lore doctor/empty cache/in-process":   "H-386 F2",
 	"A/post-merge hook/after upgrade/git":    "H-386 F3", // 50-52 git processes, at the cap

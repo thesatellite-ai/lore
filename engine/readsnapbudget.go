@@ -77,13 +77,19 @@ func (s *readSnapshot) forgetLocked(k snapKept) {
 }
 
 // touch makes f, a kept read a reader just used, the most recently used:
-// a store every check reads is dropped last.
+// a store every check reads is dropped last. It moves the entry within
+// s.kept. Why (bug hunt H-395, devco:D-1133): it rebuilt the whole list
+// in a new slice on every use; a lore doctor of a 19-folder store reads
+// its kept tables tens of thousands of times, and those copies were over
+// a quarter of everything doctor allocated (~530 MB), paid again in its
+// collections.
 func (s *readSnapshot) touch(f *snapFill) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, k := range s.kept {
 		if k.f == f {
-			s.kept = append(append(s.kept[:i:i], s.kept[i+1:]...), k)
+			copy(s.kept[i:], s.kept[i+1:])
+			s.kept[len(s.kept)-1] = k
 			return
 		}
 	}

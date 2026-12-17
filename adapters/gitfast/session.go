@@ -61,7 +61,14 @@ type Session struct {
 	// ran is not kept.
 	gen     uint64
 	writing int
+	// outs holds git's own answers to location and config reads, with
+	// LORE_GIT_FAST=0 too (outmemo.go); outsStarted is the generation
+	// each read not yet kept started in. Both are dropped on any write.
+	outs        map[string]Reply
+	outsStarted map[string]uint64
 
+	// disabled is LORE_GIT_FAST=0: nothing is read in process, only git's
+	// own answers are kept (outmemo.go).
 	disabled bool
 
 	// cacheDir is where answers are kept across processes (SetCacheDir);
@@ -106,7 +113,8 @@ const EnvOff = "LORE_GIT_FAST"
 
 // New makes an empty Session.
 func New() *Session {
-	return &Session{repos: map[string]*repo{}, noRepo: map[string]bool{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{}, disabled: os.Getenv(EnvOff) == "0"}
+	return &Session{repos: map[string]*repo{}, noRepo: map[string]bool{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{},
+		outs: map[string]Reply{}, outsStarted: map[string]uint64{}, disabled: os.Getenv(EnvOff) == "0"}
 }
 
 // With returns ctx carrying s.
@@ -247,9 +255,11 @@ func partialClone(path string) (promisor, ok bool) {
 
 // Answer answers one git invocation without a process when it can.
 // handled=false: run git as usual, then call Record. A write (anything not
-// known to be a read) drops the config snapshots before it runs.
+// known to be a read) drops the config snapshots and git's kept answers
+// before it runs. With LORE_GIT_FAST=0 only git's own kept answers of
+// location and config reads are given (outmemo.go).
 func (s *Session) Answer(ctx context.Context, dir string, args, env []string, stdin []byte) (Reply, bool) {
-	if s == nil || s.disabled {
+	if s == nil {
 		return Reply{}, false
 	}
 	inv, ok := parseInvocation(dir, args)
@@ -257,6 +267,16 @@ func (s *Session) Answer(ctx context.Context, dir string, args, env []string, st
 		s.noteWriteStart()
 		return Reply{}, false
 	}
+	if !s.disabled {
+		if rep, ok := s.answerRead(ctx, inv, env, stdin); ok {
+			return rep, true
+		}
+	}
+	return s.outMemoAnswer(inv, args, env, stdin)
+}
+
+// answerRead is Answer's in-process answer of inv, a read.
+func (s *Session) answerRead(ctx context.Context, inv invocation, env []string, stdin []byte) (Reply, bool) {
 	index := ""
 	if len(env) != 0 {
 		var leaves bool
@@ -316,7 +336,7 @@ func (s *Session) Answer(ctx context.Context, dir string, args, env []string, st
 // content-addressed answers are kept; a write moves the generation.
 // exited=false (git did not run to an exit status) records nothing.
 func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byte, code int, exited bool) {
-	if s == nil || s.disabled {
+	if s == nil {
 		return
 	}
 	inv, ok := parseInvocation(dir, args)
@@ -325,7 +345,12 @@ func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byt
 		return
 	}
 	if !exited || len(env) != 0 {
-		return // an answer given under extra env is never kept
+		s.outMemoKeep(inv, args, env, stdin, out, -1) // forgets the started read
+		return                                        // an answer given under extra env is never kept
+	}
+	s.outMemoKeep(inv, args, env, stdin, out, code)
+	if s.disabled {
+		return
 	}
 	if key, imm := immutableKey(inv, stdin); imm {
 		s.mu.Lock()
@@ -341,12 +366,15 @@ func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byt
 	}
 }
 
-// noteWriteStart drops config snapshots before a write runs.
+// noteWriteStart drops config snapshots and git's kept answers before a
+// write runs.
 func (s *Session) noteWriteStart() {
 	s.mu.Lock()
 	s.writing++
 	s.gen++
 	clear(s.configs)
+	clear(s.outs)
+	clear(s.outsStarted)
 	s.mu.Unlock()
 }
 
@@ -358,6 +386,8 @@ func (s *Session) noteWriteEnd() {
 	}
 	s.gen++
 	clear(s.configs)
+	clear(s.outs)
+	clear(s.outsStarted)
 	s.mu.Unlock()
 }
 
@@ -427,8 +457,8 @@ func Output(ctx context.Context, dir string, args, env []string, stdin []byte, r
 // it, so a write drops the config snapshots like any other.
 func Bracket(ctx context.Context, dir string, args, env []string, stdin []byte, run func() ([]byte, error)) ([]byte, error) {
 	s := From(ctx)
-	if s == nil || s.disabled {
-		return run()
+	if s == nil {
+		return run() // with LORE_GIT_FAST=0 too: a write drops git's kept answers (outmemo.go)
 	}
 	inv, ok := parseInvocation(dir, args)
 	write := !ok || !isRead(inv) || !envHarmless(env)

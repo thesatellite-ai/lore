@@ -10,6 +10,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/logic/auditfill"
@@ -296,6 +297,18 @@ func (e *Engine) readRows(ctx context.Context, name store.Source, cursor store.C
 // (policies, actors) then never searches every big row file's bytes for a
 // trash mark (BUG-TIME-BENCH).
 func (e *Engine) readTable(ctx context.Context, name store.Source, table row.Table) ([]store.Row, error) {
+	rows, err := e.readTableView(ctx, name, table)
+	return slices.Clone(rows), err // the caller's own slice: the view may be shared with the snapshot
+}
+
+// readTableView is readTable for a reader that only looks at the rows:
+// they may be shared with ctx's read snapshot and other readers, so it
+// never writes into the slice (an append copies: its capacity is clipped).
+// Why (bug hunt H-395, devco:D-1133): hideMoveLeftovers reads every other
+// attached store's table once per List, and each read copied the kept
+// rows (~140 MB of a doctor on a 19-folder store, paid again in its
+// collections).
+func (e *Engine) readTableView(ctx context.Context, name store.Source, table row.Table) ([]store.Row, error) {
 	st := e.stores[name]
 	all, fill, err := readOneTableFill(ctx, st, table)
 	if err != nil {
@@ -323,7 +336,7 @@ func (e *Engine) readTable(ctx context.Context, name store.Source, table row.Tab
 		rows = append(rows, sr)
 	}
 	fill.keepShown(table, len(set), rows)
-	return rows, nil
+	return slices.Clip(rows), nil
 }
 
 // shownBuilds counts the tables readTable hid purged and trashed rows of

@@ -765,18 +765,30 @@ func runWireMode(run *Run) wireMode {
 		}
 		return wireAuto
 	}
-	fix := false
-	if run.Cmd != nil {
-		f, err := run.Cmd.Flags().GetBool(doctorFixFlag)
-		fix = err == nil && f
-	} else if d, ok := run.Decoder.(op.JSONDecoder); ok && len(strings.TrimSpace(string(d.Body))) > 0 {
-		var in opsdoctor.RunIn
-		fix = json.Unmarshal(d.Body, &in) == nil && in.Fix
-	}
-	if fix {
+	if DoctorFixes(run) {
 		return wireInstall
 	}
 	return wireRead // doctor without --fix reads
+}
+
+// DoctorFixes reports whether run is `lore doctor --fix` (CLI flag or
+// REST body). It is false for any other command and for an input it
+// cannot read. Why exported (bug hunt H-395, devco:D-1133): doctor's
+// context hook shares the plain doctor's read snapshot and needs the same
+// answer the wiring mode uses.
+func DoctorFixes(run *Run) bool {
+	if run.Entry.Spec().Name != opsdoctor.OpRun {
+		return false
+	}
+	if run.Cmd != nil {
+		f, err := run.Cmd.Flags().GetBool(doctorFixFlag)
+		return err == nil && f
+	}
+	if d, ok := run.Decoder.(op.JSONDecoder); ok && len(strings.TrimSpace(string(d.Body))) > 0 {
+		var in opsdoctor.RunIn
+		return json.Unmarshal(d.Body, &in) == nil && in.Fix
+	}
+	return false
 }
 
 // renderReadFlags are the flags of `lore render` that write nothing: the
