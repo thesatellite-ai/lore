@@ -448,19 +448,27 @@ type rosterState struct {
 	// devco:D-1017): the checks of every commit ask byTable several
 	// times, and each listed every kept row anew
 	tables map[string][]rosterDoc
+	// tablePaths is the paths of each list in tables, in the same order
+	tablePaths map[string][]string
+	// actors and periods index the roster by key (authorityindex.go,
+	// devco:D-1116); nil until asked, dropped when their table changes
+	actors  *actorIndex
+	periods *periodIndex
+	// commit is the actor rows the commit being decided adds (addedActors)
+	commit commitActors
 }
 
 // setDoc keeps d as the row at p.
 func (s *rosterState) setDoc(p string, d rosterDoc) {
 	s.docs[p] = d
-	s.tables = nil
+	s.tableChanged(p, d, !d.deleted())
 }
 
 // dropDoc forgets the row at p.
 func (s *rosterState) dropDoc(p string) {
 	if _, ok := s.docs[p]; ok {
 		delete(s.docs, p)
-		s.tables = nil
+		s.tableChanged(p, rosterDoc{}, false)
 	}
 }
 
@@ -552,8 +560,8 @@ func (s *rosterState) pendingInvite(email string) (rosterDoc, bool) {
 
 // name is actor's display name, else the id.
 func (s *rosterState) name(actor string) string {
-	for _, d := range s.byTable(schema.TableActors) {
-		if d.ID == actor && d.DisplayName != "" {
+	for _, d := range s.actorIdx().byID[actor] {
+		if d.DisplayName != "" {
 			return d.DisplayName
 		}
 	}
@@ -562,22 +570,12 @@ func (s *rosterState) name(actor string) string {
 
 // known reports whether actor is on the roster.
 func (s *rosterState) known(actor string) bool {
-	for _, d := range s.byTable(schema.TableActors) {
-		if d.ID == actor {
-			return true
-		}
-	}
-	return false
+	return len(s.actorIdx().byID[actor]) > 0
 }
 
 // contractor reports whether actor's open stint is a contractor's.
 func (s *rosterState) contractor(actor string) bool {
-	for _, d := range s.byTable(schema.TableActorPeriods) {
-		if d.ActorID == actor && d.EndedOn == "" && d.Type == schema.PeriodTypeContractor {
-			return true
-		}
-	}
-	return false
+	return s.periodIdx().contractors[actor]
 }
 
 // folderHoldsProjectOf reports whether folder holds a projects row of a
@@ -603,11 +601,12 @@ func (s *rosterState) folderHoldsProjectOf(folder, actor string) bool {
 // shared: a caller reads it, never changes it.
 func (s *rosterState) byTable(table string) []rosterDoc {
 	if s.tables == nil {
-		s.tables = map[string][]rosterDoc{}
+		s.tables, s.tablePaths = map[string][]rosterDoc{}, map[string][]string{}
 		for _, p := range slices.Sorted(maps.Keys(s.docs)) {
 			if d := s.docs[p]; !d.deleted() {
 				t := tableOfPath(p)
 				s.tables[t] = append(s.tables[t], d)
+				s.tablePaths[t] = append(s.tablePaths[t], p)
 			}
 		}
 	}
@@ -616,12 +615,7 @@ func (s *rosterState) byTable(table string) []rosterDoc {
 
 // hasAdmin reports whether any open stint is an admin's.
 func (s *rosterState) hasAdmin() bool {
-	for _, d := range s.byTable(schema.TableActorPeriods) {
-		if d.EndedOn == "" && d.OrgRole == orgRoleAdmin {
-			return true
-		}
-	}
-	return false
+	return s.periodIdx().anyAdmin
 }
 
 // actorOf is the actor id whose stable key or email contact is email.
@@ -630,27 +624,19 @@ func (s *rosterState) actorOf(email string) string {
 	if email == "" {
 		return ""
 	}
-	for _, d := range s.byTable(schema.TableActors) {
-		if slices.Contains(d.humanEmails(), email) { // stable key or an earlier one (devco:D-1087)
-			return d.ID
-		}
+	x := s.actorIdx()
+	if ids := x.byEmail[email]; len(ids) > 0 { // stable key or an earlier one (devco:D-1087)
+		return ids[0]
 	}
-	for _, d := range s.byTable(schema.TableActorContacts) {
-		if strings.EqualFold(d.ValueNorm, email) && d.ActorID != "" {
-			return d.ActorID
-		}
+	if ids := x.byContact[email]; len(ids) > 0 {
+		return ids[0]
 	}
 	return ""
 }
 
 // isAdmin reports whether actor has an open admin stint.
 func (s *rosterState) isAdmin(actor string) bool {
-	for _, d := range s.byTable(schema.TableActorPeriods) {
-		if d.ActorID == actor && d.EndedOn == "" && d.OrgRole == orgRoleAdmin {
-			return true
-		}
-	}
-	return false
+	return s.periodIdx().admins[actor]
 }
 
 // left reports whether actor is marked left: status left, or stints on
@@ -733,6 +719,8 @@ type authority struct {
 	// credited is, per path, the HEAD version whose stated writer is not
 	// its commit's author, read with the author credited (C35)
 	credited map[string]credit
+	// heldIdx is held and credited by folder (heldIn), built on first use
+	heldIdx *heldIndex
 	// admins is who is an admin after each commit, by the trusted roster
 	// (AdminAt): one source of "admin at a commit" for the roster check
 	// here and the org file check of adapters/orgcfg
@@ -1337,6 +1325,7 @@ var replayedCommits atomic.Int64
 // time: a long range (a first sync's fetch of many commits) never holds
 // every row version it read at once (bug hunt H-279, devco:D-1017).
 func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replayCommit) error {
+	a.dropHeldIndex()
 	if len(commits) > replayChunkCommits {
 		paceReplayGC()
 	}
@@ -1989,16 +1978,11 @@ func (s *rosterState) ownsIn(c replayCommit, actor, agent string, docOf func(str
 	if s.owns(actor, agent) {
 		return true
 	}
-	for _, d := range s.byTable(schema.TableActors) {
-		if d.ID == agent {
-			return false // an existing actor changes owner only through an admin
-		}
+	if s.known(agent) {
+		return false // an existing actor changes owner only through an admin
 	}
-	for _, f := range c.changes {
-		if tableOfPath(f.path) != schema.TableActors || zeroBlob(f.newBlob) || !zeroBlob(f.oldBlob) {
-			continue
-		}
-		if d, ok := docOf(f.newBlob); ok && d.ID == agent && d.Owner == actor && d.ID != actor {
+	for _, d := range s.addedActors(c, docOf)[agent] {
+		if d.Owner == actor && d.ID != actor {
 			return true
 		}
 	}
@@ -2007,12 +1991,7 @@ func (s *rosterState) ownsIn(c replayCommit, actor, agent string, docOf func(str
 
 // owns reports whether actor owns agent (actors.owner_actor_id).
 func (s *rosterState) owns(actor, agent string) bool {
-	for _, d := range s.byTable(schema.TableActors) {
-		if d.ID == agent && d.Owner == actor {
-			return true
-		}
-	}
-	return false
+	return s.actorIdx().owned[agent+"\x00"+actor]
 }
 
 // authorIDs is every actor on the roster that commit c's author is
@@ -2034,14 +2013,12 @@ func (s *rosterState) authorIDs(c replayCommit, actor string) []string {
 	if email == "" {
 		return out
 	}
-	for _, d := range s.byTable(schema.TableActors) {
-		if !slices.Contains(out, d.ID) && slices.Contains(d.humanEmails(), email) {
-			out = append(out, d.ID)
-		}
-	}
-	for _, d := range s.byTable(schema.TableActorContacts) {
-		if d.ActorID != "" && !slices.Contains(out, d.ActorID) && strings.EqualFold(d.ValueNorm, email) {
-			out = append(out, d.ActorID)
+	x := s.actorIdx()
+	for _, ids := range [][]string{x.byEmail[email], x.byContact[email]} {
+		for _, id := range ids {
+			if !slices.Contains(out, id) {
+				out = append(out, id)
+			}
 		}
 	}
 	return out
@@ -2069,18 +2046,11 @@ func (s *rosterState) authorsOwn(c replayCommit, authors []string, w string, doc
 // actorRowIn is actor id's row: on the roster before c, else the one c
 // adds.
 func (s *rosterState) actorRowIn(c replayCommit, id string, docOf func(string) (rosterDoc, bool)) (rosterDoc, bool) {
-	for _, d := range s.byTable(schema.TableActors) {
-		if d.ID == id {
-			return d, true
-		}
+	if ds := s.actorIdx().byID[id]; len(ds) > 0 {
+		return ds[0], true
 	}
-	for _, f := range c.changes {
-		if tableOfPath(f.path) != schema.TableActors || zeroBlob(f.newBlob) || !zeroBlob(f.oldBlob) {
-			continue
-		}
-		if d, ok := docOf(f.newBlob); ok && d.ID == id {
-			return d, true
-		}
+	if ds := s.addedActors(c, docOf)[id]; len(ds) > 0 {
+		return ds[0], true
 	}
 	return rosterDoc{}, false
 }
@@ -2126,16 +2096,28 @@ func (s *rosterState) ownAutoKey(key string, actors []string) bool {
 	if len(hex) < minAutoKeyHex || strings.Trim(hex, "0123456789abcdef") != "" {
 		return false
 	}
+	x := s.actorIdx()
+	named, seen := x.autoKeys[hex]
+	if !seen {
+		named = s.autoKeyActor(hex)
+		x.autoKeys[hex] = named
+	}
+	return named != "" && slices.Contains(actors, named)
+}
+
+// autoKeyActor is the one roster actor whose id's hex starts with hex,
+// "" when none or more than one does (ownAutoKey).
+func (s *rosterState) autoKeyActor(hex string) string {
 	named := ""
 	for _, d := range s.byTable(schema.TableActors) {
 		if _, idHex, found := strings.Cut(d.ID, "_"); found && strings.HasPrefix(idHex, hex) {
 			if named != "" && named != d.ID {
-				return false
+				return ""
 			}
 			named = d.ID
 		}
 	}
-	return named != "" && slices.Contains(actors, named)
+	return named
 }
 
 // Held lists the row files this clone's reads hold back, by path, in
@@ -2307,15 +2289,12 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 		covered[p] = true
 	}
 	var keys []string
-	for p, hc := range a.held {
-		if _, ok := b.folder.FileRel(p); ok {
-			keys = append(keys, p+"="+hc.Commit)
-		}
+	mine := a.heldIn(b.folder) // this folder's held and credited files (devco:D-1116)
+	for p := range mine.held {
+		keys = append(keys, p+"="+a.held[p].Commit)
 	}
-	for p, c := range a.credited {
-		if _, ok := b.folder.FileRel(p); ok {
-			keys = append(keys, p+"=credit:"+c.commit)
-		}
+	for p := range mine.credited {
+		keys = append(keys, p+"=credit:"+a.credited[p].commit)
 	}
 	sort.Strings(keys)
 	sig := strings.Join(keys, "\n")
@@ -2327,9 +2306,8 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 		return nil, nil, done, nil
 	}
 	names = map[string]string{}
-	for p := range a.held {
-		rel, ok := b.folder.FileRel(p)
-		if !ok || covered[p] {
+	for p, rel := range mine.held {
+		if covered[p] {
 			continue
 		}
 		if blob := a.trusted[p]; blob != "" {
@@ -2350,13 +2328,11 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 		}
 		tombs = append(tombs, t)
 	}
-	for p := range a.credited {
+	for p := range mine.credited {
 		if _, held := a.held[p]; held || covered[p] {
 			continue
 		}
-		if _, ok := b.folder.FileRel(p); ok {
-			names[head+":"+p] = p // a cache that took the stated writer gets the committer
-		}
+		names[head+":"+p] = p // a cache that took the stated writer gets the committer
 	}
 	done = func() {
 		if os.MkdirAll(filepath.Dir(seen), authorityDirMode) == nil {
