@@ -1022,6 +1022,13 @@ func (b *Backend) authorityOf(ctx context.Context, head string) (*authority, err
 			return nil, err
 		}
 	}
+	if a == nil && HookRead(ctx) {
+		// a git hook after an upgrade: the verdicts the earlier lore saved,
+		// held apart from authorityCache (hookread.go, devco:D-1122)
+		if a, err = b.hookAuthority(ctx, head, orgHead); err != nil || a != nil {
+			return a, err
+		}
+	}
 	if a == nil {
 		if a, err = b.fullReplay(ctx, head); err != nil {
 			return nil, err

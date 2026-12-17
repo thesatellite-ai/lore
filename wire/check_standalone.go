@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 
+	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
@@ -127,6 +128,13 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 		}
 		return opscheck.LeaksOut{Message: AsClientClean}, nil
 	}
+	// the commit hooks' check: its reads never replay a store's whole
+	// history, so the first commit after an upgrade does not pay for it
+	// (hookread.go in the git backend, devco:D-1122)
+	ctx = gitbackend.WithHookRead(ctx)
+	defer func() {
+		leakTrace(os.Stderr)(fmt.Sprintf("store history: %d whole-history replays", gitbackend.FullReplays()))
+	}()
 	docs := map[string][]byte{}
 	if in.CommitMsg != "" {
 		b, rerr := os.ReadFile(filepath.Clean(commitMsgFile(ctx, root, in.CommitMsg)))

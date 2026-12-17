@@ -390,11 +390,24 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 			if gitReading {
 				lap.SetEnv(jShapeGitFastEnv, "0")
 			}
+			replay := filepath.Join(store.Dir, ".git", jShapeReplayFile)
+			kept, kerr := os.Stat(replay)
+			if kerr != nil {
+				t.Fatalf("the store clone keeps no replay of its history before the upgrade: %v", kerr)
+			}
 			r, took, line := traceCheck(fmt.Sprintf("Fix the checkout page after the upgrade (git reading %v)", gitReading))
 			lap.SetEnv(jShapeGitFastEnv, "")
 			r.OK(t)
 			wantFullBuild(line, "no kept index")
 			what := fmt.Sprintf("the first lore check leaks --commit-msg after an upgrade (git reading %v)", gitReading)
+			// H-384 (devco:D-1122): the hook reads with the replay the
+			// earlier lore kept; it replays no history and writes no replay
+			if m := jShapeReplaysRe.FindStringSubmatch(r.Stderr); m == nil || m[1] != "0" {
+				t.Errorf("%s replayed the store's whole history (want none, the earlier lore's replay is kept): %v", what, m)
+			}
+			if now, err := os.Stat(replay); err != nil || !now.ModTime().Equal(kept.ModTime()) {
+				t.Errorf("%s wrote the store clone's replay file (%v)", what, err)
+			}
 			withinFull(what, took)
 			cpuWithin(what, r.CPU, jShapeUpgradeCPU)
 			if limit := map[bool]int{false: jShapeUpgradeGits, true: jShapeUpgradeFallbackGits}[gitReading]; gits > limit {
@@ -542,6 +555,14 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		shop.Git("rm", "-q", "--cached", "deploy.txt")
 	})
 }
+
+// jShapeReplaysRe finds the commit check's LORE_TRACE count of the
+// whole-history replays of a store it ran (H-384: none after an upgrade).
+var jShapeReplaysRe = regexp.MustCompile(`trace: store history: (\d+) whole-history replays`)
+
+// jShapeReplayFile is the replay of its history a store clone keeps in
+// its git folder (the git backend's authorityFile).
+const jShapeReplayFile = "lore-authority.gob"
 
 // jShapeTraceRe finds the leak index's LORE_TRACE line (wire leakTrace).
 var jShapeTraceRe = regexp.MustCompile(`trace: leak index: ([^\n]*)`)

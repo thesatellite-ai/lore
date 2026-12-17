@@ -301,7 +301,13 @@ var replayFileDecodes atomic.Int64
 
 // loadAuthorityAt is the replay saved at p ("" = none), nil when there is
 // none this lore can use.
-func (b *Backend) loadAuthorityAt(p string) *authority {
+func (b *Backend) loadAuthorityAt(p string) *authority { return b.loadAuthorityFrom(p, false) }
+
+// loadAuthorityFrom is loadAuthorityAt; with earlier true it reads only a
+// replay a lore of other rules saved (another authorityRules, or a lore
+// before devco:D-1118 that stamped the executable): a hook read after such
+// an upgrade (hookread.go), nil for one of this lore's rules.
+func (b *Backend) loadAuthorityFrom(p string, earlier bool) *authority {
 	bin := binaryStamp()
 	if p == "" || bin == "" {
 		return nil
@@ -316,7 +322,7 @@ func (b *Backend) loadAuthorityAt(p string) *authority {
 	// decoded from the file as it is read, never read whole first: at 1M
 	// commits the file is hundreds of MB (bug hunt H-279, devco:D-1017)
 	dec := gob.NewDecoder(bufio.NewReaderSize(f, authorityIOBuf))
-	if dec.Decode(&s) != nil || s.Format != authorityFormat || s.Binary != bin || s.Head == "" || s.Clone != filepath.Clean(b.work) {
+	if dec.Decode(&s) != nil || s.Format != authorityFormat || (s.Binary == bin) == earlier || s.Binary == "" || s.Head == "" || s.Clone != filepath.Clean(b.work) {
 		return nil
 	}
 	s.Stamps, s.Admins, s.Accepted, s.Refused = orEmpty(s.Stamps), orEmpty(s.Admins), orEmpty(s.Accepted), orEmpty(s.Refused)
@@ -387,8 +393,12 @@ func orEmpty[K comparable, V any](m map[K]V) map[K]V {
 // saveAuthority writes a to authorityFile (write to a temp file, then
 // rename: a reader sees the old file or the new one, never half of one).
 // A failure is passed over: the next process replays again.
-func (b *Backend) saveAuthority(a *authority) {
-	p, bin := b.authorityPath(), binaryStamp()
+func (b *Backend) saveAuthority(a *authority) { b.saveAuthorityAs(a, binaryStamp()) }
+
+// saveAuthorityAs is saveAuthority with the stamp bin (a test keeps a
+// replay as a lore of other rules would, hookread_test.go).
+func (b *Backend) saveAuthorityAs(a *authority, bin string) {
+	p := b.authorityPath()
 	if p == "" || bin == "" || a == nil {
 		return
 	}

@@ -20,7 +20,9 @@ var authorityRuleSources = []string{
 // authorityRulesPin is the digest of authorityRuleSources' code (comments
 // left out) for authorityRules. Renew it only together with a bump of
 // authorityRules, or for an edit that judges no commit differently.
-const authorityRulesPin = "c15a059c8ae1a88267bc88c5ad1ba0788ba0e16be8a0a6b15c0ac3c743db348c"
+// Renewed for devco:D-1122 (a hook read's step in authorityOf and the
+// count of whole-history replays in fullReplay): no verdict changed.
+const authorityRulesPin = "87e2b0dd71ff5d42e4c2927ceaf296e2560b9803e0edf74b557c6a1345a1fee8"
 
 // TestAuthorityRulesArePinned is devco:D-1118 (bug hunt H-274): a saved
 // replay is used by every lore of the same authorityRules, upgrades

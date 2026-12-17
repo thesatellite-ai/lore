@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/wire"
@@ -59,6 +60,9 @@ func (h *liveHost) prePushLeakCheck(ctx context.Context, repo *gitref.Repo, remo
 	if h.cfg.LeakCheck == nil {
 		return nil
 	}
+	// a hook's read: no whole-history replay of a store, even the first
+	// push after an upgrade (hookread.go in the git backend, devco:D-1122)
+	ctx = gitbackend.WithHookRead(ctx)
 	var refs []string
 	for _, u := range updates {
 		if !isZeroOID(u.localSHA) {
