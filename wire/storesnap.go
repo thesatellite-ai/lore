@@ -14,8 +14,12 @@ package wire
 //
 //	config  the lore home's files that decide which stores attach and how
 //	        (config.yaml, the clone, trust and dropped-store records, the
-//	        stores folder's clones), the repo's .git HEAD and config and
-//	        its .lore files, every LORE_* variable, lore's binary
+//	        stores folder's clones), the repo's git config, its default
+//	        branch and .lore files, the LORE_* variables that change what
+//	        a read returns (snapReadEnv), lore's binary
+//	branch  the code branch, only where it picks a branch layer
+//	        (storesnap_branch.go): a switch between branches that read
+//	        the same layers keeps the answer
 //	clone   per store clone: `git status --porcelain=v2 --branch` (the HEAD
 //	        commit and every changed, staged or untracked path with its
 //	        size and modification time) and the clone's layer refs, read
@@ -44,6 +48,9 @@ type storeSnap struct {
 	Config string
 	// Clones are the store clones the answer read, by folder.
 	Clones []cloneSnap
+	// View is how the code branch picked the branch layers the answer
+	// read (storesnap_branch.go); set by snapBuild.
+	View branchView
 }
 
 // cloneSnap is one store clone at the time an answer was built.
@@ -80,6 +87,9 @@ type snapDelta struct {
 type snapMemo struct {
 	config string
 	clones map[string]cloneSnap
+	// branch is snapBranch's answer once branchRead.
+	branch     string
+	branchRead bool
 }
 
 // snapConfig is configStamp, once per App.
@@ -149,6 +159,18 @@ func (a *App) snapCompare(ctx context.Context, kept storeSnap) (snapDelta, bool)
 	now, ok := a.snapOf(ctx, dirs)
 	if !ok {
 		return snapDelta{}, false
+	}
+	top := gitTopOf(a.projectDir())
+	var refs func(string) string
+	refsRead := false
+	parents := func(branch string) string { // the code refs read only when a switch asks
+		if !refsRead {
+			refs, refsRead = codeRefsAt(top), true // nil: unreadable, parents is unsure
+		}
+		return kept.View.parents(ctx, top, branch, refs)
+	}
+	if now.View, ok = kept.View.after(a.snapBranch(ctx), now.Clones, parents); !ok {
+		return snapDelta{}, false // the branch now reads other layers
 	}
 	d := snapDelta{Now: now, Same: true, Paths: map[string][]string{}, RefsMoved: map[string]bool{}}
 	for i, was := range kept.Clones {
@@ -277,24 +299,20 @@ var snapHomeFiles = []string{
 	filepath.Join("state", "store-addresses.json"),
 }
 
-// snapOutputOnlyEnv are the LORE_* variables that change what a command
-// prints and nothing it reads, so a kept answer still holds under them.
-// Why (devco:D-1110): LORE_TRACE=1, turned on to see why a commit hook is
-// slow, threw the kept leak index away and made the hook build it in full,
-// so the trace showed a different hook from the one it was asked about.
-var snapOutputOnlyEnv = map[string]bool{envTrace: true}
-
 // configStamp hashes everything besides the store clones that decides
 // what the attached stores are for this App: lore's binary, the lore home
-// and the repo, the LORE_* variables, the home's config files and the
-// clones it holds, and the repo's git HEAD (its branch picks a branch
-// layer), git config (its link and remote) and .lore files.
+// and the repo, the LORE_* variables a read depends on (snapReadEnv), the
+// home's config files and the clones it holds, and the repo's git config
+// (its link and remote), default branch (it decides which branches take
+// a layer) and .lore files. The code branch is not in it: where it picks
+// a layer, the snapshot's View keys on that (storesnap_branch.go), so a
+// branch switch keeps every answer a layer does not change (devco:D-1115).
 func (a *App) configStamp() string {
 	var b strings.Builder
 	b.WriteString("binary " + a.opts.Version + " " + executableStamp() + "\nhome " + a.opts.Home + "\nrepo " + a.projectDir() + "\n")
 	var env []string
 	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(kv, "LORE_") && !snapOutputOnlyEnv[name] {
+		if name, _, _ := strings.Cut(kv, "="); snapEnvStamped(name) {
 			env = append(env, kv)
 		}
 	}
@@ -319,9 +337,11 @@ func (a *App) configStamp() string {
 	}
 	if top := gitTopOf(a.projectDir()); top != "" {
 		if gitDir, ok := repoGitDir(top); ok {
-			head, _ := os.ReadFile(filepath.Join(gitDir, "HEAD")) // best effort: unreadable stamps empty
-			b.WriteString("head " + strings.TrimSpace(string(head)) + "\n")
-			cfg := filepath.Join(gitDir, "config")
+			// origin/HEAD names the default branch (readCodeRepo); a loose
+			// symref file, read as one (best effort: missing stamps empty)
+			originHead, _ := os.ReadFile(filepath.Join(gitCommonDir(gitDir), "refs", "remotes", "origin", "HEAD"))
+			b.WriteString("originhead " + strings.TrimSpace(string(originHead)) + "\n")
+			cfg := filepath.Join(gitCommonDir(gitDir), "config")
 			b.WriteString("gitconfig " + fileStamp(cfg) + "\n")
 		}
 		lore := filepath.Join(top, ".lore")

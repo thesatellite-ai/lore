@@ -24,10 +24,14 @@ package journeys
 //     its trace2 events: git puts its exec path first on a hook's PATH, so
 //     a PATH shim never sees what lore starts there).
 //
-// The hooks whose cost is the leak check (commit-msg, pre-push) and the
-// post-rewrite remap's store open are timed and listed, their budgets
-// owned by devco:D-1112 (hunt H-376: the leak check's cold read and the
-// per-folder refresh of a store open); jHookPending names them.
+// devco:D-1115 (hunt H-379) made every hook's budget hold here, the leak
+// check's (commit-msg, pre-push) and the post-rewrite remap's included
+// (cold <= 1 s: it opens no store when no commit link names a rewritten
+// commit), lowered the git-process cap, gave the real git commands their
+// budgets, and added the steps that rebuilt the kept leak index for
+// nothing: a branch switch and an unrelated LORE_* variable keep it, a
+// branch that reads a layer rebuilds it, and a rewrite on a new branch
+// builds no combined cache of its own.
 
 import (
 	"encoding/json"
@@ -52,13 +56,39 @@ const (
 	// jHookWarmBudget is a hook's budget warm and right after a sync that
 	// brought one row.
 	jHookWarmBudget = time.Second
+	// jHookLeakColdBudget and jHookLeakColdGitBudget are the budgets of a
+	// leak check that builds its index in full (commit-msg, pre-push and
+	// the git commands that run them, with caches empty or on a branch
+	// that reads a layer), in-process and where git itself reads, and
+	// jHookLeakColdMaxGits/jHookLeakColdCommandMaxGits their git-process
+	// caps. The index build itself is ~0.5 s (devco:D-1112); the rest is
+	// the first store open on that branch filling its combined read cache
+	// (~2.4 s of CPU: sqlite inserts, blob reads, GC) and, on a layered
+	// branch, reading the layer through git. Measured on the gate server
+	// under load (devco:D-1115): in-process 3.0-4.8 s, git-reading up to
+	// 7.2 s and 1,547 processes. These guard against it growing; the 3 s
+	// target (jHookColdBudget) waits for a hook open that does not fill
+	// that cache (devco:D-1115 LEFT).
+	jHookLeakColdBudget         = 6 * time.Second
+	jHookLeakColdGitBudget      = 9 * time.Second
+	jHookLeakColdMaxGits        = 1300
+	jHookLeakColdCommandMaxGits = 1800
+	// jHookRewriteColdBudget is the post-rewrite hook's cold budget when
+	// no commit link names a rewritten commit (devco:D-1115: it opened
+	// every store and built the branch's combined cache, 2.5-3 s).
+	jHookRewriteColdBudget = time.Second
 	// jHookMaxGits is the most git processes one hook's lore command may
 	// start, in either git mode: a count that does not grow with the
 	// store's 220 layer refs or 40-odd tables, nor by a store open per
 	// folder (lore 0.1.96: 125 for a post-commit when git itself reads;
-	// now ~52, of which one marker read per folder, ~22, goes when
-	// devco:D-1112 reads the folders' markers in one batch).
-	jHookMaxGits = 60
+	// 0.1.97 before devco:D-1115: up to ~2,400 for a post-rewrite;
+	// measured now at most 47, warm, after one row, and cold for every
+	// hook but a leak check's full build).
+	jHookMaxGits = 50
+	// jHookCommandMaxGits is the most git processes the lore hooks of one
+	// real git command may start together, warm (a commit runs three, an
+	// amend four; measured at most 99).
+	jHookCommandMaxGits = 110
 )
 
 // jHook is one hook's lore command, as the hook block runs it (args) in
@@ -90,14 +120,49 @@ var jHooks = []jHook{
 	}},
 }
 
-// jHookPending are the hooks whose budget another fix owns: timed and
-// listed, not asserted here. devco:D-1112 (hunt H-376) brings the leak
-// check's cold read and a store open's per-folder refresh within budget;
-// its landing removes these entries.
-var jHookPending = map[string]string{
-	"commit-msg":         "devco:D-1112 (the leak check)",
-	"pre-push":           "devco:D-1112 (the leak check)",
-	"post-rewrite amend": "devco:D-1112 (the commit-link remap's store open)",
+// jHookNamed is the hook of jHooks called name.
+func jHookNamed(t *testing.T, name string) jHook {
+	t.Helper()
+	for _, h := range jHooks {
+		if h.name == name {
+			return h
+		}
+	}
+	t.Fatalf("no hook %q in jHooks", name)
+	return jHook{}
+}
+
+// jHookRunsLeakCheck reports whether a hook, or a git command (named by
+// the hooks it runs), runs the leak check.
+func jHookRunsLeakCheck(name string) bool {
+	return strings.Contains(name, "commit-msg") || strings.Contains(name, "pre-push") || strings.Contains(name, "--amend")
+}
+
+// jHookLimits are the time budget and git-process cap of a hook or git
+// command (command) in a cache state and git mode; full is a leak check
+// that builds its index in full (cold caches, or a branch that reads a
+// layer).
+func jHookLimits(name, state, mode string, command, full bool) (time.Duration, int) {
+	switch {
+	case full || (state == "cold" && jHookRunsLeakCheck(name)):
+		gits := jHookLeakColdMaxGits
+		if command {
+			gits = jHookLeakColdCommandMaxGits
+		}
+		if mode == "git" {
+			return jHookLeakColdGitBudget, gits
+		}
+		return jHookLeakColdBudget, gits
+	case command && state == "cold":
+		return jHookRewriteColdBudget, jHookCommandMaxGits // a cold rebase (post-commit, post-rewrite): measured 0.7 s, 36
+	case command:
+		return jHookWarmBudget, jHookCommandMaxGits
+	case state == "cold" && strings.HasPrefix(name, "post-rewrite"):
+		return jHookRewriteColdBudget, jHookMaxGits
+	case state == "cold":
+		return jHookColdBudget, jHookMaxGits
+	}
+	return jHookWarmBudget, jHookMaxGits
 }
 
 // jHookCase is one real git command that runs lore's hooks.
@@ -169,17 +234,13 @@ func TestJourneyHooksRealShapeStayFast(t *testing.T) {
 		f()
 		return jHookGits(t, events, nested)
 	}
-	within := func(what string, took time.Duration, gits []string, state string) {
+	within := func(what string, took time.Duration, gits []string, budget time.Duration, maxGits int) {
 		t.Helper()
-		budget := jHookWarmBudget
-		if state == "cold" {
-			budget = jHookColdBudget
-		}
 		if bar := testtime.SpeedBar(budget); took > bar {
 			t.Errorf("%s took %s on a store of %d commits and %d layer refs, want under %s", what, took, jShapeCommits, jShapeLayers+jShapeTrash, bar)
 		}
-		if len(gits) > jHookMaxGits {
-			t.Errorf("%s started %d git processes, want at most %d:\n  %s", what, len(gits), jHookMaxGits, strings.Join(jHookCounts(gits), "\n  "))
+		if len(gits) > maxGits {
+			t.Errorf("%s started %d git processes, want at most %d:\n  %s", what, len(gits), maxGits, strings.Join(jHookCounts(gits), "\n  "))
 		}
 	}
 	// hook runs one hook's lore command as git runs it
@@ -198,14 +259,10 @@ func TestJourneyHooksRealShapeStayFast(t *testing.T) {
 			took = time.Since(start)
 		})
 		r.OK(t)
-		row := jHookRow{repo, mode, state, "hook " + h.name, took, len(gits)}
 		what := fmt.Sprintf("the %s hook (lore %s) in the %s (%s git, %s caches)", h.name, strings.Join(args[:min(len(args), 4)], " "), repo, mode, state)
-		if owner, ok := jHookPending[h.name]; ok {
-			row.hook += " [budget: " + owner + "]"
-		} else {
-			within(what, took, gits, state)
-		}
-		table = append(table, row)
+		budget, maxGits := jHookLimits(h.name, state, mode, false, false)
+		within(what, took, gits, budget, maxGits)
+		table = append(table, jHookRow{repo, mode, state, "hook " + h.name, took, len(gits)})
 	}
 	n := 0
 	// command runs one real git command and times its hooks together
@@ -222,6 +279,8 @@ func TestJourneyHooksRealShapeStayFast(t *testing.T) {
 		if r.Code != 0 {
 			t.Fatalf("%s in the %s (%s, %s): exit %d\n%s%s", k.name, repo, mode, state, r.Code, r.Stdout, r.Stderr)
 		}
+		budget, maxGits := jHookLimits(k.name, state, mode, true, repo == "client repo, open layer" && state == "cold")
+		within(fmt.Sprintf("%s in the %s (%s git, %s caches)", k.name, repo, mode, state), took, gits, budget, maxGits)
 		table = append(table, jHookRow{repo, mode, state, k.name, took, len(gits)})
 	}
 	wipe := func() {
@@ -348,6 +407,91 @@ func TestJourneyHooksRealShapeStayFast(t *testing.T) {
 			})
 		}
 		shop.Git("checkout", "-q", "main")
+	})
+
+	// devco:D-1115: the kept leak index followed .git/HEAD and every LORE_*
+	// variable, so each branch switch built it in full (~1 s, ~800 git
+	// processes when git reads); a post-rewrite opened every store and, on
+	// a new branch, built that branch's own combined cache (2.5-3 s, a new
+	// ~30 MB file per branch). The index now holds across a switch between
+	// branches that read no layer and is rebuilt for one that reads a layer;
+	// a rewrite no link names opens no store.
+	w.Step("day4/a-branch-switch-keeps-the-leak-index-and-a-rewrite-opens-no-store", func() {
+		msg, rewrite := jHookNamed(t, "commit-msg"), jHookNamed(t, "post-rewrite amend")
+		combined := func() int {
+			ents, _ := os.ReadDir(lap.LorePath("cache", "combined")) // none yet counts 0
+			return len(ents)
+		}
+		for _, mode := range []string{"in-process", "git"} {
+			inMode(mode, func() {
+				// leak runs the commit-msg hook traced and says whether it built
+				// the leak index in full
+				leak := func(label string, wantFull bool) {
+					t.Helper()
+					lap.SetEnv("LORE_TRACE", "1")
+					var r teamharness.Result
+					var took time.Duration
+					gits := traced(false, func() {
+						start := time.Now()
+						r = lap.LoreStdinIn(shop, "", msg.args(shop)...)
+						took = time.Since(start)
+					})
+					lap.SetEnv("LORE_TRACE", "")
+					r.OK(t)
+					line := ""
+					for _, l := range strings.Split(r.Stderr, "\n") {
+						if strings.Contains(l, "leak index:") {
+							line = strings.TrimSpace(l)
+						}
+					}
+					if full := strings.Contains(line, "full build"); full != wantFull {
+						t.Errorf("%s (%s git): the commit-msg hook's leak index: %q, want a full build %v", label, mode, line, wantFull)
+					}
+					state := "warm"
+					if wantFull {
+						state = "cold"
+					}
+					budget, maxGits := jHookLimits(msg.name, state, mode, false, wantFull)
+					within(fmt.Sprintf("the commit-msg hook, %s (%s git)", label, mode), took, gits, budget, maxGits)
+					table = append(table, jHookRow{"client repo, switches", mode, state, "hook commit-msg: " + label, took, len(gits)})
+				}
+				jQuiet(shop, "checkout", "-q", "main")
+				lap.LoreStdinIn(shop, "", msg.args(shop)...).OK(t) // kept on main
+				plain := "feat/plain-" + mode
+				jQuiet(shop, "checkout", "-q", "-b", plain)
+				leak("a new branch", false)
+				jQuiet(shop, "checkout", "-q", "main")
+				leak("back on the default branch", false)
+				lap.SetEnv("LORE_SOMETHING_ELSE", "1")
+				leak("an unrelated LORE_* variable", false)
+				lap.SetEnv("LORE_SOMETHING_ELSE", "")
+				jQuiet(shop, "checkout", "-q", "feat/checkout")
+				leak("the branch with an open layer", true)
+				jQuiet(shop, "checkout", "-q", plain)
+				leak("from the layered branch to one with none", true)
+				jQuiet(shop, "checkout", "-q", "main")
+				leak("between two branches with no layer", false)
+
+				// an amend on a branch nobody read before: post-rewrite opens no
+				// store, so no combined cache of its own appears
+				jQuiet(shop, "checkout", "-q", "-b", "feat/rewrite-"+mode)
+				shop.WriteFile("rewrite-"+mode+".go", "package main\n")
+				jQuiet(shop, "add", "-A")
+				jQuiet(shop, "commit", "-q", "-m", "work to amend")
+				before := combined()
+				for _, state := range []string{"cold", "warm"} {
+					if state == "cold" {
+						wipe()
+						before = 0
+					}
+					hook("client repo, new branch", shop, mode, state, rewrite)
+					if n := combined(); n != before {
+						t.Errorf("the post-rewrite hook on a new branch (%s git, %s) left %d combined cache files, want %d: a rewrite no link names opens no store", mode, state, n, before)
+					}
+				}
+				jQuiet(shop, "checkout", "-q", "main")
+			})
+		}
 	})
 
 	// the hooks still push what a batch-mode store holds: only the open

@@ -99,7 +99,7 @@ func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked lin
 	dirs, layered, cacheable := a.leakCloneDirs(ctx) // opens the stores (a repo lore is not set up in fails here)
 	var snap storeSnap
 	if cacheable {
-		snap, cacheable = a.snapOf(ctx, dirs)
+		snap, cacheable = a.snapBuild(ctx, dirs)
 	}
 	sc, err = a.HookScanner(ctx)
 	if err != nil {
