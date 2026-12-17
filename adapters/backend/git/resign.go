@@ -442,9 +442,30 @@ func AgentRefsAt(ctx context.Context, dir string, namespaces ...string) ([]RefCo
 // so listing starts no git; a ref naming an annotated tag (never one lore
 // writes) is peeled to its commit with a rev-parse of its own.
 func (b *Backend) agentRefsIn(ctx context.Context, namespaces ...string) ([]RefCount, int, error) {
-	listed, err := b.lines(ctx, "list the refs", append([]string{"for-each-ref", "--format=%(objectname) %(objecttype) %(refname)"}, namespaces...)...)
+	names, tips, err := b.agentRefTips(ctx, namespaces...)
 	if err != nil {
 		return nil, 0, err
+	}
+	counts, distinct, err := b.scanTips(ctx, names, tips)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out []RefCount
+	for _, c := range counts {
+		if c.Agent > 0 {
+			out = append(out, c)
+		}
+	}
+	return out, distinct, nil
+}
+
+// agentRefTips is the refs under namespaces (lore's local backups left
+// out) in for-each-ref order and each one's commit, from one for-each-ref
+// (agentRefsIn, AgentRefsKept).
+func (b *Backend) agentRefTips(ctx context.Context, namespaces ...string) ([]string, map[string]string, error) {
+	listed, err := b.lines(ctx, "list the refs", append([]string{"for-each-ref", "--format=%(objectname) %(objecttype) %(refname)"}, namespaces...)...)
+	if err != nil {
+		return nil, nil, err
 	}
 	var names []string
 	tips := map[string]string{}
@@ -462,17 +483,7 @@ func (b *Backend) agentRefsIn(ctx context.Context, namespaces ...string) ([]RefC
 		names = append(names, ref)
 		tips[ref] = id
 	}
-	counts, distinct, err := b.scanTips(ctx, names, tips)
-	if err != nil {
-		return nil, 0, err
-	}
-	var out []RefCount
-	for _, c := range counts {
-		if c.Agent > 0 {
-			out = append(out, c)
-		}
-	}
-	return out, distinct, nil
+	return names, tips, nil
 }
 
 // scanRefs counts each ref of names (in that order; one that does not

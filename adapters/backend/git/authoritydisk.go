@@ -9,8 +9,9 @@ package git
 //
 //	<clone>/.git/lore-authority.gob
 //	  format   ─ authorityFormat (the file's layout)
-//	  binary   ─ the lore executable (path, size, mtime): a new lore may
-//	             judge commits by new rules, so it replays from scratch
+//	  rules    ─ authorityRules, the rules it judged commits by: a lore
+//	             with other rules replays from scratch (devco:D-1118: was
+//	             the executable, so every upgrade replayed the history)
 //	  head     ─ the clone HEAD the replay reached
 //	  org head ─ the org roster's HEAD a client store was checked against
 //
@@ -27,11 +28,11 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,19 +135,23 @@ type savedAdmins struct {
 	AnyAdmin bool
 }
 
-// binaryStamp names the running lore executable ("" when it cannot be
-// told: nothing is then read or written).
-var binaryStamp = sync.OnceValue(func() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	st, err := os.Stat(exe)
-	if err != nil {
-		return ""
-	}
-	return fmt.Sprintf("%s|%d|%d", exe, st.Size(), st.ModTime().UnixNano())
-})
+// authorityRules is the version of the rules the replay judges commits
+// by (who may change the roster, the org file, a must rule, a lead's
+// project; what a held change is): bump it with any change that can give
+// a commit another verdict, so a replay a lore of other rules saved is
+// passed over and replayed. Why (bug hunt H-274, devco:D-1118; store
+// growth spec SG-5): the saved replay was stamped with the lore
+// executable, so the first command after every upgrade (or rebuild)
+// replayed the whole history: ~10 s at 100k commits, ~200 s and ~950 MB
+// at 1M. TestAuthorityRulesArePinned pins the rule sources: an edit to
+// them fails it until this is bumped (or, for an edit that judges nothing
+// differently, the pin is renewed).
+const authorityRules = 1
+
+// binaryStamp is the stamp a saved replay must carry to be used: the
+// rules it was judged by (savedAuthority.Binary keeps it, a name kept so
+// the file's layout is unchanged).
+func binaryStamp() string { return "rules " + strconv.Itoa(authorityRules) }
 
 // authorityFileFor is where the replay of the clone at dir is kept: its
 // git folder when lore owns the clone (outside false), else a file under

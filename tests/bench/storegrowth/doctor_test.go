@@ -58,7 +58,7 @@ func TestBenchDoctor(t *testing.T) {
 		limit = d
 	}
 	var b strings.Builder
-	b.WriteString("| Commits | Generate | First clone (lore sync) | lore doctor | Peak RSS | Held back |\n|---|---|---|---|---|---|\n")
+	b.WriteString("| Commits | Generate | First clone (lore sync) | First lore doctor | Its peak RSS | lore doctor | Peak RSS | Held back |\n|---|---|---|---|---|---|---|---|\n")
 	for _, n := range sizes {
 		w := newWorld(t, bin)
 		plan := w.seed(n)
@@ -74,15 +74,23 @@ func TestBenchDoctor(t *testing.T) {
 		if clone.err != nil || clone.over {
 			t.Fatalf("first clone: %v\n%s", clone.err, clone.out)
 		}
-		_ = w.lore("doctor") // the first run after a clone fills the read caches, as a person's first doctor would
+		// The first run after a clone fills the read caches, as a person's
+		// first doctor would; it is bound like the second (devco:D-1118).
+		first, firstRSS := w.doctorRSS()
 		r, rss := w.doctorRSS()
 		held := w.held()
-		fmt.Fprintf(&b, "| %d | %s | %s | %s | %.0f MB | %s |\n", n, FormatDuration(gen), FormatDuration(clone.wall), FormatDuration(r.wall), float64(rss)/(1<<20), held.Value)
-		if r.over || (limit > 0 && r.wall > limit) {
-			t.Errorf("%d commits: lore doctor took %s (limit %s)", n, FormatDuration(r.wall), limit)
-		}
-		if rss > doctorMaxRSS {
-			t.Errorf("%d commits: lore doctor peaked at %.0f MB RSS (limit %d MB)", n, float64(rss)/(1<<20), doctorMaxRSS>>20)
+		fmt.Fprintf(&b, "| %d | %s | %s | %s | %.0f MB | %s | %.0f MB | %s |\n", n, FormatDuration(gen), FormatDuration(clone.wall), FormatDuration(first.wall), float64(firstRSS)/(1<<20), FormatDuration(r.wall), float64(rss)/(1<<20), held.Value)
+		for _, run := range []struct {
+			name string
+			r    result
+			rss  int64
+		}{{"first lore doctor", first, firstRSS}, {"lore doctor", r, rss}} {
+			if run.r.over || (limit > 0 && run.r.wall > limit) {
+				t.Errorf("%d commits: %s took %s (limit %s)", n, run.name, FormatDuration(run.r.wall), limit)
+			}
+			if run.rss > doctorMaxRSS {
+				t.Errorf("%d commits: %s peaked at %.0f MB RSS (limit %d MB)", n, run.name, float64(run.rss)/(1<<20), doctorMaxRSS>>20)
+			}
 		}
 		if os.Getenv("STOREGROWTH_KEEP") != "" {
 			w.writeEnv()

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Object types as git names them in cat-file and ls-tree output.
@@ -58,6 +59,9 @@ type objectStore struct {
 	bytes int
 	// trees indexes parsed trees by id (treeIndex)
 	trees map[string]*treeIdx
+	// bases is the delta-base cache of the packs' OFS delta chains
+	// (deltabase.go, devco:D-1118)
+	bases deltaBases
 	// use counts the Sessions that took this store (beginUse); every cached
 	// tree, commit and tree index records the use that last read it, so a
 	// kept store can drop the versions no recent call read (objpool.go,
@@ -489,7 +493,7 @@ func (s *objectStore) readAt(p *pack, off int64, depth int) (object, error) {
 		if err != nil {
 			return object{}, err
 		}
-		base, err := s.readAt(p, off-rel, depth+1)
+		base, err := s.baseAt(p, off-rel, depth+1)
 		if err != nil {
 			return object{}, err
 		}
@@ -520,8 +524,28 @@ func (s *objectStore) readAt(p *pack, off int64, depth int) (object, error) {
 	return object{}, errUnsupported
 }
 
+// baseAt is readAt for the base of an OFS delta: from the delta-base
+// cache when a chain read before passed through it (deltabase.go).
+func (s *objectStore) baseAt(p *pack, off int64, depth int) (object, error) {
+	k := baseKey{p: p, off: off}
+	if o, ok := s.bases.get(k); ok {
+		return o, nil
+	}
+	o, err := s.readAt(p, off, depth)
+	if err != nil {
+		return object{}, err
+	}
+	s.bases.put(k, o)
+	return o, nil
+}
+
+// packInflates counts the pack entries inflateAt inflated (tests read
+// it: the delta-base cache inflates a shared chain once).
+var packInflates atomic.Int64
+
 // inflateAt inflates the zlib stream at off that holds size bytes.
 func inflateAt(f *os.File, off int64, size uint64) ([]byte, error) {
+	packInflates.Add(1)
 	out := make([]byte, size)
 	err := inflate(io.NewSectionReader(f, off, 1<<62), func(zr io.Reader) error {
 		_, rerr := io.ReadFull(zr, out)
@@ -655,4 +679,5 @@ func (s *objectStore) close() {
 	}
 	s.packs = nil
 	clear(s.seen)
+	s.bases.reset()
 }

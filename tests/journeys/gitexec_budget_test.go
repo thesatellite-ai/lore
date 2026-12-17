@@ -40,7 +40,12 @@ var gitBudget = []struct {
 	{"rule add", []string{"rule", "add", "--body", "Budget rule: never log tokens", "--severity", "must"}, 3},
 	{"hotfix add", []string{"hotfix", "add", "--title", "Budget hotfix", "--body", "Rerun the job once", "--severity", "high"}, 3},
 	{"decision add", []string{"decision", "add", "--title", "Budget decision", "--body", "Local first; no server."}, 3},
-	{"doctor", []string{"doctor"}, 8},
+	// doctor 9 (devco:D-1118, bug hunt H-274): when lore's refs moved since
+	// the last run, the agent_commits check reads only the new commits
+	// (git log <tip> --not <kept tips>, which gitfast leaves to git); it read
+	// the whole history of every ref before, in-process only up to 20,000
+	// commits on a line, as one git process past that
+	{"doctor", []string{"doctor"}, 9},
 }
 
 func TestJourneyGitExecBudget(t *testing.T) {

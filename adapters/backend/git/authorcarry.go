@@ -47,6 +47,7 @@ package git
 // against) is left alone.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"sort"
@@ -543,29 +544,33 @@ func (b *Backend) OrphanWriters(ctx context.Context) ([]OrphanWriter, error) {
 	if err != nil || !some {
 		return nil, err
 	}
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"grep", "-z", "-o", "-E", "-e", writerGrep, h, "--", "*.json"}})
-	if err != nil {
-		if code, ran := exitCode(err); ran && code == 1 {
-			return nil, nil // git grep: no match
-		}
-		return nil, errs.Wrap(errs.Internal, "git: read the store's writers", err)
-	}
-	// each match is "<commit>:<path>\0<match>\n"
+	// each match is "<commit>:<path>\0<match>", one per line, read as a
+	// stream: only the orphans' paths are kept. Why (bug hunt H-274,
+	// devco:D-1118): the whole output was held, then split into a string
+	// per line: 53 MB of output and ~150 MB live at 100k commits (125k
+	// rows), ten times that at 1M, in every lore doctor.
 	rows := map[string]map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		name, match, ok := strings.Cut(line, "\x00")
-		p := strings.TrimPrefix(name, h+":")
+	err = b.git.stream(ctx, call{dir: b.work, args: []string{"grep", "-z", "-o", "-E", "-e", writerGrep, h, "--", "*.json"}}, '\n', func(line []byte) error {
+		name, match, ok := bytes.Cut(line, []byte{0})
+		p := strings.TrimPrefix(string(name), h+":")
 		if !ok || !isRowFile(p) || tableOfPath(p) == actorsTable {
-			continue
+			return nil
 		}
-		id := strings.Trim(match[strings.LastIndex(match, ":")+1:], ` "`)
+		id := strings.Trim(string(match[bytes.LastIndexByte(match, ':')+1:]), ` "`)
 		if held[id] || reservedWriter(id) {
-			continue
+			return nil
 		}
 		if rows[id] == nil {
 			rows[id] = map[string]bool{}
 		}
 		rows[id][p] = true
+		return nil
+	})
+	if err != nil {
+		if code, ran := exitCode(err); ran && code == 1 {
+			return nil, nil // git grep: no match
+		}
+		return nil, errs.Wrap(errs.Internal, "git: read the store's writers", err)
 	}
 	list := make([]OrphanWriter, 0, len(rows))
 	for id, paths := range rows {
