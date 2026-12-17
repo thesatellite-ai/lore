@@ -208,6 +208,10 @@ tests/journeys	TestJourneyReadServerKeepsItsMemoryBounded	6.4	parallel
 tests/journeys	TestJourneyReadServerKeptOpenSeesHandEdits	3.5	parallel
 tests/journeys	TestJourneyReadServerLimitsFollowWhatItKeeps	46.5	parallel
 tests/journeys	TestJourneyReadServerStaysFlatAcrossWritesToABigFolder	20.0	parallel
+tests/journeys	TestJourneyRealShapeBudgetsA	226.0	parallel
+tests/journeys	TestJourneyRealShapeBudgetsB	122.0	parallel
+tests/journeys	TestJourneyRealShapePendingKeysAreReal	0.0	parallel
+tests/journeys	TestJourneyRealShapeWorldIsTheShape	15.0	parallel
 tests/journeys	TestJourneyRecurringKeepsTheClock	5.6	parallel
 tests/journeys	TestJourneyRefusedPushKeepsLive	5.0	parallel
 tests/journeys	TestJourneyRelativeDates	1.8	parallel

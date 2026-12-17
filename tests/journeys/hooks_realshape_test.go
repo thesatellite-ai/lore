@@ -3,8 +3,10 @@
 package journeys
 
 // hooks_realshape_test.go — devco:D-1113 (hunt H-377): every git hook lore
-// installs, on the real store shape (22 folders, ~10,600 commits, ~220 open
-// and trashed branch layers), with lore's caches empty, warm, and right
+// installs, on the real store shape (since devco:D-1124 real shape A of
+// tests/realshape: 19 folders + the client's own, 9,974 commits with big
+// and agent-signed ones, 96 open and trashed branch layers, 231 remote
+// refs), with lore's caches empty, warm, and right
 // after a sync brought one teammate's row, in both git modes (lore's
 // in-process git reader, and git itself reading where that reader
 // declines, LORE_GIT_FAST=0). H-369..H-376 fixed `lore check leaks` one
@@ -339,10 +341,11 @@ func TestJourneyHooksRealShapeStayFast(t *testing.T) {
 		store = &teamharness.Clone{A: lap.Actor, Dir: filepath.Dir(filepath.Dir(filepath.Dir(seeds["client01"])))}
 	})
 
-	w.Step("day2/years-of-history-and-220-branch-layers-arrive", func() {
+	w.Step("day2/years-of-history-and-branch-layers-arrive", func() {
 		jShapeHistory(t, store.Dir, seeds)
 		store.Git("reset", "-q", "--hard", "main")
 		store.Git("push", "-q", "origin", "main", "+refs/lore/layer/*:refs/lore/layer/*", "+refs/lore/layer-trash/*:refs/lore/layer-trash/*")
+		jShapeTopUp(t, notes.Dir)
 		lap.LoreIn(shop, "sync").OK(t)
 		mate = desk.Clone(notes, "notes")
 		for _, rp := range repos {
