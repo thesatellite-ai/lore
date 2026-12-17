@@ -78,3 +78,26 @@ func TestLeaksAllowRowName(t *testing.T) {
 		t.Errorf("allow row %+v, want match_hash %d of row %s", r.Fields, want, note)
 	}
 }
+
+// TestLeaksAllowRosterAddress (devco:D-1121, hunt H-383): `--phrase
+// <address>` allows a roster member's address meant to be in a file (a
+// config owner line): it is not refused as "too few words", the allow
+// stores EmailHash (case folded), the number the refusal prints, and a
+// --note row that does not hold the address is refused.
+func TestLeaksAllowRosterAddress(t *testing.T) {
+	t.Parallel()
+	h := opstest.New(t)
+	note := h.ID(h.Must("decision.add", `{"title":"Deploy owner","body":"The deploy owner is ada@acme.example."}`))
+	other := h.ID(h.Must("decision.add", `{"title":"Other","body":"Nothing here."}`))
+	checkRefusals(t, h, []refusal{
+		{settings.OpLeaksAllow, `{"note":"` + other + `","phrase":"ada@acme.example","reason":"x"}`, errs.InvalidInput, "does not hold the address ada@acme.example"},
+	})
+	res := h.Must(settings.OpLeaksAllow, `{"note":"`+note+`","phrase":"Ada@Acme.example","file":"deploy.yaml","reason":"owner line"}`)
+	_, r, err := h.App.Get(context.Background(), engine.Ref{Store: store.SourceRepo, Table: schema.TableSecretAllows, ID: mustID(t, h.ID(res))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.Fields["match_hash"].String(), leakcheck.EmailHash("ada@acme.example"); got != strconv.FormatUint(uint64(want), 10) || r.Fields["row_id"].String() != note || r.Fields["path"].String() != "deploy.yaml" {
+		t.Errorf("allow row %+v, want match_hash %d of row %s in deploy.yaml", r.Fields, want, note)
+	}
+}

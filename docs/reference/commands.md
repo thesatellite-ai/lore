@@ -370,7 +370,7 @@ Jump to: [actor](#lore-actor) · [agent](#lore-agent) · [api](#lore-api) · [ar
 | Command | What it does | Guide |
 |---|---|---|
 | `lore leaks` … | Allow public text an internal note quotes (the commit and push leak check's text rule) | — |
-| `lore leaks allow` | Allow one public passage an internal note quotes verbatim, one public metadata value of a row, or a row id named in a file on purpose (a text, exact-token, key-pair or row-id finding) | — |
+| `lore leaks allow` | Allow one public passage an internal note quotes verbatim, one public metadata value of a row, a row id named in a file on purpose, or a roster member's address meant to be in a file (a text, exact-token, key-pair, row-id or roster-email finding) | — |
 
 ### lore link
 

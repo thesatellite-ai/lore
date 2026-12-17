@@ -1,6 +1,10 @@
 package leakcheck
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 // TestRosterIDsAndEmailsBlockOutsideRowFiles (F-4): the org roster's actor
 // ids and email addresses are internal details. A commit message or source
@@ -70,5 +74,82 @@ func TestRosterIDBesideItsProjectionIsNoLeak(t *testing.T) {
 	}
 	if fs := Check([]Item{msg}, idx, Options{ClientRepo: true}); len(fs) == 0 {
 		t.Fatal("the actor id in a commit message without its projection was not blocked")
+	}
+}
+
+// TestRosterEmailCarriesItsAllow (devco:D-1121, hunt H-383): a roster
+// address in a file is refused naming the person's actor, the address's
+// EmailHash (what `lore leaks allow --match-hash` takes) and the address
+// itself as the finding's Literal (never in the detail); an allow of that
+// actor and hash in that file lets it through as a warning naming the
+// allow, while the same address in another file still blocks.
+// Break-verified: with emailHits back to no RowID/Hash the allow cannot
+// match and the first check fails.
+func TestRosterEmailCarriesItsAllow(t *testing.T) {
+	idx := NewIndex([]IndexRow{
+		{ID: actID, Table: "actors", Label: "store northwind/org", Emails: []string{"Alice@Northwind.example"}},
+	}, nil)
+	item := func(path string) Item {
+		return Item{Where: "commit " + path, Path: path, Content: []byte("name: deploy\nowner: Alice@Northwind.example  # v2\n")}
+	}
+	fs := Blocking(Check([]Item{item("deploy.yaml")}, idx, Options{ClientRepo: true}))
+	if len(fs) != 1 {
+		t.Fatalf("findings %+v, want the one address", fs)
+	}
+	f := fs[0]
+	if f.RowID != actID || f.Hash != EmailHash("alice@northwind.example") || f.Literal != "alice@northwind.example" || f.Line != 2 || !Allowable(f) {
+		t.Fatalf("finding %+v, want actor %s, the address's hash and literal on line 2, allowable", f, actID)
+	}
+	if strings.Contains(strings.ToLower(f.Detail), "alice") {
+		t.Fatalf("detail %q names the address", f.Detail)
+	}
+	allows := []TextAllow{{ID: "sal_x", RowID: actID, Hash: EmailHash("ALICE@northwind.example "), Path: "deploy.yaml", Reason: "owner line"}}
+	got := Check([]Item{item("deploy.yaml")}, idx, Options{ClientRepo: true, TextAllows: allows})
+	if len(Blocking(got)) != 0 || len(got) != 1 || got[0].Allowed.ID != "sal_x" || !strings.Contains(got[0].Detail, "allowed by sal_x") {
+		t.Fatalf("with the allow: %+v, want one warning naming sal_x", got)
+	}
+	if b := Blocking(Check([]Item{item("other.yaml")}, idx, Options{ClientRepo: true, TextAllows: allows})); len(b) != 1 {
+		t.Fatalf("an allow for deploy.yaml let the address into other.yaml: %+v", b)
+	}
+	if !AllowCoversLiteral(allows, actID, f.Hash, "deploy.yaml") || AllowCoversLiteral(allows, actID, f.Hash, "other.yaml") || AllowCoversLiteral(allows, actID, 0, "deploy.yaml") {
+		t.Fatal("AllowCoversLiteral does not follow the allow's row, hash and file")
+	}
+}
+
+// TestLiteralIn (devco:D-1121): an address is found as a whole address,
+// case folded; a longer address holding it, and a row id inside a longer
+// token, are not it.
+func TestLiteralIn(t *testing.T) {
+	for _, c := range []struct {
+		content, lit string
+		want         bool
+	}{
+		{"owner: Alice@Northwind.example  # v1", "alice@northwind.example", true},
+		{"owner: <alice@northwind.example>.", "alice@northwind.example", true},
+		{"owner: malice@northwind.example", "alice@northwind.example", false},
+		{"owner: alice@northwind.example.org", "alice@northwind.example", false},
+		{"see " + actID + " here", actID, true},
+		{"see " + actID + "0 here", actID, false},
+		{"nothing", "", false},
+	} {
+		if got := LiteralIn(c.content, c.lit); got != c.want {
+			t.Errorf("LiteralIn(%q, %q) = %v, want %v", c.content, c.lit, got, c.want)
+		}
+	}
+	if !IsEmail("alice@northwind.example") || IsEmail("alice at northwind") || IsEmail(" alice@northwind.example") {
+		t.Fatal("IsEmail does not take exactly one whole address")
+	}
+}
+
+// TestRefusalMarksAnAddress (devco:D-1121): the kept refusal lists a
+// roster address with its actor and hash, marked as an address, so `lore
+// leaks allow --from-refusal` names it as one; a row id named in a file is
+// not marked.
+func TestRefusalMarksAnAddress(t *testing.T) {
+	email := Finding{Rule: RuleID, Where: "commit deploy.yaml", Path: "deploy.yaml", Line: 1, RowID: actID, Hash: EmailHash("alice@northwind.example"), Detail: DetailRosterEmail + "store northwind/org"}
+	row := Finding{Rule: RuleID, Where: "commit notes.md", Path: "notes.md", Line: 1, RowID: "mem_00000000000000000000000000000001", Hash: 7, Detail: "names a row of store me"}
+	r := NewRefusal("commit", []Finding{email, row}, true, time.Time{})
+	if len(r.Passages) != 2 || !r.Passages[0].Address || r.Passages[0].Note != actID || r.Passages[0].File != "deploy.yaml" || r.Passages[1].Address {
+		t.Fatalf("passages %+v, want the address marked and the row id not", r.Passages)
 	}
 }

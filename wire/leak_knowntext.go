@@ -24,8 +24,18 @@ package wire
 //	   repeating the file's old text is refused (D-720, D-728)
 //	─▶ every other finding still refuses.
 //
-// Only the text rule: a metadata value marked internal or sensitive stays
-// refused wherever else it appears (an allow names it on purpose). Only
+// The id and email rules the same way (devco:D-1121, hunt H-383): a row
+// id, a roster actor id or a roster address (Finding.Literal) that a file
+// of one of those commits already holds, in any path, shares nothing new:
+// a release cherry-pick of a commit that edits a config line beside a
+// teammate's address the branch already has was refused, with no way on
+// but --no-verify. Not in lore's own files (.lore/…), which the check
+// reads whole, so an address lore 0.1.18 wrote into _meta.json keeps its
+// fix (devco:D-705); not where only an allow let the literal in (D-906).
+// A metadata value marked internal or sensitive stays refused wherever
+// else it appears (an allow names it on purpose), and so does a secret
+// (the secret check has its own same-path history rule,
+// hooksecrets_history.go). Only
 // commits the remote has: a passage in an unpushed commit is new to the
 // remote, and the push check reads it again. Any git error leaves the
 // finding standing (fails closed). Nothing runs on a clean check.
@@ -117,34 +127,121 @@ func splitKnownPassages(ctx context.Context, fs []leakcheck.Finding, allows []le
 	if !ok {
 		return fs, nil
 	}
-	var passages []string
+	var passages, literals []string
 	for _, f := range fs {
 		if f.Rule == leakcheck.RuleText && f.Passage != "" && !slices.Contains(passages, f.Passage) {
 			passages = append(passages, f.Passage)
 		}
+		if knownLiteralFinding(f) && !slices.Contains(literals, f.Literal) {
+			literals = append(literals, f.Literal)
+		}
 	}
-	if len(passages) == 0 {
+	if len(passages) == 0 && len(literals) == 0 {
 		return fs, nil
 	}
-	have := knownPassages(ctx, src.dir, src.commits(), passages)
-	if len(have) == 0 {
+	commits := src.commits()
+	var have, haveLit map[string][]knownPlace
+	if len(passages) > 0 {
+		have = knownPassages(ctx, src.dir, commits, passages)
+	}
+	if len(literals) > 0 {
+		haveLit = knownLiterals(ctx, src.dir, commits, literals)
+	}
+	if len(have) == 0 && len(haveLit) == 0 {
 		return fs, nil
 	}
 	for _, f := range fs {
 		var at knownPlace
 		ok := false
-		if f.Rule == leakcheck.RuleText {
+		switch {
+		case f.Rule == leakcheck.RuleText:
 			at, ok = independentPlace(have[f.Passage], f, allows, onItsOldLine(ctx, f))
+		case knownLiteralFinding(f):
+			at, ok = literalPlace(haveLit[f.Literal], f, allows)
 		}
 		if !ok {
 			block = append(block, f)
 			continue
 		}
 		f.Warn = true
-		f.Detail = knownPassageDetail(f.RowID, f.Words, at)
+		if f.Rule == leakcheck.RuleText {
+			f.Detail = knownPassageDetail(f.RowID, f.Words, at)
+		} else {
+			f.Detail += knownLiteralSuffix(at)
+		}
 		known = append(known, f)
 	}
 	return block, known
+}
+
+// knownLiteralFinding reports whether f is an id or email finding the
+// remote's commits may already hold (devco:D-1121): it carries its literal
+// and is not in lore's own files, which the check reads whole.
+func knownLiteralFinding(f leakcheck.Finding) bool {
+	return f.Rule == leakcheck.RuleID && f.Literal != "" && !loreOwnPath(f.Path)
+}
+
+// literalPlace is the first of places that holds f's literal on its own:
+// any file, f's own too (an address or id the file already has is not new
+// to the remote, wherever the commit puts it), except one an allow of f's
+// row lets the literal into (D-906: that allow covers that file only).
+func literalPlace(places []knownPlace, f leakcheck.Finding, allows []leakcheck.TextAllow) (knownPlace, bool) {
+	for _, at := range places {
+		if !leakcheck.AllowCoversLiteral(allows, f.RowID, f.Hash, at.path) {
+			return at, true
+		}
+	}
+	return knownPlace{}, false
+}
+
+// knownLiteralSuffix ends the detail of an id or email finding let through
+// because the remote already has it.
+func knownLiteralSuffix(at knownPlace) string {
+	c := at.commit
+	if len(c) > 12 {
+		c = c[:12]
+	}
+	return ", already in " + at.path + " at " + c + " on the remote, so it shares nothing new"
+}
+
+// knownLiterals is, per literal (a Finding.Literal) found in a file of one
+// of commits, every place that holds it as a whole token
+// (leakcheck.LiteralIn). Empty on any git error.
+func knownLiterals(ctx context.Context, dir string, commits, literals []string) map[string][]knownPlace {
+	out := map[string][]knownPlace{}
+	tips := knownTips(ctx, dir, commits)
+	if len(tips) == 0 {
+		return out
+	}
+	want := map[knownPlace][]string{}
+	var places []knownPlace
+	for _, lit := range literals {
+		for _, at := range grepFixed(ctx, dir, tips, []string{lit}) {
+			if _, ok := want[at]; !ok {
+				if len(places) >= maxKnownTextFiles {
+					break
+				}
+				places = append(places, at)
+			}
+			want[at] = append(want[at], lit)
+		}
+	}
+	if len(places) == 0 {
+		return out
+	}
+	contents := readPlaces(ctx, dir, places)
+	for _, at := range places {
+		b, ok := contents[at]
+		if !ok {
+			continue
+		}
+		for _, lit := range want[at] {
+			if leakcheck.LiteralIn(string(b), lit) {
+				out[lit] = append(out[lit], at)
+			}
+		}
+	}
+	return out
 }
 
 // independentPlace is the first of places that holds f's passage on its
@@ -198,16 +295,7 @@ func knownPassageDetail(rowID string, words int, at knownPlace) string {
 // commits, every place that holds it. Empty on any git error.
 func knownPassages(ctx context.Context, dir string, commits, passages []string) map[string][]knownPlace {
 	out := map[string][]knownPlace{}
-	var tips []string
-	for _, c := range commits {
-		if len(tips) >= maxKnownTextCommits {
-			break
-		}
-		o, err := gitRun{dir: dir, args: []string{"rev-parse", "-q", "--verify", c + "^{commit}"}}.output(ctx)
-		if t := strings.TrimSpace(string(o)); err == nil && t != "" && !slices.Contains(tips, t) {
-			tips = append(tips, t)
-		}
-	}
+	tips := knownTips(ctx, dir, commits)
 	if len(tips) == 0 {
 		return out
 	}
@@ -243,6 +331,22 @@ func knownPassages(ctx context.Context, dir string, commits, passages []string) 
 	return out
 }
 
+// knownTips are the commit ids of commits (at most maxKnownTextCommits)
+// that resolve in dir; an unreadable one is left out.
+func knownTips(ctx context.Context, dir string, commits []string) []string {
+	var tips []string
+	for _, c := range commits {
+		if len(tips) >= maxKnownTextCommits {
+			break
+		}
+		o, err := gitRun{dir: dir, args: []string{"rev-parse", "-q", "--verify", c + "^{commit}"}}.output(ctx)
+		if t := strings.TrimSpace(string(o)); err == nil && t != "" && !slices.Contains(tips, t) {
+			tips = append(tips, t)
+		}
+	}
+	return tips
+}
+
 // grepCandidates are the files of tips holding every one of a few words of
 // passage (`git grep -l -i -F --all-match`), the longest plain ASCII ones:
 // git grep's -i folds ASCII case only. A passage with no such word has no
@@ -252,6 +356,12 @@ func grepCandidates(ctx context.Context, dir string, tips []string, passage stri
 	if len(terms) == 0 {
 		return nil
 	}
+	return grepFixed(ctx, dir, tips, terms)
+}
+
+// grepFixed are the files of tips holding every one of terms (`git grep -l
+// -i -F --all-match`), as candidates only: the caller reads each to check.
+func grepFixed(ctx context.Context, dir string, tips, terms []string) []knownPlace {
 	args := []string{"grep", "-z", "-l", "-I", "-i", "-F", "--all-match"}
 	for _, t := range terms {
 		args = append(args, "-e", t)

@@ -489,6 +489,7 @@ tests/stories	TestStoryOLeakAllowReason	11.3	parallel
 tests/stories	TestStoryOLeakGuardMetaDate	12.4	parallel
 tests/stories	TestStoryOLeakGuardSharedClientStore	16.2	parallel
 tests/stories	TestStoryOLeakKnownPassage	12.0	parallel
+tests/stories	TestStoryOLeakRosterEmailKnown	20.0	parallel
 tests/stories	TestStoryOLinkAfterStoreInitWrites	5.7	parallel
 tests/stories	TestStoryOLinkedRepoWithLeftoverNotes	27.5	parallel
 tests/stories	TestStoryOLinkedRepoWritesToItsFolder	7.9	parallel
