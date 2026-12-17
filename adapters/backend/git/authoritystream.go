@@ -231,7 +231,7 @@ func (r runner) stream(ctx context.Context, c call, sep byte, each func([]byte) 
 		}
 		return nil
 	}
-	direct := len(r.routeArgs) == 0 && len(r.routeEnv) == 0
+	direct := !r.routed(c)
 	if direct {
 		if rep, ok := gitfast.Try(ctx, c.dir, args, c.env, c.stdin); ok {
 			if rep.Code != 0 {
@@ -244,7 +244,9 @@ func (r runner) stream(ctx context.Context, c call, sep byte, each func([]byte) 
 	defer cancel()
 	cmd := &exec.Cmd{Path: r.bin, Args: append([]string{r.bin}, args...), Dir: c.dir}
 	cmd.Env = append(gitenv.Clean(os.Environ()), envLocale, envNoPrompt)
-	cmd.Env = append(cmd.Env, r.routeEnv...)
+	if !direct {
+		cmd.Env = append(cmd.Env, r.routeEnv...)
+	}
 	cmd.Env = append(cmd.Env, c.env...)
 	if c.stdin != nil {
 		cmd.Stdin = bytes.NewReader(c.stdin)

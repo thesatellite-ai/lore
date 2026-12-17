@@ -56,12 +56,14 @@ func TestKeptReadsShareOneBudget(t *testing.T) {
 	if total > keptReadBudget {
 		t.Errorf("the kept reads hold %d bytes, over the budget of %d", total, keptReadBudget)
 	}
-	before := calls("ls-tree")
+	// the blobs read again (the clone's listing at the commit is shared by
+	// its folders, devco:D-1112, so a listing proves nothing)
+	before := calls("cat-file")
 	again, _, err := backends[0].Read(ctx, "")
 	if err != nil || len(again) != 3 {
 		t.Fatalf("read after the drop: %d rows, %v", len(again), err)
 	}
-	if calls("ls-tree") != before+1 {
+	if calls("cat-file") != before+1 {
 		t.Error("a backend whose read was dropped answered without asking git")
 	}
 }
@@ -97,7 +99,7 @@ func TestPassingReadIsNotKept(t *testing.T) {
 	if _, _, err := b.Read(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
-	if calls("ls-tree") != 1 || !kept() {
-		t.Fatalf("plain read after a passing one: %d ls-tree calls, kept %v; want 1 and kept", calls("ls-tree"), kept())
+	if calls("cat-file") != 1 || !kept() { // its blobs read again (the listing is the clone's, devco:D-1112)
+		t.Fatalf("plain read after a passing one: %d cat-file calls, kept %v; want 1 and kept", calls("cat-file"), kept())
 	}
 }

@@ -37,6 +37,13 @@ package journeys
 // that a sync bringing one note reads that one file, and that each change
 // only a full build reads (a policy, a metadata key, a text allow, a team)
 // builds within 3 s. LORE_TRACE=1 names how the index answered.
+//
+// devco:D-1112 (hunt H-376): on a laptop the same first check still took
+// 15.7 s: with git itself reading (a store routed through a setup's ssh
+// alias was always read so), each of the 22 folders opened, refreshed and
+// listed its tables with its own git processes, 404 for one check. The
+// git-reading build now stays within 3 s and jShapeFallbackGits processes,
+// and no git call is made per folder.
 
 import (
 	"bufio"
@@ -72,6 +79,21 @@ const (
 	jShapeIncrementalBudget = time.Second
 	// jShapeGitFastEnv turns lore's in-process git reader off ("0").
 	jShapeGitFastEnv = "LORE_GIT_FAST"
+	// jShapeFallbackGits is how many git processes the first check with an
+	// empty leak index may start with git itself reading (LORE_GIT_FAST=0,
+	// as where the in-process reader declines): a fixed few per store
+	// clone and per repo, whatever the number of folders (H-376: 404 on
+	// lore 0.1.96, 74 since).
+	jShapeFallbackGits = 80
+	// jShapeRoutedGits is how many git processes that first check may start
+	// when the store is reached through an alias (an access: rule): as
+	// without one, the in-process reader answers its reads (H-376: ~325 on
+	// lore 0.1.96, 6 since).
+	jShapeRoutedGits = 10
+	// jShapeFolderCalls is how many git calls of that check may name
+	// folders of the store: the one listing of every folder's marker
+	// (lore 0.1.96: one call per folder and table).
+	jShapeFolderCalls = 1
 	// jShapeWarmGits is how many git processes a warm commit-msg check may
 	// start: the store clone's status and the repo's config listing.
 	jShapeWarmGits = 2
@@ -271,17 +293,68 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		}
 		lap.SetEnv(jShapeGitFastEnv, "0")
 		lists := len(w.GitCalls(lap.Name, "ls-tree"))
-		r, _, line = traceCheck("Fix the checkout page after the upgrade, git reading")
+		all := len(w.GitCalls(lap.Name))
+		r, gitReading, line := traceCheck("Fix the checkout page after the upgrade, git reading")
 		lap.SetEnv(jShapeGitFastEnv, "")
 		r.OK(t)
 		wantFullBuild(line, "no kept index")
+		withinFull("the first lore check leaks --commit-msg with an empty leak index cache, git reading", gitReading)
 		for _, c := range w.GitCalls(lap.Name, "ls-tree")[lists:] {
 			if strings.Contains(c, "/memories") {
 				t.Errorf("a full build of the leak index listed a folder's notes table by table: %s", c)
 				break
 			}
 		}
+		// H-376: with git reading, the check's git processes do not grow
+		// with the store's folders: no call per folder, and the whole
+		// check stays within jShapeFallbackGits (lore 0.1.96: 404, each
+		// folder's open, cache refresh and table listings its own processes;
+		// 15.7 s on a laptop)
+		if gits > jShapeFallbackGits {
+			t.Errorf("the first lore check leaks --commit-msg with git reading started %d git processes, want at most %d", gits, jShapeFallbackGits)
+		}
+		var perFolder []string // calls naming folders: one per clone may name them all
+		for _, c := range w.GitCalls(lap.Name)[all:] {
+			if jShapeFolderRe.MatchString(c) {
+				perFolder = append(perFolder, c)
+			}
+		}
+		if len(perFolder) > jShapeFolderCalls {
+			t.Errorf("a check with git reading ran %d git calls naming folders of the store, want at most %d (one per store clone, not per folder):\n  %s",
+				len(perFolder), jShapeFolderCalls, strings.Join(perFolder, "\n  "))
+		}
+		t.Logf("H-376 git reading: %s, %d git processes", gitReading, gits)
 		t.Logf("H-374 full build of the leak index on %d commits, %d layer refs: %s (%s)", jShapeCommits, jShapeLayers+jShapeTrash, full, line)
+	})
+
+	// H-376 (devco:D-1112): a laptop that reaches the store through an ssh
+	// alias (an access: rule, or a setup's account) passed that route on
+	// every git call of the store, and gitfast never answered a routed
+	// call: every read of every folder was a git process (lore 0.1.96: ~325
+	// for this check, 15.7 s on a laptop). Only the calls that reach the
+	// remote carry the route now, so the build is read in process.
+	w.Step("day3/a-store-reached-through-an-alias-is-read-in-process", func() {
+		cfg := lap.LorePath("config.yaml")
+		was, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// the alias stands for the same bare repo the harness reaches
+		via := filepath.Dir(notes.Dir) + "/"
+		jWrite(t, cfg, string(was)+"access:\n  - url: git@github.com:acme-co/\n    via: "+via+"\n")
+		lap.LoreIn(shop, "sync").OK(t) // the store's fetch goes through the rule
+		if err := os.RemoveAll(lap.LorePath("cache", "leakindex")); err != nil {
+			t.Fatal(err)
+		}
+		r, took, line := traceCheck("Fix the checkout page, the store reached through an alias")
+		r.OK(t)
+		wantFullBuild(line, "no kept index")
+		withinFull("the first lore check leaks --commit-msg with an empty leak index cache, the store reached through an alias", took)
+		if gits > jShapeRoutedGits {
+			t.Errorf("with the store reached through an alias the first lore check leaks --commit-msg started %d git processes, want at most %d (its reads answered in process)", gits, jShapeRoutedGits)
+		}
+		t.Logf("H-376 store reached through an alias: %s, %d git processes", took, gits)
+		jWrite(t, cfg, string(was))
 	})
 
 	w.Step("day3/every-full-rebuild-trigger-stays-within-budget", func() {
@@ -392,6 +465,10 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 
 // jShapeTraceRe finds the leak index's LORE_TRACE line (wire leakTrace).
 var jShapeTraceRe = regexp.MustCompile(`trace: leak index: ([^\n]*)`)
+
+// jShapeFolderRe finds a git call that names one folder of the store
+// (a pathspec or object name under clientNN/).
+var jShapeFolderRe = regexp.MustCompile(`(^|[ :])client\d\d/`)
 
 // jShapeFullRe takes a full build's trace line apart: why, row files,
 // store clones, store tables listed one by one.

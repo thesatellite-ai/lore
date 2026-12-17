@@ -1,0 +1,364 @@
+package git
+
+// clonereads.go — what one lore process has read of one store clone,
+// shared by every folder backend of it (devco:D-1112, bug hunt H-376).
+//
+// Why: each folder of a store clone is its own Backend, and each asked git
+// the same questions of the same clone at the same commit: origin's url
+// and the checked-out branch at open, the commit its cache cursor names,
+// the files changed since that cursor, and its tables listed one by one
+// (the roster, secret rules and policies every command reads). Where
+// gitfast answers from the clone's files that is a cheap walk; where every
+// answer is a git process (LORE_GIT_FAST=0, a clone gitfast cannot read,
+// and before this fix every clone a setup routes) a store of 22 folders
+// started ~400 git processes for one `lore check leaks` with an empty leak
+// index: 15.7 s on a laptop, where a process costs ~20-40 ms.
+//
+// Now, when the clone's reads cost a process (byProcess):
+//
+//	listing at a commit   ONE `git ls-tree -r --name-only <commit>`; every
+//	                      listing of a folder or a table at that commit
+//	                      is cut from it, in git's own order
+//	diff between commits  ONE `git diff --name-status --no-renames <a> <b>`;
+//	                      each folder's changed files are cut from it
+//
+// and in every mode a full commit id is resolved once, the marker file is
+// read once per commit, origin's url is read once while .git/config is the
+// same file, and the branch once while HEAD holds the same text. Listings
+// and diffs are keyed by object ids, so a kept answer never goes stale; a
+// listing past cloneListMax paths is not kept (bounded memory on a huge
+// store: its folders list themselves as before).
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/thesatellite-ai/lore/adapters/gitfast"
+	"github.com/thesatellite-ai/lore/model/errs"
+)
+
+// cloneListMax is the most paths a kept listing holds; a bigger clone is
+// listed per folder and table as before. A var: a test keeps a small one.
+var cloneListMax = 1 << 18
+
+// cloneReads is one clone's shared reads (see the file comment).
+type cloneReads struct {
+	mu sync.Mutex
+	// listAt is the commit list was read at; list its files in git's
+	// order and under, for every folder above a file, the positions in
+	// list of the files below it ("a/b" -> files under a/b/).
+	listAt string
+	list   []string
+	under  map[string][]int
+	// tooBig are commits whose listing was past cloneListMax.
+	tooBig map[string]bool
+	// diffFrom..diffTo is the commit pair diff (name-status fields) was
+	// read between.
+	diffFrom, diffTo string
+	diff             []string
+	// commits are full ids known to name a commit in this clone.
+	commits map[string]bool
+	// markerAt is the commit marker (the marker file's bytes, found
+	// false when the commit holds none) was read at.
+	markerAt    string
+	marker      []byte
+	markerFound bool
+	// urlOf is the config file origin's url was read from (url, urlSet:
+	// set at all).
+	urlOf  os.FileInfo
+	url    string
+	urlSet bool
+	// headText is HEAD's text branch was read under.
+	headText string
+	branch   string
+}
+
+// cloneReadsByDir holds every clone's shared reads, by clean clone path.
+var cloneReadsByDir sync.Map
+
+// shared is the shared reads of b's clone.
+func (b *Backend) shared() *cloneReads {
+	dir := filepath.Clean(b.work)
+	if v, ok := cloneReadsByDir.Load(dir); ok {
+		return v.(*cloneReads) //nolint:forcetypeassert // only *cloneReads is stored
+	}
+	v, _ := cloneReadsByDir.LoadOrStore(dir, &cloneReads{})
+	return v.(*cloneReads) //nolint:forcetypeassert // only *cloneReads is stored
+}
+
+// byProcess reports whether b's reads each start a git process: gitfast
+// does not read this clone in process.
+func (b *Backend) byProcess(ctx context.Context) bool {
+	return !gitfast.InProcess(ctx, b.work)
+}
+
+// plainSpecs reports whether every pathspec names a path plainly (no
+// magic, no wildcard, no relative step), so a kept listing answers it the
+// way git matches it: the path itself and everything below it.
+func plainSpecs(specs []string) bool {
+	for _, s := range specs {
+		if s == "" || s[0] == ':' || s[0] == '/' || strings.HasSuffix(s, "/") || strings.ContainsAny(s, "*?[]\\") {
+			return false
+		}
+		for _, seg := range strings.Split(s, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// listedUnder is the files at commit under specs, cut from the clone's
+// one listing at commit (read now when not kept); ok false when it cannot
+// answer (a listing too big to keep, or pathspecs it cannot match).
+func (b *Backend) listedUnder(ctx context.Context, commit string, specs []string) ([]string, bool, error) {
+	if !plainSpecs(specs) {
+		return nil, false, nil
+	}
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.tooBig[commit] {
+		return nil, false, nil
+	}
+	if cr.listAt != commit {
+		if err := b.keepListing(ctx, cr, commit); err != nil {
+			return nil, false, err
+		}
+		if cr.listAt != commit {
+			return nil, false, nil
+		}
+	}
+	if len(specs) == 0 {
+		return slices.Clone(cr.list), true, nil // no pathspec: every file, as git lists it
+	}
+	var at []int
+	for _, s := range specs {
+		at = append(at, cr.under[s]...)          // the files below a folder
+		at = append(at, cr.under[fileKey(s)]...) // the file s itself
+	}
+	slices.Sort(at)
+	at = slices.Compact(at)
+	out := make([]string, len(at))
+	for i, n := range at {
+		out[i] = cr.list[n]
+	}
+	return out, true, nil
+}
+
+// fileKey is the key under which cloneReads.under holds the position of
+// the file p itself (a NUL never starts a path).
+func fileKey(p string) string { return "\x00" + p }
+
+// keepListing reads the clone's whole listing at commit into cr (cr.mu
+// held). A listing past cloneListMax marks the commit too big instead.
+func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string) error {
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", "--name-only", commit}})
+	if err != nil {
+		return errs.Wrap(errs.Internal, "git: list the clone's files", err)
+	}
+	files := splitZ(out)
+	if len(files) > cloneListMax {
+		if cr.tooBig == nil {
+			cr.tooBig = map[string]bool{}
+		}
+		cr.tooBig[commit] = true
+		return nil
+	}
+	under := make(map[string][]int, len(files)/8+1)
+	for i, p := range files {
+		under[fileKey(p)] = append(under[fileKey(p)], i)
+		for d := p; ; {
+			j := strings.LastIndexByte(d, '/')
+			if j <= 0 {
+				break
+			}
+			d = d[:j]
+			under[d] = append(under[d], i)
+		}
+	}
+	cr.listAt, cr.list, cr.under = commit, files, under
+	return nil
+}
+
+// treeFilesKept is TreeFiles from the clone's kept listing (read now when
+// not kept); ok false when the listing is too big to keep.
+func (b *Backend) treeFilesKept(ctx context.Context, commit string) ([]string, bool, error) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.tooBig[commit] {
+		return nil, false, nil
+	}
+	if cr.listAt != commit {
+		if err := b.keepListing(ctx, cr, commit); err != nil {
+			return nil, false, err
+		}
+		if cr.listAt != commit {
+			return nil, false, nil
+		}
+	}
+	return slices.Clone(cr.list), true, nil
+}
+
+// diffUnder is `git diff --name-status` fields from..to under specs, cut
+// from the clone's one whole diff of the pair (read now when not kept);
+// ok false when it cannot answer.
+func (b *Backend) diffUnder(ctx context.Context, from, to string, specs []string) ([]string, bool, error) {
+	if !plainSpecs(specs) || !isOID(from) || !isOID(to) {
+		return nil, false, nil
+	}
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.diffFrom != from || cr.diffTo != to {
+		out, err := b.git.run(ctx, call{dir: b.work, args: []string{"diff", "--name-status", "-z", "--no-renames", from, to}})
+		if err != nil {
+			return nil, false, errs.Wrap(errs.Internal, "git: diff row files", err)
+		}
+		fields := splitZ(out)
+		if len(fields) > 2*cloneListMax {
+			return nil, false, nil
+		}
+		cr.diffFrom, cr.diffTo, cr.diff = from, to, fields
+	}
+	var out []string
+	for i := 0; i+1 < len(cr.diff); i += 2 {
+		if pathUnder(cr.diff[i+1], specs) {
+			out = append(out, cr.diff[i], cr.diff[i+1])
+		}
+	}
+	return out, true, nil
+}
+
+// pathUnder reports whether p is one of specs or below one; no specs
+// take every path, as git does.
+func pathUnder(p string, specs []string) bool {
+	if len(specs) == 0 {
+		return true
+	}
+	for _, s := range specs {
+		if p == s || (len(p) > len(s) && p[len(s)] == '/' && strings.HasPrefix(p, s)) {
+			return true
+		}
+	}
+	return false
+}
+
+// knownCommit reports whether id was found to name a commit of the clone.
+func (b *Backend) knownCommit(id string) bool {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	return cr.commits[id]
+}
+
+// keepCommitID notes that id names a commit of the clone (an object never
+// stops being one).
+func (b *Backend) keepCommitID(id string) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.commits == nil {
+		cr.commits = map[string]bool{}
+	}
+	if len(cr.commits) > cloneListMax {
+		clear(cr.commits)
+	}
+	cr.commits[id] = true
+}
+
+// keptMarker is the marker file read at commit h, if kept.
+func (b *Backend) keptMarker(h string) (raw []byte, found, ok bool) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.markerAt != h || h == "" {
+		return nil, false, false
+	}
+	return slices.Clone(cr.marker), cr.markerFound, true
+}
+
+// keepMarker keeps the marker file as read at commit h.
+func (b *Backend) keepMarker(h string, raw []byte, found bool) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.markerAt, cr.marker, cr.markerFound = h, slices.Clone(raw), found
+}
+
+// originURL is `git config --get remote.origin.url` of the clone, read
+// once while .git/config is the same file (git rewrites it through a new
+// file, so any change makes another one). set is false when origin has
+// no url.
+func (b *Backend) originURL(ctx context.Context) (url string, set bool, err error) {
+	cfgPath := filepath.Join(b.work, gitDirName, gitConfigFile)
+	fi, serr := os.Stat(cfgPath)
+	cr := b.shared()
+	if serr == nil {
+		cr.mu.Lock()
+		if cr.urlOf != nil && os.SameFile(cr.urlOf, fi) && cr.urlOf.Size() == fi.Size() && cr.urlOf.ModTime().Equal(fi.ModTime()) {
+			url, set = cr.url, cr.urlSet
+			cr.mu.Unlock()
+			return url, set, nil
+		}
+		cr.mu.Unlock()
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"config", "--get", "remote." + RemoteName + ".url"}})
+	if err != nil {
+		if _, ran := exitCode(err); !ran {
+			return "", false, err
+		}
+	} else {
+		url, set = trimmed(out), true
+	}
+	if serr == nil {
+		if again, aerr := os.Stat(cfgPath); aerr == nil && os.SameFile(again, fi) && again.ModTime().Equal(fi.ModTime()) {
+			cr.mu.Lock()
+			cr.urlOf, cr.url, cr.urlSet = fi, url, set
+			cr.mu.Unlock()
+		}
+	}
+	return url, set, nil
+}
+
+// forgetOriginURL drops the kept url (this process changed origin).
+func (b *Backend) forgetOriginURL() {
+	cr := b.shared()
+	cr.mu.Lock()
+	cr.urlOf = nil
+	cr.mu.Unlock()
+}
+
+// headBranch is `git symbolic-ref --short HEAD` of the clone, read once
+// while HEAD holds the same text.
+func (b *Backend) headBranch(ctx context.Context) (string, error) {
+	headPath := filepath.Join(b.work, gitDirName, headFileName)
+	raw, rerr := os.ReadFile(headPath)
+	cr := b.shared()
+	if rerr == nil {
+		cr.mu.Lock()
+		if cr.headText != "" && cr.headText == string(raw) {
+			br := cr.branch
+			cr.mu.Unlock()
+			return br, nil
+		}
+		cr.mu.Unlock()
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"symbolic-ref", "--short", "HEAD"}})
+	if err != nil {
+		return "", err
+	}
+	br := trimmed(out)
+	if rerr == nil && strings.HasPrefix(string(raw), "ref: ") {
+		cr.mu.Lock()
+		cr.headText, cr.branch = string(raw), br
+		cr.mu.Unlock()
+	}
+	return br, nil
+}

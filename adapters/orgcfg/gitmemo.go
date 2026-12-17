@@ -16,6 +16,7 @@ package orgcfg
 //	                  picks it, are a function of those two ids
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
@@ -65,6 +66,11 @@ func immutableRead(args []string) bool {
 		rev, _, ok := strings.Cut(last, ":")
 		return ok && fullOID(rev)
 	case "ls-tree":
+		// `ls-tree … <commit>`, or `ls-tree … <commit> -- <paths>` (the
+		// folders' markers, listed by every links read: devco:D-1112)
+		if i := slices.Index(rest, "--"); i > 0 {
+			return fullOID(rest[i-1])
+		}
 		return fullOID(last)
 	}
 	return false
