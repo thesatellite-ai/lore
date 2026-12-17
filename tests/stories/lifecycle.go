@@ -24,6 +24,7 @@ package stories
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -38,6 +39,8 @@ import (
 
 	"github.com/thesatellite-ai/lore/tests/journeys"
 	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
+
+	_ "modernc.org/sqlite" // the olddb step writes an older lore's lore.db
 )
 
 // The lifecycle story's org, folder and people (placeholders).
@@ -68,6 +71,7 @@ type lcModel struct {
 	repoRows, joined                       bool
 	teamStore, bobAdmin                    bool // devco:D-1087
 	deadAttach                             bool // devco:D-1101: stores.yaml attaches a folder that is gone
+	oldDB                                  bool // devco:D-1120: an old .lore/lore.db is in the checkout
 }
 
 func (m lcModel) clone() lcModel {
@@ -165,6 +169,27 @@ var lcSteps = map[string]lcStep{
 		Ready: func(m lcModel) bool { return !m.old || m.upgraded },
 		Apply: func(m *lcModel) { m.ignored = true },
 		Run:   func(w *lcWorld) { w.ignore() },
+	},
+	// devco:D-1120 (H-382): an older lore's .lore/lore.db left in a repo
+	// already on today's format, `lore fix --all --migrate` over it, and the
+	// store copies lore 0.1.98's run left behind, repaired by doctor --fix
+	"olddb": {
+		Name: "olddb", Doc: "an older lore's .lore/lore.db (untracked) in a repo already on today's format: its project, task lists and actors, rows that are in neither .lore/data nor the store",
+		Ready: func(m lcModel) bool { return !m.oldDB && (m.inited || m.upgraded || m.linked) },
+		Apply: func(m *lcModel) { m.oldDB = true },
+		Run:   func(w *lcWorld) { w.oldDB() },
+	},
+	"fixall": {
+		Name: "fixall", Doc: "lore fix --all --migrate with --jobs 1, then --jobs 8: no row file appears in the repo's .lore/data and the repo, already on today's format, is not migrated",
+		Ready: func(m lcModel) bool { return m.oldDB }, Repeat: true,
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.fixAll() },
+	},
+	"strays": {
+		Name: "strays", Doc: "copies of the linked folder's rows left untracked in .lore/data (what lore 0.1.98's fix --all --migrate wrote); doctor names them, doctor --fix backs them up with a manifest and removes them; a newer copy and a committed file stay",
+		Ready: func(m lcModel) bool { return m.linked && !m.repoRows },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.strays() },
 	},
 	"link": {
 		Name: "link", Doc: "the org store is made and the repo linked to its folder as its default (org link --own --default)",
@@ -337,6 +362,13 @@ var lcNamed = []struct{ Name, Order string }{
 	// the folder; the narrow order without the teammate fails the same way
 	{"h364-old-migrate-link-join-move-rows", "old,sync,migrate,link,join,move,rows,ignore"},
 	{"h364-old-migrate-link-move-rows", "old,migrate,link,move,rows"},
+	// devco:D-1120 (H-382): lore fix --all --migrate wrote a linked repo's
+	// old lore.db rows into its .lore/data: a 0.1.17 project migrated,
+	// linked, every row moved (.lore/data empty but for _meta.json), then
+	// the fix over the old lore.db; and a repo made today, linked, with
+	// rows in the store, then the repair of the copies 0.1.98 left
+	{"h382-migrated-linked-moved-olddb-fixall", "old,migrate,link,move,olddb,fixall"},
+	{"h382-init-link-rows-olddb-fixall-strays", "init,link,rows,sync,olddb,fixall,strays,fixall"},
 	// devco:D-1101 (H-366): a 0.1.17 repo whose stores.yaml attaches a
 	// removed folder migrates (the dead attach a doctor warning, every
 	// read on), then the person drops the attach and writes again
@@ -578,6 +610,188 @@ func (w *lcWorld) dropAttach() {
 	w.lore("store", "remove", "--name", "shared", "--yes").OK(t)
 	w.app.CommitAll("drop the dead store attach")
 	w.lore("doctor").Never(t, "store shared is attached")
+}
+
+// lcStraysLine starts doctor's warning about store rows copied into a
+// linked repo's .lore/data (devco:D-1120).
+const lcStraysLine = "store rows in a linked repo's .lore/data"
+
+// oldDB leaves an older lore's .lore/lore.db in the checkout (untracked):
+// the repo's project with task lists and actors that are in neither
+// .lore/data nor the store, as the cache of a repo's reads kept them
+// (devco:D-1120, H-382: lore 0.1.98's fix --all --migrate wrote 164 task
+// lists and 8 actors from such a file into a linked repo).
+func (w *lcWorld) oldDB() {
+	t := w.t()
+	pid := v017ID("prj", 7)
+	if b, ok := w.app.ReadFile(".lore/data/_meta.json"); ok {
+		var m struct {
+			ProjectID string `json:"project_id"`
+		}
+		if json.Unmarshal([]byte(b), &m) == nil && m.ProjectID != "" {
+			pid = m.ProjectID
+		}
+	}
+	path := filepath.Join(w.app.Dir, ".lore", "lore.db")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }() // test fixture: a close error shows in the reads after it
+	const at = "2025-10-02 09:00:00.000000000 +0000 UTC"
+	stmts := []string{
+		`CREATE TABLE projects (id TEXT PRIMARY KEY, created_at datetime NOT NULL, updated_at datetime NOT NULL, name TEXT NOT NULL, origin_url TEXT, archived_at datetime, last_active_at datetime NOT NULL)`,
+		`CREATE TABLE task_lists (id TEXT PRIMARY KEY, created_at datetime NOT NULL, updated_at datetime NOT NULL, project_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT, status_str TEXT NOT NULL, created_by_actor_id TEXT)`,
+		`CREATE TABLE actors (id TEXT PRIMARY KEY, created_at datetime NOT NULL, updated_at datetime NOT NULL, kind TEXT NOT NULL, display_name TEXT NOT NULL, stable_key TEXT)`,
+		`INSERT INTO projects VALUES ('` + pid + `', '` + at + `', '` + at + `', 'demo-app', NULL, NULL, '` + at + `')`,
+	}
+	for i := 1; i <= 2; i++ {
+		stmts = append(stmts, fmt.Sprintf(`INSERT INTO actors VALUES ('%s', '%s', '%s', 'human', 'Old Teammate %d', 'human:old%d@acme.example')`, v017ID("act", 40+i), at, at, i, i))
+	}
+	for i := 1; i <= 3; i++ {
+		stmts = append(stmts, fmt.Sprintf(`INSERT INTO task_lists VALUES ('%s', '%s', '%s', '%s', 'Phase %d planning', 'specs and plans', 'active', '%s')`, v017ID("tlt", 40+i), at, at, pid, i, v017ID("act", 41+i%2)))
+	}
+	for _, q := range stmts {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	excl := filepath.Join(w.app.Dir, ".git", "info", "exclude")
+	b, _ := os.ReadFile(excl) //nolint:gosec // the test repo's own exclude file
+	writeFile(t, excl, string(b)+"/.lore/lore.db\n")
+}
+
+// lcDataFiles lists the row files of the repo's .lore/data (slash paths).
+func (w *lcWorld) lcDataFiles() []string {
+	var out []string
+	data := filepath.Join(w.app.Dir, ".lore", "data")
+	_ = filepath.WalkDir(data, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() == "_meta.json" {
+			return nil //nolint:nilerr // a folder that is not there holds no row
+		}
+		rel, _ := filepath.Rel(data, p)
+		out = append(out, filepath.ToSlash(rel))
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// fixAll runs lore fix --all --migrate with one job and with eight: no row
+// file may appear in .lore/data, and nothing is imported from lore.db
+// (devco:D-1120).
+func (w *lcWorld) fixAll() {
+	t := w.t()
+	for _, jobs := range []string{"1", "8"} {
+		before := w.lcDataFiles()
+		r := w.lore("fix", "--all", "--migrate", "--jobs", jobs)
+		// doctor's fixes may remove leftovers (D-736); nothing may appear
+		if added := lcAdded(before, w.lcDataFiles()); len(added) > 0 {
+			w.fail(t, fmt.Sprintf("lore fix --all --migrate --jobs %s wrote %d row file(s) into this repo's .lore/data (it is on today's format; an old lore.db is no source): %v", jobs, len(added), added), r)
+		}
+		r.Never(t, "→ .lore/data")
+	}
+}
+
+// lcAdded is what after has and before has not.
+func lcAdded(before, after []string) []string {
+	var out []string
+	for _, f := range after {
+		if !slices.Contains(before, f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// lcStoreRowFile finds the store clone's file of row id on Alice's machine.
+func (w *lcWorld) lcStoreRowFile(id string) string {
+	var found string
+	_ = filepath.WalkDir(filepath.Join(w.alice.Home, ".lore"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return nil //nolint:nilerr // an unreadable folder holds no row
+		}
+		if !d.IsDir() && d.Name() == id+".json" && !strings.Contains(p, string(filepath.Separator)+"trash"+string(filepath.Separator)) {
+			found = p
+		}
+		return nil
+	})
+	return found
+}
+
+// strays leaves copies of the linked folder's rows untracked in .lore/data,
+// as lore 0.1.98's fix --all --migrate did (devco:D-1120): doctor names
+// them, doctor --fix backs them up with a manifest and removes them; a
+// copy newer than the store's and a committed copy stay untouched.
+func (w *lcWorld) strays() {
+	t := w.t()
+	var ids []string
+	for _, r := range w.st.rows {
+		if r.InStore && (strings.HasPrefix(r.ID, "tsk_") || strings.HasPrefix(r.ID, "mem_") || strings.HasPrefix(r.ID, "rul_")) {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) < 3 {
+		t.Fatalf("the strays step needs three rows in the store, have %v", ids)
+	}
+	plant := func(id string) string {
+		src := w.lcStoreRowFile(id)
+		if src == "" {
+			t.Fatalf("no store file of %s on Alice's machine", id)
+		}
+		b, err := os.ReadFile(src) //nolint:gosec // the test store's row file
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel := filepath.Join(".lore", "data", filepath.Base(filepath.Dir(src)), id+".json")
+		w.app.WriteFile(filepath.ToSlash(rel), string(b))
+		return filepath.ToSlash(rel)
+	}
+	stray := plant(ids[0])
+	newer := plant(ids[1])
+	committed := plant(ids[2])
+	// the newer copy: an edit made here after the store's (a later stamp
+	// and another text); a later stamp alone with the same fields is still
+	// a copy
+	nb, _ := w.app.ReadFile(newer)
+	nb = regexp.MustCompile(`"_hlc": *"[0-9-]+T`).ReplaceAllString(nb, `"_hlc": "2099-01-01T`)
+	w.app.WriteFile(newer, regexp.MustCompile(`"body": *"`).ReplaceAllString(nb, `"body": "edited here: `))
+	w.app.Git("add", "-f", "--", committed)
+	w.app.Git("commit", "-q", "--no-verify", "-m", "a copy committed by hand")
+	d := w.lore("doctor")
+	d.Says(t, lcStraysLine, "lore doctor --fix", newer[len(".lore/data/"):len(newer)-len(".json")]+" stays in .lore/data")
+	d.Never(t, "still holds notes of its own")
+	f := w.lore("doctor", "--fix")
+	f.Says(t, "removed 1 store row copied from "+lcFolder, "manifest.json")
+	if _, ok := w.app.ReadFile(stray); ok {
+		w.fail(t, "lore doctor --fix left the store copy "+stray+" in .lore/data", f)
+	}
+	for _, kept := range []string{newer, committed} {
+		if _, ok := w.app.ReadFile(kept); !ok {
+			w.fail(t, "lore doctor --fix removed "+kept+", which is newer than the store's copy or committed", f)
+		}
+	}
+	m, err := filepath.Glob(filepath.Join(w.alice.Home, ".lore", "trash", "stray-rows", "*", "manifest.json"))
+	if err != nil || len(m) != 1 {
+		t.Fatalf("doctor --fix wrote no backup manifest under the lore home: %v %v", m, err)
+	}
+	mb, _ := os.ReadFile(m[0]) //nolint:gosec // the backup manifest the fix wrote
+	if !strings.Contains(string(mb), ids[0]) || strings.Contains(string(mb), ids[1]) {
+		t.Fatalf("the manifest must list the removed copy only:\n%s", mb)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(m[0]), filepath.FromSlash(stray))); err != nil {
+		t.Fatalf("the backup holds no copy of %s: %v", stray, err)
+	}
+	w.lore("doctor").Never(t, lcStraysLine)
+	// the person's own leftovers: the newer copy and the committed one go
+	if err := os.Remove(filepath.Join(w.app.Dir, filepath.FromSlash(newer))); err != nil {
+		t.Fatal(err)
+	}
+	w.app.Git("rm", "-q", "--", committed)
+	w.app.Git("commit", "-q", "--no-verify", "-m", "drop the hand copy")
 }
 
 func (w *lcWorld) migrate() {
@@ -1012,6 +1226,8 @@ func (w *lcWorld) check() {
 		w.fail(tb, "lore doctor warns about ignored lore data in a linked repo", d)
 	} else if strings.Contains(d.Out(), "linked_rows_in_store_root") {
 		w.fail(tb, "lore doctor finds rows of this repo in the root of the org's store: an add with no --to missed the linked folder (devco:D-1090)", d)
+	} else if strings.Contains(d.Out(), lcStraysLine) {
+		w.fail(tb, "lore doctor finds store rows in this linked repo's .lore/data: a step copied the store's rows into the repo (devco:D-1120)", d)
 	}
 	w.rowsReadable(tb, w.alice, w.app, false)
 	if synced.Code == 0 && w.st.linked {

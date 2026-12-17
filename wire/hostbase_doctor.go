@@ -122,10 +122,19 @@ func (a *App) CoreDoctorBase(ctx context.Context, fix bool) (opsdoctor.Base, err
 	a.doctorTextAllows(ctx, note) // #129
 	a.doctorCIPins(ctx, warn)
 	a.doctorClaudeLocal(ctx, warn)
-	a.doctorAttrOverride(ctx, warn)    // gitattr_override.go: a later .gitattributes line beats lore's block (devco:Q-11)
-	a.doctorStaleLinks(ctx, warn)      // hostbase_doctor_links.go: links on rewritten commits (H-8)
-	a.doctorLinkedLeftovers(ctx, warn) // hostbase_doctor_leftover.go: notes left in a linked repo (D-729)
-	a.doctorSignals(ctx, warn, note)   // hostbase_doctor_signals.go: expired files only report (a note: they do not change the status)
+	a.doctorAttrOverride(ctx, warn) // gitattr_override.go: a later .gitattributes line beats lore's block (devco:Q-11)
+	a.doctorStaleLinks(ctx, warn)   // hostbase_doctor_links.go: links on rewritten commits (H-8)
+	// hostbase_doctor_linkstrays.go: store rows an older migrate copied into
+	// a linked repo (devco:D-1120); while they are there the two linked-repo
+	// checks below wait, so neither offers to move them into the store
+	strays := a.doctorLinkedStrays(ctx, fix, warn, func(msg string) {
+		b.Fixed = append(b.Fixed, msg)
+		note(msg)
+	})
+	if !strays {
+		a.doctorLinkedLeftovers(ctx, warn) // hostbase_doctor_leftover.go: notes left in a linked repo (D-729)
+	}
+	a.doctorSignals(ctx, warn, note) // hostbase_doctor_signals.go: expired files only report (a note: they do not change the status)
 	if pin, floorErr := a.doctorVersionPin(ctx); floorErr != "" {
 		b.Errors = append(b.Errors, floorErr)
 		b.Status = opsdoctor.StatusBroken
@@ -148,7 +157,9 @@ func (a *App) CoreDoctorBase(ctx context.Context, fix bool) (opsdoctor.Base, err
 	if err := a.doctorSupersedes(ctx, fix, warn, note, fail, fixed); err != nil { // hostbase_doctor_supersede.go
 		return opsdoctor.Base{}, err
 	}
-	a.doctorLinkedRows(ctx, fix, warn, fixed)    // hostbase_doctor_linkrows.go: rows a linked repo with no notes left does not need (D-736)
+	if !strays {
+		a.doctorLinkedRows(ctx, fix, warn, fixed) // hostbase_doctor_linkrows.go: rows a linked repo with no notes left does not need (D-736)
+	}
 	a.doctorLinkedProject(ctx, fix, warn, fixed) // hostbase_doctor_linkproject.go: folder rows that carry the repo's own project id (D-1091)
 	return b, nil
 }
