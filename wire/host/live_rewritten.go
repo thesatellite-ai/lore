@@ -36,8 +36,13 @@ func rewrittenError(code errs.Code, blocked error) error {
 			WithHint(liveGoneHint)
 	}
 	return errs.Wrap(code, "the remote live ref was deleted or rewritten; lore stopped writing to it (your local copy is "+where+")", blocked).
-		WithHint("run `lore live restore` to put your live rows back on the remote")
+		WithHint("run `lore live restore` to put your live rows back on the remote. " + liveStoppedOthersGoOn)
 }
+
+// liveStoppedOthersGoOn ends every stopped-live-ref hint (H-387, devco
+// D-1125): only live writes stop; a write to a store (--to me, --to
+// <store>) or to the branch never touches the live ref and goes on.
+const liveStoppedOthersGoOn = "Writes of rows that are not live go on meanwhile"
 
 // liveGoneText, liveGoneURLUnknownText and liveGoneHint: the remote has
 // no live ref any more while this clone saw one (#136, devco D-913). It is
@@ -51,7 +56,7 @@ func rewrittenError(code errs.Code, blocked error) error {
 const (
 	liveGoneText           = "the remote has no live ref any more: it is a new repository at the same url, or the ref was deleted there"
 	liveGoneURLUnknownText = "the remote has no live ref: the repo moved to a new remote url, or the ref was deleted there (this clone's last sync did not record the remote url, so lore cannot tell which)"
-	liveGoneHint           = "to keep your old live rows off that remote, run `lore live restore --fresh` (pushes nothing: they stay in a local backup ref and the next live write starts a new live ref); to publish them there, run `lore live restore --publish`. Writes of rows that are not live go on meanwhile"
+	liveGoneHint           = "to keep your old live rows off that remote, run `lore live restore --fresh` (pushes nothing: they stay in a local backup ref and the next live write starts a new live ref); to publish them there, run `lore live restore --publish`. " + liveStoppedOthersGoOn
 )
 
 // backupRefOf is the backup ref named in err's text ("" when none).

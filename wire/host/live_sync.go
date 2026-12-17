@@ -112,17 +112,12 @@ func (l liveSync) pushAndLand(ctx context.Context) (lines []string, waiting int,
 		}
 	}()
 	if s.blocked != nil {
-		if live.RemoteGone(s.blocked) {
-			// #136 (devco D-913): the remote has no live ref any more (a
-			// new repository at the same url, or the ref deleted): sync
-			// sends no live row there on its own and does the rest; its
-			// report names the choice (never "· already in sync").
-			return []string{syncLiveGoneLine(s.blocked)}, 0, "", nil
-		}
-		// G-SYNC-3: the remote live ref was rewritten; nothing can be
-		// delivered, so sync refuses as every live write does (never
-		// "· already in sync"), naming the backup and the restore.
-		return nil, 0, "", rewrittenError(errs.ReadOnly, s.blocked)
+		// #136 (devco D-913), H-387 (devco D-1125): the remote live ref is
+		// stopped (no live ref any more, or replaced by other history):
+		// sync sends no live row there on its own and does the rest (the
+		// attached stores are exchanged as usual); its report names the
+		// stop and the way back (G-SYNC-3: never "· already in sync").
+		return []string{syncLiveStoppedLine(s.blocked)}, 0, "", nil
 	}
 	s.syncReport = true // this report's own line says what waits (syncLiveWaiting)
 	// devco L-12-land: the landing push carries the waiting live writes, so
@@ -142,11 +137,8 @@ func (l liveSync) pushAndLand(ctx context.Context) (lines []string, waiting int,
 	pushed := s.push(ctx)
 	s.syncReport = false
 	if !pushed || s.ref.Remote == nil {
-		if s.blocked != nil { // the push found it rewritten
-			if live.RemoteGone(s.blocked) {
-				return append(lines, syncLiveGoneLine(s.blocked)), 0, "", nil
-			}
-			return nil, 0, "", rewrittenError(errs.ReadOnly, s.blocked)
+		if s.blocked != nil { // the push found it deleted or rewritten
+			return append(lines, syncLiveStoppedLine(s.blocked)), 0, "", nil
 		}
 		if !pushed && s.ref.Remote != nil {
 			// The push could not deliver (offline, refused): the writes
@@ -670,10 +662,11 @@ func landErr(err error) error {
 	return errs.Wrap(errs.Internal, "land", err)
 }
 
-// syncLiveGoneLine is lore sync's report line while the remote has no live
-// ref any more (#136): the live rows were not sent, why, and the two
-// choices, the one that publishes nothing first.
-func syncLiveGoneLine(blocked error) string {
+// syncLiveStoppedLine is lore sync's report line while the remote live
+// ref is stopped: no live ref any more (#136: the two choices, the one
+// that publishes nothing first) or replaced by other history (H-387: the
+// backup and `lore live restore`). The live rows were not sent; why.
+func syncLiveStoppedLine(blocked error) string {
 	var e *errs.Error
 	if !errors.As(rewrittenError(errs.ReadOnly, blocked), &e) {
 		return "! live rows not sent: " + liveGoneText

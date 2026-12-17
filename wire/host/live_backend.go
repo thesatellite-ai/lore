@@ -766,17 +766,13 @@ func (b *liveBackend) Write(ctx context.Context, changes []store.Change) error {
 		}
 		liveRows[k] = f
 	}
-	// #136 (devco D-913): a stopped live ref refuses before any row of the
-	// batch is written (rows that are not live still pass the pre-op check
-	// when the remote has no live ref any more, so a mixed batch must not
-	// half-land). A remote without the live ref keeps E_READ_ONLY, the code
-	// every other write answered before.
+	// #136 (devco D-913), H-387 (devco D-1125): a stopped live ref (deleted
+	// on the remote, or replaced by other history) refuses here, before any
+	// row of the batch is written: rows that are not live pass the pre-op
+	// check, so a mixed batch must not half-land. E_READ_ONLY (exit 23) is
+	// the code live writes always answered while the ref was stopped.
 	if len(liveRows) > 0 && s.blocked != nil {
-		code := errs.StoreReadOnly
-		if live.RemoteGone(s.blocked) {
-			code = errs.ReadOnly
-		}
-		return rewrittenError(code, s.blocked)
+		return rewrittenError(errs.ReadOnly, s.blocked)
 	}
 	// F-MOVE-2b: rows the live rows point at that only this work tree
 	// holds ride with them (companions), so no teammate meets a dangling id.

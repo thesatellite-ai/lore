@@ -118,7 +118,7 @@ Every code of 0.1.18, grouped. "Not raised" marks codes kept for compatibility t
 | `E_SKILL_LINKED` | 23 | `lore skill install`: the tool's skill folder is a symbolic link (a shared-skills layout) whose target holds an older or edited lore skill, another skill, or nothing; lore does not write through it. Ask the person which they want: `--link replace` (lore's own copy replaces the link) or `--link update` (write into the link's target) |
 | `E_SYMLINK_LOOP` | 23 | a chain of symbolic links loops (or is longer than 40); the message names the link. Fix or remove that link |
 | `E_SYMLINK_DB` | 23 | a database file, the store lock (`.lore/lock`) or an audit file is a symbolic link; lore never writes through one. Delete the link; the next command recreates the file |
-| `E_READ_ONLY` | 23 | a write in read-only mode. Drop `--read-only` / unset `LORE_READ_ONLY`. Also answered by `lore sync` / `lore land` while the remote live ref is deleted or rewritten (the hint names `lore live restore`) |
+| `E_READ_ONLY` | 23 | a write in read-only mode. Drop `--read-only` / unset `LORE_READ_ONLY`. Also answered by a live write and `lore land` while the remote live ref is deleted or rewritten (the hint names `lore live restore`); other writes go on and `lore sync` reports `! live rows not sent` |
 | `E_LOCK_HELD` | 23 | another `lore upgrade` holds the upgrade lock |
 | `E_BUSY_TIMEOUT` | 23 | other writers kept moving the store branch; run the command again |
 | `E_AUDIT_CHAIN_BROKEN` | 23 | `lore audit verify` found an edited or deleted audit entry. Inspect with `lore audit log`; tell the person |
