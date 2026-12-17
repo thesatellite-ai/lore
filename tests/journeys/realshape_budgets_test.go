@@ -179,19 +179,13 @@ var jRSPending = map[string]string{
 	"B/post-merge hook/empty cache/git":              "H-386 F3",
 	"B/post-rewrite hook/after upgrade/git":          "H-386 F3",
 	"B/post-rewrite hook/empty cache/git":            "H-386 F3",
-	"A/pre-push hook/after upgrade/git":              "H-386 F4",
 	"A/pre-push hook/empty cache/git":                "H-386 F4",
-	"B/pre-push hook/after upgrade/git":              "H-386 F4",
 	"B/pre-push hook/empty cache/git":                "H-386 F4",
-	"A/commit-msg leak check/after upgrade/git":      "H-386 F5",
 	"A/commit-msg leak check/empty cache/in-process": "H-388", // 2.9-3.5 s / 4.4-5.0 s CPU on the build server: at its bar, the cold build is H-388
 	"A/commit-msg leak check/empty cache/git":        "H-386 F5",
-	"A/pre-commit leak check/after upgrade/git":      "H-386 F5",
 	"A/pre-commit leak check/empty cache/git":        "H-386 F5",
 	"A/pre-commit leak check/empty cache/in-process": "H-386 F5",
-	"B/commit-msg leak check/after upgrade/git":      "H-386 F5",
 	"B/commit-msg leak check/empty cache/git":        "H-386 F5",
-	"B/pre-commit leak check/after upgrade/git":      "H-386 F5",
 	"B/pre-commit leak check/empty cache/git":        "H-386 F5",
 	"B/pre-commit leak check/empty cache/in-process": "H-386 F5",
 	"A/lore render/after upgrade/git":                "H-386 F6",
@@ -209,17 +203,9 @@ var jRSPending = map[string]string{
 // alone never sees it. A full build after a change fails at once (none
 // is pending: on these shapes the index is updated from the changed row
 // file, 0.1-0.4 s).
+//
+// devco:D-1126 (H-388) keeps the index after an upgrade: none is pending.
 var jRSRebuildPending = map[string]string{}
-
-func init() {
-	for _, shape := range []string{"A", "B"} {
-		for _, c := range []string{"commit-msg leak check", "pre-commit leak check", "pre-push hook"} {
-			for _, mode := range jRSModes {
-				jRSRebuildPending[shape+"/"+c+"/after upgrade/"+mode] = "H-388"
-			}
-		}
-	}
-}
 
 // jRSRow is one measured command.
 type jRSRow struct {

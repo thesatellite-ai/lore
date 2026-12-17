@@ -33,6 +33,7 @@ package wire
 import (
 	"bytes"
 	"context"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -63,6 +64,9 @@ type leakCloneReader struct {
 	rows map[store.Source]map[row.Table][]row.Row
 	// stats counts what the build read (leakTrace).
 	stats leakBuildStats
+	// layerRefs are the layer refs the read went through, by clone folder,
+	// with the commit each named (layerReadRefs, devco:D-1126)
+	layerRefs map[string]map[string]string
 }
 
 var (
@@ -78,7 +82,7 @@ func newLeakCloneReader(a *App, snap storeSnap) *leakCloneReader {
 	for _, c := range snap.Clones {
 		heads[c.Dir] = c
 	}
-	return &leakCloneReader{a: a, heads: heads, rows: map[store.Source]map[row.Table][]row.Row{}}
+	return &leakCloneReader{a: a, heads: heads, rows: map[store.Source]map[row.Table][]row.Row{}, layerRefs: map[string]map[string]string{}}
 }
 
 // StoreIdentities implements leakReader.
@@ -228,6 +232,14 @@ func (r *leakCloneReader) readClone(ctx context.Context, dir string, ms []leakCl
 		rows, err := leakLayerOverlay(ctx, m.lb, read[i])
 		if err != nil {
 			return leakCannotCheckErr("store "+string(m.name), err)
+		}
+		if m.lb != nil {
+			if refs := m.lb.readRefs(); len(refs) > 0 {
+				if r.layerRefs[dir] == nil {
+					r.layerRefs[dir] = map[string]string{}
+				}
+				maps.Copy(r.layerRefs[dir], refs)
+			}
 		}
 		tables := map[row.Table][]row.Row{}
 		for _, dr := range rows {

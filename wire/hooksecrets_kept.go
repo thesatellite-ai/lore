@@ -27,6 +27,8 @@ import (
 	"encoding/gob"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/scanner/gitleaks"
@@ -58,6 +60,12 @@ type hookSecretsKept struct {
 	// the folder as a person names it.
 	Linked     []keptAllow
 	LinkedHome string
+	// LayerRefs are the branch layer refs the read went through, by clone
+	// folder (stateLayerRefs); LayerRefsKept says they were recorded.
+	// devco:D-1126: a move of another layer keeps the file, a move of a
+	// read layer keeps it unless it changed a rule or an allow.
+	LayerRefs     map[string]map[string]string
+	LayerRefsKept bool
 }
 
 // keptRule is a ruleEntry as the file keeps it.
@@ -84,18 +92,34 @@ type keptAllow struct {
 func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked linkedAllowSet, setUp bool, err error) {
 	scope := hashHex("format 1\nrepo " + a.projectDir())
 	path := filepath.Join(a.opts.Home, cacheDir, leakRowsCacheDir, hookSecretsPrefix+scope[:32]+".gob")
+	// devco:D-1126: LORE_TRACE=1 says whether the rules were kept or read
+	// from the open stores, why, and how long the read (the store open
+	// with it) took, so a slow first commit on a laptop splits the store
+	// open from the leak index build
+	trace, start := leakTrace(os.Stderr), time.Now()
+	why := leakWhyNoFile
 	if k, ok := readHookSecrets(path, scope); ok {
-		if d, ok := a.snapCompare(ctx, k.Snap); ok && (d.Same || hookSecretsStillHold(k, d)) {
+		d, snapWhy := a.snapCompareWhy(ctx, k.Snap)
+		why = snapWhy
+		if snapWhy == "" && !d.Same && !hookSecretsStillHold(ctx, &k, d) {
+			why = "a rule, an allow, a store file or a read branch layer changed"
+		}
+		if why == "" {
 			kept, kerr := k.scanner(ctx)
 			if kerr == nil {
 				if !d.Same {
 					k.Snap = d.Now
 					writeHookSecrets(path, k)
 				}
+				trace("secret rules: kept")
 				return kept, k.linked(), true, nil
 			}
+			why = "the kept rules could not be compiled"
 		}
 	}
+	defer func() {
+		trace("secret rules: read from the open stores (" + why + "), " + time.Since(start).Round(time.Millisecond).String())
+	}()
 	dirs, layered, cacheable := a.leakCloneDirs(ctx) // opens the stores (a repo lore is not set up in fails here)
 	var snap storeSnap
 	if cacheable {
@@ -118,6 +142,7 @@ func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked lin
 		return sc, linked, true, nil
 	}
 	k := hookSecretsKept{Format: hookSecretsFormat, Scope: scope, Snap: snap, Layered: layered, RepoTop: st.repoTop, LinkedHome: linked.home}
+	k.LayerRefs, k.LayerRefsKept = stateLayerRefs(ctx, st)
 	for _, e := range entries {
 		k.Rules = append(k.Rules, keptRule{Store: e.store, Level: e.level, Row: e.row})
 	}
@@ -129,23 +154,35 @@ func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked lin
 }
 
 // hookSecretsStillHold reports whether the kept rules and allows hold over
-// the changes d names: only row files of other tables changed.
-func hookSecretsStillHold(k hookSecretsKept, d snapDelta) bool {
-	if k.Layered && len(d.RefsMoved) > 0 {
+// the changes d names: only row files of other tables changed, in the
+// clones and in the branch layers the read went through (a move of a
+// layer it never read changes nothing; devco:D-1126). It brings k's layer
+// refs up to date when they hold.
+func hookSecretsStillHold(ctx context.Context, k *hookSecretsKept, d snapDelta) bool {
+	moves, refs, why := layerMoves(keptLayers{k.Layered, k.LayerRefsKept, k.LayerRefs}, d.RefsMoved)
+	if why != "" {
 		return false
 	}
+	ruleOrAllow := func(p string) bool {
+		_, rel, ok := rowfs.LayoutStore.SplitRowPath(p)
+		if !ok {
+			return true // a store or folder file: which rules attach may have changed
+		}
+		table, _, _ := rowfs.ParseRowPath(rel)
+		return table == schema.TableSecretRules || table == schema.TableSecretAllows
+	}
 	for _, paths := range d.Paths {
-		for _, p := range paths {
-			_, rel, ok := rowfs.LayoutStore.SplitRowPath(p)
-			if !ok {
-				return false
-			}
-			table, _, _ := rowfs.ParseRowPath(rel)
-			if table == schema.TableSecretRules || table == schema.TableSecretAllows {
-				return false
-			}
+		if slices.ContainsFunc(paths, ruleOrAllow) {
+			return false
 		}
 	}
+	for _, m := range moves {
+		paths, _, ok := leakLayerFiles(ctx, m)
+		if !ok || slices.ContainsFunc(paths, ruleOrAllow) {
+			return false
+		}
+	}
+	k.LayerRefs = refs
 	return true
 }
 

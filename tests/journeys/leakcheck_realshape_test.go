@@ -38,8 +38,9 @@ package journeys
 // journey now also times the full build (empty cache; and again with git
 // itself reading, where no folder may be listed table by table), checks
 // that a sync bringing one note reads that one file, and that each change
-// only a full build reads (a policy, a metadata key, a text allow, a team)
-// builds within 3 s. LORE_TRACE=1 names how the index answered.
+// only a full build reads (a policy, a metadata key, a text allow) builds
+// within 3 s, while a team of the roster keeps the index (devco:D-1126).
+// LORE_TRACE=1 names how the index answered.
 //
 // devco:D-1112 (hunt H-376): on a laptop the same first check still took
 // 15.7 s: with git itself reading (a store routed through a setup's ssh
@@ -376,9 +377,10 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 	})
 
 	// H-381 (devco:D-1117): right after an upgrade every kept file named
-	// for the old binary is stale (the leak index, the store history
-	// checks, the folder caches), and the first check paid for all of
-	// them: 10.9 s on a laptop (6.8 s with only the leak index emptied)
+	// for the old binary is stale (the store history checks, the folder
+	// caches; the leak index too until devco:D-1126 keyed it to its own
+	// format, so this step empties it), and the first check paid for all
+	// of them: 10.9 s on a laptop (6.8 s with only the leak index emptied)
 	// while this machine took 0.5 s. Wall time here says little about a
 	// laptop, so the step also holds the check's CPU time (its git
 	// children included) and its git processes, in both git modes.
@@ -462,22 +464,30 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 				t.Fatalf("%s the leak index was built again (%s), so the next check proves nothing", when, line)
 			}
 		}
+		// devco:D-1126 (hunt H-388): only a change that alters what every
+		// row indexes (a metadata key), how the store is read (a policy) or
+		// a text allow builds in full; a team of the roster is no text of
+		// the index, so the kept index follows it
 		for _, c := range []struct {
 			what string
 			args []string
+			full bool
 		}{
-			{"a policy row", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--to", jShapeOrg + "/client05", "--yes"}},
-			{"a metadata key row", []string{"meta", "add", "--name", "release_window", "--type", "text", "--to", jShapeOrg + "/client06", "--yes"}},
-			{"a text allow", []string{"leaks", "allow", "--from-refusal", "--reason", "the gate rota is posted at the gate"}},
-			{"a team of the roster", []string{"team", "add", "--handle", "@ops", "--name", "Ops", "--yes"}},
+			{"a policy row", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--to", jShapeOrg + "/client05", "--yes"}, true},
+			{"a metadata key row", []string{"meta", "add", "--name", "release_window", "--type", "text", "--to", jShapeOrg + "/client06", "--yes"}, true},
+			{"a text allow", []string{"leaks", "allow", "--from-refusal", "--reason", "the gate rota is posted at the gate"}, true},
+			{"a team of the roster", []string{"team", "add", "--handle", "@ops", "--name", "Ops", "--yes"}, false},
 		} {
 			kept("before " + c.what + " changes")
 			lap.LoreIn(shop, c.args...).OK(t)
 			r, took, line := traceCheck("Fix the checkout page after " + c.what)
 			r.OK(t)
 			withinFull("lore check leaks --commit-msg after "+c.what+" changed", took)
-			if !strings.HasPrefix(line, "full build") {
+			switch built := strings.HasPrefix(line, "full build"); {
+			case c.full && !built:
 				t.Errorf("after %s changed the leak index was not built again: %s", c.what, line)
+			case !c.full && built:
+				t.Errorf("after %s changed the leak index was built in full, want it kept or updated: %s", c.what, line)
 			}
 		}
 		r, _ = check("Note: " + secret) // allowed above

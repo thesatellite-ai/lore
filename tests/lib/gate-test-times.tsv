@@ -127,6 +127,8 @@ tests/journeys	TestJourneyLand7DAgentAfterEmail	19.0	parallel
 tests/journeys	TestJourneyLand7DGitNameUpgrade	10.0	parallel
 tests/journeys	TestJourneyLand7DTwoActors	6.4	parallel
 tests/journeys	TestJourneyLeakHistoryNamesFileAndRemote	3.3	parallel
+tests/journeys	TestJourneyLeakIndexRealShapeA	132.0	parallel
+tests/journeys	TestJourneyLeakIndexRealShapeB	66.0	parallel
 tests/journeys	TestJourneyLeftReadsTakeStore	15.2	parallel
 tests/journeys	TestJourneyLinkedFolderOfAnotherStore	11.0	parallel
 tests/journeys	TestJourneyLinkedOwnRepoGetsItsNotes	8.7	parallel

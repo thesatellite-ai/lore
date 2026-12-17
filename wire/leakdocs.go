@@ -711,6 +711,13 @@ func leakRosterRows(ctx context.Context, a leakReader, src store.Source, label s
 	if err != nil {
 		return nil, leakCannotCheckErr("store "+string(src), err)
 	}
+	return leakRosterIndex(actors, contacts, src, label), nil
+}
+
+// leakRosterIndex is leakRosterRows over rows already read: a full build's
+// and a kept index's roster read again from its folder (leakRowsUpdate,
+// devco:D-1126) make the same rows.
+func leakRosterIndex(actors, contacts []row.Row, src store.Source, label string) []leakcheck.IndexRow {
 	emails := map[string][]string{}
 	for _, c := range contacts {
 		if c.Deleted || fieldText(c, schema.FieldContactType) != schema.ContactKindEmail {
@@ -731,7 +738,7 @@ func leakRosterRows(ctx context.Context, a leakReader, src store.Source, label s
 		}
 		out = append(out, leakcheck.IndexRow{ID: id, Table: string(schema.TableActors), Label: label, Source: string(src), Emails: es})
 	}
-	return out, nil
+	return out
 }
 
 // Roster fields leakRosterRows reads.

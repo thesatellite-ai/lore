@@ -16,7 +16,7 @@ package wire
 //	        (config.yaml, the clone, trust and dropped-store records, the
 //	        stores folder's clones), the repo's git config, its default
 //	        branch and .lore files, the LORE_* variables that change what
-//	        a read returns (snapReadEnv), lore's binary
+//	        a read returns (snapReadEnv); never lore's binary (below)
 //	branch  the code branch, only where it picks a branch layer
 //	        (storesnap_branch.go): a switch between branches that read
 //	        the same layers keeps the answer
@@ -144,13 +144,24 @@ func (a *App) snapOf(ctx context.Context, dirs []string) (storeSnap, bool) {
 	return s, true
 }
 
-// snapCompare compares a kept snapshot with its clones now. ok is false
-// when the answer must be rebuilt whole: the config changed, a clone
-// cannot be read, or the paths between two HEADs cannot be listed (a
-// rewritten history).
-func (a *App) snapCompare(ctx context.Context, kept storeSnap) (snapDelta, bool) {
+// Why a kept snapshot no longer holds (snapCompareWhy), as LORE_TRACE
+// prints it (devco:D-1126: each kind named, so a full build on a laptop
+// says which it met).
+const (
+	snapWhyConfig  = "lore's setup changed"
+	snapWhyClone   = "a store clone could not be read"
+	snapWhyBranch  = "the code branch reads other branch layers"
+	snapWhyHistory = "a store's history was rewritten"
+)
+
+// snapCompareWhy compares a kept snapshot with its clones now. why is
+// set (snapWhy*) when the answer must be rebuilt whole: the config changed,
+// a clone cannot be read, the branch reads other layers, or the paths
+// between two HEADs cannot be listed (a rewritten history); "" when the
+// delta holds.
+func (a *App) snapCompareWhy(ctx context.Context, kept storeSnap) (snapDelta, string) {
 	if kept.Config == "" || kept.Config != a.snapConfig() {
-		return snapDelta{}, false
+		return snapDelta{}, snapWhyConfig
 	}
 	dirs := make([]string, 0, len(kept.Clones))
 	for _, c := range kept.Clones {
@@ -158,7 +169,7 @@ func (a *App) snapCompare(ctx context.Context, kept storeSnap) (snapDelta, bool)
 	}
 	now, ok := a.snapOf(ctx, dirs)
 	if !ok {
-		return snapDelta{}, false
+		return snapDelta{}, snapWhyClone
 	}
 	top := gitTopOf(a.projectDir())
 	var refs func(string) string
@@ -170,7 +181,7 @@ func (a *App) snapCompare(ctx context.Context, kept storeSnap) (snapDelta, bool)
 		return kept.View.parents(ctx, top, branch, refs)
 	}
 	if now.View, ok = kept.View.after(a.snapBranch(ctx), now.Clones, parents); !ok {
-		return snapDelta{}, false // the branch now reads other layers
+		return snapDelta{}, snapWhyBranch // the branch now reads other layers (a branch's first note makes its layer)
 	}
 	d := snapDelta{Now: now, Same: true, Paths: map[string][]string{}, RefsMoved: map[string]bool{}}
 	for i, was := range kept.Clones {
@@ -186,11 +197,11 @@ func (a *App) snapCompare(ctx context.Context, kept storeSnap) (snapDelta, bool)
 		var paths []string
 		if cur.Head != was.Head {
 			if was.Head == "" || cur.Head == "" {
-				return snapDelta{}, false
+				return snapDelta{}, snapWhyHistory
 			}
 			out, err := gitRun{dir: cur.Dir, args: []string{"-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames", was.Head, cur.Head}}.output(ctx)
 			if err != nil {
-				return snapDelta{}, false // the old commit is gone (a compacted history): rebuild
+				return snapDelta{}, snapWhyHistory // the old commit is gone (a compacted history): rebuild
 			}
 			paths = splitNUL(out)
 		}
@@ -199,7 +210,7 @@ func (a *App) snapCompare(ctx context.Context, kept storeSnap) (snapDelta, bool)
 		slices.Sort(paths)
 		d.Paths[cur.Dir] = slices.Compact(paths)
 	}
-	return d, true
+	return d, ""
 }
 
 // readCloneSnap reads one clone's snapshot with one git process.
@@ -300,16 +311,27 @@ var snapHomeFiles = []string{
 }
 
 // configStamp hashes everything besides the store clones that decides
-// what the attached stores are for this App: lore's binary, the lore home
-// and the repo, the LORE_* variables a read depends on (snapReadEnv), the
+// what the attached stores are for this App: the lore home and the repo, the LORE_* variables a read depends on (snapReadEnv), the
 // home's config files and the clones it holds, and the repo's git config
 // (its link and remote), default branch (it decides which branches take
 // a layer) and .lore files. The code branch is not in it: where it picks
 // a layer, the snapshot's View keys on that (storesnap_branch.go), so a
 // branch switch keeps every answer a layer does not change (devco:D-1115).
+//
+// lore's binary is not in it (devco:D-1126, hunt H-388): an upgrade
+// changes no store and no setup, and naming the binary built the whole
+// leak index again on the first commit after every upgrade (7.7 s on a
+// laptop). What a kept answer holds is versioned by its own format
+// (leakRowsFormat, hookSecretsFormat), and TestLeakKeptAnswersArePinned
+// fails a change to the code that makes it until the format is bumped.
 func (a *App) configStamp() string {
+	return hashHex(a.configStampText())
+}
+
+// configStampText is what configStamp hashes.
+func (a *App) configStampText() string {
 	var b strings.Builder
-	b.WriteString("binary " + a.opts.Version + " " + executableStamp() + "\nhome " + a.opts.Home + "\nrepo " + a.projectDir() + "\n")
+	b.WriteString("home " + a.opts.Home + "\nrepo " + a.projectDir() + "\n")
 	var env []string
 	for _, kv := range os.Environ() {
 		if name, _, _ := strings.Cut(kv, "="); snapEnvStamped(name) {
@@ -354,5 +376,5 @@ func (a *App) configStamp() string {
 		}
 		b.WriteString("data " + repoDataStamp(top) + "\n")
 	}
-	return hashHex(b.String())
+	return b.String()
 }

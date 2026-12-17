@@ -188,6 +188,10 @@ type layerBackend struct {
 	tip     string                  // the tip rows was read at
 	rows    map[store.Key]store.Row // the layer's changed rows at tip
 	rowsErr error
+	// refs are the layer refs the last layerRows resolved, with the commit
+	// each named (layerReadRefs): the leak index keeps them to tell a move
+	// of a layer it read from one of a layer it never read (devco:D-1126)
+	refs map[string]string
 }
 
 var (
@@ -404,8 +408,13 @@ func (l *layerBackend) layerRows(ctx context.Context) (string, map[store.Key]sto
 	if parent.Exists() {
 		tip += "+" + parent.Tip
 	}
+	read := []git.Layer{ly}
+	if parentName != "" {
+		read = append(read, parent)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.refs = layerReadRefs(read...)
 	if tip == l.tip && l.rows != nil {
 		return l.tip, l.rows, l.rowsErr
 	}
