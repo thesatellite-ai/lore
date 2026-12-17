@@ -79,6 +79,16 @@ func (c *Cache) initRead(ctx context.Context) (state, bool, error) {
 	if fill {
 		return state{}, false, nil
 	}
+	var left bool // a bulk fill that never finished: the write path completes it (bulkbuild.go)
+	if err := tx.QueryRowContext(ctx, qDeferredAny).Scan(&left); err != nil {
+		if isMissingTable(err) {
+			return state{}, false, nil
+		}
+		return state{}, false, dbErr("read deferred build", err)
+	}
+	if left {
+		return state{}, false, nil
+	}
 	st, err := c.loadState(ctx, tx)
 	if err != nil {
 		if isMissingTable(err) {

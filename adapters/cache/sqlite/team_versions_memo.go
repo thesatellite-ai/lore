@@ -38,14 +38,20 @@ const (
 	qTeamMemoPut = `INSERT INTO "` + tblTeamVersionMemo + `" (id, gen, doc) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET gen = excluded.gen, doc = excluded.doc`
 )
 
+// rowsGenTriggers move the generation on every change of `_rows` (a bulk
+// fill drops them and moves it once at its end, bulkbuild.go).
+var rowsGenTriggers = []string{
+	`CREATE TRIGGER IF NOT EXISTS "_rows_gen_ins" AFTER INSERT ON "` + tblRows + `" BEGIN ` + rowsGenBump + ` END`,
+	`CREATE TRIGGER IF NOT EXISTS "_rows_gen_upd" AFTER UPDATE ON "` + tblRows + `" BEGIN ` + rowsGenBump + ` END`,
+	`CREATE TRIGGER IF NOT EXISTS "_rows_gen_del" AFTER DELETE ON "` + tblRows + `" BEGIN ` + rowsGenBump + ` END`,
+}
+
 func init() {
 	internalDDL = append(internalDDL,
 		`CREATE TABLE IF NOT EXISTS "`+tblRowsGen+`" (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS "`+tblTeamVersionMemo+`" (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL, doc TEXT NOT NULL)`,
-		`CREATE TRIGGER IF NOT EXISTS "_rows_gen_ins" AFTER INSERT ON "`+tblRows+`" BEGIN `+rowsGenBump+` END`,
-		`CREATE TRIGGER IF NOT EXISTS "_rows_gen_upd" AFTER UPDATE ON "`+tblRows+`" BEGIN `+rowsGenBump+` END`,
-		`CREATE TRIGGER IF NOT EXISTS "_rows_gen_del" AFTER DELETE ON "`+tblRows+`" BEGIN `+rowsGenBump+` END`,
 	)
+	internalDDL = append(internalDDL, rowsGenTriggers...)
 }
 
 // teamVersionsMemoized is QueryTeamVersions served from the memo when no

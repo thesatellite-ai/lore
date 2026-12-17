@@ -146,6 +146,9 @@ type IDSource interface {
 // Engine runs operations and their reads and writes. Safe for concurrent
 // use: it holds no mutable state of its own beyond the clock, which locks.
 type Engine struct {
+	// readers, when positive, is how many sources RefreshAll reads at once
+	// (a test's setting; refreshReaders picks it from the cores otherwise)
+	readers int
 	// guard is the role check every write passes (writeguard.go).
 	guard WriteGuard
 	// agentOf resolves the writing agent when the caller does not say

@@ -27,6 +27,29 @@ type rawSeen struct {
 	srcEmpty, othersEmpty bool
 	seed                  maphash.Seed
 	ids                   map[uint64]struct{}
+	// fill is the ids stored by the bulk fill this Apply is part of
+	// (bulkbuild.go), nil outside one
+	fill *fillIDs
+}
+
+// fillIDs is a 64-bit hash of every id a bulk fill of a file stored, in
+// every source: the file held no row when the fill began and no other
+// connection wrote it since (bulkStart checks), so an id whose hash is
+// not here is held by no source. A hash that is here (the id, or rarely
+// another one) counts as held, which takes the replace path a held id
+// takes: always correct, only slower. It lets the fill drop `_rows`' id
+// index until its end (H-294).
+type fillIDs struct {
+	seed maphash.Seed
+	ids  map[uint64]struct{}
+	// writes counts the `_rows` inserts of the fill: each would have moved
+	// the generation once (rowsGenTriggers), moved by that much at its end
+	writes int64
+}
+
+// newFillIDs returns an empty fillIDs.
+func newFillIDs() *fillIDs {
+	return &fillIDs{seed: maphash.MakeSeed(), ids: map[uint64]struct{}{}}
 }
 
 // heldLookups counts the lookups keepRaw ran (its held copy and idHeld),
@@ -71,6 +94,19 @@ func (s *rawSeen) noneElsewhere(id string) bool {
 	return s != nil && s.othersEmpty && !s.has(id)
 }
 
+// heldElsewhere answers idHeld without a lookup when it can: known is
+// false when only a lookup can tell.
+func (s *rawSeen) heldElsewhere(id string) (known, held bool) {
+	switch {
+	case s.noneElsewhere(id):
+		return true, false
+	case s != nil && s.fill != nil:
+		_, held = s.fill.ids[maphash.String(s.fill.seed, id)]
+		return true, held
+	}
+	return false, false
+}
+
 // has reports whether the Apply stored id (or an id with its hash).
 func (s *rawSeen) has(id string) bool {
 	_, ok := s.ids[maphash.String(s.seed, id)]
@@ -81,5 +117,8 @@ func (s *rawSeen) has(id string) bool {
 func (s *rawSeen) add(id string) {
 	if s != nil {
 		s.ids[maphash.String(s.seed, id)] = struct{}{}
+		if s.fill != nil {
+			s.fill.ids[maphash.String(s.fill.seed, id)] = struct{}{}
+		}
 	}
 }

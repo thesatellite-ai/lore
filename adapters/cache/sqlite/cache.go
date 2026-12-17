@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"hash/maphash"
 	"io/fs"
 	"net/url"
 	"os"
@@ -112,6 +113,16 @@ type Cache struct {
 	// noFresh turns the fresh-row path off (freshrow.go), so a test can
 	// build the same rows both ways and compare every table.
 	noFresh bool
+	// deferring: this handle began a bulk fill of the file whose deferred
+	// indexes and task closure are not built yet (bulkbuild.go); fill is
+	// the ids it stored and fillVersion the file's PRAGMA data_version
+	// when it last wrote (another connection's commit changes it)
+	deferring   bool
+	fill        *fillIDs
+	fillVersion int64
+	// bulkAny lets an Apply of any size start a bulk fill (a test's
+	// setting: its batches are smaller than bulkMinRows)
+	bulkAny bool
 }
 
 var _ store.Cache = (*Cache)(nil)
@@ -304,6 +315,9 @@ func (c *Cache) init(ctx context.Context) error {
 		if err := backfillTaskTree(ctx, tx); err != nil {
 			return err
 		}
+		if err := finishDeferred(ctx, tx); err != nil { // a bulk fill that never finished (bulkbuild.go)
+			return err
+		}
 		if ver != layoutVersion {
 			// stamped once: setting it again on every open rewrote the file's
 			// header page, so a read changed the cache file each command (B1-16)
@@ -442,6 +456,12 @@ func (c *Cache) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return c.writes.explain(dbErr("commit", err))
 	}
 	c.committed = true
+	if c.deferring {
+		// a bulk fill is pending: no open may skip init (and the work it
+		// left) on this file until its end (bulkbuild.go)
+		c.dropStamp()
+		return nil
+	}
 	c.writeStamp(ctx) // stamp.go: the next read opens without connecting
 	return nil
 }
@@ -477,7 +497,15 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 		return errs.New(errs.InvalidInput, "sqlite cache: empty source")
 	}
 	var st state
+	var bulk, started, finished bool
+	var fill *fillIDs
 	err := c.inTx(ctx, func(tx *sql.Tx) error {
+		// The statements run without ctx's cancel: the SQLite driver starts
+		// a goroutine per statement to watch a context that can end, five
+		// per applied row (H-294). A cancel still ends the Apply: the
+		// transaction (begun with ctx) rolls back, and its next statement
+		// fails.
+		ctx := context.WithoutCancel(ctx)
 		var err error
 		if st, err = c.current(ctx, tx); err != nil { // another handle may have changed the tables (devco:D-667)
 			return err
@@ -489,6 +517,35 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 		seen, err := newRawSeen(ctx, tx, source)
 		if err != nil {
 			return err
+		}
+		var held []string
+		if bulk, started, held, err = c.bulkStart(ctx, tx, st, seen, len(rows)); err != nil {
+			return err
+		}
+		if bulk {
+			fill = c.fill
+			if started {
+				// set before the commit: no stamp is written while the
+				// fill is pending (inTx), so no open trusts the file
+				// before its end (bulkbuild.go)
+				fill = newFillIDs()
+				for _, id := range held { // the rows the file held before the fill
+					fill.ids[maphash.String(fill.seed, id)] = struct{}{}
+				}
+				c.deferring, c.fill = true, fill
+			}
+			if seen == nil { // the source holds rows: every held-copy lookup runs
+				seen = &rawSeen{seed: maphash.MakeSeed(), ids: map[uint64]struct{}{}}
+			}
+			seen.fill = fill
+		}
+		if !bulk && c.deferring {
+			// a bulk fill this handle began and whose session never
+			// finished: complete it before writing on top (bulkbuild.go)
+			if err := finishDeferred(ctx, tx); err != nil {
+				return err
+			}
+			c.deferring, finished = false, true
 		}
 		for _, r := range rows {
 			newer, isNew, err := keepRaw(ctx, tx, source, r, seen)
@@ -517,8 +574,11 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 			}
 		}
 		metas := make([]map[ids.ID[ids.MetaKey]]value.JSON, len(applied)) // per applied row: its metadata, for the quarantine
+		// each row decoded once for project and the quarantine (H-284), on
+		// other cores a chunk ahead of the projection (decodeahead.go, H-294)
+		ahead := decodeAhead(applied)
 		for i, r := range applied {
-			d := decodeApplied(r) // once for project and the quarantine (H-284)
+			d := ahead.next()
 			if err := c.projectDecoded(ctx, tx, st, source, r, d, fresh[i]); err != nil {
 				return err
 			}
@@ -540,10 +600,22 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 			}
 		}
 		if len(taskIDs) > 0 {
-			if err := syncTaskNodes(ctx, tx, string(source), taskIDs); err != nil {
+			if seen != nil && seen.srcEmpty {
+				// the source held no row: its task rows are the applied ones
+				if err := syncSourceTaskNodes(ctx, tx, string(source)); err != nil {
+					return err
+				}
+			} else if err := syncTaskNodes(ctx, tx, string(source), taskIDs); err != nil {
 				return err
 			}
-			if err := updateTaskTree(ctx, tx, taskIDs); err != nil {
+			if !bulk { // a bulk fill computes the closure once at its end
+				if err := updateTaskTree(ctx, tx, taskIDs); err != nil {
+					return err
+				}
+			}
+		}
+		if bulk {
+			if err := recordFillWrites(ctx, tx, fill.writes); err != nil {
 				return err
 			}
 		}
@@ -555,9 +627,23 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 		return nil
 	})
 	if err != nil {
+		switch {
+		case started: // rolled back: the file holds no fill
+			c.deferring, c.fill = false, nil
+		case finished: // rolled back: the fill's work is still left
+			c.deferring = true
+		}
 		return err
 	}
+	if finished {
+		c.fill = nil
+	}
 	c.st = st
+	if started {
+		if s := store.BuildSessionOf(ctx); s != nil {
+			s.OnFinish(c)
+		}
+	}
 	return nil
 }
 
@@ -583,8 +669,8 @@ func keepRaw(ctx context.Context, tx *sql.Tx, source store.Source, r store.Row, 
 	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		other := false
-		if !seen.noneElsewhere(id) {
+		known, other := seen.heldElsewhere(id)
+		if !known {
 			heldLookups.Add(1)
 			var herr error
 			if other, herr = idHeld(ctx, tx, id); herr != nil {
@@ -625,6 +711,9 @@ func keepRaw(ctx context.Context, tx *sql.Tx, source store.Source, r store.Row, 
 		`INSERT OR REPLACE INTO "`+tblRows+`" (source, tbl, id, hlc, deleted, doc) VALUES (?, ?, ?, ?, ?, ?)`,
 		string(source), r.Table.String(), id, r.HLC.String(), deleted, r.Doc); err != nil {
 		return false, false, dbErr("store row", err)
+	}
+	if seen != nil && seen.fill != nil {
+		seen.fill.writes++
 	}
 	seen.add(id)
 	return true, fresh, nil
@@ -707,6 +796,11 @@ func (c *Cache) Close() error {
 	if c.closed {
 		return nil
 	}
+	if c.deferring {
+		// a bulk fill whose session never finished: build what it left now
+		// (on failure the file keeps the work for its next open)
+		_ = c.finishBuildLocked(context.Background())
+	}
 	if putHandle(context.Background(), c) {
 		c.closed = true // handlepool.go: kept idle for the read server's next command (devco:D-890)
 		return nil
@@ -717,7 +811,7 @@ func (c *Cache) Close() error {
 	}
 	// stamp.go: the close folded the WAL into the file only when it was the
 	// file's last connection; otherwise the last commit's stamp holds (D-848)
-	if c.committed && !c.stampHolds() {
+	if c.committed && !c.deferring && !c.stampHolds() {
 		c.restamp(context.Background())
 	}
 	return nil

@@ -101,6 +101,23 @@ func syncTaskNodes(ctx context.Context, tx *sql.Tx, source string, taskIDs []str
 	return nil
 }
 
+// qNodesOfSourceSync fills the nodes of every task row of one source.
+const qNodesOfSourceSync = `INSERT INTO "` + tblTaskNodes + `" SELECT ` + taskNodeCols + ` FROM "` + tblRows + `" WHERE source = ? AND ` + taskNodeLive
+
+// syncSourceTaskNodes is syncTaskNodes for an Apply to a source that held
+// no row before it: every task row of the source in `_rows` is one the
+// Apply wrote, so one statement fills them all (bug hunt H-294: two
+// statements per task were 8% of a cache built from nothing).
+func syncSourceTaskNodes(ctx context.Context, tx *sql.Tx, source string) error {
+	if _, err := txExec(ctx, tx, qNodesOfSource, source); err != nil {
+		return dbErr("task_tree: sync nodes", err)
+	}
+	if _, err := txExec(ctx, tx, qNodesOfSourceSync, source); err != nil {
+		return dbErr("task_tree: sync nodes", err)
+	}
+	return nil
+}
+
 // dropTaskNodes forgets every node of source (Rebuild).
 func dropTaskNodes(ctx context.Context, tx *sql.Tx, source string) error {
 	if _, err := tx.ExecContext(ctx, qNodesOfSource, source); err != nil {
