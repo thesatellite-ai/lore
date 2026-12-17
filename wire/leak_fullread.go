@@ -117,7 +117,7 @@ type leakCloneMember struct {
 // clone, no HEAD yet) is left to List; a clone that cannot be read
 // refuses, as the engine's read would.
 func (r *leakCloneReader) preload(ctx context.Context, names []store.Source) error {
-	st, err := r.a.state(ctx)
+	st, err := r.a.hookRowsState(ctx) // the clones are read here, not through a cache
 	if err != nil {
 		return nil // List reads through the App, which says why
 	}

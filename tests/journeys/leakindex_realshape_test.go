@@ -57,20 +57,17 @@ var (
 // keyed "<shape>/<case>/<git mode>": reported, not failed, until the fix
 // lands; a listed case within its budget logs that the entry can go (as
 // jRSPending). Only git-process counts with git itself reading are
-// over (wall and CPU are within):
+// over (wall and CPU are within). None is now:
 //
-//   - H-386 F5: the full build's open with git reading: 101-120 git
-//     processes (rev-parse, merge-base per clone), cap 90;
-//   - H-388 F1: a full build on a code branch whose layer is new, with git
-//     reading, resolves every layer ref of the store in a git process of
-//     its own (gitbackend resolve: 782 `rev-parse --verify` on shape A,
-//     62 on B), cap 90.
-var jLIPending = map[string]string{
-	"A/cold (no kept index)/git":  "H-386 F5",
-	"B/cold (no kept index)/git":  "H-386 F5",
-	"A/a branch's first note/git": "H-388 F1",
-	"B/a branch's first note/git": "H-388 F1",
-}
+//   - H-386 F5, the full build's open with git reading (101-120 git
+//     processes, cap 90): 58 on A and B since devco:D-1131 (H-393), the
+//     check's open fills no store cache;
+//   - H-388 F1, a code branch's first note with git reading, which listed
+//     the layer refs, asked the default branch's tip and read each layer
+//     commit once per folder (171 git processes on A, 100 on B on v0.1.99):
+//     devco:D-1131 reads the listing and the tip from the ref files and a
+//     layer commit once per clone, 61 on A and B.
+var jLIPending = map[string]string{}
 
 func TestJourneyLeakIndexRealShapeA(t *testing.T) { t.Parallel(); jLeakIndexShape(t, realshape.A) }
 

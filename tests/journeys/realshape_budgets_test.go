@@ -156,40 +156,35 @@ var jRSModes = []string{"in-process", "git"}
 //     git processes on A and B (a fixed few per store clone was 74-85 on
 //     the hand-made store, H-376); the pre-commit check in process with
 //     caches empty: 13;
+//   - devco:D-1131 (H-393): the commit and push checks open the stores
+//     row-only (no SQLite cache filled): every F4 and F5 row and the
+//     commit-msg check in process are well within their budgets (0.8-1.4 s
+//     wall, 1.5-2.1 s CPU, 7 git processes in process, 59-86 with git
+//     reading on A and B) and left this list;
 //   - F6 lore render with git reading: 273-293 git processes on A (5.3 s
 //     CPU with caches empty), 129-131 on B; 84 on both since devco:D-1128.
 var jRSPending = map[string]string{
-	"A/pre-push hook/empty cache/in-process":         "H-386 F4", // 12-13 git processes, at the cap
-	"B/pre-push hook/empty cache/in-process":         "H-386 F4",
-	"A/lore sync/empty cache/git":                    "H-386 F1",
-	"A/lore sync/empty cache/in-process":             "H-386 F1",
-	"A/lore doctor/after upgrade/git":                "H-386 F2",
-	"A/lore doctor/after upgrade/in-process":         "H-386 F2",
-	"A/lore doctor/empty cache/git":                  "H-386 F2",
-	"A/lore doctor/empty cache/in-process":           "H-386 F2",
-	"B/lore doctor/after upgrade/git":                "H-386 F2",
-	"B/lore doctor/empty cache/git":                  "H-386 F2",
-	"B/lore doctor/empty cache/in-process":           "H-386 F2",
-	"A/post-merge hook/after upgrade/git":            "H-386 F3", // 50-52 git processes, at the cap
-	"B/post-merge hook/after upgrade/git":            "H-386 F3",
-	"A/post-checkout hook/after upgrade/git":         "H-386 F3",
-	"A/post-checkout hook/empty cache/git":           "H-386 F3",
-	"A/post-merge hook/empty cache/git":              "H-386 F3",
-	"A/post-rewrite hook/after upgrade/git":          "H-386 F3",
-	"A/post-rewrite hook/empty cache/git":            "H-386 F3",
-	"B/post-checkout hook/after upgrade/git":         "H-386 F3",
-	"B/post-checkout hook/empty cache/git":           "H-386 F3",
-	"B/post-merge hook/empty cache/git":              "H-386 F3",
-	"B/post-rewrite hook/after upgrade/git":          "H-386 F3",
-	"B/post-rewrite hook/empty cache/git":            "H-386 F3",
-	"A/pre-push hook/empty cache/git":                "H-386 F4",
-	"B/pre-push hook/empty cache/git":                "H-386 F4",
-	"A/commit-msg leak check/empty cache/in-process": "H-388", // 2.9-3.5 s / 4.4-5.0 s CPU on the build server: at its bar, the cold build is H-388
-	"A/commit-msg leak check/empty cache/git":        "H-386 F5",
-	"A/pre-commit leak check/empty cache/git":        "H-386 F5",
-	"A/pre-commit leak check/empty cache/in-process": "H-386 F5",
-	"B/commit-msg leak check/empty cache/git":        "H-386 F5",
-	"B/pre-commit leak check/empty cache/git":        "H-386 F5",
+	"A/lore sync/empty cache/git":            "H-386 F1",
+	"A/lore sync/empty cache/in-process":     "H-386 F1",
+	"A/lore doctor/after upgrade/git":        "H-386 F2",
+	"A/lore doctor/after upgrade/in-process": "H-386 F2",
+	"A/lore doctor/empty cache/git":          "H-386 F2",
+	"A/lore doctor/empty cache/in-process":   "H-386 F2",
+	"B/lore doctor/after upgrade/git":        "H-386 F2",
+	"B/lore doctor/empty cache/git":          "H-386 F2",
+	"B/lore doctor/empty cache/in-process":   "H-386 F2",
+	"A/post-merge hook/after upgrade/git":    "H-386 F3", // 50-52 git processes, at the cap
+	"B/post-merge hook/after upgrade/git":    "H-386 F3",
+	"A/post-checkout hook/after upgrade/git": "H-386 F3",
+	"A/post-checkout hook/empty cache/git":   "H-386 F3",
+	"A/post-merge hook/empty cache/git":      "H-386 F3",
+	"A/post-rewrite hook/after upgrade/git":  "H-386 F3",
+	"A/post-rewrite hook/empty cache/git":    "H-386 F3",
+	"B/post-checkout hook/after upgrade/git": "H-386 F3",
+	"B/post-checkout hook/empty cache/git":   "H-386 F3",
+	"B/post-merge hook/empty cache/git":      "H-386 F3",
+	"B/post-rewrite hook/after upgrade/git":  "H-386 F3",
+	"B/post-rewrite hook/empty cache/git":    "H-386 F3",
 }
 
 // jRSRebuildPending are the leak checks that build the leak index in full

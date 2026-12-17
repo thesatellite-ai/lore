@@ -15,7 +15,7 @@ import (
 // personal, any other store internal unless the engine flags it a client
 // repo. An empty name is the default write target.
 func (a *App) StoreClass(ctx context.Context, name store.Source) (direction.Class, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the setup only
 	if err != nil {
 		return "", err
 	}

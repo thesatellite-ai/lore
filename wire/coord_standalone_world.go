@@ -398,7 +398,7 @@ func (w *coordWorld) useStore(ctx context.Context) error {
 // branch and the project folder attached ("" for the root); ok=false for a
 // store that is not a git clone (a folder store) or not attached.
 func (a *App) storeClone(ctx context.Context, name store.Source) (dir, branch, folder string, ok bool) {
-	if _, err := a.state(ctx); err != nil {
+	if _, err := a.hookRowsState(ctx); err != nil { // the setup only
 		return "", "", "", false
 	}
 	a.mu.Lock()

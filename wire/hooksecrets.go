@@ -371,7 +371,7 @@ func (a *App) linkedAllows(ctx context.Context) linkedAllowSet {
 		return linkedAllowSet{}
 	}
 	out := linkedAllowSet{home: a.StoreLabel(src)}
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // eng.List reads the row files
 	if err != nil {
 		return out
 	}

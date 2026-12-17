@@ -21,6 +21,7 @@ package git
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -122,9 +123,10 @@ func (b *Backend) LayerOpen(ctx context.Context, key branchlayer.Key) (Layer, er
 	return b.fillFacts(ctx, l)
 }
 
-// fillFacts reads the tip's trailers (facts and base).
+// fillFacts reads the tip's trailers (facts and base). A commit's message
+// never changes, so it is read once per clone and commit (layerMessage).
 func (b *Backend) fillFacts(ctx context.Context, l Layer) (Layer, error) {
-	msg, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "-1", "--format=%B", l.Tip}})
+	msg, err := b.layerMessage(ctx, l.Tip)
 	if err != nil {
 		return Layer{}, errs.Wrap(errs.Internal, "git: read the layer commit", err)
 	}
@@ -575,6 +577,9 @@ func (b *Backend) LayerList(ctx context.Context, repoKey string, trash bool) ([]
 		if err != nil {
 			return nil, err
 		}
+		if !l.Exists() {
+			continue // the ref names no commit (a broken ref git's own listing skips)
+		}
 		e, err := b.layerEntry(ctx, l)
 		if err != nil {
 			return nil, err
@@ -601,6 +606,9 @@ func (b *Backend) LayerList(ctx context.Context, repoKey string, trash bool) ([]
 		tip, err := b.resolve(ctx, b.work, ref)
 		if err != nil {
 			return nil, err
+		}
+		if tip == "" {
+			continue // the ref names no commit (a broken ref git's own listing skips)
 		}
 		l, err := b.fillFacts(ctx, Layer{Key: k, Tip: tip})
 		if err != nil {
@@ -629,8 +637,14 @@ func (b *Backend) layerEntry(ctx context.Context, l Layer) (LayerEntry, error) {
 	return e, nil
 }
 
-// listRefs lists the refs under the given prefixes, sorted.
+// listRefs lists the refs under the given prefixes, sorted: from the
+// clone's ref files when they can answer (RefsUnderFromFiles, no git
+// process: devco:D-1131), else `git for-each-ref`.
 func (b *Backend) listRefs(ctx context.Context, prefixes ...string) ([]string, error) {
+	if named, ok := RefsUnderFromFiles(b.work, prefixes...); ok {
+		refs := slices.Sorted(maps.Keys(named))
+		return refs, nil
+	}
 	args := append([]string{"for-each-ref", "--format=%(refname)"}, prefixes...)
 	out, err := b.git.run(ctx, call{dir: b.work, args: args})
 	if err != nil {

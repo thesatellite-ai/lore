@@ -253,7 +253,7 @@ func (a *App) Get(ctx context.Context, ref engine.Ref) (store.Source, row.Row, e
 
 // List implements opsmemory.Env.
 func (a *App) List(ctx context.Context, source store.Source, table row.Table) ([]row.Row, error) {
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // eng.List reads the row files: a hook fills no cache for it (devco:D-1131)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +302,7 @@ func (a *App) ListIDs(ctx context.Context, source store.Source, table row.Table,
 // under a setup from a plain folder) where no attached store answers for
 // the repo store: there is no "this repo" to read rows or a project of.
 func (a *App) noRepoStoreHere(ctx context.Context, eng *engine.Engine) bool {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the setup only
 	return err == nil && st.storeOnly && st.here == "" && !eng.AnswersRepo()
 }
 

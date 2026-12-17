@@ -13,8 +13,11 @@ package git
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -63,6 +66,112 @@ func RefFromFiles(dir, ref string) (oid string, ok bool) {
 		return packedRef(gitDir, ref)
 	}
 	return "", false
+}
+
+// RefsUnderFromFiles lists the refs of the clone at dir under prefixes
+// (each a full "refs/…/" name ending in a slash, as `git for-each-ref`
+// matches it) from the clone's ref files, by name with the object id each
+// names; a loose ref wins over its packed line. ok is false when the files
+// cannot answer for sure (a reftable or linked worktree layout, a prefix it
+// cannot match, a symbolic ref or an odd line): the caller asks git.
+//
+// Why (devco:D-1131, bug hunt H-393): every folder of a store clone listed
+// its branch layer refs with a `git for-each-ref` of its own; where git
+// itself reads, a code branch's first note started one per folder of every
+// store (36 on a store of the measured shape A) on top of the reads it
+// needs.
+func RefsUnderFromFiles(dir string, prefixes ...string) (map[string]string, bool) {
+	gitDir, ok := refFilesDir(dir)
+	if !ok {
+		return nil, false
+	}
+	for _, p := range prefixes {
+		if !strings.HasPrefix(p, "refs/") || !strings.HasSuffix(p, "/") || strings.Contains(p, "..") || strings.ContainsAny(p, "*?[\\") {
+			return nil, false
+		}
+	}
+	under := func(name string) bool {
+		return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) })
+	}
+	out := map[string]string{}
+	for _, p := range prefixes {
+		top := filepath.Join(gitDir, filepath.FromSlash(strings.TrimSuffix(p, "/")))
+		err := filepath.WalkDir(top, func(path string, d fs.DirEntry, err error) error {
+			switch {
+			case err != nil:
+				return err
+			case d.IsDir():
+				return nil
+			case !d.Type().IsRegular():
+				return errRefFiles // a symlink or other odd entry: git decides
+			case strings.HasSuffix(d.Name(), ".lock"):
+				return nil // a ref git is writing: its old value is the loose or packed one
+			}
+			rel, rerr := filepath.Rel(gitDir, path)
+			if rerr != nil {
+				return rerr
+			}
+			b, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			id := strings.TrimSpace(string(b))
+			if !isOID(id) {
+				return errRefFiles // a symbolic ref or a line git may read otherwise
+			}
+			out[filepath.ToSlash(rel)] = id
+			return nil
+		})
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, false
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(gitDir, "packed-refs"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, true
+	}
+	if err != nil {
+		return nil, false
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" || line[0] == '#' || line[0] == '^' {
+			continue
+		}
+		id, name, found := strings.Cut(line, " ")
+		if !found || !isOID(id) {
+			return nil, false
+		}
+		if _, loose := out[name]; !loose && under(name) {
+			out[name] = id
+		}
+	}
+	return out, true
+}
+
+// errRefFiles stops a ref file walk the files cannot answer.
+var errRefFiles = errors.New("git: the ref files cannot answer")
+
+// refFilesDir is the git folder of the clone at dir (a bare clone's is dir
+// itself) when its refs are plain files: ok is false for a linked worktree
+// (its .git is a file), a reftable repository or no repository.
+func refFilesDir(dir string) (string, bool) {
+	gitDir := filepath.Join(dir, ".git")
+	if fi, err := os.Stat(gitDir); err != nil || !fi.IsDir() {
+		if _, berr := os.Stat(filepath.Join(dir, "HEAD")); berr != nil {
+			return "", false
+		}
+		gitDir = dir
+	}
+	if fi, err := os.Stat(filepath.Join(gitDir, "refs")); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	for _, other := range []string{"commondir", "reftable"} {
+		if _, err := os.Stat(filepath.Join(gitDir, other)); err == nil {
+			return "", false
+		}
+	}
+	return gitDir, true
 }
 
 // packedRef looks ref up in packed-refs ("" with ok true: not there either).

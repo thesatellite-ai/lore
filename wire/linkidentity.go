@@ -228,7 +228,7 @@ func (a *App) RepoHomeStore(ctx context.Context) (src store.Source, linked bool,
 	if top == "" {
 		return store.SourceRepo, false, nil
 	}
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // eng.List reads the row files
 	if err != nil {
 		return "", true, err
 	}

@@ -613,8 +613,8 @@ func (l *layerBackend) parentBranch(ctx context.Context) string {
 		}
 		tip := ""
 		for _, ref := range []string{"refs/heads/" + b, "refs/remotes/origin/" + b} {
-			if out, gerr := liveGit(ctx, top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); gerr == nil {
-				tip = strings.TrimSpace(string(out))
+			if at, ok := liveRefCommit(ctx, top, ref); ok { // from the ref files when they answer (devco:D-1131)
+				tip = at
 				break
 			}
 		}

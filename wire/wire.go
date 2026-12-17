@@ -778,6 +778,36 @@ func (a *App) rowEngine(ctx context.Context) (*engine.Engine, error) {
 	return st.eng, nil
 }
 
+// hookRowsState is the open a git hook's read (git.HookRead: the
+// commit and push leak checks) takes for a step that only lists rows or
+// reads the setup (which stores, their clones, folders and layers): the
+// row-only open (rowState), no cache filled, no hand edit picked up. Any
+// other read is state, as before, and a step that queries a cache calls
+// state, which runs what the row-only open skipped first.
+//
+// Why (devco:D-1131, bug hunt H-393): the first commit after the caches
+// were emptied spent ~1.4 s of its ~2.5 s filling the SQLite row cache of
+// every attached store (state -> open -> RefreshAll), though the hook
+// reads the secret rules, the allows and the leak index's rows from the
+// row files and never queries a cache. A warm hook opens nothing at all
+// (the kept rules and index), so it never picked up hand edits either.
+func (a *App) hookRowsState(ctx context.Context) (*state, error) {
+	if git.HookRead(ctx) {
+		return a.rowState(ctx)
+	}
+	return a.state(ctx)
+}
+
+// hookRowsEngine is Engine through hookRowsState, for a step that only
+// lists or gets rows (engine.List and Get read the row files).
+func (a *App) hookRowsEngine(ctx context.Context) (*engine.Engine, error) {
+	st, err := a.hookRowsState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.eng, nil
+}
+
 // Actor opens the App on first use and returns the actor its writes are
 // stamped with (Options.Actor, or what ResolveActor found). The open
 // settles the actor itself (resolveActor, the contact match on the row

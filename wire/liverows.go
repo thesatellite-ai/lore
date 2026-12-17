@@ -139,17 +139,61 @@ func liveRefCommit(ctx context.Context, top, ref string) (string, bool) {
 	if at, ok := memo.get(key); ok {
 		return at.commit, at.ok
 	}
-	if oid, ok := git.RefFromFiles(top, ref); ok && oid == "" {
+	fileTip, fromFiles := git.RefFromFiles(top, ref)
+	switch {
+	case fromFiles && fileTip == "":
 		memo.put(key, liveRefAt{})
 		return "", false // no such ref: no git process (devco:D-1128)
+	case fromFiles && liveKnownCommit(top, fileTip):
+		memo.put(key, liveRefAt{commit: fileTip, ok: true})
+		return fileTip, true // devco:D-1131: a tip already known to be a commit
 	}
 	out, err := liveGit(ctx, top, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	at := liveRefAt{}
 	if err == nil {
 		at = liveRefAt{commit: strings.TrimSpace(string(out)), ok: true}
+		if fromFiles && at.commit == fileTip {
+			liveKeepCommit(top, fileTip) // the ref's own object is a commit
+		}
 	}
 	memo.put(key, at)
 	return at.commit, at.ok
+}
+
+// liveCommits are object ids git said name a commit, by repository folder
+// and id ("<top>\x00<id>"), for this process.
+//
+// Why (devco:D-1131, bug hunt H-393): each folder of a store asks the same
+// code repo for the same branch tips (the default branch, a parent
+// layer's branch) outside a live pass, a `git rev-parse` each where git
+// itself reads: 36 on a code branch's first note with a store of the
+// measured shape A. A ref read from its file whose id git already said is
+// a commit is that commit (a commit object never changes), as the store
+// clones' reads keep theirs (adapters/backend/git clonereads.go).
+var liveCommits = struct {
+	mu sync.Mutex
+	m  map[string]bool
+}{}
+
+// liveCommitsMax bounds liveCommits in a long-lived process (the read
+// server): past it the set starts again, which only costs a rev-parse.
+const liveCommitsMax = 1 << 14
+
+// liveKnownCommit reports whether id was found to name a commit in top.
+func liveKnownCommit(top, id string) bool {
+	liveCommits.mu.Lock()
+	defer liveCommits.mu.Unlock()
+	return liveCommits.m[top+"\x00"+id]
+}
+
+// liveKeepCommit records that id names a commit in top.
+func liveKeepCommit(top, id string) {
+	liveCommits.mu.Lock()
+	defer liveCommits.mu.Unlock()
+	if liveCommits.m == nil || len(liveCommits.m) >= liveCommitsMax {
+		liveCommits.m = map[string]bool{}
+	}
+	liveCommits.m[top+"\x00"+id] = true
 }
 
 // liveRefMemoKey carries a pass's liveRefMemo on a context.

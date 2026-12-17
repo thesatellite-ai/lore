@@ -133,7 +133,7 @@ func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked lin
 	if !cacheable {
 		return sc, linked, false, nil
 	}
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // rule rows are read from the row files (ruleRows)
 	if err != nil {
 		return sc, linked, false, nil // HookScanner's fallback for a repo lore is not set up in: nothing to keep
 	}

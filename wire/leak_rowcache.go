@@ -348,7 +348,7 @@ func (a *App) leakRowsFull(ctx context.Context, client bool, expected []store.So
 // store is read through an isolated branch layer, and whether every store
 // is a git clone (cacheable).
 func (a *App) leakCloneDirs(ctx context.Context) (dirs []string, layered, cacheable bool) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the setup only: a hook fills no cache for it (devco:D-1131)
 	if err != nil {
 		return nil, false, false
 	}

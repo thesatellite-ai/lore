@@ -91,6 +91,9 @@ type cloneReads struct {
 	// was read for: commits never change, so the pair names the answer.
 	oldestFor string
 	oldest    time.Time
+	// layerMsgs are layer commits' messages (their facts and base), by
+	// commit id (layerMessage).
+	layerMsgs map[string]string
 }
 
 // cloneReadsByDir holds every clone's shared reads, by clean clone path.
@@ -451,4 +454,39 @@ func (b *Backend) headBranch(ctx context.Context) (string, error) {
 		cr.mu.Unlock()
 	}
 	return br, nil
+}
+
+// cloneLayerMsgsMax bounds the kept layer commit messages of a clone (a
+// message is a few hundred bytes; a store has a layer ref per open code
+// branch and folder).
+const cloneLayerMsgsMax = 1 << 14
+
+// layerMessage is the message of layer commit id, read once per clone and
+// commit: a commit's message never changes.
+//
+// Why (devco:D-1131, bug hunt H-393): every folder backend of a clone
+// opened the same layer tips again (LayerOpen per read, per listing, per
+// parent guess), each a `git log -1` where git itself reads.
+func (b *Backend) layerMessage(ctx context.Context, id string) (string, error) {
+	cr := b.shared()
+	cr.mu.Lock()
+	msg, ok := cr.layerMsgs[id]
+	cr.mu.Unlock()
+	if ok {
+		return msg, nil
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "-1", "--format=%B", id}})
+	if err != nil {
+		return "", err
+	}
+	msg = string(out)
+	if isOID(id) {
+		cr.mu.Lock()
+		if cr.layerMsgs == nil || len(cr.layerMsgs) >= cloneLayerMsgsMax {
+			cr.layerMsgs = map[string]string{}
+		}
+		cr.layerMsgs[id] = msg
+		cr.mu.Unlock()
+	}
+	return msg, nil
 }

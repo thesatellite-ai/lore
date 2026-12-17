@@ -8,7 +8,7 @@ Each store folder keeps its rows right under it, one folder per kind of row: `<s
 
 ## What lore does with each change
 
-Run any lore command (a list is enough, for example `lore task list` in a repo linked to the store, or inside the store folder itself). Before it reads anything, lore runs `git status` in the store's clone and takes every changed row file through the same checks a `lore task edit` passes: the fields must be valid for the table, the rows they point at must exist, no secret may be in the text, and the store's policy must allow it.
+Run any lore command (a list is enough, for example `lore task list` in a repo linked to the store, or inside the store folder itself). Before it reads anything, lore runs `git status` in the store's clone and takes every changed row file through the same checks a `lore task edit` passes: the fields must be valid for the table, the rows they point at must exist, no secret may be in the text, and the store's policy must allow it. The commit and push hooks' check (`lore check leaks`) does not pick them up: it only reads the stores and leaves your edits to the next other command.
 
 <!-- example: files#edit-a-row-file-by-hand -->
 ```console

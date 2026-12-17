@@ -122,9 +122,26 @@ func TestLiveRefsAskedOncePerPassD1128(t *testing.T) {
 	if n := count("rev-parse"); n != 1 {
 		t.Errorf("three asks of a live ref and its missing copy in one pass ran %d git rev-parse, want 1", n)
 	}
+	// outside a pass the ref is read again (its file), so a move is seen;
+	// a tip git already said is a commit needs no git process
+	// (devco:D-1131)
 	reset()
-	if _, ok := liveRefCommit(context.Background(), root, liveRefLocal); !ok || count("rev-parse") != 1 {
-		t.Errorf("outside a pass the ref is asked of git (%d calls)", count("rev-parse"))
+	if at, ok := liveRefCommit(context.Background(), root, liveRefLocal); !ok || at == "" || count("rev-parse") != 0 {
+		t.Errorf("outside a pass, a known live tip = %q %v with %d git rev-parse, want it with none", at, ok, count("rev-parse"))
+	}
+	if out, err := exec.Command("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "two").CombinedOutput(); err != nil { // #nosec G204 -- fixed git args
+		t.Fatalf("git commit: %v %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", root, "update-ref", liveRefLocal, "HEAD").CombinedOutput(); err != nil { // #nosec G204 -- fixed git args
+		t.Fatalf("git update-ref: %v %s", err, out)
+	}
+	head, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output() // #nosec G204 -- fixed git args
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset()
+	if at, ok := liveRefCommit(context.Background(), root, liveRefLocal); !ok || at != strings.TrimSpace(string(head)) || count("rev-parse") != 1 {
+		t.Errorf("outside a pass, the moved live ref = %q %v with %d git rev-parse, want %s, verified once", at, ok, count("rev-parse"), strings.TrimSpace(string(head)))
 	}
 	reset()
 	if _, ok := liveRefCommit(context.Background(), root, liveRefTracking); ok || count("rev-parse") != 0 {

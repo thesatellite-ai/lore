@@ -45,7 +45,7 @@ type StoreIdentity struct {
 // StoreIdentities lists every attached store except store.SourceRepo, in
 // the engine's Stores() order.
 func (a *App) StoreIdentities(ctx context.Context) ([]StoreIdentity, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the stores' markers only
 	if err != nil {
 		return nil, err
 	}

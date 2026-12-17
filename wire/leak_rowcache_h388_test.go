@@ -56,8 +56,10 @@ var leakKeptSources = []string{
 
 // leakKeptPin is the digest of leakKeptSources' code (comments left out)
 // and of CoreTables. Renew it together with a bump of leakRowsFormat or
-// hookSecretsFormat, or for an edit that keeps nothing differently.
-const leakKeptPin = "49b72dcc7004c6c979d581c7d98545a87bc1deae7205cd318082142c28ef8846"
+// hookSecretsFormat, or for an edit that keeps nothing differently
+// (devco:D-1131: leakCloneDirs, preload and hookSecretInputs open the
+// stores row-only under a hook, the same rows read).
+const leakKeptPin = "fbbc4e2aea1739ce444db8640ec7f252b7d473f3f93310020dc0eea36b46253f"
 
 // TestLeakKeptAnswersArePinned is devco:D-1126 (hunt H-388): a kept leak
 // index and kept secret rules outlive an upgrade (the config stamp no
