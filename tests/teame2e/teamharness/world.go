@@ -373,7 +373,7 @@ func (w *World) runStdin(dir string, env []string, stdin io.Reader, name string,
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if name != w.Bin {
 		err := cmd.Run()
-		return w.finish(name, args, err, out.String(), errb.String())
+		return w.finish(name, args, err, out.String(), errb.String(), cmd.ProcessState)
 	}
 	d := cmdTimeout()
 	timedOut, err := runWithDeadline(cmd, d)
@@ -381,11 +381,12 @@ func (w *World) runStdin(dir string, env []string, stdin io.Reader, name string,
 		// deadline.go: the dump names where this lore was stuck.
 		w.T.Errorf("lore %s (in %s) ran over %s and was stopped; its goroutines:\n%s", strings.Join(args, " "), dir, d, errb.String())
 	}
-	return w.finish(name, args, err, out.String(), errb.String())
+	return w.finish(name, args, err, out.String(), errb.String(), cmd.ProcessState)
 }
 
-// finish turns a process outcome into a Result.
-func (w *World) finish(name string, args []string, err error, stdout, stderr string) Result {
+// finish turns a process outcome into a Result; ps (nil when the process
+// never ran) gives its CPU time.
+func (w *World) finish(name string, args []string, err error, stdout, stderr string, ps *os.ProcessState) Result {
 	w.T.Helper()
 	code := 0
 	if err != nil {
@@ -396,6 +397,9 @@ func (w *World) finish(name string, args []string, err error, stdout, stderr str
 		code = ee.ExitCode()
 	}
 	r := Result{Args: args, Stdout: stdout, Stderr: stderr, Code: code}
+	if ps != nil {
+		r.CPU = ps.UserTime() + ps.SystemTime()
+	}
 	if name == w.Bin && code == 0 {
 		r.Unbuilt = unbuiltCommand(args, stdout)
 	}

@@ -23,9 +23,11 @@ import (
 )
 
 // headFilesChunk is how many files one `git cat-file --batch` reads, so
-// one read never holds the whole clone's output at once. A var: a test
-// keeps a small one.
-var headFilesChunk = 4096
+// one read of a huge store never holds the whole clone's output at once;
+// a store of ~10,000 notes is one process (devco:D-1117: 4096 started
+// three, each a process start on a laptop). A var: a test keeps a small
+// one.
+var headFilesChunk = 16384
 
 // TreeFiles lists every file of the clone at commit (one `git ls-tree
 // -r`), slash paths from the clone's top.
@@ -58,8 +60,8 @@ func (b *Backend) FolderRel(p string) (string, bool) {
 	return b.folder.FileRel(p)
 }
 
-// FilesAt reads paths at commit in bulk (a few `git cat-file --batch`, or
-// the in-process reader), keyed by path. A path the commit does not hold
+// FilesAt reads paths at commit in bulk (a few `git cat-file --batch` by
+// blob id, blobids.go, or the in-process reader), keyed by path. A path the commit does not hold
 // is left out; a blobless clone fetches the blobs it lacks in one request
 // per chunk (readBlobsBy).
 func (b *Backend) FilesAt(ctx context.Context, commit string, paths []string) (map[string][]byte, error) {

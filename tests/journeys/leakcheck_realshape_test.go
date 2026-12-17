@@ -44,6 +44,16 @@ package journeys
 // listed its tables with its own git processes, 404 for one check. The
 // git-reading build now stays within 3 s and jShapeFallbackGits processes,
 // and no git call is made per folder.
+//
+// devco:D-1117 (hunt H-381): the laptop still took 10.9 s for the first
+// check right after an upgrade (6.8 s with only the leak index emptied)
+// while this machine took 0.5 s, so a wall-time budget here never saw it.
+// The full build named each of the ~10,000 notes "<commit>:<path>" and
+// git walked the trees again for every one; it now reads them by blob
+// id. The store carries two big batch commits (a re-signed history), a
+// step checks the first check after an upgrade (lore installed again at
+// a new path) in both git modes, and the full builds hold CPU budgets
+// (git's included) and git-process caps beside the wall time.
 
 import (
 	"bufio"
@@ -68,6 +78,13 @@ const (
 	jShapeCommits = 10600
 	jShapeLayers  = 150 // open layer refs; jShapeTrash more trashed ones
 	jShapeTrash   = 70
+	// jShapeBatches is how many of the commits are big batch commits that
+	// rewrite every third note written so far (a re-signed history),
+	// devco:D-1117
+	jShapeBatches = 2
+	// jShapeSeedUpdated is the updated_at of the seed notes, which a batch
+	// commit's version changes
+	jShapeSeedUpdated = "2026-01-05T09:00:00.000000000Z"
 	// jShapeBudget is H-370's budget for one check, warm or cold.
 	jShapeBudget = 2 * time.Second
 	// jShapeFullBudget is H-374's budget for a full build of the leak index
@@ -94,6 +111,22 @@ const (
 	// folders of the store: the one listing of every folder's marker
 	// (lore 0.1.96: one call per folder and table).
 	jShapeFolderCalls = 1
+	// jShapeFullCPU and jShapeFullGitCPU are the CPU time (git's
+	// included) the first check with an empty leak index may spend, read
+	// in process and with git reading (H-381: lore 0.1.98 read the ~10,000
+	// notes by path, 2.4 s and 2.7 s; 1.6 s and 1.8 s since).
+	jShapeFullCPU    = 2 * time.Second
+	jShapeFullGitCPU = 2300 * time.Millisecond
+	// jShapeUpgradeCPU is the CPU time the first check after an upgrade
+	// may spend in either git mode: the full build plus the store history
+	// check the new binary replays (lore 0.1.98: 5.2-5.8 s; 3.7-3.9 s since).
+	jShapeUpgradeCPU = 4500 * time.Millisecond
+	// jShapeUpgradeGits and jShapeUpgradeFallbackGits cap that check's git
+	// processes, in process and with git reading: a fixed few per store
+	// clone, whatever the number of folders, notes or layers (measured 9
+	// and 85).
+	jShapeUpgradeGits         = 12
+	jShapeUpgradeFallbackGits = 90
 	// jShapeWarmGits is how many git processes a warm commit-msg check may
 	// start: the store clone's status and the repo's config listing.
 	jShapeWarmGits = 2
@@ -142,6 +175,16 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		}
 	}
 
+	// cpuWithin holds a check's CPU time (user and system, its git
+	// children included) under bar: what a slower laptop pays as wall
+	// time for the same work, where this machine's wall time says little
+	// (H-381: 0.5 s here, 10.9 s on a laptop)
+	cpuWithin := func(what string, cpu, bar time.Duration) {
+		t.Helper()
+		if bar = testtime.SpeedBar(bar); cpu > bar {
+			t.Errorf("%s spent %s of CPU on a store of %d commits and %d layer refs, want under %s", what, cpu, jShapeCommits, jShapeLayers+jShapeTrash, bar)
+		}
+	}
 	withinFull := func(what string, took time.Duration) {
 		t.Helper()
 		if bar := testtime.SpeedBar(jShapeFullBudget); took > bar {
@@ -283,6 +326,9 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		r.OK(t)
 		withinFull("the first lore check leaks --commit-msg with an empty leak index cache", full)
 		wantFullBuild(line, "no kept index")
+		// H-381: and its CPU, git's included (a laptop pays it as wall time)
+		cpuWithin("the first lore check leaks --commit-msg with an empty leak index cache", r.CPU, jShapeFullCPU)
+		fullCPU := r.CPU
 
 		// the same build with git itself reading (where the in-process
 		// reader declines): the notes come from one listing of the clone,
@@ -323,8 +369,42 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 			t.Errorf("a check with git reading ran %d git calls naming folders of the store, want at most %d (one per store clone, not per folder):\n  %s",
 				len(perFolder), jShapeFolderCalls, strings.Join(perFolder, "\n  "))
 		}
-		t.Logf("H-376 git reading: %s, %d git processes", gitReading, gits)
-		t.Logf("H-374 full build of the leak index on %d commits, %d layer refs: %s (%s)", jShapeCommits, jShapeLayers+jShapeTrash, full, line)
+		cpuWithin("the first lore check leaks --commit-msg with an empty leak index cache, git reading", r.CPU, jShapeFullGitCPU)
+		t.Logf("H-376 git reading: %s, %s CPU, %d git processes", gitReading, r.CPU, gits)
+		t.Logf("H-374 full build of the leak index on %d commits, %d layer refs: %s, %s CPU (%s)", jShapeCommits, jShapeLayers+jShapeTrash, full, fullCPU, line)
+	})
+
+	// H-381 (devco:D-1117): right after an upgrade every kept file named
+	// for the old binary is stale (the leak index, the store history
+	// checks, the folder caches), and the first check paid for all of
+	// them: 10.9 s on a laptop (6.8 s with only the leak index emptied)
+	// while this machine took 0.5 s. Wall time here says little about a
+	// laptop, so the step also holds the check's CPU time (its git
+	// children included) and its git processes, in both git modes.
+	w.Step("day3/the-first-check-after-an-upgrade-stays-within-3s", func() {
+		for _, gitReading := range []bool{false, true} {
+			jShapeUpgrade(t, w)
+			if err := os.RemoveAll(lap.LorePath("cache", "leakindex")); err != nil {
+				t.Fatal(err)
+			}
+			if gitReading {
+				lap.SetEnv(jShapeGitFastEnv, "0")
+			}
+			r, took, line := traceCheck(fmt.Sprintf("Fix the checkout page after the upgrade (git reading %v)", gitReading))
+			lap.SetEnv(jShapeGitFastEnv, "")
+			r.OK(t)
+			wantFullBuild(line, "no kept index")
+			what := fmt.Sprintf("the first lore check leaks --commit-msg after an upgrade (git reading %v)", gitReading)
+			withinFull(what, took)
+			cpuWithin(what, r.CPU, jShapeUpgradeCPU)
+			if limit := map[bool]int{false: jShapeUpgradeGits, true: jShapeUpgradeFallbackGits}[gitReading]; gits > limit {
+				t.Errorf("%s started %d git processes, want at most %d", what, gits, limit)
+			}
+			t.Logf("H-381 first check after an upgrade (git reading %v): %s wall, %s CPU, %d git processes", gitReading, took, r.CPU, gits)
+			if os.Getenv("LORE_JOURNEY_GITLOG") != "" {
+				t.Logf("stderr:\n%s", r.Stderr)
+			}
+		}
 	})
 
 	// H-376 (devco:D-1112): a laptop that reaches the store through an ssh
@@ -530,18 +610,33 @@ func jShapeHistory(t *testing.T, dir string, seeds map[string]string) {
 		at += 180
 	}
 	first := true
+	text := map[int]string{} // each note's latest text, for the batch commits
 	for i := range jShapeCommits {
 		from := ""
 		if first {
 			from = "refs/heads/main^0"
 			first = false
 		}
+		if i > 0 && i%(jShapeCommits/(jShapeBatches+1)) == 0 {
+			// devco:D-1117 (hunt H-381): a big batch commit, as a store's
+			// re-signing writes: every third note so far, its text kept
+			batch := map[string]string{}
+			for n, tx := range text {
+				if n%3 == 0 {
+					p, body := rowAt(folders[n%len(folders)], n, tx)
+					batch[p] = strings.Replace(body, jShapeSeedUpdated, fmt.Sprintf("2026-02-%02dT09:00:00.000000000Z", i%28+1), 1)
+				}
+			}
+			commit("refs/heads/main", "", "lore: re-sign the store's history", batch)
+			continue
+		}
 		n, verb := i, "add"
 		if i%10 == 9 {
 			n, verb = i/2, "edit" // an edit of an earlier note
 		}
 		f := folders[n%len(folders)]
-		p, body := rowAt(f, n, fmt.Sprintf("imported note %d: the nightly billing worker retries the export queue before deploy %d of %s (rev %d)", n, n, f, i))
+		text[n] = fmt.Sprintf("imported note %d: the nightly billing worker retries the export queue before deploy %d of %s (rev %d)", n, n, f, i)
+		p, body := rowAt(f, n, text[n])
 		commit("refs/heads/main", from, "lore: memory "+verb, map[string]string{p: body})
 	}
 	repoKeys := []string{branchlayer.RepoKey("github.com/acme-co/app"), branchlayer.RepoKey("github.com/acme-co/web"), branchlayer.RepoKey("github.com/acme-co/api")}
@@ -564,4 +659,20 @@ func jShapeHistory(t *testing.T, dir string, seeds map[string]string) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("git fast-import: %v: %s", err, stderr.String())
 	}
+}
+
+// jShapeUpgrade installs the lore under test again at a new path, with a
+// new modification time, and runs w on it: what an upgrade leaves behind
+// (every file kept for the old binary is stale, the leak index included).
+func jShapeUpgrade(t *testing.T, w *World) {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "lore")
+	raw, err := os.ReadFile(loreBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.Bin = bin
 }

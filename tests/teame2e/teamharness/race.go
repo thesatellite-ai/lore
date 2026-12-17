@@ -33,7 +33,7 @@ func (w *World) Simultaneously(ps ...*Pending) []Result {
 		if p.started != nil {
 			w.T.Fatalf("start lore %v: %v", p.args, p.started)
 		}
-		out[i] = w.finish(w.Bin, p.args, errs[i], p.out.String(), p.errb.String())
+		out[i] = w.finish(w.Bin, p.args, errs[i], p.out.String(), p.errb.String(), p.cmd.ProcessState)
 	}
 	return out
 }

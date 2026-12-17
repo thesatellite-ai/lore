@@ -64,7 +64,7 @@ func (b *Backend) readBlobsBy(ctx context.Context, names []string, bulk bool) (m
 	if partial {
 		env = []string{noLazyFetchEnv}
 	}
-	missing, err := b.catBatch(ctx, names, env, bulk, out)
+	missing, err := b.catBatchByID(ctx, names, env, bulk, out) // blobids.go: a bulk read by blob id
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func (b *Backend) readBlobsBy(ctx context.Context, names []string, bulk bool) (m
 			if err := b.fetchMissing(ctx, oids); err != nil {
 				return nil, err
 			}
-			if missing, err = b.catBatch(ctx, again, env, bulk, out); err != nil {
+			if missing, err = b.catBatchByID(ctx, again, env, bulk, out); err != nil {
 				return nil, err
 			}
 		} else {

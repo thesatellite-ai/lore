@@ -274,7 +274,7 @@ func (a *Actor) LoreFor(dir string, d time.Duration, args ...string) (r Result, 
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	stopped, err := runWithDeadline(cmd, d)
-	return a.w.finish(a.w.Bin, args, err, out.String(), errb.String()), stopped
+	return a.w.finish(a.w.Bin, args, err, out.String(), errb.String(), cmd.ProcessState), stopped
 }
 
 // LoreStdin is Lore with stdin fed to lore: an agent hook command

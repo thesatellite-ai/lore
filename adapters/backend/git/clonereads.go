@@ -16,7 +16,7 @@ package git
 //
 // Now, when the clone's reads cost a process (byProcess):
 //
-//	listing at a commit   ONE `git ls-tree -r --name-only <commit>`; every
+//	listing at a commit   ONE `git ls-tree -r <commit>`; every
 //	                      listing of a folder or a table at that commit
 //	                      is cut from it, in git's own order
 //	diff between commits  ONE `git diff --name-status --no-renames <a> <b>`;
@@ -54,6 +54,10 @@ type cloneReads struct {
 	listAt string
 	list   []string
 	under  map[string][]int
+	// blobs are the blob ids of list's files at listAt, by path (a
+	// submodule or other non-blob entry has none): a bulk read of
+	// "<listAt>:<path>" names asks git for these ids instead (blobids.go)
+	blobs map[string]string
 	// tooBig are commits whose listing was past cloneListMax.
 	tooBig map[string]bool
 	// diffFrom..diffTo is the commit pair diff (name-status fields) was
@@ -158,11 +162,16 @@ func fileKey(p string) string { return "\x00" + p }
 // keepListing reads the clone's whole listing at commit into cr (cr.mu
 // held). A listing past cloneListMax marks the commit too big instead.
 func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string) error {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", "--name-only", commit}})
+	// with each file's object id (devco:D-1117): the same one listing
+	// also turns a bulk read's paths into blob ids (blobids.go)
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", commit}})
 	if err != nil {
 		return errs.Wrap(errs.Internal, "git: list the clone's files", err)
 	}
-	files := splitZ(out)
+	files, blobs, ok := parseTreeEntries(out)
+	if !ok {
+		return errs.New(errs.Internal, "git: unexpected ls-tree output")
+	}
 	if len(files) > cloneListMax {
 		if cr.tooBig == nil {
 			cr.tooBig = map[string]bool{}
@@ -182,7 +191,7 @@ func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string
 			under[d] = append(under[d], i)
 		}
 	}
-	cr.listAt, cr.list, cr.under = commit, files, under
+	cr.listAt, cr.list, cr.under, cr.blobs = commit, files, under, blobs
 	return nil
 }
 
