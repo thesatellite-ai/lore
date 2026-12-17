@@ -1101,15 +1101,13 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		for _, p := range paths {
 			listed[p] = true
 		}
-		for p := range auth.held {
+		for p, rel := range auth.heldIn(b.folder).held { // this folder's own (devco:D-1116)
 			blob := auth.trusted[p]
 			if blob == "" || listed[p] || (hinted && !slices.Contains(tables, row.Table(tableOfPath(p)))) {
 				continue
 			}
-			if rel, ok := b.folder.FileRel(p); ok {
-				names = append(names, blob)
-				rels[blob], roots[blob] = rel, p
-			}
+			names = append(names, blob)
+			rels[blob], roots[blob] = rel, p
 		}
 	}
 	// round-6 follow-up: a row held back after the cache already took it
