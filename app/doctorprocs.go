@@ -114,5 +114,8 @@ func paceDoctorGC(args []string, getenv func(string) string) (percent bool, limi
 		followLiveHeap(doctorMemLimit) // gcfollow.go: a big store's doctor gets room above what it keeps (H-280)
 		limit = true
 	}
+	// gcbuild.go (H-394): after a cache build from nothing, doctor's checks
+	// get as much room as the heap keeps (no build, nothing changes)
+	keepBuildRoom.Store(percent && limit)
 	return percent, limit
 }

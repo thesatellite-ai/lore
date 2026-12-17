@@ -43,15 +43,28 @@ func TestCapDoctorProcs(t *testing.T) {
 func TestPaceDoctorGC(t *testing.T) {
 	prev := debug.SetGCPercent(gcPercent)
 	prevLimit := debug.SetMemoryLimit(gcLimit)
-	prevFloor := heapFloor.Load()
-	t.Cleanup(func() { debug.SetGCPercent(prev); debug.SetMemoryLimit(prevLimit); heapFloor.Store(prevFloor) })
+	prevFloor, prevKeep := heapFloor.Load(), keepBuildRoom.Load()
+	t.Cleanup(func() {
+		debug.SetGCPercent(prev)
+		debug.SetMemoryLimit(prevLimit)
+		heapFloor.Store(prevFloor)
+		keepBuildRoom.Store(prevKeep)
+	})
 	none := func(string) string { return "" }
-	reset := func() { debug.SetGCPercent(gcPercent); heapFloor.Store(0); debug.SetMemoryLimit(gcLimit) }
+	reset := func() {
+		debug.SetGCPercent(gcPercent)
+		heapFloor.Store(0)
+		debug.SetMemoryLimit(gcLimit)
+		keepBuildRoom.Store(false)
+	}
 
 	for _, args := range [][]string{{"doctor"}, {"--json", "doctor", "run", "--all"}} {
 		reset()
 		if p, l := paceDoctorGC(args, none); !p || !l {
 			t.Fatalf("lore %v: GC pace set %v, memory limit set %v", args, p, l)
+		}
+		if !keepBuildRoom.Load() {
+			t.Fatalf("lore %v: a cache build's room does not stay after the build (H-394)", args)
 		}
 		if got := debug.SetGCPercent(gcPercent); got != doctorGCPercent {
 			t.Fatalf("lore %v: GC percent %d, want %d", args, got, doctorGCPercent)
@@ -61,12 +74,12 @@ func TestPaceDoctorGC(t *testing.T) {
 		}
 	}
 	reset()
-	if p, l := paceDoctorGC([]string{"memory", "list"}, none); p || l || debug.SetGCPercent(gcPercent) != gcPercent || debug.SetMemoryLimit(-1) != gcLimit {
+	if p, l := paceDoctorGC([]string{"memory", "list"}, none); p || l || debug.SetGCPercent(gcPercent) != gcPercent || debug.SetMemoryLimit(-1) != gcLimit || keepBuildRoom.Load() {
 		t.Fatal("lore memory list: GC pace changed, want the CLI's")
 	}
 	reset()
 	env := map[string]string{"GOGC": "300", "GOMEMLIMIT": "1GiB"}
-	if p, l := paceDoctorGC([]string{"doctor"}, func(k string) string { return env[k] }); p || l {
+	if p, l := paceDoctorGC([]string{"doctor"}, func(k string) string { return env[k] }); p || l || keepBuildRoom.Load() {
 		t.Fatal("GOGC or GOMEMLIMIT in the environment overridden")
 	}
 	if debug.SetMemoryLimit(-1) != gcLimit {

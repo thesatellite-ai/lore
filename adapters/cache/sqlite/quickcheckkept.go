@@ -54,14 +54,22 @@ var quickChecksRun int64
 // quickCheckMaxAge, is not read again.
 func QuickCheckKept(ctx context.Context, path, keep string) (string, error) {
 	before, beforeWAL, ok := fileState(path)
-	if keep == "" || !ok {
-		return quickCheckCounted(ctx, path)
-	}
 	abs, err := filepath.Abs(path)
-	if err != nil {
+	if !ok || err != nil {
 		return quickCheckCounted(ctx, path)
 	}
 	now := time.Now()
+	if freshAsWritten(abs, before, beforeWAL) {
+		// freshfile.go: this process made the file and alone wrote it, and
+		// it is still as written: nothing to recheck (H-394)
+		if keep != "" {
+			keepQuickCheck(keep, abs, keptCheck{File: before, WAL: beforeWAL, At: now.Unix()})
+		}
+		return QuickCheckOK, nil
+	}
+	if keep == "" {
+		return quickCheckCounted(ctx, path)
+	}
 	quickCheckKeep.Lock()
 	k, found := readQuickChecks(keep)[abs]
 	quickCheckKeep.Unlock()
@@ -74,18 +82,23 @@ func QuickCheckKept(ctx context.Context, path, keep string) (string, error) {
 	}
 	// kept only when the file did not change while it was read
 	if after, afterWAL, ok := fileState(path); ok && after == before && afterWAL == beforeWAL {
-		quickCheckKeep.Lock()
-		defer quickCheckKeep.Unlock()
-		all := readQuickChecks(keep)
-		for p := range all {
-			if _, serr := os.Stat(p); serr != nil {
-				delete(all, p) // a removed cache's answer goes with it
-			}
-		}
-		all[abs] = keptCheck{File: before, WAL: beforeWAL, At: now.Unix()}
-		writeQuickChecks(keep, all)
+		keepQuickCheck(keep, abs, keptCheck{File: before, WAL: beforeWAL, At: now.Unix()})
 	}
 	return res, nil
+}
+
+// keepQuickCheck keeps k as the ok answer of the file at abs in keep.
+func keepQuickCheck(keep, abs string, k keptCheck) {
+	quickCheckKeep.Lock()
+	defer quickCheckKeep.Unlock()
+	all := readQuickChecks(keep)
+	for p := range all {
+		if _, serr := os.Stat(p); serr != nil {
+			delete(all, p) // a removed cache's answer goes with it
+		}
+	}
+	all[abs] = k
+	writeQuickChecks(keep, all)
 }
 
 // quickCheckCounted is QuickCheck, counted in quickChecksRun.

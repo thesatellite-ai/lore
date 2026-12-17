@@ -451,8 +451,12 @@ func (p *plan) addFTS() error {
 	for i := range names {
 		many[i] = "json_extract(j.value, '$[" + strconv.Itoa(i) + "]')"
 	}
+	// jsonb_each (bug hunt H-394, devco:D-1132): each row's array stays in
+	// SQLite's binary form for the json_extract calls on it; json_each gave
+	// it back as text, parsed again per row (a third of the FTS batch's JSON
+	// work); the cells read the same
 	p.sql.ftsInsertMany = "INSERT INTO " + fq + " (rowid, " + strings.Join(names, ", ") + ") SELECT t." + typedRowidCol + ", " + strings.Join(many, ", ") +
-		" FROM json_each(?1) AS j JOIN " + tq + ` AS t ON t."` + colSource + `" = json_extract(j.value, '$[1]') AND t."` + colID + `" = json_extract(j.value, '$[0]')`
+		" FROM jsonb_each(?1) AS j JOIN " + tq + ` AS t ON t."` + colSource + `" = json_extract(j.value, '$[1]') AND t."` + colID + `" = json_extract(j.value, '$[0]')`
 	p.objects = append(p.objects, dbObject{Type: objFTS, Name: p.fts})
 	return nil
 }

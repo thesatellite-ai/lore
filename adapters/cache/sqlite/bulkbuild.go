@@ -150,6 +150,14 @@ func recordFillWrites(ctx context.Context, tx *sql.Tx, writes int64) error {
 // metadata copy refilled and the generation moved by the fill's recorded
 // writes (at least one), then clears tblDeferred.
 func finishDeferred(ctx context.Context, tx *sql.Tx) error {
+	return finishDeferredFrom(ctx, tx, "")
+}
+
+// finishDeferredFrom is finishDeferred whose metadata refill reads `_rows`
+// through read-only connections to the file at path (rowmetarefill.go);
+// "" reads it in tx. Only a transaction that wrote no `_rows` row before
+// passes a path: FinishBuild's own.
+func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string) error {
 	rs, err := tx.QueryContext(ctx, `SELECT name, sql FROM "`+tblDeferred+`" ORDER BY name`)
 	if err != nil {
 		if isMissingTable(err) {
@@ -195,6 +203,12 @@ func finishDeferred(ctx context.Context, tx *sql.Tx) error {
 	}
 	if triggers {
 		for _, q := range append(slices.Clone(rowMetaSrcDDL), rowsGenTriggers...) {
+			if q == qRowMetaSrcRefill {
+				if err := refillRowMetaSrc(ctx, tx, path); err != nil {
+					return err
+				}
+				continue
+			}
 			if _, err := tx.ExecContext(ctx, q); err != nil {
 				return dbErr("restore row triggers", err)
 			}
@@ -236,7 +250,9 @@ const qRowsGenAdd = `INSERT INTO "` + tblRowsGen + `" (id, n) VALUES (1, ?) ON C
 // finishBuildLocked is FinishBuild with c.mu held.
 func (c *Cache) finishBuildLocked(ctx context.Context) error {
 	err := c.inTx(ctx, func(tx *sql.Tx) error {
-		if err := finishDeferred(ctx, tx); err != nil {
+		// its own transaction, which writes no `_rows` row before the
+		// refill: the refill may read the file's last commit in parallel
+		if err := finishDeferredFrom(ctx, tx, c.writes.path); err != nil {
 			return err
 		}
 		c.deferring = false // before the commit, which stamps the file again

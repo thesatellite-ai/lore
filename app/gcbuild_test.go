@@ -59,6 +59,65 @@ func TestCacheBuildPaceGivesRoom(t *testing.T) {
 	}
 }
 
+// TestDoctorKeepsRoomAfterItsBuild is devco:D-1132 (bug hunt H-394): in
+// lore doctor, once its cache build from nothing ends, the percent pace is
+// back and the soft limit follows afterBuildLimitFor (as much room as the
+// heap keeps) instead of the floor that left the checks after a 1.26M-row
+// build ~30 MB of room. Another command gets its own pace back
+// (TestCacheBuildPaceGivesRoom). Not parallel: the GC settings are the
+// process's.
+func TestDoctorKeepsRoomAfterItsBuild(t *testing.T) {
+	const floor = 48 << 20
+	followForTest(t, floor) // percent pace 100
+	prevKeep, prevBuilt := keepBuildRoom.Load(), builtFromNothing.Load()
+	keepBuildRoom.Store(true)
+	builtFromNothing.Store(false)
+	t.Cleanup(func() {
+		keepBuildRoom.Store(prevKeep)
+		builtFromNothing.Store(prevBuilt)
+	})
+	kept := keep(40 << 20) // just under the floor, like the 1.26M-row doctor's ~160 MB under 192
+	end := beginCacheBuild()
+	end()
+	if p := gcPercentNow(); p != 100 || cacheBuilding.Load() {
+		t.Fatalf("doctor after its build: percent pace %d (building %v), want the command's 100 back", p, cacheBuilding.Load())
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond) // the follower runs after the collection
+		live, _ := liveHeap()
+		limit, want := debug.SetMemoryLimit(-1), afterBuildLimitFor(live, floor, 100)
+		if limit == want && want >= 2*live && want > limitFor(live, floor) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("doctor after its build: soft limit %d MB over %d MB kept, want %d MB (the floor's %d MB leaves little room)", limit>>20, live>>20, want>>20, limitFor(live, floor)>>20)
+		}
+	}
+	runtime.KeepAlive(kept)
+}
+
+// TestAfterBuildLimitFor: never below the command's own limit, never below
+// its percent pace's target; with the percent pace off, its own.
+func TestAfterBuildLimitFor(t *testing.T) {
+	for _, c := range []struct {
+		live, floor int64
+		percent     int
+		want        int64
+	}{
+		{160 << 20, 192 << 20, 100, 320 << 20},
+		{50 << 20, 192 << 20, 100, 192 << 20},
+		{600 << 20, 192 << 20, 100, 1200 << 20},
+		{160 << 20, 192 << 20, -1, 200 << 20},
+		{160 << 20, 192 << 20, 50, 240 << 20},
+	} {
+		if got := afterBuildLimitFor(c.live, c.floor, c.percent); got != c.want {
+			t.Errorf("afterBuildLimitFor(%d MB, %d MB, %d) = %d MB, want %d MB", c.live>>20, c.floor>>20, c.percent, got>>20, c.want>>20)
+		}
+	}
+}
+
 // TestBuildLimitFor: a build's room is twice the kept heap, between
 // minBuildRoom and cacheBuildRoom, and never less than the command's own
 // pace (its soft limit or its GOGC target, whichever is lower).

@@ -123,6 +123,11 @@ type Cache struct {
 	// bulkAny lets an Apply of any size start a bulk fill (a test's
 	// setting: its batches are smaller than bulkMinRows)
 	bulkAny bool
+	// createdHere: this handle's open created the file, and no other
+	// connection has written it since (freshfile.go); createdVersion is
+	// the connection's PRAGMA data_version when the open made the file
+	createdHere    bool
+	createdVersion int64
 }
 
 var _ store.Cache = (*Cache)(nil)
@@ -153,9 +158,21 @@ func openCache(ctx context.Context, path string, reg *schema.Registry, exp Expan
 	if c := takeHandle(ctx, path, reg, exp, free); c != nil {
 		return c, nil // handlepool.go: the read server kept this file's handle (devco:D-890)
 	}
+	_, statErr := os.Lstat(path)
+	created := errors.Is(statErr, fs.ErrNotExist)
 	dropOrphanWAL(path)
 	seedFromTemplate(ctx, path, reg, exp)
-	return openFile(ctx, path, reg, exp, free)
+	c, err := openFile(ctx, path, reg, exp, free)
+	if err != nil || !created {
+		return c, err
+	}
+	// freshfile.go: a file this open made is sound as this process writes
+	// it, until another connection writes it too
+	if v, verr := connDataVersion(ctx, c); verr == nil {
+		c.createdHere, c.createdVersion = true, v
+		c.noteFresh(ctx, c.stamped) // the open's own commit (init) stamped it
+	}
+	return c, nil
 }
 
 // walSuffixes are the files SQLite keeps beside a cache file in WAL mode.
@@ -806,6 +823,9 @@ func (c *Cache) Close() error {
 		return nil
 	}
 	c.closed = true
+	// freshfile.go: a commit by another connection since the last stamp
+	// ends the note before restamp could take that file's look as ours
+	c.noteFresh(context.Background(), c.stamped)
 	if err := c.db.Close(); err != nil {
 		return dbErr("close", err)
 	}

@@ -35,6 +35,36 @@ const (
 // follower (gcfollow.go) then sets buildLimitFor.
 var cacheBuilding atomic.Bool
 
+// keepBuildRoom makes a command that built a cache from nothing keep, for
+// the rest of its run, a soft limit no lower than its percent pace's own
+// target (afterBuildLimitFor: GOGC 100, as much room as the heap keeps)
+// once the last build ends; the build's percent pace and cores go back.
+// Set for lore doctor (paceDoctorGC). Why (bug hunt H-394, devco:D-1132):
+// after the first doctor's build from nothing a 1.26M-row store kept
+// ~160 MB, just under doctor's 192 MiB floor, so the limit left ~30 MB of
+// room while its checks read every row file of the folders the repo does
+// not attach and every row's writer fields: the collector ran every few
+// dozen MB allocated and took 40-80% of doctor's four cores for the last
+// ~45 s. The whole build's room (buildLimitFor) also ended the collector's
+// work, but kept ~150 MB more beside the git grep of the writer scan,
+// which put lore and its git over 1.5 GB.
+var keepBuildRoom atomic.Bool
+
+// builtFromNothing is set when the last cache build of a keepBuildRoom
+// command ended: the follower then sets afterBuildLimitFor.
+var builtFromNothing atomic.Bool
+
+// afterBuildLimitFor is the soft memory limit after a keepBuildRoom
+// command's build: its own (limitFor), never below what its percent pace
+// would allow (live plus percent of it; -1: off, its own alone).
+func afterBuildLimitFor(live, floor int64, percent int) int64 {
+	own := limitFor(live, floor)
+	if percent < 0 {
+		return own
+	}
+	return max(own, live+live*int64(percent)/100)
+}
+
 // buildPace counts the builds running and keeps the GOGC to put back.
 var buildPace struct {
 	sync.Mutex
@@ -99,6 +129,12 @@ func beginCacheBuildPace(procs func()) (end func()) {
 		if buildPace.running == 0 {
 			cacheBuilding.Store(false)
 			debug.SetGCPercent(buildPace.percent)
+			if keepBuildRoom.Load() {
+				builtFromNothing.Store(true)
+				if live, ok := liveHeap(); ok { // the room from now, not after the next collection
+					debug.SetMemoryLimit(afterBuildLimitFor(live, heapFloor.Load(), buildPace.percent))
+				}
+			}
 		}
 	})
 }

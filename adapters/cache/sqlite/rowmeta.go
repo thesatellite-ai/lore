@@ -77,9 +77,18 @@ var rowMetaSrcDDL = []string{
 	`CREATE TRIGGER "_row_meta_src_ins" AFTER INSERT ON "` + tblRows + `" BEGIN ` + rowMetaSrcPut("NEW") + ` END`,
 	`CREATE TRIGGER "_row_meta_src_upd" AFTER UPDATE ON "` + tblRows + `" BEGIN DELETE FROM "` + tblRowMetaSrc + `" WHERE source = OLD.source AND tbl = OLD.tbl AND id = OLD.id; ` + rowMetaSrcPut("NEW") + ` END`,
 	`CREATE TRIGGER "_row_meta_src_del" AFTER DELETE ON "` + tblRows + `" BEGIN DELETE FROM "` + tblRowMetaSrc + `" WHERE source = OLD.source AND tbl = OLD.tbl AND id = OLD.id; END`,
-	`DELETE FROM "` + tblRowMetaSrc + `"`,
-	`INSERT INTO "` + tblRowMetaSrc + `" (source, tbl, id, meta) SELECT r.source, r.tbl, r.id, json_extract(r.doc, '$.meta') FROM "` + tblRows + `" r WHERE ` + rowMetaLive("r"),
+	qRowMetaSrcClear,
+	qRowMetaSrcRefill,
 }
+
+// qRowMetaSrcClear and qRowMetaSrcRefill are the refill rowMetaSrcDDL ends
+// with; qRowMetaSrcCopy is the refill's reading alone, over a range of
+// `_rows`' rowids (a bulk fill's end reads in parallel: rowmetarefill.go).
+var (
+	qRowMetaSrcClear  = `DELETE FROM "` + tblRowMetaSrc + `"`
+	qRowMetaSrcRefill = `INSERT INTO "` + tblRowMetaSrc + `" (source, tbl, id, meta) SELECT r.source, r.tbl, r.id, json_extract(r.doc, '$.meta') FROM "` + tblRows + `" r WHERE ` + rowMetaLive("r")
+	qRowMetaSrcCopy   = `SELECT r.source, r.tbl, r.id, json_extract(r.doc, '$.meta') FROM "` + tblRows + `" r WHERE r.rowid BETWEEN ? AND ? AND ` + rowMetaLive("r") + ` ORDER BY r.rowid`
+)
 
 // rowMetaValueCols are the row_meta columns a masked lens hides for a
 // sensitive key (3.20: entity, key and scope stay readable).

@@ -112,6 +112,8 @@ func afterGC(s *gcSentinel) {
 	if live, ok := liveHeap(); ok {
 		if cacheBuilding.Load() {
 			debug.SetMemoryLimit(buildLimitFor(live, floor, buildPercent())) // gcbuild.go: a cache build's room (H-284)
+		} else if builtFromNothing.Load() {
+			debug.SetMemoryLimit(afterBuildLimitFor(live, floor, buildPercent())) // gcbuild.go: doctor after its build (H-394)
 		} else {
 			debug.SetMemoryLimit(limitFor(live, floor))
 		}
