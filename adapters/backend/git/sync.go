@@ -86,6 +86,17 @@ func (b *Backend) syncClone(ctx context.Context, o SyncOptions) (rep store.SyncR
 		return store.SyncReport{}, err
 	}
 	defer func() { err = releaseKeep(err, lock) }()
+	if b.settledClone(ctx, o) {
+		// another folder of this clone synced it earlier in this run and
+		// left nothing waiting; the clone is as that sync left it, so this
+		// folder has nothing to merge, send or count (devco:D-1128)
+		return store.SyncReport{Folder: b.folder.Name(), Clone: b.work}, nil
+	}
+	defer func() {
+		if err == nil {
+			b.keepSettled(ctx, o, rep)
+		}
+	}()
 	if err = b.recoverMerge(ctx); err != nil {
 		return store.SyncReport{}, err
 	}
@@ -440,6 +451,9 @@ func (b *Backend) countRows(ctx context.Context, from, to string) (map[string]in
 
 // isAncestor reports whether commit a is an ancestor of (or equal to) b.
 func (b *Backend) isAncestor(ctx context.Context, a, c string) (bool, error) {
+	if a == c && b.knownCommit(a) {
+		return true, nil // a commit is its own ancestor (devco:D-1128: no git process)
+	}
 	_, err := b.git.run(ctx, call{dir: b.work, args: []string{"merge-base", "--is-ancestor", a, c}})
 	if err == nil {
 		return true, nil
@@ -987,4 +1001,68 @@ func (b *Backend) mergeAttributes() (string, error) {
 		return "", errs.FileIO("write", p, err)
 	}
 	return filepath.ToSlash(p), nil
+}
+
+// settledClone reports whether another folder's sync of b's clone earlier
+// in this run (a setup or sync run, WithGitSetUp) left it settled and
+// nothing moved since: its HEAD and tracking tip, read from the clone's
+// ref files, are the ones that sync left, and that sync sent the branch
+// layers when this one would (o.NoPush off). It never answers for a sync
+// that fetches again (no reused fetch) or repairs, nor where the ref files
+// cannot answer.
+//
+// Why: lore sync syncs each folder of a store, and each folder's sync of
+// the one clone asked git again what the first had settled: whether a
+// merge was cut short, the hand edits, the tips, the merge base, the
+// layers, the counts: ~10 git processes a folder, ~200 on a store of 21
+// folders where git itself reads (devco:D-1128, bug hunt H-390).
+func (b *Backend) settledClone(ctx context.Context, o SyncOptions) bool {
+	run := setUpRunOf(ctx)
+	if run == nil || RepairAsked(ctx) || fetchedClone(ctx) != b.work {
+		return false
+	}
+	head, tracked, ok := b.settledTips()
+	if !ok {
+		return false
+	}
+	state := head + " " + tracked
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	kept := run.settled[filepath.Clean(b.work)]
+	return kept == state+" pushed" || (o.NoPush && kept == state+" fetched")
+}
+
+// keepSettled records, after a sync of b's clone in this run, the state
+// it left when nothing waits: no refusal, nothing held or waiting, not
+// offline, no repair, and HEAD at the remote's tip (settledClone).
+func (b *Backend) keepSettled(ctx context.Context, o SyncOptions, rep store.SyncReport) {
+	run := setUpRunOf(ctx)
+	if run == nil || RepairAsked(ctx) {
+		return
+	}
+	if rep.Offline || len(rep.Refused) > 0 || rep.Held != "" || rep.Waiting != "" || rep.Repair != "" {
+		return
+	}
+	head, tracked, ok := b.settledTips()
+	if !ok || head != tracked {
+		return // HEAD is not the tracking tip: commits wait
+	}
+	how := " pushed" // the layers went out too
+	if o.NoPush {
+		how = " fetched"
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	run.settled[filepath.Clean(b.work)] = head + " " + tracked + how
+}
+
+// settledTips are the clone's HEAD and tracking tip, read from its ref
+// files; ok is false when they cannot answer or the branch is unborn.
+func (b *Backend) settledTips() (head, tracked string, ok bool) {
+	head, hok := RefFromFiles(b.work, "HEAD")
+	tracked, tok := RefFromFiles(b.work, trackingRefNS+b.branch)
+	if !hok || !tok || head == "" {
+		return "", "", false
+	}
+	return head, tracked, true
 }

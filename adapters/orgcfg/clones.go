@@ -168,30 +168,43 @@ func (c Clones) Inspect(ctx context.Context, norm string) CloneInfo {
 
 // unpushed lists the local refs the store's tracking refs do not hold
 // (v0.1.17 Store.Unpushed): no tracking ref, or not an ancestor of it.
+//
+// The local refs and their tracking refs come from one `git for-each-ref`
+// per pair; only a ref whose tracking ref differs asks git again. Why:
+// lore sync and lore doctor inspect every store clone, and a `git
+// rev-parse` per lore ref was ~100 git processes on a store with 65
+// branch layers and their trash (devco:D-1128, bug hunt H-390).
 func (c Clones) unpushed(ctx context.Context, dir string) ([]string, error) {
 	out := []string{}
 	for _, pair := range unpushedPairs {
-		refs, err := c.git(ctx, "-C", dir, "for-each-ref", "--format=%(refname) %(objectname)", pair[0])
+		refs, err := c.git(ctx, "-C", dir, "for-each-ref", "--format=%(refname) %(objectname)", pair[0], pair[1])
 		if err != nil {
 			return nil, err
 		}
-		lines := strings.Split(strings.TrimSpace(refs), "\n")
+		tracked := map[string]string{}
+		var lines []string
+		for _, l := range strings.Split(strings.TrimSpace(refs), "\n") {
+			name, oid, ok := strings.Cut(l, " ")
+			switch {
+			case !ok:
+			case strings.HasPrefix(name, pair[1]):
+				tracked[name] = oid
+			case strings.HasPrefix(name, pair[0]):
+				lines = append(lines, l)
+			}
+		}
 		sort.Strings(lines)
 		for _, l := range lines {
-			name, oid, ok := strings.Cut(l, " ")
+			name, oid, _ := strings.Cut(l, " ")
+			tid, ok := tracked[pair[1]+strings.TrimPrefix(name, pair[0])]
 			if !ok {
-				continue
-			}
-			track := pair[1] + strings.TrimPrefix(name, pair[0])
-			tid, terr := c.git(ctx, "-C", dir, "rev-parse", "--verify", "--quiet", track)
-			if terr != nil {
 				out = append(out, name) // no tracking ref: never pushed
 				continue
 			}
-			if strings.TrimSpace(tid) == oid {
+			if tid == oid {
 				continue
 			}
-			if _, aerr := c.git(ctx, "-C", dir, "merge-base", "--is-ancestor", oid, strings.TrimSpace(tid)); aerr != nil {
+			if _, aerr := c.git(ctx, "-C", dir, "merge-base", "--is-ancestor", oid, tid); aerr != nil {
 				out = append(out, name)
 			}
 		}

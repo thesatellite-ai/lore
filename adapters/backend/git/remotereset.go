@@ -332,8 +332,8 @@ func (b *Backend) sharesHistory(ctx context.Context, h, remote string) (bool, er
 	if remote == "" {
 		return false, nil
 	}
-	if h == "" {
-		return true, nil
+	if h == "" || (h == remote && b.knownCommit(h)) {
+		return true, nil // a commit shares its own history (devco:D-1128: no git process)
 	}
 	_, err := b.git.run(ctx, call{dir: b.work, args: []string{"merge-base", h, remote}})
 	if err == nil {

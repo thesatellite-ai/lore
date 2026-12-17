@@ -416,6 +416,18 @@ func moveOrgFileURLs(raw []byte, old []string, newURL string) (out []byte, chang
 	return out, true, err
 }
 
+// trackingTip is the commit of branch's tracking ref in the clone dir,
+// read from git's ref files when they can answer (devco:D-1128: every
+// command reads the org file, ~5 times in one lore sync, a `git rev-parse`
+// each where git itself reads), else asked of git.
+func trackingTip(ctx context.Context, dir, branch string) (string, error) {
+	if oid, ok := gitbackend.RefFromFiles(dir, trackingRef(branch)); ok {
+		return oid, nil
+	}
+	track, err := gitRun(ctx, "-C", dir, "rev-parse", "--verify", "--quiet", trackingRef(branch)+"^{commit}")
+	return strings.TrimSpace(track), err
+}
+
 // orgFileKeyURL is a stores[] entry's url key in lore-org.yaml.
 const orgFileKeyURL = "url"
 
@@ -432,8 +444,7 @@ func orgFileTip(ctx context.Context, dir, branch string) (string, bool) {
 	if !ok {
 		return tip, ok
 	}
-	track, err := gitRun(ctx, "-C", dir, "rev-parse", "--verify", "--quiet", trackingRef(branch)+"^{commit}")
-	track = strings.TrimSpace(track)
+	track, err := trackingTip(ctx, dir, branch)
 	if err != nil || track == "" || track == tip {
 		return tip, true
 	}

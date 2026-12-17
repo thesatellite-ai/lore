@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
@@ -88,6 +89,10 @@ func fetchLocked(ctx context.Context, r Router, dir string, now time.Time, branc
 	if gitbackend.NoClone(ctx) && gitbackend.OriginAt(dir) == "" {
 		return errs.New(errs.StoreUnreachable, "orgcfg: the store at "+dir+" has no clone on this machine yet, and this run makes none (a dry run or a CI read)")
 	}
+	once, _ := ctx.Value(fetchOnceKey{}).(*fetchOnce)
+	if err, done := once.result(dir); done {
+		return err // fetched earlier in this resolution (devco:D-1128)
+	}
 	lctx, unlock, err := gitbackend.TryLockClone(ctx, dir, fetchLockWait)
 	if err != nil {
 		return err
@@ -95,8 +100,10 @@ func fetchLocked(ctx context.Context, r Router, dir string, now time.Time, branc
 	defer unlock()
 	before := gitbackend.TrackingTips(lctx, dir) // a read's: the store's sync takes this fetch (D-1029)
 	if err := fetch(lctx, r, dir); err != nil {
+		once.keep(dir, err)
 		return err
 	}
+	once.keep(dir, nil)
 	gitbackend.NoteFetched(ctx, dir, before)
 	clearNoAccess(dir) // D-726: the store answers this login again
 	want := recordFetch(lctx, r, dir, now)
@@ -111,6 +118,53 @@ func fetchLocked(ctx context.Context, r Router, dir string, now time.Time, branc
 		_ = gitbackend.FinishCheckout(lctx, dir, want) // best effort: the backend's next open does it too
 	}
 	return nil
+}
+
+// fetchOnceKey carries a fetchOnce on a context.
+type fetchOnceKey struct{}
+
+// fetchOnce is what one resolution of a repo's org situation (Gather)
+// fetched: each store clone's fetch result, by clone folder.
+//
+// Why: Gather asks the org stores for the repo's links once per spelling
+// of each remote, and lore sync asks with every store fetched again
+// (GitLinks.Always): each ask fetched every store again, two fetches and
+// two HEAD lookups of the one store in one lore sync, ~7 git processes
+// each (devco:D-1128, bug hunt H-390).
+type fetchOnce struct {
+	mu   sync.Mutex
+	done map[string]error
+}
+
+// withFetchOnce returns ctx for one resolution: a store it fetched is not
+// fetched again inside it.
+func withFetchOnce(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(fetchOnceKey{}).(*fetchOnce); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, fetchOnceKey{}, &fetchOnce{done: map[string]error{}})
+}
+
+// result is dir's fetch result in this resolution (done=false: not
+// fetched in it; nil once: never).
+func (o *fetchOnce) result(dir string) (error, bool) {
+	if o == nil {
+		return nil, false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	err, ok := o.done[dir]
+	return err, ok
+}
+
+// keep records dir's fetch result (nil once: nothing).
+func (o *fetchOnce) keep(dir string, err error) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.done[dir] = err
 }
 
 // fetchLockWait is how long fetchLocked waits for the store lock.

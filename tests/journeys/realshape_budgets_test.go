@@ -133,7 +133,10 @@ var jRSModes = []string{"in-process", "git"}
 // for the coordinator to file):
 //
 //   - F1 lore sync: on A with git reading 9-12 s wall, 10-15 s CPU, ~3,450
-//     git processes (B: ~450); in process 151-159 on A, 62-70 on B;
+//     git processes (B: ~450); in process 151-159 on A, 62-70 on B. Since
+//     devco:D-1128 (H-390) 114-117 and 20 git processes on A and B; left:
+//     A with caches empty, 4.0-4.2 s CPU (the cache's first build, within
+//     the 5 s budget but not under 80% of it on the gate server);
 //   - F2 lore doctor: on A 5.5 s wall and 11.5 s CPU with caches empty
 //     (6.6-6.9 s CPU after an upgrade), 80-224 git processes; with git
 //     reading 950-1,070 processes and 10-14 s CPU; on B 5.9 s CPU and 100
@@ -148,18 +151,12 @@ var jRSModes = []string{"in-process", "git"}
 //     the hand-made store, H-376); the pre-commit check in process with
 //     caches empty: 13;
 //   - F6 lore render with git reading: 273-293 git processes on A (5.3 s
-//     CPU with caches empty), 129-131 on B.
+//     CPU with caches empty), 129-131 on B; 84 on both since devco:D-1128.
 var jRSPending = map[string]string{
 	"A/pre-push hook/empty cache/in-process":         "H-386 F4", // 12-13 git processes, at the cap
 	"B/pre-push hook/empty cache/in-process":         "H-386 F4",
-	"A/lore sync/after upgrade/git":                  "H-386 F1",
-	"A/lore sync/after upgrade/in-process":           "H-386 F1",
 	"A/lore sync/empty cache/git":                    "H-386 F1",
 	"A/lore sync/empty cache/in-process":             "H-386 F1",
-	"B/lore sync/after upgrade/git":                  "H-386 F1",
-	"B/lore sync/after upgrade/in-process":           "H-386 F1",
-	"B/lore sync/empty cache/git":                    "H-386 F1",
-	"B/lore sync/empty cache/in-process":             "H-386 F1",
 	"A/lore doctor/after upgrade/git":                "H-386 F2",
 	"A/lore doctor/after upgrade/in-process":         "H-386 F2",
 	"A/lore doctor/empty cache/git":                  "H-386 F2",
@@ -167,15 +164,15 @@ var jRSPending = map[string]string{
 	"B/lore doctor/after upgrade/git":                "H-386 F2",
 	"B/lore doctor/empty cache/git":                  "H-386 F2",
 	"B/lore doctor/empty cache/in-process":           "H-386 F2",
+	"A/post-merge hook/after upgrade/git":            "H-386 F3", // 50-52 git processes, at the cap
+	"B/post-merge hook/after upgrade/git":            "H-386 F3",
 	"A/post-checkout hook/after upgrade/git":         "H-386 F3",
 	"A/post-checkout hook/empty cache/git":           "H-386 F3",
-	"A/post-merge hook/after upgrade/git":            "H-386 F3",
 	"A/post-merge hook/empty cache/git":              "H-386 F3",
 	"A/post-rewrite hook/after upgrade/git":          "H-386 F3",
 	"A/post-rewrite hook/empty cache/git":            "H-386 F3",
 	"B/post-checkout hook/after upgrade/git":         "H-386 F3",
 	"B/post-checkout hook/empty cache/git":           "H-386 F3",
-	"B/post-merge hook/after upgrade/git":            "H-386 F3",
 	"B/post-merge hook/empty cache/git":              "H-386 F3",
 	"B/post-rewrite hook/after upgrade/git":          "H-386 F3",
 	"B/post-rewrite hook/empty cache/git":            "H-386 F3",
@@ -187,11 +184,6 @@ var jRSPending = map[string]string{
 	"A/pre-commit leak check/empty cache/in-process": "H-386 F5",
 	"B/commit-msg leak check/empty cache/git":        "H-386 F5",
 	"B/pre-commit leak check/empty cache/git":        "H-386 F5",
-	"B/pre-commit leak check/empty cache/in-process": "H-386 F5",
-	"A/lore render/after upgrade/git":                "H-386 F6",
-	"A/lore render/empty cache/git":                  "H-386 F6",
-	"B/lore render/after upgrade/git":                "H-386 F6",
-	"B/lore render/empty cache/git":                  "H-386 F6",
 }
 
 // jRSRebuildPending are the leak checks that build the leak index in full

@@ -522,6 +522,7 @@ func (s *Situation) ClassRemotes() []string {
 // Gather reads the machine and runs F10. A broken config is an error
 // (E_CONFIG_INVALID); every other problem lands in the Situation.
 func Gather(ctx context.Context, in In) (*Situation, error) {
+	ctx = withFetchOnce(ctx) // each store fetched at most once while resolving (storeclone.go)
 	cfg, exists, err := LoadConfig(in.Home)
 	if err != nil {
 		return nil, err

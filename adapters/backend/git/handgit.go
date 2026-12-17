@@ -38,7 +38,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -92,14 +94,63 @@ type gitSetUpKey struct{}
 // clone it opens is set up for plain git right away (see the file
 // comment). Every other run's open leaves that to the first write.
 func WithGitSetUp(ctx context.Context) context.Context {
-	return context.WithValue(ctx, gitSetUpKey{}, true)
+	return context.WithValue(ctx, gitSetUpKey{}, &gitSetUpRun{done: map[string]bool{}, settled: map[string]string{}})
 }
 
 // GitSetUp reports whether ctx is an explicit setup or sync run
 // (WithGitSetUp).
 func GitSetUp(ctx context.Context) bool {
-	v, _ := ctx.Value(gitSetUpKey{}).(bool)
-	return v
+	return setUpRunOf(ctx) != nil
+}
+
+// gitSetUpRun is what one setup or sync run has set up already: each
+// store clone's set-up for plain git and its identity, keyed by the clone
+// and what it was set up with (setUpKey).
+//
+// Why: every folder of a store clone is its own Backend and each set the
+// one clone up again, ~7 `git config` processes a folder: ~150 of a
+// `lore sync` on a store of 21 folders where git itself reads
+// (devco:D-1128, bug hunt H-390). The run is one command, so a person's
+// later change to their git config is seen by the next one.
+type gitSetUpRun struct {
+	mu   sync.Mutex
+	done map[string]bool
+	// settled is, by clone, its HEAD and tracking tip right after a sync
+	// of it in this run that left nothing waiting (settledClone).
+	settled map[string]string
+}
+
+// setUpRunOf is ctx's setup or sync run, nil outside one.
+func setUpRunOf(ctx context.Context) *gitSetUpRun {
+	r, _ := ctx.Value(gitSetUpKey{}).(*gitSetUpRun)
+	return r
+}
+
+// setUpKey names a set-up of b's clone: the clone, the remote its
+// identity is asked for ("" when none waits), whether its plain-git
+// wiring is set up too, and the merge driver it is wired with.
+func (b *Backend) setUpKey(remote string, hand bool) string {
+	return filepath.Clean(b.work) + "\x00" + remote + "\x00" + strconv.FormatBool(hand) + "\x00" + b.cfg.handGit.Driver
+}
+
+// has reports whether the run set key up already (false outside a run).
+func (r *gitSetUpRun) has(key string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.done[key]
+}
+
+// mark records that the run set key up (nothing outside a run).
+func (r *gitSetUpRun) mark(key string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.done[key] = true
 }
 
 // setUpHandGitOnce does the set-up an open left pending (handPending), once
@@ -107,22 +158,40 @@ func GitSetUp(ctx context.Context) bool {
 // failure leaves the clone as it was and the write goes on (lore's own
 // commits never use the hook or driver).
 func (b *Backend) setUpHandGitOnce(ctx context.Context) {
+	if b.identityRemote == "" && !b.handPending {
+		return
+	}
+	run, key := setUpRunOf(ctx), b.setUpKey(b.identityRemote, b.handPending)
+	if run.has(key) {
+		// another folder of this clone set it up earlier in this run
+		b.identityRemote, b.handPending = "", false
+		return
+	}
+	ok := true
 	if remote := b.identityRemote; remote != "" {
 		// the clone's git identity waited for this write or sync too
 		// (cloneidentity.go); best effort like the rest
 		b.identityRemote = ""
 		before := b.identitySet
-		if err := b.ensureCloneIdentity(ctx, remote); err == nil && b.identitySet != before && b.cfg.identitySay != nil {
+		err := b.ensureCloneIdentity(ctx, remote)
+		if err == nil && b.identitySet != before && b.cfg.identitySay != nil {
 			b.cfg.identitySay(ctx, b.work, b.identitySet)
 		}
+		ok = err == nil
 	}
 	if !b.handPending {
+		if ok {
+			run.mark(key)
+		}
 		return
 	}
 	b.handPending = false
 	before := len(b.handSetUp)
 	if err := b.ensureHandGit(ctx); err != nil {
 		return
+	}
+	if ok {
+		run.mark(key)
 	}
 	if set := b.handSetUp[before:]; len(set) > 0 && b.cfg.handGit.Say != nil {
 		b.cfg.handGit.Say(ctx, b.work, slices.Clone(set))

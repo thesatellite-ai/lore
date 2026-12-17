@@ -108,6 +108,9 @@ const bulkBlobs = 256
 // catBatch reads names with one `git cat-file --batch` into out and
 // returns the names cat-file printed "missing" for.
 func (b *Backend) catBatch(ctx context.Context, names, env []string, bulk bool, out map[string][]byte) ([]string, error) {
+	if missing, ok := b.catBatchKept(ctx, names, env, bulk, out); ok {
+		return missing, nil // catbatch.go: the clone's kept cat-file process
+	}
 	stdin := []byte(strings.Join(names, "\n") + "\n")
 	raw, err := b.git.run(ctx, call{dir: b.work, args: []string{"cat-file", "--batch"}, env: env, stdin: stdin, bulk: bulk})
 	if err != nil {

@@ -81,6 +81,9 @@ type cloneReads struct {
 	// headText is HEAD's text branch was read under.
 	headText string
 	branch   string
+	// batches are the clone's kept cat-file processes, by git binary and
+	// arguments (catbatch.go).
+	batches map[string]*keptBatch
 }
 
 // cloneReadsByDir holds every clone's shared reads, by clean clone path.

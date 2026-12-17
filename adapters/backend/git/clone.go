@@ -329,23 +329,27 @@ func (b *Backend) setup(ctx context.Context, remote string) error {
 	} else if err := b.ensureRemote(ctx, remote); err != nil {
 		return err
 	}
-	if fresh || GitSetUp(ctx) {
+	// devco:D-1128: a setup or sync run sets each clone up once, not once
+	// per folder of it (handgit.go gitSetUpRun)
+	run, key := setUpRunOf(ctx), b.setUpKey(remote, true)
+	switch {
+	case !fresh && run.has(key):
+		// another folder of this clone set it up earlier in this run
+	case fresh || GitSetUp(ctx):
 		// the clone lore makes now gets its hook and driver with it (D-534,
 		// owner use pass weak 10), whichever command made it: it is lore's
 		// own folder, created at this moment; a read never sets up a clone
-		// that already exists (owner bug 6)
+		// that already exists (owner bug 6). Its identity too: the clone
+		// lore makes now, or an explicit setup or sync.
 		if err := b.ensureHandGit(ctx); err != nil {
 			return err
 		}
-	} else {
-		b.handPending = true // a read sets nothing up (owner bug 6); the first write does
-	}
-	if fresh || GitSetUp(ctx) {
-		// the clone lore makes now, or an explicit setup or sync
 		if err := b.ensureCloneIdentity(ctx, remote); err != nil {
 			return err
 		}
-	} else {
+		run.mark(key)
+	default:
+		b.handPending = true      // a read sets nothing up (owner bug 6); the first write does
 		b.identityRemote = remote // a read writes no identity (owner bug 6); the first write does
 	}
 	branch, err := b.headBranch(ctx) // once per clone while HEAD is the same (clonereads.go)
@@ -884,10 +888,27 @@ func (b *Backend) OpenFetchFresh(ctx context.Context) bool { return b.openFetchF
 func (b *Backend) pushed() { b.openScope.Store(nil) }
 
 // resolve returns the commit a ref names, "" when it does not exist.
+//
+// devco:D-1128 (bug hunt H-390): a full ref name of the clone is read from
+// its ref files first (RefFromFiles): a ref that is not there names
+// nothing, and a tip the clone already knows names a commit is that
+// commit, with no git process. Every folder of a store asks for the same
+// tracking and branch tips; where git itself reads that was a `git
+// rev-parse` each time.
 func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) {
 	own := dir == b.work && isOID(ref)
 	if own && b.knownCommit(ref) {
 		return ref, nil // a commit id stays one (clonereads.go): asked once per clone, not per folder
+	}
+	fileTip, fromFiles := "", false
+	if dir == b.work && strings.HasPrefix(ref, "refs/") {
+		fileTip, fromFiles = RefFromFiles(dir, ref)
+		switch {
+		case fromFiles && fileTip == "":
+			return "", nil // no such ref
+		case fromFiles && b.knownCommit(fileTip):
+			return fileTip, nil
+		}
 	}
 	out, err := b.git.run(ctx, call{dir: dir, args: []string{"rev-parse", "--verify", "--quiet", ref + "^{commit}"}})
 	if err != nil {
@@ -897,8 +918,8 @@ func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) 
 		return "", err
 	}
 	id := trimmed(out)
-	if own && id == ref {
-		b.keepCommitID(id)
+	if (own && id == ref) || (fromFiles && id == fileTip) {
+		b.keepCommitID(id) // the ref's own object is a commit
 	}
 	return id, nil
 }

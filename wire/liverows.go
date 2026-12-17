@@ -131,12 +131,90 @@ func liveRefExists(ctx context.Context, top, ref string) bool {
 }
 
 // liveRefCommit is the commit ref names in top (ok=false when it names none).
+// Inside a pass over the live sources (withLiveRefMemo) each ref of a git
+// folder is asked once.
 func liveRefCommit(ctx context.Context, top, ref string) (string, bool) {
-	out, err := liveGit(ctx, top, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-	if err != nil {
-		return "", false
+	memo, _ := ctx.Value(liveRefMemoKey{}).(*liveRefMemo)
+	key := top + "\x00" + ref
+	if at, ok := memo.get(key); ok {
+		return at.commit, at.ok
 	}
-	return strings.TrimSpace(string(out)), true
+	if oid, ok := git.RefFromFiles(top, ref); ok && oid == "" {
+		memo.put(key, liveRefAt{})
+		return "", false // no such ref: no git process (devco:D-1128)
+	}
+	out, err := liveGit(ctx, top, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	at := liveRefAt{}
+	if err == nil {
+		at = liveRefAt{commit: strings.TrimSpace(string(out)), ok: true}
+	}
+	memo.put(key, at)
+	return at.commit, at.ok
+}
+
+// liveRefMemoKey carries a pass's liveRefMemo on a context.
+type liveRefMemoKey struct{}
+
+// liveRefAt is one asked live ref: its commit, ok=false when it names none.
+type liveRefAt struct {
+	commit string
+	ok     bool
+}
+
+// liveRefMemo is what one pass over the live sources asked of git, by
+// folder and ref.
+//
+// Why: every folder of a store attached here is a live source of its own,
+// and each names the same two live refs of the one store clone; a pass
+// asked git for both per folder: ~80 git processes of a `lore sync` on a
+// store of 21 folders where git itself reads (devco:D-1128, bug hunt
+// H-390). The refs only move by a fetch, which forgets its folder's
+// answers (forgetLiveRefs).
+type liveRefMemo struct {
+	mu sync.Mutex
+	m  map[string]liveRefAt
+}
+
+// withLiveRefMemo returns ctx for one pass over the live sources.
+func withLiveRefMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveRefMemoKey{}, &liveRefMemo{m: map[string]liveRefAt{}})
+}
+
+// get is the kept answer for key (nil memo: none).
+func (m *liveRefMemo) get(key string) (liveRefAt, bool) {
+	if m == nil {
+		return liveRefAt{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok := m.m[key]
+	return at, ok
+}
+
+// put keeps the answer for key (nil memo: nothing).
+func (m *liveRefMemo) put(key string, at liveRefAt) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.m[key] = at
+}
+
+// forgetLiveRefs drops the kept answers of git folder dir (a fetch moved
+// its refs).
+func forgetLiveRefs(ctx context.Context, dir string) {
+	m, _ := ctx.Value(liveRefMemoKey{}).(*liveRefMemo)
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.m {
+		if strings.HasPrefix(k, dir+"\x00") {
+			delete(m.m, k)
+		}
+	}
 }
 
 // readLiveRows returns the live rows of the tables in want from refs (in
@@ -694,6 +772,7 @@ func liveResourceNote(ctx context.Context, st *state) string {
 	if serr != nil {
 		return ""
 	}
+	ctx = withLiveRefMemo(ctx)
 	for _, src := range srcs {
 		rows, err := readLiveRows(ctx, src.dir, src.refs, src.folder, map[row.Table]bool{schema.TableResources: true}, false)
 		if err != nil {
@@ -804,6 +883,7 @@ func fetchStoreLive(ctx context.Context, src liveSource) {
 	ref := liveRefLocal + "/" + src.branch
 	args := git.FetchArgsIn(src.dir, []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", git.RemoteName, "+" + ref + ":" + liveTrackingPrefix + src.branch})
 	_, _ = liveGit(ctx, src.dir, args...)
+	forgetLiveRefs(ctx, src.dir)
 }
 
 // openFetched reports whether b's first open already fetched its live refs
@@ -849,6 +929,7 @@ func pendingLiveRowsWhere(ctx context.Context, st *state, fetchAll, skipRepo boo
 	if serr != nil {
 		return nil, serr
 	}
+	ctx = withLiveRefMemo(ctx)
 	for _, src := range srcs {
 		if skipRepo && src.name == store.SourceRepo {
 			continue
