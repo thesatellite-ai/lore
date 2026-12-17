@@ -1489,6 +1489,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 	if why := s.addsPerson(c, actor, docOf); why != "" {
 		return why
 	}
+	authors := s.authorIDs(c, actor)
 	for _, f := range c.changes {
 		table := tableOfPath(f.path)
 		if (!rosterTables[table] && !membershipTables[table] && !teamInfoTables[table]) || !isRowFile(f.path) {
@@ -1509,12 +1510,12 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 			if !hasNext {
 				subject = old
 			}
-			if actor == "" || (subject.ID != actor && subject.Owner != actor) {
+			if actor == "" || !s.ownRosterRow(authors, subject) {
 				return "changes another person's roster entry and " + c.author + " is not an admin"
 			}
 			// naming oneself the owner of an entry someone else had is a
 			// takeover, not an own change (devco U-1 class)
-			if hadOld && old.ID != actor && old.Owner != actor {
+			if hadOld && !s.ownRosterRow(authors, old) {
 				return "changes another person's roster entry and " + c.author + " is not an admin"
 			}
 			if hadOld && hasNext && old.Status != next.Status && !invited && (gone(old.Status) || gone(next.Status)) {
@@ -1525,7 +1526,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 			if !hasNext {
 				subject = old
 			}
-			if actor == "" || (subject.ActorID != actor && !s.owns(actor, subject.ActorID)) {
+			if actor == "" || (!slices.Contains(authors, subject.ActorID) && !s.ownedBy(authors, subject.ActorID)) {
 				return "changes another person's contacts and " + c.author + " is not an admin"
 			}
 		case schema.TableInvites:
@@ -1555,6 +1556,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 // the three rows a member add writes, never what the commit did.
 func (s *rosterState) addsPerson(c replayCommit, actor string, docOf func(string) (rosterDoc, bool)) string {
 	who, admin := "", false
+	authors := s.authorIDs(c, actor)
 	for _, f := range c.changes {
 		// only a new actor or stint adds a person: no other version is
 		// read (the replay reads those a window at a time, replayWindow)
@@ -1570,7 +1572,7 @@ func (s *rosterState) addsPerson(c replayCommit, actor string, docOf func(string
 		}
 		switch tableOfPath(f.path) {
 		case schema.TableActors:
-			if next.ID != actor && (actor == "" || next.Owner != actor) {
+			if actor == "" || !s.ownRosterRow(authors, next) {
 				who = next.ID
 				if next.DisplayName != "" {
 					who = next.DisplayName + " (" + next.ID + ")"
@@ -1695,8 +1697,15 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 	if zeroBlob(f.oldBlob) {
 		claimed = append(claimed, d.CreatedBy, d.CreatedByID)
 	}
+	var authors []string // the author's actors, read only when a writer differs
 	for _, w := range claimed {
-		if w == "" || w == actor || (actor != "" && s.ownsIn(c, actor, w, docOf)) || s.stampBy(f.path, d.HLC, w, d.content) {
+		if w == "" || w == actor {
+			continue
+		}
+		if actor != "" && authors == nil {
+			authors = s.authorIDs(c, actor)
+		}
+		if (actor != "" && s.authorsOwn(c, authors, w, docOf)) || s.stampBy(f.path, d.HLC, w, d.content) {
 			continue
 		}
 		if actor == "" && !s.known(w) {
@@ -2004,6 +2013,129 @@ func (s *rosterState) owns(actor, agent string) bool {
 		}
 	}
 	return false
+}
+
+// authorIDs is every actor on the roster that commit c's author is
+// (devco:D-1114, bug hunt H-378): actor (authorActor) and each other
+// actor whose key, earlier key or identity contact is the author's
+// e-mail. Why: one person can stand on the roster under two rows (an
+// identity contact an admin added, a copy made under another identity),
+// and a row their agent wrote names whichever one the agent was
+// registered to; judging the author by the first row the e-mail matched
+// called that person's own agent a forgery once `lore store compact
+// --agent-commits` signed its commits with the e-mail. nil when actor is
+// "" (the author is not on the roster).
+func (s *rosterState) authorIDs(c replayCommit, actor string) []string {
+	if actor == "" {
+		return nil
+	}
+	out := []string{actor}
+	email := strings.ToLower(strings.TrimSpace(c.author))
+	if email == "" {
+		return out
+	}
+	for _, d := range s.byTable(schema.TableActors) {
+		if !slices.Contains(out, d.ID) && slices.Contains(d.humanEmails(), email) {
+			out = append(out, d.ID)
+		}
+	}
+	for _, d := range s.byTable(schema.TableActorContacts) {
+		if d.ActorID != "" && !slices.Contains(out, d.ActorID) && strings.EqualFold(d.ValueNorm, email) {
+			out = append(out, d.ActorID)
+		}
+	}
+	return out
+}
+
+// authorsOwn reports whether w, the writer a row states, is the commit
+// author's own (devco:D-1114): one of the author's actors (authorIDs), an
+// agent one of them owns (ownsIn), or an agent whose actors row (on the
+// roster, else new in c) names no owner and whose detected-agent key is
+// one of theirs (ownAutoKey). Only a writer belonging to a different
+// person is a mismatch.
+func (s *rosterState) authorsOwn(c replayCommit, authors []string, w string, docOf func(string) (rosterDoc, bool)) bool {
+	if slices.Contains(authors, w) {
+		return true
+	}
+	for _, a := range authors {
+		if s.ownsIn(c, a, w, docOf) {
+			return true
+		}
+	}
+	d, ok := s.actorRowIn(c, w, docOf)
+	return ok && d.Owner == "" && s.ownAutoKey(d.StableKey, authors)
+}
+
+// actorRowIn is actor id's row: on the roster before c, else the one c
+// adds.
+func (s *rosterState) actorRowIn(c replayCommit, id string, docOf func(string) (rosterDoc, bool)) (rosterDoc, bool) {
+	for _, d := range s.byTable(schema.TableActors) {
+		if d.ID == id {
+			return d, true
+		}
+	}
+	for _, f := range c.changes {
+		if tableOfPath(f.path) != schema.TableActors || zeroBlob(f.newBlob) || !zeroBlob(f.oldBlob) {
+			continue
+		}
+		if d, ok := docOf(f.newBlob); ok && d.ID == id {
+			return d, true
+		}
+	}
+	return rosterDoc{}, false
+}
+
+// ownedBy reports whether one of actors owns agent on the roster.
+func (s *rosterState) ownedBy(actors []string, agent string) bool {
+	for _, a := range actors {
+		if s.owns(a, agent) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownRosterRow reports whether actors row d is the author's own entry:
+// one of their actors (authors), an agent one of them owns, or an agent
+// that names no owner and whose detected-agent key is one of theirs
+// (ownAutoKey; an older lore's agent row may lack owner_actor_id).
+func (s *rosterState) ownRosterRow(authors []string, d rosterDoc) bool {
+	return slices.Contains(authors, d.ID) || slices.Contains(authors, d.Owner) || (d.Owner == "" && s.ownAutoKey(d.StableKey, authors))
+}
+
+// agentAutoKeyPrefix starts a detected agent's stable key:
+// agent:auto/<tool>/<the first hex of its owner's act_ id>
+// (adapters/identity agentAutoKey; an L3 adapter does not import it).
+const agentAutoKeyPrefix = "agent:auto/"
+
+// minAutoKeyHex is the fewest owner hex digits a detected agent's key
+// carries (identity's 6-hex key; 10 after a collision).
+const minAutoKeyHex = 6
+
+// ownAutoKey reports whether key is the detected-agent key of one of
+// actors: its last part is at least minAutoKeyHex hex digits that start
+// exactly one roster actor's id, and that actor is one of actors. A
+// prefix two roster actors share names nobody (identity widens such a
+// key to 10 digits).
+func (s *rosterState) ownAutoKey(key string, actors []string) bool {
+	rest, ok := strings.CutPrefix(key, agentAutoKeyPrefix)
+	if !ok {
+		return false
+	}
+	hex := rest[strings.LastIndexByte(rest, '/')+1:]
+	if len(hex) < minAutoKeyHex || strings.Trim(hex, "0123456789abcdef") != "" {
+		return false
+	}
+	named := ""
+	for _, d := range s.byTable(schema.TableActors) {
+		if _, idHex, found := strings.Cut(d.ID, "_"); found && strings.HasPrefix(idHex, hex) {
+			if named != "" && named != d.ID {
+				return false
+			}
+			named = d.ID
+		}
+	}
+	return named != "" && slices.Contains(actors, named)
 }
 
 // Held lists the row files this clone's reads hold back, by path, in

@@ -23,6 +23,8 @@ package stories
 // Every name, email, url and row text is made up.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -238,6 +240,22 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.resign() },
 	},
+	// devco:D-1114 (H-378): Bob's rows written through his coding agent
+	// by an older lore (its commits signed "<person> via <tool>" with a
+	// Lore-Agent trailer), the admin's agent-commits clean-up re-signs
+	// them as Bob, and every reader still takes them
+	"agentold": {
+		Name: "agentold", Doc: "Bob writes a memory and a task through his coding agent (codex) and syncs; an older lore signed those commits as the agent (\"Bob Roe via codex\" <agent.auto/...@lore.invalid>, a Lore-Agent trailer), which the store history keeps",
+		Ready: func(m lcModel) bool { return m.joined && !m.done["agentold"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.agentOld() },
+	},
+	"agentresign": {
+		Name: "agentresign", Doc: "the admin runs lore store compact --agent-commits: Bob's agent commits are signed as Bob; lore fix, render and a write work for Alice and for Bob, nothing is held back, and Bob's agent rows are read",
+		Ready: func(m lcModel) bool { return m.done["agentold"] && !m.done["agentresign"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.agentResign() },
+	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
 		Ready: func(m lcModel) bool { return m.bobAdmin },
@@ -299,6 +317,10 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
+	// devco:D-1114 (H-378): rows a teammate wrote through his agent on an
+	// older lore (agent-signed commits), re-signed by the admin's
+	// agent-commits clean-up: lore fix / render held them back as forged
+	{"h378-agent-rows-resign", "init,link,rows,join,agentold,agentresign,sync"},
 	// devco:D-1090 (H-355, owner decision 17): every settings kind written
 	// with no --to in a linked repo lands in the linked folder and reads
 	// back from there: with no lore data of its own, and after lore init
@@ -388,7 +410,8 @@ type lcState struct {
 	bob                                    *journeys.Machine
 	bobApp                                 *teamharness.Clone
 	rows                                   []*lcRow
-	layerRow                               string // the memory the branch step wrote on lcBranch (D-1098)
+	layerRow                               string   // the memory the branch step wrote on lcBranch (D-1098)
+	agentRows                              []string // the rows Bob's agent wrote (D-1114)
 }
 
 // lcBranch is the code branch the branch step writes on (D-1098).
@@ -733,6 +756,105 @@ func (w *lcWorld) resign() {
 	w.app.Git("switch", "-q", lcBranch)
 	w.lore("memory", "show", "--id", w.st.layerRow).OK(t).Says(t, lcLayerFact)
 	w.app.Git("switch", "-q", "main")
+}
+
+// wireHeldCheck is lore doctor's check of held-back changes
+// (wire.DoctorCheckHeldChanges).
+const wireHeldCheck = "held_changes"
+
+// lcProjectID finds a row file's project_id.
+var lcProjectID = regexp.MustCompile(`"project_id": *"(prj_[0-9a-f]+)"`)
+
+// lcAgentFact is the memory Bob's agent writes (D-1114).
+const lcAgentFact = "the h378 agent note: deploys freeze on fridays"
+
+// lcNaturalID is the id lore derives from a natural key (adapters/identity
+// Deterministic: the first 16 bytes of its SHA-256 with a UUIDv7's version
+// and variant bits): a detected agent's act_ id from its stable key.
+func lcNaturalID(prefix, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	sum[6], sum[8] = sum[6]&0x0f|0x70, sum[8]&0x3f|0x80
+	return prefix + "_" + hex.EncodeToString(sum[:16])
+}
+
+// agentOld puts on the store branch the commit an older lore (0.1.18)
+// pushed when Bob wrote a memory through his coding agent: his detected
+// agent's roster row ("Bob Roe via codex", agent:auto/codex/<the first hex
+// of his id>, his id as owner) and the memory, both written by the agent,
+// signed "Bob Roe via codex" <agent.auto/codex/<hex>@lore.invalid> with a
+// Lore-Agent trailer. Today's lore writes such a row as the person, so
+// the commit is made by hand, as the store history of a team that used
+// 0.1.18 holds it (devco:D-1114). Alice and Bob sync it.
+func (w *lcWorld) agentOld() {
+	t := w.t()
+	bob, app := w.st.bob, w.st.bobApp
+	// a member writes notes in the folder of a team they are on
+	w.lore("team", "add", "--handle", "@demo-app", "--members", lcBob.Email, "--yes").OK(t)
+	w.lore("sync").OK(t)
+	w.sync(t, bob, app)
+	dir := filepath.Join(t.TempDir(), "agentold")
+	lcGit(t, filepath.Dir(dir), nil, "clone", "-q", w.store.Dir, dir)
+	bobRow := lcGit(t, dir, nil, "grep", "-l", "human:"+lcBob.Email, "HEAD", "--", "org/actors")
+	bobID := strings.TrimSuffix(filepath.Base(bobRow), ".json")
+	hexID := strings.TrimPrefix(bobID, "act_")[:6]
+	key := "agent:auto/codex/" + hexID
+	agent := lcNaturalID("act", key)
+	note := lcNaturalID("mem", "lc-h378-note")
+	m := lcProjectID.FindStringSubmatch(lcGit(t, dir, nil, "grep", "-h", "project_id", "HEAD", "--", "demo-app/memories"))
+	if m == nil {
+		t.Fatalf("%v: no memory of demo-app names its project", w.order)
+	}
+	project := m[1]
+	const at = "2026-01-05T10:00:00.000000000Z"
+	stamp := func(n int) string { return fmt.Sprintf("2026-01-05T10:00:00.000Z/%04d/%s", n, agent) }
+	writeFile(t, filepath.Join(dir, "org", "actors", agent+".json"), `{"_hlc":"`+stamp(0)+`","_table":"actors","_v":2,"active":true,"created_at":"`+at+`","created_by":"`+agent+
+		`","display_name":"`+lcBob.Name+` via codex","id":"`+agent+`","kind":"agent","label":"codex","owner_actor_id":"`+bobID+`","stable_key":"`+key+`","status":"active","updated_at":"`+at+`","updated_by":"`+agent+`"}`+"\n")
+	writeFile(t, filepath.Join(dir, "demo-app", "memories", note+".json"), `{"_hlc":"`+stamp(1)+`","_table":"memories","_v":2,"body":"`+lcAgentFact+`","created_at":"`+at+
+		`","created_by":"`+agent+`","created_by_actor_id":"`+agent+`","id":"`+note+`","project_id":"`+project+`","updated_at":"`+at+`","updated_by":"`+agent+`"}`+"\n")
+	lcGit(t, dir, nil, "add", "-A")
+	mail := strings.Replace(key, ":", ".", 1) + "@lore.invalid"
+	lcGit(t, dir, []string{"GIT_AUTHOR_NAME=" + lcBob.Name + " via codex", "GIT_AUTHOR_EMAIL=" + mail, "GIT_COMMITTER_NAME=" + lcBob.Name + " via codex", "GIT_COMMITTER_EMAIL=" + mail},
+		"commit", "-q", "--no-verify", "-m", "lore: memory add\n\nLore-Agent: codex ("+key+")")
+	lcGit(t, dir, nil, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/main")
+	w.st.agentRows = []string{note}
+	w.lore("sync")
+	bob.LoreIn(app, "sync")
+}
+
+// agentResign runs the admin's agent-commits clean-up on a history that
+// holds Bob's agent's commits, then lore fix, render and a write as Alice
+// and as Bob: nothing is held back for "claims to be written by", and
+// Bob's agent rows read for both (devco:D-1114).
+func (w *lcWorld) agentResign() {
+	t := w.t()
+	bob, app := w.st.bob, w.st.bobApp
+	w.lore("sync").OK(t)
+	w.lore("org", "config", "set", "--org", lcOrg, "--key", "min_lore_version", "--value", "0.1.93", "--push", "--yes").OK(t)
+	w.lore("store", "compact", "--store", lcOrg, "--agent-commits", "--yes").OK(t).Says(t, "signed the agent commits of "+lcOrg)
+	w.sync(t, bob, app)
+	for _, who := range []struct {
+		m *journeys.Machine
+		c *teamharness.Clone
+	}{{w.alice, w.app}, {bob, app}} {
+		if r := who.m.LoreIn(who.c, "doctor", "--json"); strings.Contains(r.Out(), string(wireHeldCheck)) {
+			w.fail(t, "lore doctor names a change held back after the agent-commits clean-up (Bob's agent rows are his own)", r)
+		}
+		for _, args := range [][]string{{"fix"}, {"render"}, {"memory", "add", "--body", "after the h378 clean-up " + who.m.Persona.Name}} {
+			r := who.m.LoreIn(who.c, args...)
+			if r.Code != 0 || strings.Contains(r.Out(), "held back") || strings.Contains(r.Out(), "E_POLICY_DENIED") {
+				w.fail(t, "lore "+strings.Join(args, " ")+" after the agent-commits clean-up holds back Bob's agent rows", r)
+			}
+		}
+		for _, id := range w.st.agentRows {
+			noun := "memory"
+			if strings.HasPrefix(id, "tsk_") {
+				noun = "task"
+			}
+			if r := who.m.LoreIn(who.c, noun, "show", "--id", id); r.Code != 0 {
+				w.fail(t, "a row Bob's agent wrote is not read after the agent-commits clean-up", r)
+			}
+		}
+	}
 }
 
 // join adds Bob to the roster and has him join on his laptop. early: Bob
