@@ -526,11 +526,18 @@ func shortID(id string) string {
 // the personal store, the store's lore-store.yaml for an org's store or a
 // stores.yaml store.
 func (a *App) rawSettings(gb *git.Backend, place pushPlace) storepush.Raw {
+	return a.rawSettingsAt(gb.Dir(), place)
+}
+
+// rawSettingsAt is rawSettings for the store clone at dir (its worktree):
+// the push settings live in the clone's marker, one per clone, whichever
+// folder of it a store names.
+func (a *App) rawSettingsAt(dir string, place pushPlace) storepush.Raw {
 	if place == placePersonal {
 		r, _ := personalPushRaw(a.opts.Home) // unreadable: the defaults
 		return r
 	}
-	m, err := rowfs.ReadMarker(gb.Dir())
+	m, err := rowfs.ReadMarker(dir)
 	if err != nil {
 		return storepush.Raw{}
 	}
@@ -540,7 +547,12 @@ func (a *App) rawSettings(gb *git.Backend, place pushPlace) storepush.Raw {
 // storeSettings is the effective settings of a store (default on a bad
 // value).
 func (a *App) storeSettings(gb *git.Backend, place pushPlace) storepush.Settings {
-	s, err := storepush.FromRaw(a.rawSettings(gb, place))
+	return a.storeSettingsAt(gb.Dir(), place)
+}
+
+// storeSettingsAt is storeSettings for the store clone at dir.
+func (a *App) storeSettingsAt(dir string, place pushPlace) storepush.Settings {
+	s, err := storepush.FromRaw(a.rawSettingsAt(dir, place))
 	if err != nil {
 		return storepush.Default()
 	}
@@ -647,6 +659,7 @@ func (b *storePush) autoCompact(ctx context.Context) {
 // lore the batch stays committed locally. Best effort: a store that
 // cannot be pushed keeps its commits for `lore sync`.
 func (a *App) FlushBatches(ctx context.Context) {
+	seen := map[string]bool{}
 	for _, name := range a.pushStoreNames(ctx) {
 		src, place, _, perr := a.placeOf(ctx, "flush", name)
 		if perr != nil {
@@ -655,9 +668,19 @@ func (a *App) FlushBatches(ctx context.Context) {
 		if !cloned(a.opts.Home, src) {
 			continue // never clone (go to the network) from a hook: nothing can wait in a clone that does not exist
 		}
+		key := ""
+		if dir, _, derr := git.CloneDirOf(a.opts.Home, src.URL, src.Branch); derr == nil {
+			key = dir + "\x00" + strconv.Itoa(int(place))
+			if a.flushSkips(dir, src.Branch, place, seen[key]) {
+				continue
+			}
+		}
 		gb, done, oerr := a.openGitStore(ctx, src)
 		if oerr != nil {
-			continue
+			continue // another folder of the same clone may still open
+		}
+		if key != "" {
+			seen[key] = true // one flush per clone: its folders share the branch it pushes
 		}
 		if a.storeSettings(gb, place).Push != storepush.ModeBatch {
 			done()
@@ -679,6 +702,22 @@ func (a *App) FlushBatches(ctx context.Context) {
 		}
 		done()
 	}
+}
+
+// flushSkips reports, from files alone (no store open, no git process),
+// that FlushBatches has nothing to do for the store clone at dir: the
+// clone was flushed already in this run (flushed: every folder of one
+// clone is one push), it is not in batch mode (its push settings live in
+// the clone's marker), or its branch is at its remote-tracking tip. The
+// post-commit and pre-push hooks run FlushBatches after every commit and
+// push; it opened every attached folder in full to learn this, ~125 git
+// processes on a store of 22 folders when git itself reads (devco:D-1113,
+// bug hunt H-377).
+func (a *App) flushSkips(dir, branch string, place pushPlace, flushed bool) bool {
+	if flushed || a.storeSettingsAt(dir, place).Push != storepush.ModeBatch {
+		return true
+	}
+	return git.NothingToPushFromFiles(dir, branch)
 }
 
 // SessionEndBudget bounds the whole session-end hook (`lore agent end`,

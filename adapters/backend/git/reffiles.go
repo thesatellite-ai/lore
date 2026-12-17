@@ -102,3 +102,50 @@ func isOID(s string) bool {
 	}
 	return strings.Trim(s, "0123456789abcdef") == ""
 }
+
+// NothingToPushFromFiles reports, from git's own files and without a git
+// process, that the clone at dir holds no commit its remote lacks: HEAD
+// names branch (the clone's checked-out branch when branch is "") and that
+// branch's tip is the tip of its remote-tracking ref. false means "not
+// known": the caller opens the clone and asks git (Backend.Unpushed), as
+// it would without this check.
+//
+// Why: the post-commit and pre-push hooks push batch-mode stores that hold
+// unpushed commits (wire App.FlushBatches). Opening every attached store
+// folder to learn that nothing waits cost one full store open per folder
+// on every commit: ~125 git processes on a store of 22 folders when git
+// itself reads (devco:D-1113, bug hunt H-377).
+func NothingToPushFromFiles(dir, branch string) bool {
+	head, ok := headBranchFromFiles(dir)
+	if !ok || head == "" || (branch != "" && head != branch) {
+		return false
+	}
+	local, ok := RefFromFiles(dir, "refs/heads/"+head)
+	if !ok || local == "" {
+		return false
+	}
+	track, ok := RefFromFiles(dir, trackingRefNS+head)
+	return ok && track == local
+}
+
+// headBranchFromFiles is the branch the clone at dir has checked out, read
+// from its HEAD file; ok is false for a detached HEAD or a layout
+// RefFromFiles does not read (a bare repo, a linked worktree).
+func headBranchFromFiles(dir string) (string, bool) {
+	gitDir := filepath.Join(dir, ".git")
+	if fi, err := os.Stat(gitDir); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	if _, err := os.Stat(filepath.Join(gitDir, "commondir")); err == nil {
+		return "", false
+	}
+	b, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", false
+	}
+	target, sym := strings.CutPrefix(strings.TrimSpace(string(b)), "ref: refs/heads/")
+	if !sym || target == "" || strings.Contains(target, "..") {
+		return "", false
+	}
+	return target, true
+}
