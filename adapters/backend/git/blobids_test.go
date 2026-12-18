@@ -17,11 +17,21 @@ import (
 // catFileInput points b at a git wrapper that keeps every line a `git
 // cat-file --batch` was asked, and returns a func that reports them and
 // how many cat-file processes ran.
+//
+// The wrapper logs each line with shell builtins before git reads it, not
+// through tee (devco:D-1127): the clone's cat-file process is kept running
+// after a read (catbatch.go), so a tee in front of it (1) may not have
+// written the last lines to the log when the read returns, and (2) on a
+// system whose tee is the Rust rewrite of coreutils it sometimes stopped
+// passing its input on under load: git then saw no input and exited with
+// no answer, so the kept read failed and the fallback's output ended early
+// (the land gate's "a read of 300 names returned 0 files" and hangs; a
+// GNU tee in its place ran clean).
 func catFileInput(t *testing.T, b *Backend) func() (lines []string, runs int) {
 	t.Helper()
 	dir := t.TempDir()
 	in, runs := filepath.Join(dir, "stdin.log"), filepath.Join(dir, "runs.log")
-	script := "#!/bin/sh\ncase \"$*\" in\n*\"cat-file --batch\"*) echo run >> '" + runs + "'; tee -a '" + in + "' | exec '" + b.git.bin + "' \"$@\";;\n*) exec '" + b.git.bin + "' \"$@\";;\nesac\n"
+	script := "#!/bin/sh\ncase \"$*\" in\n*\"cat-file --batch\"*) echo run >> '" + runs + "'; while IFS= read -r l; do printf '%s\\n' \"$l\" >> '" + in + "'; printf '%s\\n' \"$l\"; done | exec '" + b.git.bin + "' \"$@\";;\n*) exec '" + b.git.bin + "' \"$@\";;\nesac\n"
 	b.git.bin = fakeexec.Write(t, filepath.Join(dir, "git"), script, 0o700)
 	return func() ([]string, int) {
 		raw, _ := os.ReadFile(in)   // none yet: no line

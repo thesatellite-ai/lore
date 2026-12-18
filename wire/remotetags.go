@@ -28,7 +28,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/thesatellite-ai/lore/store"
 )
 
 // remoteTagsTTL is how long a cached tag listing of a remote answers a
@@ -181,8 +184,46 @@ func needsTagRefresh(e remoteTagEntry, have bool, local map[string]string, now t
 	return false
 }
 
-// localTags is tag name → object id of every local tag (refs/tags/*).
+// localTagsMemo keeps localTags per checkout for one command
+// (store.ReadScope): a pre-push asks for the commits remotes hold behind
+// tags three times (its leak check's range and bases, the known-text
+// check), each a `for-each-ref` (devco:D-1127, bug hunt H-389). lore never
+// writes a tag, and git does not while its hook runs.
+var localTagsMemo = struct {
+	mu sync.Mutex
+	by map[string]localTagsKept
+}{by: map[string]localTagsKept{}}
+
+// localTagsKept is one kept tag listing and its command.
+type localTagsKept struct {
+	scope *store.ReadScope
+	tags  map[string]string
+}
+
+// localTags is tag name → object id of every local tag (refs/tags/*),
+// asked once per checkout in one command (localTagsMemo). The map is
+// shared: callers only read it.
 func localTags(ctx context.Context, top string) map[string]string {
+	scope := store.ReadScopeOf(ctx)
+	if scope != nil {
+		localTagsMemo.mu.Lock()
+		k, ok := localTagsMemo.by[top]
+		localTagsMemo.mu.Unlock()
+		if ok && k.scope == scope {
+			return k.tags
+		}
+	}
+	tags := askLocalTags(ctx, top)
+	if scope != nil && tags != nil {
+		localTagsMemo.mu.Lock()
+		localTagsMemo.by[top] = localTagsKept{scope: scope, tags: tags}
+		localTagsMemo.mu.Unlock()
+	}
+	return tags
+}
+
+// askLocalTags is localTags asking git.
+func askLocalTags(ctx context.Context, top string) map[string]string {
 	out, err := gitRun{dir: top, args: []string{"for-each-ref", "--format=%(objectname) %(refname)", tagsRefPrefix}}.output(ctx)
 	if err != nil {
 		return nil

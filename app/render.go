@@ -136,6 +136,13 @@ func refreshHook(h *renderhost.Host, wd string) hosthooks.Refresh {
 		if _, err := os.Stat(out); err != nil || h == nil {
 			return
 		}
+		// devco:D-1127 (bug hunt H-389): nothing this hook owns changed
+		// since the last render (the project's .lore files, the repo's live
+		// refs, the render files themselves): nothing to do, no git, no
+		// store opened (renderhost refresh_stamp.go)
+		if h.RefreshCurrent(wd) {
+			return
+		}
 		// A-12, G-2: a tracked render that matches the index is never
 		// rewritten by a hook, whatever git just did. A merge commit or a
 		// rebase does combine rows from two sides, but rendering them here

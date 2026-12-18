@@ -37,6 +37,15 @@ func (b *Backend) indexView(ctx context.Context, scope string) (rowfs.IndexView,
 		}
 		return viewUnder(whole, scope+"/"), true
 	}
+	// the whole folder: the command's remembered view too (devco:D-1127:
+	// each opened store asked git again, the leak check's two opens and
+	// every Folder of a repo store)
+	return b.wholeIndexView(ctx)
+}
+
+// buildIndexView asks git for the whole data folder's IndexView
+// (indexView's work; wholeIndexView remembers it).
+func (b *Backend) buildIndexView(ctx context.Context) (rowfs.IndexView, bool) {
 	dir := filepath.Join(b.work, filepath.FromSlash(b.folder.DataPath()))
 	spec := "."
 	staged, err := b.git.run(ctx, call{dir: dir, args: []string{"ls-files", "--stage", "-z", "--", spec}})
@@ -140,7 +149,11 @@ func viewUnder(v rowfs.IndexView, prefix string) rowfs.IndexView {
 // command (the same validity as statusMemo): the per-table reads of one
 // command slice it instead of asking git again.
 type viewMemo struct {
-	mu    sync.Mutex
+	mu sync.Mutex
+	// set: the fields below hold an answer (ok false included: a view git
+	// could not give, such as a repo with no data folder yet, is not asked
+	// again in the same command, devco:D-1127)
+	set   bool
 	ok    bool
 	gen   uint64
 	scope *store.ReadScope
@@ -148,21 +161,22 @@ type viewMemo struct {
 	view  rowfs.IndexView
 }
 
-// viewMemos are the process's viewMemo values by work tree.
+// viewMemos are the process's viewMemo values by work tree and data folder.
 var viewMemos = struct {
 	mu sync.Mutex
 	by map[string]*viewMemo
 }{by: map[string]*viewMemo{}}
 
-// wholeIndexView is indexView(ctx, "") remembered while the index file
+// wholeIndexView is buildIndexView remembered while the index file
 // did not change and the command (ReadScope) is the same, carried over the
 // row files this process wrote since (rowfs.CarryView).
 func (b *Backend) wholeIndexView(ctx context.Context) (rowfs.IndexView, bool) {
+	key := b.work + "\x00" + b.folder.DataPath() // one memo per data folder (projects of a monorepo share the work tree)
 	viewMemos.mu.Lock()
-	m, ok := viewMemos.by[b.work]
+	m, ok := viewMemos.by[key]
 	if !ok {
 		m = &viewMemo{}
-		viewMemos.by[b.work] = m
+		viewMemos.by[key] = m
 	}
 	viewMemos.mu.Unlock()
 	m.mu.Lock()
@@ -170,21 +184,21 @@ func (b *Backend) wholeIndexView(ctx context.Context) (rowfs.IndexView, bool) {
 	idx := b.indexFileStat(ctx)
 	gen := rowfs.WriteGeneration()
 	scope := store.ReadScopeOf(ctx)
-	if m.ok && scope != nil && m.scope == scope && m.index == idx && idx != (indexStat{}) {
+	if m.set && scope != nil && m.scope == scope && m.index == idx && idx != (indexStat{}) {
 		if m.gen == gen {
-			return m.view, true
+			return m.view, m.ok
 		}
 		// only lore's own row files changed since (the index file did
 		// not): the view carried over them answers without a second git
 		// status, e.g. a write's render refresh (devco:D-945, bug hunt H-203)
 		dataDir := filepath.Join(b.work, filepath.FromSlash(b.folder.DataPath()))
-		if view, now, ok := rowfs.CarryView(m.view, m.gen, dataDir); ok {
+		if view, now, ok := rowfs.CarryView(m.view, m.gen, dataDir); m.ok && ok {
 			m.view, m.gen = view, now
 			return view, true
 		}
 	}
-	view, vok := b.indexView(ctx, "")
-	m.ok, m.gen, m.scope, m.index, m.view = vok, gen, scope, b.indexFileStat(ctx), view // the index as status left it
+	view, vok := b.buildIndexView(ctx)
+	m.set, m.ok, m.gen, m.scope, m.index, m.view = true, vok, gen, scope, b.indexFileStat(ctx), view // the index as status left it
 	return view, vok
 }
 

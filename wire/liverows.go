@@ -796,7 +796,7 @@ func mergeRow(a, b row.Row) (row.Row, error) {
 // be brought in for).
 //
 // RQ2: resources travel with the branch only and never go to the live ref,
-// so a resources file found there is never brought in (liveResourceNote
+// so a resources file found there is never brought in (liveResourceNoteOf
 // names it instead).
 func liveTables() map[row.Table]bool {
 	out := map[row.Table]bool{}
@@ -807,16 +807,12 @@ func liveTables() map[row.Table]bool {
 	return out
 }
 
-// liveResourceNote warns about resources files on any live ref ("" when
-// none or unreadable): they are refused, never imported (RQ2), and the
-// paths say which files to remove from the ref.
-func liveResourceNote(ctx context.Context, st *state) string {
+// liveResourceNoteOf warns about resources files on any live ref of srcs
+// ("" when none or unreadable): they are refused, never imported (RQ2),
+// and the paths say which files to remove from the ref. ctx is the pass
+// the sources' live refs are read in (withLiveRefMemo).
+func liveResourceNoteOf(ctx context.Context, srcs []liveSource) string {
 	var paths []string
-	srcs, serr := liveSources(ctx, st)
-	if serr != nil {
-		return ""
-	}
-	ctx = withLiveRefMemo(ctx)
 	for _, src := range srcs {
 		rows, err := readLiveRows(ctx, src.dir, src.refs, src.folder, map[row.Table]bool{schema.TableResources: true}, false)
 		if err != nil {
@@ -968,12 +964,17 @@ func pendingOldLiveRows(ctx context.Context, st *state) ([]pendingLive, error) {
 // names (nil: none), keeps only the live rows older than the current
 // format, filtered before any decode or store lookup.
 func pendingLiveRowsWhere(ctx context.Context, st *state, fetchAll, skipRepo bool, oldOnly func(store.Source) bool) ([]pendingLive, error) {
-	var out []pendingLive
 	srcs, serr := liveSources(ctx, st)
 	if serr != nil {
 		return nil, serr
 	}
-	ctx = withLiveRefMemo(ctx)
+	return pendingLiveRowsFrom(withLiveRefMemo(ctx), st, srcs, fetchAll, skipRepo, oldOnly)
+}
+
+// pendingLiveRowsFrom is pendingLiveRowsWhere over sources already
+// resolved, in ctx's pass (withLiveRefMemo).
+func pendingLiveRowsFrom(ctx context.Context, st *state, srcs []liveSource, fetchAll, skipRepo bool, oldOnly func(store.Source) bool) ([]pendingLive, error) {
+	var out []pendingLive
 	for _, src := range srcs {
 		if skipRepo && src.name == store.SourceRepo {
 			continue
@@ -1071,7 +1072,15 @@ func servesLiveRef(b store.Backend) bool {
 // liveNote is LiveNote for an opened state (App.state calls it while it
 // holds the App's lock, so it must not call back into the App).
 func liveNote(ctx context.Context, st *state) string {
-	warn := liveResourceNote(ctx, st)
+	// one pass for both notes: the sources (the repo's live folder) and
+	// each clone's live refs asked once, not once per note (devco:D-1127,
+	// bug hunt H-389: a pre-push opens the stores twice, four passes)
+	srcs, serr := liveSources(ctx, st)
+	if serr != nil {
+		return ""
+	}
+	ctx = withLiveRefMemo(ctx)
+	warn := liveResourceNoteOf(ctx, srcs)
 	serves := servesLiveRef(st.byName[store.SourceRepo])
 	// The repo's live rows are dropped below when its store serves them,
 	// all but those moved to another store (movedOwnerOf); with no other
@@ -1086,7 +1095,7 @@ func liveNote(ctx context.Context, st *state) string {
 	// store (a git process each) made whoami and every write grow with the
 	// open tasks: 10-30 s at 5,000 (T-12, T-20).
 	oldOnly := func(src store.Source) bool { return serves && src == store.SourceRepo }
-	p, err := pendingLiveRowsWhere(ctx, st, false, serves && !hasNonRepoStore(st), oldOnly)
+	p, err := pendingLiveRowsFrom(ctx, st, srcs, false, serves && !hasNonRepoStore(st), oldOnly)
 	p = slices.DeleteFunc(p, func(x pendingLive) bool { return x.leftOut }) // nothing to bring in (migrate_moved.go)
 	if serves {
 		// The repo store's live overlay (cmd/lore) shows the repo's live

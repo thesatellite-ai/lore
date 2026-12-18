@@ -105,9 +105,88 @@ type codeRepo struct {
 	Head        string // HEAD commit
 }
 
+// codeRepoMemo is the last readCodeRepo answer per checkout: kept for the
+// rest of one command (store.ReadScope) while the checkout's HEAD reads
+// the same from its files. Why (devco:D-1127, bug hunt H-389): a hook
+// opens the stores more than once (the pre-push leak check's setup and
+// its secret rules), and each open asked git the same nine questions
+// about the checkout, 18 git processes of one pre-push when git reads.
+var codeRepoMemo = struct {
+	mu sync.Mutex
+	by map[string]codeRepoKept
+}{by: map[string]codeRepoKept{}}
+
+// codeRepoKept is one remembered readCodeRepo answer and when it holds.
+type codeRepoKept struct {
+	scope *store.ReadScope
+	head  string // "<HEAD file>\x00<HEAD commit>" when it was asked
+	// origin is origin/<default>'s commit when it was asked (a fetch in
+	// the same command moves the split point)
+	origin string
+	c      codeRepo
+	ok     bool
+}
+
+// codeRepoHead is what HEAD of the checkout at top reads from its files
+// (the HEAD file and the commit it resolves to); "" when the files cannot
+// say for sure (a linked worktree, a reftable repository): nothing is
+// then remembered.
+func codeRepoHead(top string) string {
+	raw, err := os.ReadFile(filepath.Join(top, ".git", "HEAD")) // #nosec G304 -- the checkout's own HEAD file
+	if err != nil {
+		return ""
+	}
+	oid, ok := git.RefFromFiles(top, "HEAD")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(string(raw)) + "\x00" + oid
+}
+
 // readCodeRepo asks git about the checkout at top. A folder that is no git
-// checkout, or has no remote, gives ok false: no layer applies.
+// checkout, or has no remote, gives ok false: no layer applies. Inside one
+// command the answer is asked once per checkout and HEAD (codeRepoMemo).
 func readCodeRepo(ctx context.Context, top string) (codeRepo, bool) {
+	scope := store.ReadScopeOf(ctx)
+	head := ""
+	if scope != nil {
+		head = codeRepoHead(top)
+	}
+	if head != "" {
+		codeRepoMemo.mu.Lock()
+		k, hit := codeRepoMemo.by[top]
+		codeRepoMemo.mu.Unlock()
+		if hit && k.scope == scope && k.head == head && k.origin != codeRepoOriginUnknown && k.origin == codeRepoOrigin(top, k.c) {
+			return k.c, k.ok
+		}
+	}
+	c, ok := askCodeRepo(ctx, top)
+	if head != "" {
+		codeRepoMemo.mu.Lock()
+		codeRepoMemo.by[top] = codeRepoKept{scope: scope, head: head, origin: codeRepoOrigin(top, c), c: c, ok: ok}
+		codeRepoMemo.mu.Unlock()
+	}
+	return c, ok
+}
+
+// codeRepoOrigin is origin/<c.Default>'s commit from the checkout's ref
+// files (codeRepoOriginUnknown when they cannot say: no answer is reused).
+func codeRepoOrigin(top string, c codeRepo) string {
+	if c.Default == "" {
+		return ""
+	}
+	oid, ok := git.RefFromFiles(top, "refs/remotes/origin/"+c.Default)
+	if !ok {
+		return codeRepoOriginUnknown
+	}
+	return oid
+}
+
+// codeRepoOriginUnknown is codeRepoOrigin when the ref files cannot say.
+const codeRepoOriginUnknown = "?"
+
+// askCodeRepo is readCodeRepo asking git each time.
+func askCodeRepo(ctx context.Context, top string) (codeRepo, bool) {
 	c := codeRepo{Top: top}
 	run := func(args ...string) string {
 		out, err := liveGit(ctx, top, args...)

@@ -165,25 +165,17 @@ var jRSModes = []string{"in-process", "git"}
 //     reading on A and B) and left this list;
 //   - F6 lore render with git reading: 273-293 git processes on A (5.3 s
 //     CPU with caches empty), 129-131 on B; 84 on both since devco:D-1128.
+//
+// devco:D-1127 (bug hunt H-389) fixed F3: the post-checkout, post-merge
+// and post-rewrite hooks do nothing when git changed nothing they render
+// from (2-18 git processes with git reading), and their rows left the list.
 var jRSPending = map[string]string{
-	"A/lore sync/empty cache/git":            "H-386 F1",
-	"A/lore sync/empty cache/in-process":     "H-386 F1",
-	"A/lore doctor/empty cache/git":          "H-386 F2",
-	"A/lore doctor/empty cache/in-process":   "H-386 F2",
-	"B/lore doctor/empty cache/git":          "H-386 F2",
-	"B/lore doctor/empty cache/in-process":   "H-386 F2",
-	"A/post-merge hook/after upgrade/git":    "H-386 F3", // 50-52 git processes, at the cap
-	"B/post-merge hook/after upgrade/git":    "H-386 F3",
-	"A/post-checkout hook/after upgrade/git": "H-386 F3",
-	"A/post-checkout hook/empty cache/git":   "H-386 F3",
-	"A/post-merge hook/empty cache/git":      "H-386 F3",
-	"A/post-rewrite hook/after upgrade/git":  "H-386 F3",
-	"A/post-rewrite hook/empty cache/git":    "H-386 F3",
-	"B/post-checkout hook/after upgrade/git": "H-386 F3",
-	"B/post-checkout hook/empty cache/git":   "H-386 F3",
-	"B/post-merge hook/empty cache/git":      "H-386 F3",
-	"B/post-rewrite hook/after upgrade/git":  "H-386 F3",
-	"B/post-rewrite hook/empty cache/git":    "H-386 F3",
+	"A/lore sync/empty cache/git":          "H-386 F1",
+	"A/lore sync/empty cache/in-process":   "H-386 F1",
+	"A/lore doctor/empty cache/git":        "H-386 F2",
+	"A/lore doctor/empty cache/in-process": "H-386 F2",
+	"B/lore doctor/empty cache/git":        "H-386 F2",
+	"B/lore doctor/empty cache/in-process": "H-386 F2",
 }
 
 // jRSRebuildPending are the leak checks that build the leak index in full
@@ -234,6 +226,11 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 		}
 		rs.shop.WriteFile("staged.go", "package main\n\nconst staged = 1\n")
 		jQuiet(rs.shop, "add", "staged.go") // the pre-commit check reads it
+		// a laptop's checkout holds its render: the post-checkout, post-merge
+		// and post-rewrite hooks re-render only where a LORE.md exists, so
+		// without one the in-process pass measured hooks that returned at
+		// once (devco:D-1127, bug hunt H-389)
+		lap.LoreIn(rs.shop, "render").OK(t)
 	})
 
 	mateRows := 0

@@ -51,6 +51,12 @@ const (
 	whatCorruptBak = "a damaged cache file moved aside (lore built a new one); lore removes it once it is a week old"
 )
 
+// RefreshStampDir is where, under the lore home, a render notes what it
+// rendered each project from, so the post-checkout, post-merge and
+// post-rewrite hooks do nothing when git changed none of it (devco:D-1127,
+// renderhost refresh_stamp.go). Slash-separated.
+const RefreshStampDir = "state/refresh"
+
 // homeLayout is the lore home, specific entries first.
 var homeLayout = []homeEntry{
 	{Pattern: HomeReadmeFile, What: "this map of lore's home, written by lore and rewritten when the layout changes", ByHand: "safe to delete: lore writes it again", Readme: true},
@@ -80,6 +86,9 @@ var homeLayout = []homeEntry{
 	{Pattern: "state/audit", Dir: true, Collapse: true, What: "the audit log of writes, one .jsonl file per store", ByHand: "deleting a file loses that store's local audit trail", Readme: true},
 	{Pattern: "state/batches", Dir: true, Collapse: true, What: "records of coordinated batch writes, so a batch can be undone", ByHand: "deleting them loses the undo of those batches", Readme: true},
 	{Pattern: "state/session-start", Dir: true, Collapse: true, What: "when each repo's last agent session started (for \"changed since your last session\")", ByHand: "safe to delete: the next session lists a little more", Readme: true},
+	// devco:D-1127: what a render of each project read, for the
+	// post-checkout, post-merge and post-rewrite hooks (renderhost refresh_stamp.go)
+	{Pattern: RefreshStampDir, Dir: true, Collapse: true, What: "what lore last rendered each repo's .lore/LORE.md from (its .lore files, live refs and render files), so a checkout, pull or rebase that changed none of it renders nothing", ByHand: "safe to delete: the next checkout, pull or rebase renders once", Readme: true},
 	{Pattern: identity.BindingsDir, Dir: true, Collapse: true, What: "the coding-tool sessions `lore agent start` bound to an agent, one file per session (<tool>-<hash of its session id>.json), so each new shell of that session writes as the agent", ByHand: "deleting one makes that session's next commands yours, via the tool (`lore agent stop` does it cleanly); lore removes one a month old", Readme: true},
 	{Pattern: identity.BindingsDir + "/.bind-*", What: "a half-written agent binding", ByHand: byHandTemp},
 	{Pattern: "state/hook-seen", Dir: true, Collapse: true, What: "the rows already sent to an agent in its current session", ByHand: "safe to delete: the agent gets them again", Readme: true},
