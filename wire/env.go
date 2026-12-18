@@ -272,8 +272,11 @@ func (a *App) List(ctx context.Context, source store.Source, table row.Table) ([
 // RowNames names the row files of the store source without reading a row
 // (engine RowNames); ok false when they cannot be named here, and the
 // caller lists the rows (lint's copied_id, devco:D-1014).
+// Naming files at HEAD reads no cache: it opens as List does
+// (hookRowsEngine), so doctor's copied_id (withRowsOnlyRead) builds no
+// cache for it (devco:D-1141).
 func (a *App) RowNames(ctx context.Context, source store.Source) ([]store.RowName, bool, error) {
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -284,9 +287,10 @@ func (a *App) RowNames(ctx context.Context, source store.Source) ([]store.RowNam
 }
 
 // ListIDs is List of the rows of table in source whose id is in want
-// (engine ListIDs: only those rows are read).
+// (engine ListIDs: only those rows are read, from the row files; it opens
+// as List does, hookRowsEngine, devco:D-1141).
 func (a *App) ListIDs(ctx context.Context, source store.Source, table row.Table, want []ids.AnyID) ([]row.Row, error) {
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx)
 	if err != nil {
 		return nil, err
 	}

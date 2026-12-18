@@ -164,7 +164,12 @@ var jRSModes = []string{"in-process", "git"}
 //     location questions, one rev-parse per commit id however many checks
 //     ask at once); left:
 //     7.0 s CPU on A and 5.2-5.5 s on B with caches empty (the cache's
-//     first build, H-394);
+//     first build, H-394). Since devco:D-1141 (H-403) doctor builds no
+//     cache of the folders of a store attached whole (its copied_id check
+//     reads row names and rows by id): with caches empty 5.8-6.1 s CPU on
+//     A in process and 6.4-7.0 s with git reading, 4.4 and 4.7 s on B
+//     (two rounds, dev 04428e781); left: the build of the caches of the
+//     stores the repo attaches, which doctor's own checks read;
 //   - F3 the post-checkout, post-merge and post-rewrite hooks with git
 //     reading: 204-231 git processes on A (78-87 on B), 3.9-4.2 s CPU on A
 //     with caches empty (in process: 0-4);

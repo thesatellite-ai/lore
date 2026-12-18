@@ -18,12 +18,22 @@ func gcPercentNow() int {
 // TestCacheBuildPaceGivesRoom (bug hunt H-284, devco:D-1022): while a
 // cache build from nothing runs, the percent pace is off and the soft
 // limit is buildLimitFor what the last collection kept, more room than a
-// small floor gives; when the last of two overlapping builds ends, the
-// command's pace is back and the limit follows the kept heap again. Before,
-// lore doctor's build collected every ~100 MB allocated (42% of its CPU).
+// small floor gives. Before, lore doctor's build collected every ~100 MB
+// allocated (42% of its CPU). When the last of two overlapping builds ends
+// in a command other than doctor, the build's pace stays to the end of the
+// command (devco:D-1141, bug hunt H-403: the CLI's GOGC 400 came back and
+// the first lore sql of a 1.26M-row store peaked at 1.45-1.7 GB after its
+// build); a later build keeps the command's own recorded pace.
 func TestCacheBuildPaceGivesRoom(t *testing.T) {
 	const floor = 4 << 20
 	followForTest(t, floor) // percent pace 100
+	prevKept, prevKeep := keptBuildPace.Load(), keepBuildRoom.Load()
+	keptBuildPace.Store(false)
+	keepBuildRoom.Store(false)
+	t.Cleanup(func() {
+		keptBuildPace.Store(prevKept)
+		keepBuildRoom.Store(prevKeep)
+	})
 	end1 := beginCacheBuild()
 	end2 := beginCacheBuild()
 	if p := gcPercentNow(); p != -1 {
@@ -51,11 +61,16 @@ func TestCacheBuildPaceGivesRoom(t *testing.T) {
 		t.Fatalf("one of two builds ended: percent pace %d, want still off", p)
 	}
 	end2()
-	if p := gcPercentNow(); p != 100 {
-		t.Fatalf("percent pace after the builds: %d, want the command's 100 back", p)
+	if p := gcPercentNow(); p != -1 || !keptBuildPace.Load() {
+		t.Fatalf("after the builds: percent pace %d (kept %v), want the build's pace kept (off) to the end of the command", p, keptBuildPace.Load())
 	}
-	if limit, live := waitLimit(func(l, v int64) bool { return l == limitFor(v, floor) }); limit != limitFor(live, floor) {
-		t.Fatalf("soft limit after the builds: %d MB over %d MB kept, want %d MB (the follower's)", limit>>20, live>>20, limitFor(live, floor)>>20)
+	if limit, live := waitLimit(func(l, v int64) bool { return l == buildLimitFor(v, floor, 100) }); limit != buildLimitFor(live, floor, 100) {
+		t.Fatalf("soft limit after the builds: %d MB over %d MB kept, want the build's %d MB", limit>>20, live>>20, buildLimitFor(live, floor, 100)>>20)
+	}
+	end3 := beginCacheBuild() // a later build: the command's own pace stays recorded
+	end3()
+	if p := buildPercent(); p != 100 {
+		t.Fatalf("a second build recorded the command's pace as %d, want its own 100", p)
 	}
 }
 
@@ -120,7 +135,9 @@ func TestAfterBuildLimitFor(t *testing.T) {
 
 // TestBuildLimitFor: a build's room is as much as the kept heap (H-400), between
 // minBuildRoom and cacheBuildRoom, and never less than the command's own
-// pace (its soft limit or its GOGC target, whichever is lower).
+// pace (its soft limit or its GOGC target, whichever is lower) up to
+// buildOwnPaceCap: a CLI command's GOGC 400 no longer lets a build's heap
+// grow to five times what it keeps (H-403).
 func TestBuildLimitFor(t *testing.T) {
 	const mb = 1 << 20
 	for _, c := range []struct {
@@ -132,7 +149,8 @@ func TestBuildLimitFor(t *testing.T) {
 		{"big build under doctor after a replay", 150 * mb, 256 * mb, 50, 300 * mb},
 		{"small build under doctor: doctor's own pace", 50 * mb, 256 * mb, 100, 100 * mb},
 		{"kept heap past the cap", 1024 * mb, 256 * mb, 50, 1024*mb + 384*mb},
-		{"CLI pace is already roomier", 100 * mb, 2048 * mb, 400, 500 * mb},
+		{"CLI pace counts up to buildOwnPaceCap only (H-403)", 100 * mb, 2048 * mb, 400, 256 * mb},
+		{"CLI pace, big kept heap: the build's room (H-403)", 200 * mb, 2048 * mb, 400, 400 * mb},
 		{"tiny heap: the least room", 4 * mb, 256 * mb, 100, 36 * mb},
 		{"percent off: the follower's limit", 100 * mb, 256 * mb, -1, 256 * mb},
 		{"room as much as the kept heap, not twice (H-400)", 200 * mb, 256 * mb, 100, 400 * mb},
@@ -147,7 +165,7 @@ func TestBuildLimitFor(t *testing.T) {
 // keeps the CLI from pacing a cache build; without either it is paced.
 func TestCacheBuildPaceLeavesPersonsTuning(t *testing.T) {
 	paced := func(env map[string]string) bool {
-		ctx := withCacheBuildPace(context.Background(), func(k string) string { return env[k] })
+		ctx := withCacheBuildPace(context.Background(), func(k string) string { return env[k] }, nil)
 		return ctx != context.Background()
 	}
 	if !paced(nil) {

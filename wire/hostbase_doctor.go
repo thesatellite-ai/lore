@@ -234,12 +234,18 @@ func (a *App) doctorCopiedIDs(ctx context.Context, warn func(string)) {
 	var found []opslint.Finding
 	err := a.withExtra(a.lensFolders(ctx), func() error {
 		// open with the folders first: the store list FindCopiedIDs walks
-		// (ReadStores) is empty until a read opens the state
-		if _, eerr := a.Engine(ctx); eerr != nil {
+		// (ReadStores) is empty until a read opens the state. The row-only
+		// open (rowState): FindCopiedIDs names the row files at HEAD and
+		// reads a few rows by id (RowNames, ListIDs), never a cache, so no
+		// cache of those folders is built for it. Why (bug hunt H-403,
+		// devco:D-1141): this open built the whole cache of every folder of
+		// a store attached whole, ~108 s of a 1.26M-row store's ~145 s
+		// first lore doctor; lore sql and ask build it when they run.
+		if _, eerr := a.rowState(ctx); eerr != nil {
 			return eerr
 		}
 		var ferr error
-		found, ferr = opslint.FindCopiedIDs(ctx, a)
+		found, ferr = opslint.FindCopiedIDs(withRowsOnlyRead(ctx), a) // a store it cannot name is listed: List, row-only too
 		return ferr
 	})
 	if err != nil {

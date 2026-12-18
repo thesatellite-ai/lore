@@ -792,7 +792,7 @@ func (a *App) rowEngine(ctx context.Context) (*engine.Engine, error) {
 // row files and never queries a cache. A warm hook opens nothing at all
 // (the kept rules and index), so it never picked up hand edits either.
 func (a *App) hookRowsState(ctx context.Context) (*state, error) {
-	if git.HookRead(ctx) {
+	if git.HookRead(ctx) || rowsOnlyRead(ctx) { // rowsonlyread.go: doctor's copied_id (devco:D-1141)
 		return a.rowState(ctx)
 	}
 	return a.state(ctx)

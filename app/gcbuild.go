@@ -34,6 +34,17 @@ const (
 	minBuildRoom   = 32 << 20
 )
 
+// buildOwnPaceCap is the most of the command's own pace a cache build
+// keeps (buildLimitFor): a build may always collect at the command's own
+// limit when that is lower, never later than this. Why (bug hunt H-403,
+// devco:D-1141): a CLI command's own pace (GOGC 400: a collection when the
+// heap is five times what it keeps, up to 2 GiB) is meant for commands of
+// a tenth of a second; once lore doctor stopped building the cache of a
+// store attached whole, the first lore sql, search or ask built it under
+// that pace and peaked at ~1.2 GB on a 120k-row store, where doctor's
+// build of the same cache peaked at ~550 MB in the same time.
+const buildOwnPaceCap = 256 << 20
+
 // cacheBuilding is set while at least one cache build runs; the live-heap
 // follower (gcfollow.go) then sets buildLimitFor.
 var cacheBuilding atomic.Bool
@@ -56,6 +67,18 @@ var keepBuildRoom atomic.Bool
 // builtFromNothing is set when the last cache build of a keepBuildRoom
 // command ended: the follower then sets afterBuildLimitFor.
 var builtFromNothing atomic.Bool
+
+// keptBuildPace is set when the last cache build of any other command
+// ended: the rest of the command runs at the build's pace (percent pace
+// off, buildLimitFor after each collection). Why (bug hunt H-403,
+// devco:D-1141): the first lore sql on a 1.26M-row store, which builds the
+// cache lore doctor no longer builds, kept its heap near twice what it
+// held during the build (~600 MB), then went back to the CLI's GOGC 400
+// for the lens and the query after it: the heap grew to five times the
+// ~230 MB the build left (1.1 GB) and lore peaked at 1.45-1.7 GB. A
+// command that built a cache from nothing is a long one; the CLI's pace is
+// for commands of a tenth of a second.
+var keptBuildPace atomic.Bool
 
 // afterBuildLimitFor is the soft memory limit after a keepBuildRoom
 // command's build: its own (limitFor), never below what its percent pace
@@ -80,7 +103,8 @@ var buildPace struct {
 // follower's) and percent (its GOGC before the build; -1: off): where the
 // command would collect (the lower of its soft limit and its percent
 // target), or live plus as much again (minBuildRoom to cacheBuildRoom of
-// room), whichever is higher. The percent pace is off during the build, so
+// room), whichever is higher; the command's own pace counts up to
+// buildOwnPaceCap only (H-403). The percent pace is off during the build, so
 // this limit alone decides when the collector runs. Why as much again, not
 // twice (bug hunt H-400, devco:D-1138): the limit counts only Go's heap,
 // and the build's SQLite page caches come on top; with twice the kept heap
@@ -92,7 +116,7 @@ func buildLimitFor(live, floor int64, percent int) int64 {
 	if percent >= 0 {
 		own = min(own, live+live*int64(percent)/100)
 	}
-	return max(own, live+min(cacheBuildRoom, max(minBuildRoom, live)))
+	return max(min(own, buildOwnPaceCap), live+min(cacheBuildRoom, max(minBuildRoom, live)))
 }
 
 // buildPercent is the GOGC the command had before its first running
@@ -121,7 +145,11 @@ func beginCacheBuildPace(procs func()) (end func()) {
 	}
 	buildPace.Lock()
 	if buildPace.running == 0 {
-		buildPace.percent = debug.SetGCPercent(-1)
+		if keptBuildPace.Load() {
+			debug.SetGCPercent(-1) // already off since the last build: the command's own pace stays recorded
+		} else {
+			buildPace.percent = debug.SetGCPercent(-1)
+		}
 		if live, ok := liveHeap(); ok { // the room from now, not after the next collection
 			debug.SetMemoryLimit(buildLimitFor(live, heapFloor.Load(), buildPace.percent))
 		}
@@ -136,22 +164,51 @@ func beginCacheBuildPace(procs func()) (end func()) {
 		buildPace.running--
 		if buildPace.running == 0 {
 			cacheBuilding.Store(false)
-			debug.SetGCPercent(buildPace.percent)
-			if keepBuildRoom.Load() {
-				builtFromNothing.Store(true)
-				if live, ok := liveHeap(); ok { // the room from now, not after the next collection
-					debug.SetMemoryLimit(afterBuildLimitFor(live, heapFloor.Load(), buildPace.percent))
+			if !keepBuildRoom.Load() { // keptBuildPace: the build's pace to the end of the command
+				keptBuildPace.Store(true)
+				if live, ok := liveHeap(); ok {
+					debug.SetMemoryLimit(buildLimitFor(live, heapFloor.Load(), buildPace.percent))
 				}
+				return
+			}
+			debug.SetGCPercent(buildPace.percent) // doctor: its own pace, with afterBuildLimitFor's room
+			builtFromNothing.Store(true)
+			if live, ok := liveHeap(); ok { // the room from now, not after the next collection
+				debug.SetMemoryLimit(afterBuildLimitFor(live, heapFloor.Load(), buildPace.percent))
 			}
 		}
 	})
 }
 
-// withCacheBuildPace is ctx carrying beginCacheBuild, unless the
-// environment chose its own GOGC or GOMEMLIMIT (the person's tuning wins).
-func withCacheBuildPace(ctx context.Context, getenv func(string) string) context.Context {
-	if getenv("GOGC") != "" || getenv("GOMEMLIMIT") != "" {
+// withCacheBuildPace is ctx carrying cacheBuildPace (none: ctx as it is).
+func withCacheBuildPace(ctx context.Context, getenv func(string) string, progress *buildProgress) context.Context {
+	p := cacheBuildPace(getenv, progress)
+	if p == nil {
 		return ctx
 	}
-	return engine.WithCacheBuildPace(ctx, beginCacheBuild)
+	return engine.WithCacheBuildPace(ctx, p)
+}
+
+// cacheBuildPace is what a cache build from nothing starts: beginCacheBuild,
+// unless the environment chose its own GOGC or GOMEMLIMIT (the person's
+// tuning wins), and the progress lines of a build on a terminal (progress;
+// nil: none, buildprogress.go), whatever the tuning. nil when neither.
+func cacheBuildPace(getenv func(string) string, progress *buildProgress) engine.CacheBuildPace {
+	pace := getenv("GOGC") == "" && getenv("GOMEMLIMIT") == ""
+	switch {
+	case !pace && progress == nil:
+		return nil
+	case !pace:
+		return progress.begin
+	case progress == nil:
+		return beginCacheBuild
+	}
+	return func() func() {
+		endLines := progress.begin()
+		endPace := beginCacheBuild()
+		return func() {
+			endPace()
+			endLines()
+		}
+	}
 }
