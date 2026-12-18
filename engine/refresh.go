@@ -390,6 +390,24 @@ func (e *Engine) Sync(ctx context.Context, source store.Source) (store.SyncRepor
 	return rep, nil
 }
 
+// SyncRows is Sync without the cache refresh: source's changes are
+// exchanged with its remote and the cache is left where it was, so the
+// next Refresh reads what arrived from the cache's cursor.
+//
+// Why (devco:D-1145, bug hunt H-408): `lore sync` opens the stores
+// row-only; refreshing a cache that was never filled after the exchange
+// built it whole (seconds on a big store) for a command that reads none.
+func (e *Engine) SyncRows(ctx context.Context, source store.Source) (store.SyncReport, error) {
+	a, err := e.attached(source)
+	if err != nil {
+		return store.SyncReport{}, err
+	}
+	dropSnapshot(ctx, a)
+	rep, err := a.Backend.Sync(ctx)
+	dropSnapshot(ctx, a) // readsnap.go: the next read sees what arrived
+	return rep, err
+}
+
 // HasOtherWriter is the DOCS O6 test for the one-time `_v:1 → _v:2`
 // question on the first 0.1.18 write in a project (FORMAT_EVOLUTION rule
 // 2, F5): ask only when the rows show a writer other than the caller. A row

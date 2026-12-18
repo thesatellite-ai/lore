@@ -317,7 +317,7 @@ func (a *App) noRepoStoreHere(ctx context.Context, eng *engine.Engine) bool {
 // repo store plus the shareable ones) found none of them, so --topics
 // said "(no rows yet)".
 func (a *App) SetupReadStores(ctx context.Context) ([]store.Source, bool) {
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // the setup only (devco:D-1145: lore sync's render check)
 	if err != nil || !a.noRepoStoreHere(ctx, eng) {
 		return nil, false
 	}
@@ -370,12 +370,22 @@ func (a *App) ReadStores() []store.Source {
 // Sync implements opsstores.Syncer: the engine's Sync (backend sync, then
 // a cache refresh). The repo store's sync is a no-op (the person pushes
 // their code).
+//
+// Under `lore sync`'s row-only open (devco:D-1145) the cache refresh is
+// left out while the caches are not filled yet (refreshPending): the open
+// that fills them reads what arrived from each cache's cursor.
 func (a *App) Sync(ctx context.Context, source store.Source) (store.SyncReport, error) {
-	eng, err := a.Engine(ctx)
+	st, err := a.hookRowsState(ctx)
 	if err != nil {
 		return store.SyncReport{}, err
 	}
-	return eng.Sync(ctx, source)
+	a.mu.Lock()
+	pending := st.refreshPending
+	a.mu.Unlock()
+	if pending {
+		return st.eng.SyncRows(ctx, source)
+	}
+	return st.eng.Sync(ctx, source)
 }
 
 // Search implements opsmemory.Env over every store's cache.
@@ -408,11 +418,11 @@ func (a *App) SearchColumns(ctx context.Context, table row.Table, match string, 
 // (written by `lore init`). None is E_NOT_FOUND; several are
 // E_AMBIGUOUS_PROJECT, as v0.1.17 refused them.
 func (a *App) Project(ctx context.Context) (ids.ID[ids.Project], error) {
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // the project row is read from the row files (devco:D-1145: lore sync's render check)
 	if err != nil {
 		return ids.ID[ids.Project]{}, err
 	}
-	if st, serr := a.state(ctx); serr == nil && st.here != "" {
+	if st, serr := a.hookRowsState(ctx); serr == nil && st.here != "" {
 		return a.folderProject(ctx, st, st.here) // inside a store folder: its project (storehere.go)
 	}
 	if pid, ok, ferr := a.targetFolderProject(ctx); ferr != nil || ok {
@@ -435,7 +445,7 @@ func (a *App) Project(ctx context.Context) (ids.ID[ids.Project], error) {
 	}
 	switch len(rows) {
 	case 0:
-		if st, serr := a.state(ctx); serr == nil && st.linkedByRemote != "" {
+		if st, serr := a.hookRowsState(ctx); serr == nil && st.linkedByRemote != "" { // the setup only (devco:D-1145)
 			return a.linkedFolderProject(ctx, st)
 		}
 		if pid, ok, lerr := a.linkedRepoProject(ctx, eng); ok {

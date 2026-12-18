@@ -499,7 +499,14 @@ type state struct {
 	// saidOnFinish: the pick-up of hand edits said a line for this open
 	// (App.finishOpen); such an open is never kept (statepool.go).
 	saidOnFinish bool
-	eng          *engine.Engine
+	// pickedUp: the pick-up of hand edits ran for this open before its
+	// finish (App.syncFinish, `lore sync`'s open), so finishOpen does not
+	// run it again. Guarded by App.mu.
+	pickedUp bool
+	// formatsRead: readFormats ran on this row-only open (App.syncFinish),
+	// so finishRefresh does not read them again. Guarded by App.mu.
+	formatsRead bool
+	eng         *engine.Engine
 	// linkedByRemote is the remote a store link names this repo by when it
 	// holds no lore data (Options.RepoLinkedByRemote): the repo store is
 	// read-only and the repo cache lives under ~/.lore; "" otherwise.
@@ -795,7 +802,18 @@ func (a *App) hookRowsState(ctx context.Context) (*state, error) {
 	if git.HookRead(ctx) || rowsOnlyRead(ctx) { // rowsonlyread.go: doctor's copied_id (devco:D-1141)
 		return a.rowState(ctx)
 	}
+	if syncRun(ctx) {
+		return a.syncState(ctx) // syncopen.go: lore sync (devco:D-1145)
+	}
 	return a.state(ctx)
+}
+
+// RowsEngine is hookRowsEngine for the binary's own steps (the render
+// host): Engine, or the row-only open in a git hook's, doctor's or `lore
+// sync`'s read, for a step that only reads the setup or the policy, or
+// lists or gets rows (none of them reads a cache).
+func (a *App) RowsEngine(ctx context.Context) (*engine.Engine, error) {
+	return a.hookRowsEngine(ctx)
 }
 
 // hookRowsEngine is Engine through hookRowsState, for a step that only
@@ -892,16 +910,32 @@ func (a *App) finishOpen(ctx context.Context, st *state) error {
 		return err
 	}
 	opts := a.opts
-	if say := opts.Notice; st.repoKept && say != nil {
-		// a kept repo open never runs the pick-up again, so one that said
-		// something (a hand edit that waits, a row it took in) is not kept:
-		// every command says it, as a one-shot one does (H-216)
-		opts.Notice = func(n string) {
-			st.saidOnFinish = true
-			say(n)
-		}
+	opts.Notice = a.finishNotice(st)
+	a.mu.Lock()
+	picked := st.pickedUp
+	st.pickedUp = true
+	a.mu.Unlock()
+	if picked {
+		// `lore sync`'s open ran the pick-up already (syncFinish): only
+		// the store caches are read again
+		return st.syncStoreCaches(ctx)
 	}
 	return st.pickUpThenSync(ctx, opts)
+}
+
+// finishNotice is Options.Notice for the pick-up of hand edits on st: a
+// kept repo open never runs the pick-up again, so one that said something
+// (a hand edit that waits, a row it took in) is not kept: every command
+// says it, as a one-shot one does (H-216).
+func (a *App) finishNotice(st *state) func(string) {
+	say := a.opts.Notice
+	if !st.repoKept || say == nil {
+		return say
+	}
+	return func(n string) {
+		st.saidOnFinish = true
+		say(n)
+	}
 }
 
 // armEngine installs the App's hooks on st's engine: the write-time
@@ -1088,7 +1122,9 @@ func (a *App) finishRefresh(ctx context.Context, st *state) error {
 			return
 		}
 		a.mu.Lock()
-		st.refreshErr = st.readFormats(ctx, a.opts) // the O6 answers are guarded by a.mu
+		if !st.formatsRead { // syncFinish read them for `lore sync`
+			st.refreshErr = st.readFormats(ctx, a.opts) // the O6 answers are guarded by a.mu
+		}
 		if st.refreshErr == nil {
 			st.refreshPending = false
 		}
@@ -1252,6 +1288,9 @@ func removeEmptyDirs(dir string) int {
 // run is Run without the refusal clean-up.
 func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (op.Result, error) {
 	ctx = a.TeamContext(ctx) // P3-COORD-3: --assign @h, --mine, STATE without a host Team (wire/coord_standalone.go)
+	if e.Spec().Name == opssync.OpRun {
+		ctx = withSyncRun(ctx) // syncopen.go (devco:D-1145)
+	}
 	if e.Spec().Name == opsmigrate.OpRun {
 		ctx = opsmigrate.WithCommand(ctx) // devco:D-521: its store reads fetch, never push what already waited
 	}
@@ -1469,7 +1508,7 @@ func (a *App) run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	// attaches whole, as sql does (readscope.go); attached for this run only
 	var res op.Result
 	err = a.withExtra(a.readScopeFolders(ctx, e), func() error {
-		eng, eerr := a.Engine(ctx)
+		eng, eerr := a.runEngine(ctx, e) // syncopen.go: lore sync builds no cache (devco:D-1145)
 		if eerr != nil {
 			return eerr
 		}
@@ -1708,7 +1747,7 @@ var (
 // command, not a store verb): every attached store except the repo store,
 // or only the one named.
 func (a *App) SyncStores(ctx context.Context, only string) (opsstores.SyncOut, error) {
-	if _, err := a.Engine(ctx); err != nil {
+	if _, err := a.hookRowsEngine(ctx); err != nil { // lore sync exchanges row files: no cache built for it (devco:D-1145)
 		return opsstores.SyncOut{}, err
 	}
 	// devco:D-721: an admin's sync names the org in its other stores

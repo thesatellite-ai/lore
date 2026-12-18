@@ -628,7 +628,7 @@ func (h *Host) coreContextTargets(ctx context.Context) ([]string, bool, error) {
 
 // contextTargetsOf reads the effective context.targets of app's repo.
 func (h *Host) contextTargetsOf(ctx context.Context, app *wire.App) ([]string, bool, error) {
-	eng, err := app.Engine(ctx)
+	eng, err := app.RowsEngine(ctx) // the policy rows are read from the row files (devco:D-1145)
 	if err != nil {
 		if errs.Has(err, errs.ConfigInvalid) {
 			return nil, false, err

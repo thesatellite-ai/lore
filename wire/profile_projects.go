@@ -46,7 +46,7 @@ func (a *App) FindProject(ctx context.Context, ref string) (opsmember.Project, e
 		return opsmember.Project{}, err
 	}
 	defer done()
-	st, err := x.state(ctx)
+	st, err := x.hookRowsState(ctx) // eng.List reads the row files (devco:D-1145: lore sync's private render check)
 	if err != nil {
 		return opsmember.Project{}, err
 	}

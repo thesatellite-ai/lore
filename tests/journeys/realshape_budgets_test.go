@@ -73,6 +73,11 @@ var (
 	// in full there, 1.6-5.5 s); its index is brought up to date from the
 	// changed row file.
 	jRSAfterChangeBudget = jRSBudget{wall: time.Second, cpu: 2 * time.Second, gits: 12, gitGits: 60}
+	// jRSFirstSyncBudget: the first lore sync after the commit checks ran
+	// on emptied caches (the coordinator's target, devco:D-1145, bug hunt
+	// H-408: the Mac canary's first sync built every store's row cache,
+	// 8.04 s): a sync opens the stores row-only and builds no cache.
+	jRSFirstSyncBudget = jRSBudget{wall: time.Second, cpu: 2 * time.Second, gits: 60, gitGits: 100}
 )
 
 // jRSCommandWarmGitGits caps lore doctor, render and sync with git
@@ -85,14 +90,26 @@ const jRSCommandWarmGitGits = 90
 // that merged rows the store clone had fetched but not merged.
 const jRSAfterChange = "after change"
 
+// jRSAfterCommitChecks is the cache state of the first lore sync after
+// the commit checks ran on emptied caches (they open the stores row-only,
+// devco:D-1131, so the caches are still empty).
+const jRSAfterCommitChecks = "after commit checks"
+
 // jRSIsLeak reports whether c is a leak check (commit-msg, pre-commit,
 // pre-push), which is also measured jRSAfterChange.
 func jRSIsLeak(c jRSCmd) bool { return c.budget == jRSLeakBudget }
 
+// jRSIsSync reports whether c is lore sync, which is also measured
+// jRSAfterCommitChecks.
+func jRSIsSync(c jRSCmd) bool { return c.name == "lore sync" }
+
 // jRSStatesOf are the cache states command c is measured in.
 func jRSStatesOf(c jRSCmd) []string {
-	if jRSIsLeak(c) {
+	switch {
+	case jRSIsLeak(c):
 		return append(append([]string(nil), jRSStates...), jRSAfterChange)
+	case jRSIsSync(c):
+		return append(append([]string(nil), jRSStates...), jRSAfterCommitChecks)
 	}
 	return jRSStates
 }
@@ -149,7 +166,13 @@ var jRSModes = []string{"in-process", "git"}
 //     git processes (B: ~450); in process 151-159 on A, 62-70 on B. Since
 //     devco:D-1128 (H-390) 114-117 and 20 git processes on A and B; left:
 //     A with caches empty, 4.0-4.2 s CPU (the cache's first build, within
-//     the 5 s budget but not under 80% of it on the gate server);
+//     the 5 s budget but not under 80% of it on the gate server). Since
+//     devco:D-1145 (H-408) lore sync opens the stores row-only and builds no
+//     cache: with caches empty 2.1 s wall, 2.4-2.5 s CPU on A, and the rows
+//     left this list; left (H-408, the "after commit checks" rows): the
+//     re-render check of the private context after a sync reads every row
+//     of the store's tables (1.2 s of 1.8 s on A, as much right after an
+//     upgrade; B 1.13-1.16 s), over the 1 s first-sync budget;
 //   - F2 lore doctor: on A 5.5 s wall and 11.5 s CPU with caches empty
 //     (6.6-6.9 s CPU after an upgrade), 80-224 git processes; with git
 //     reading 950-1,070 processes and 10-14 s CPU; on B 5.9 s CPU and 100
@@ -195,12 +218,14 @@ var jRSModes = []string{"in-process", "git"}
 // and post-rewrite hooks do nothing when git changed nothing they render
 // from (2-18 git processes with git reading), and their rows left the list.
 var jRSPending = map[string]string{
-	"A/lore sync/empty cache/git":          "H-386 F1",
-	"A/lore sync/empty cache/in-process":   "H-386 F1",
-	"A/lore doctor/empty cache/git":        "H-386 F2",
-	"A/lore doctor/empty cache/in-process": "H-386 F2",
-	"B/lore doctor/empty cache/git":        "H-386 F2",
-	"B/lore doctor/empty cache/in-process": "H-386 F2",
+	"A/lore sync/after commit checks/git":        "H-408 private render check",
+	"A/lore sync/after commit checks/in-process": "H-408 private render check",
+	"B/lore sync/after commit checks/git":        "H-408 private render check",
+	"B/lore sync/after commit checks/in-process": "H-408 private render check",
+	"A/lore doctor/empty cache/git":              "H-386 F2",
+	"A/lore doctor/empty cache/in-process":       "H-386 F2",
+	"B/lore doctor/empty cache/git":              "H-386 F2",
+	"B/lore doctor/empty cache/in-process":       "H-386 F2",
 }
 
 // jRSRebuildPending are the leak checks that build the leak index in full
@@ -269,6 +294,19 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 			}
 		case "after upgrade":
 			jShapeUpgrade(t, w)
+		case jRSAfterCommitChecks:
+			// devco:D-1145 (H-408): the caches emptied, then a commit's
+			// checks (row-only), then the person's first lore sync
+			budget = jRSFirstSyncBudget
+			if err := os.RemoveAll(lap.LorePath("cache")); err != nil {
+				t.Fatal(err)
+			}
+			msg := filepath.Join(filepath.Dir(rs.shop.Dir), "shop-COMMIT_EDITMSG")
+			if err := os.WriteFile(msg, []byte("Fix the checkout page\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lap.LoreIn(rs.shop, "check", "leaks").OK(t)
+			lap.LoreIn(rs.shop, "check", "leaks", "--commit-msg", msg).OK(t)
 		case jRSAfterChange:
 			// a teammate's row reaches the store clone by a fetch (git's own,
 			// or lore's background one) and is merged by the next sync
