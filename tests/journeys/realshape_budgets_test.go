@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -77,8 +78,21 @@ var (
 	// on emptied caches (the coordinator's target, devco:D-1145, bug hunt
 	// H-408: the Mac canary's first sync built every store's row cache,
 	// 8.04 s): a sync opens the stores row-only and builds no cache.
-	jRSFirstSyncBudget = jRSBudget{wall: time.Second, cpu: 2 * time.Second, gits: 60, gitGits: 100}
+	// devco:D-1148 (bug hunt H-409): 1.5 s of CPU since the re-render
+	// after a sync keeps the private files when nothing they are made from
+	// changed (0.50-0.67 s wall, 0.87-1.0 s CPU on A, 1.66-1.94 s and
+	// 2.15-2.50 s before).
+	jRSFirstSyncBudget = jRSBudget{wall: time.Second, cpu: 1500 * time.Millisecond, gits: 60, gitGits: 100}
+	// jRSSyncEmptyBudget: lore sync with nothing new and the caches
+	// emptied (devco:D-1148, bug hunt H-409: 2.0-2.2 s on A while the
+	// re-render after it read every row; 0.72-1.06 s since it keeps the
+	// private files).
+	jRSSyncEmptyBudget = jRSBudget{wall: 1500 * time.Millisecond, cpu: 2 * time.Second, gits: 60, gitGits: 100}
 )
+
+// jRSPrivateTraceRe finds the private render's LORE_TRACE line after a
+// sync (renderhost render_private_kept.go).
+var jRSPrivateTraceRe = regexp.MustCompile(`trace: private render: ([^\n]*)`)
 
 // jRSCommandWarmGitGits caps lore doctor, render and sync with git
 // reading right after an upgrade (the caches lore keeps across commands
@@ -169,10 +183,12 @@ var jRSModes = []string{"in-process", "git"}
 //     the 5 s budget but not under 80% of it on the gate server). Since
 //     devco:D-1145 (H-408) lore sync opens the stores row-only and builds no
 //     cache: with caches empty 2.1 s wall, 2.4-2.5 s CPU on A, and the rows
-//     left this list; left (H-408, the "after commit checks" rows): the
-//     re-render check of the private context after a sync reads every row
-//     of the store's tables (1.2 s of 1.8 s on A, as much right after an
-//     upgrade; B 1.13-1.16 s), over the 1 s first-sync budget;
+//     left this list; the "after commit checks" rows (H-408) were over the
+//     1 s first-sync budget while the re-render of the private context
+//     after a sync read every row of the store's tables (1.2 s of 1.8 s on
+//     A); since devco:D-1148 (H-409) it keeps the private files when
+//     nothing they are made from changed (0.50-0.67 s wall on A) and the
+//     rows left this list;
 //   - F2 lore doctor: on A 5.5 s wall and 11.5 s CPU with caches empty
 //     (6.6-6.9 s CPU after an upgrade), 80-224 git processes; with git
 //     reading 950-1,070 processes and 10-14 s CPU; on B 5.9 s CPU and 100
@@ -218,14 +234,10 @@ var jRSModes = []string{"in-process", "git"}
 // and post-rewrite hooks do nothing when git changed nothing they render
 // from (2-18 git processes with git reading), and their rows left the list.
 var jRSPending = map[string]string{
-	"A/lore sync/after commit checks/git":        "H-408 private render check",
-	"A/lore sync/after commit checks/in-process": "H-408 private render check",
-	"B/lore sync/after commit checks/git":        "H-408 private render check",
-	"B/lore sync/after commit checks/in-process": "H-408 private render check",
-	"A/lore doctor/empty cache/git":              "H-386 F2",
-	"A/lore doctor/empty cache/in-process":       "H-386 F2",
-	"B/lore doctor/empty cache/git":              "H-386 F2",
-	"B/lore doctor/empty cache/in-process":       "H-386 F2",
+	"A/lore doctor/empty cache/git":        "H-386 F2",
+	"A/lore doctor/empty cache/in-process": "H-386 F2",
+	"B/lore doctor/empty cache/git":        "H-386 F2",
+	"B/lore doctor/empty cache/in-process": "H-386 F2",
 }
 
 // jRSRebuildPending are the leak checks that build the leak index in full
@@ -289,6 +301,9 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 		budget := c.budget
 		switch state {
 		case "empty cache":
+			if jRSIsSync(c) {
+				budget = jRSSyncEmptyBudget
+			}
 			if err := os.RemoveAll(lap.LorePath("cache")); err != nil {
 				t.Fatal(err)
 			}
@@ -328,7 +343,7 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 			rs.store.Git("fetch", "-q", "origin")
 			lap.LoreIn(rs.shop, "sync").OK(t)
 		}
-		if jRSIsLeak(c) {
+		if jRSIsLeak(c) || jRSIsSync(c) {
 			lap.SetEnv(teamharness.EnvLoreTrace, "1")
 			defer lap.SetEnv(teamharness.EnvLoreTrace, "")
 		}
@@ -355,6 +370,20 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 		row := jRSRow{shape: s.Label, cmd: c.name, state: state, mode: mode, wall: took, cpu: r.CPU, gits: len(gits)}
 		if m := jShapeTraceRe.FindStringSubmatch(r.Stderr); m != nil {
 			row.how = m[1]
+		}
+		if jRSIsSync(c) {
+			// devco:D-1148 (H-409): a sync that brought nothing keeps the
+			// private files (nothing they are made from changed since the
+			// render before), whatever the caches
+			m := jRSPrivateTraceRe.FindStringSubmatch(r.Stderr)
+			switch {
+			case m == nil:
+				t.Errorf("lore sync on shape %s (%s, %s git) printed no private render trace line:\n%s", s.Label, state, mode, r.Stderr)
+			case !strings.HasPrefix(m[1], "kept"):
+				t.Errorf("lore sync on shape %s (%s, %s git) brought nothing new and still built the private files from the rows: %s", s.Label, state, mode, m[1])
+			default:
+				row.how = "private render " + m[1]
+			}
 		}
 		maxGits := budget.gits
 		if mode == "git" {

@@ -208,6 +208,11 @@ type privatePlan struct {
 	pins      []privatePin   // the pinned rows in rank order; shown is what the file prints for each
 	nearDups  int            // pinned rows left out for a newer near-duplicate or a successor (D-926)
 	fix       budgetFix      // where the raise goes and who may run each fix (devco D-636, D-637)
+	// inputs is what the store files are made from (privateInputs), read
+	// for a plan that writes; keptFiles is true when they were taken from
+	// disk as kept (a sync's re-render, render_private_kept.go).
+	inputs    string
+	keptFiles bool
 }
 
 // privatePin is one pinned row of a private file's core: a must rule or a
@@ -273,6 +278,9 @@ func (h *Host) renderPrivateIn(ctx context.Context, w *strings.Builder, root str
 	if h.app == nil {
 		return nil
 	}
+	if !dryRun {
+		ctx = withPrivatePlanWrites(ctx)
+	}
 	p, err := h.planPrivate(ctx, root)
 	if err != nil {
 		return err
@@ -312,7 +320,16 @@ func (h *Host) renderPrivateIn(ctx context.Context, w *strings.Builder, root str
 		if err := os.MkdirAll(p.dir, renderDirMode); err != nil {
 			return errs.FileIO("create the private render folder", p.dir, err)
 		}
+		kept := map[string]bool{}
+		if p.keptFiles {
+			for _, f := range p.storeFiles() {
+				kept[f.path] = true // on disk as they would be written (readPrivateKept)
+			}
+		}
 		for _, f := range p.files {
+			if kept[f.path] {
+				continue
+			}
 			if err := atomicWriteFile(f.path, []byte(f.body), renderFileMode); err != nil {
 				return errs.FileIOOr("write the private render", f.path, err) // the cause and its fix, not a bare E_INTERNAL
 			}
@@ -320,6 +337,9 @@ func (h *Host) renderPrivateIn(ctx context.Context, w *strings.Builder, root str
 	}
 	if err := prunePrivate(p); err != nil {
 		return err
+	}
+	if len(p.stores) > 0 {
+		h.keepPrivate(root, p)
 	}
 	var wrote []string
 	for _, l := range p.locals {
@@ -547,6 +567,25 @@ func (h *Host) planPrivate(ctx context.Context, root string) (*privatePlan, erro
 	p.dirName = privateName(repoName, p.repoKey)
 	p.dir = filepath.Join(home, renderDirName, p.dirName)
 
+	p.setting = h.loadInternalBudget(ctx)
+	p.loreBytes = loreMDShare(root)
+	p.budget = clampInternalBudget(p.setting, p.loreBytes)
+	if len(internal) > 0 && privatePlanWrites(ctx) {
+		// devco:D-1148: what the files are made from, read before any row
+		p.inputs = h.privateInputs(ctx, root, p, repoName)
+		if rec := privateReuseOf(ctx); rec != nil {
+			rec.planned = true
+			if p.inputs == "" {
+				rec.why = privateWhyUnknown
+			} else if texts, why := readPrivateKept(privateKeptPath(h.loreHome(), root), p.inputs, p.privateStorePaths()); why != "" {
+				rec.why = why
+			} else {
+				rec.kept = true
+				return h.planPrivateKept(ctx, root, p, repoName, texts)
+			}
+		}
+	}
+
 	var imports []string
 	var ex *privateExpander
 	if len(internal) > 0 {
@@ -562,9 +601,6 @@ func (h *Host) planPrivate(ctx context.Context, root string) (*privatePlan, erro
 		}
 		bodies = append(bodies, body)
 	}
-	p.setting = h.loadInternalBudget(ctx)
-	p.loreBytes = loreMDShare(root)
-	p.budget = clampInternalBudget(p.setting, p.loreBytes)
 	if core := coreSize(bodies); core > p.budget {
 		p.fix = h.planBudgetFix(ctx, bodies)
 	}
@@ -582,13 +618,34 @@ func (h *Host) planPrivate(ctx context.Context, root string) (*privatePlan, erro
 		p.files = append(p.files, privateFile{path: filepath.Join(p.dir, s.stem+privateFileExt), body: body})
 		imports = append(imports, privateImportDirFor(home)+p.dirName+"/"+s.stem+privateFileExt)
 	}
-	if len(internal) > 0 {
-		p.files = append(p.files, privateFile{path: filepath.Join(p.dir, privateIndexFile), body: buildPrivateIndex(repoName, p.repoKey, internal)})
+	return h.finishPrivatePlan(ctx, root, p, repoName, imports)
+}
+
+// finishPrivatePlan adds index.md and the tool import files to p, whose
+// store files are set.
+func (h *Host) finishPrivatePlan(ctx context.Context, root string, p *privatePlan, repoName string, imports []string) (*privatePlan, error) {
+	if len(p.stores) > 0 {
+		p.files = append(p.files, privateFile{path: filepath.Join(p.dir, privateIndexFile), body: buildPrivateIndex(repoName, p.repoKey, p.stores)})
 	}
+	var err error
 	if p.locals, err = h.planPrivateLocals(ctx, root, imports); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// planPrivateKept is p with the store files kept on disk (texts, in the
+// order of p.stores): the rows are not read, so p's row and pin counts are
+// zero; only the sync's quiet re-render, which prints none of them, takes
+// it (render_private_kept.go).
+func (h *Host) planPrivateKept(ctx context.Context, root string, p *privatePlan, repoName string, texts []string) (*privatePlan, error) {
+	p.keptFiles = true
+	imports := make([]string, 0, len(p.stores))
+	for i, s := range p.stores {
+		p.files = append(p.files, privateFile{path: filepath.Join(p.dir, s.stem+privateFileExt), body: texts[i]})
+		imports = append(imports, privateImportDirFor(h.opts.Home)+p.dirName+"/"+s.stem+privateFileExt)
+	}
+	return h.finishPrivatePlan(ctx, root, p, repoName, imports)
 }
 
 // planPrivateLocals plans each tool's private import file: the repo's
@@ -1242,7 +1299,9 @@ func removeOwnFiles(dir string) error {
 // after sync's push, so every sync in a linked repo left a commit waiting
 // and the next write's commit count was off by one.
 func (h *Host) rerenderPrivateQuiet(ctx context.Context, root string) {
-	ctx = engine.WithAccess(ctx, op.AccessRead)
+	ctx = withPrivateReuse(engine.WithAccess(ctx, op.AccessRead)) // devco:D-1148: kept store files when nothing changed
+	trace, start := wire.Trace(os.Stderr), time.Now()
+	defer func() { trace(privateTraceLine(ctx, start)) }()
 	var lines strings.Builder
 	var err error
 	if _, serr := os.Stat(filepath.Join(root, filepath.FromSlash(LoreMDRel))); serr == nil {
