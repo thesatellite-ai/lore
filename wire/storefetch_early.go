@@ -50,7 +50,8 @@ func (a *App) StartStoreFetches(ctx context.Context, root string, now time.Time)
 	// (gitbackend.NoteFetched), so their syncs do not fetch them again
 	set := gitbackend.NewPrefetches()
 	ctx = gitbackend.WithPrefetches(ctx, set)
-	if os.Getenv(envAutopushSwitch) == autopushOff || gitbackend.NoClone(ctx) {
+	sync := syncFetches(ctx)
+	if (os.Getenv(envAutopushSwitch) == autopushOff && !sync) || gitbackend.NoClone(ctx) {
 		set.Started()
 		return ctx, set.Wait // lore fetches nothing on its own, or a dry run
 	}
@@ -64,6 +65,28 @@ func (a *App) StartStoreFetches(ctx context.Context, root string, now time.Time)
 	return ctx, set.Wait
 }
 
+// syncFetchesKey marks the run of `lore sync` (WithSyncFetches).
+type syncFetchesKey struct{}
+
+// WithSyncFetches is ctx for the run of `lore sync`: StartStoreFetches
+// starts the fetch of every store clone it would start for a read, due or
+// not, as the sync fetches each one anyway (live.FetchAlways, which also
+// holds with autopush off).
+//
+// Why (devco:D-1149, bug hunt H-410): the stores of a sync were fetched
+// one after another, each by its own sync: a laptop reading three stores
+// over ssh paid three fetches in a row. Started at once they overlap each
+// other and the org lookup's fetches; each store's sync takes its result.
+func WithSyncFetches(ctx context.Context) context.Context {
+	return context.WithValue(ctx, syncFetchesKey{}, true)
+}
+
+// syncFetches reports WithSyncFetches.
+func syncFetches(ctx context.Context) bool {
+	on, _ := ctx.Value(syncFetchesKey{}).(bool)
+	return on
+}
+
 // startStoreFetches adds to set the early fetch of every due clone
 // (StartStoreFetches).
 func (a *App) startStoreFetches(ctx context.Context, set *gitbackend.Prefetches, root string, now time.Time) {
@@ -75,7 +98,11 @@ func (a *App) startStoreFetches(ctx context.Context, set *gitbackend.Prefetches,
 	ttl := cfg.FetchTTL(nil)
 	for _, c := range earlyFetchClones(ctx, home, root, project, cfg) {
 		state := gitbackend.StateDirOf(c)
-		in := live.FetchInputs{Now: now, TTL: ttl, Kind: live.FetchCached, Autopush: true, HasRemote: true,
+		kind := live.FetchCached
+		if syncFetches(ctx) {
+			kind = live.FetchAlways // a sync fetches every clone (WithSyncFetches)
+		}
+		in := live.FetchInputs{Now: now, TTL: ttl, Kind: kind, Autopush: true, HasRemote: true,
 			LastFetch: live.FetchStamp(state), LastFailure: live.FetchFailed(state), Backoff: ttl}
 		if live.BackingOff(in) || !live.ShouldFetch(in) || gitbackend.NoAccessSkips(c) {
 			continue

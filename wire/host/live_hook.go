@@ -1143,10 +1143,17 @@ func (h *liveHost) around(ctx context.Context, run *Run, next Next) (op.Result, 
 	}
 	defer r.finish(ctx)
 	root := liveProjectRoot(h.cfg.WorkDir)
-	if r.read && !r.still && h.cfg.StoreFetches != nil {
+	if (r.read || spec.Name == opssync.OpRun) && !r.still && h.cfg.StoreFetches != nil {
 		// the stores' fetches overlap the repo's and the org lookup's
-		// (storefetch_early.go, devco:D-1029); none outlives the run
+		// (storefetch_early.go, devco:D-1029); none outlives the run.
+		// devco:D-1149 (bug hunt H-410): lore sync too, so each store's
+		// sync takes the org lookup's fetch of its clone (one round trip
+		// per store, not two): without the set the lookup's fetch was
+		// recorded nowhere and every org store was fetched twice
 		var wait func()
+		if spec.Name == opssync.OpRun {
+			ctx = wire.WithSyncFetches(ctx) // every store clone at once, due or not
+		}
 		ctx, wait = h.cfg.StoreFetches(ctx, root, h.clock().Now())
 		defer wait()
 	}
