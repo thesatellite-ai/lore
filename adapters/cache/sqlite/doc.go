@@ -45,7 +45,9 @@
 // stores or dangle by design (RES-OQ2), and uniqueness is the engine's
 // check on write; a cache that refused a row the backend holds would just
 // be wrong. Relations become indexes only: every ref column, every
-// polymorphic (type, id) pair and both columns of a join table.
+// polymorphic (type, id) pair and both columns of a join table. An index
+// whose columns lead the primary key (_source, id) or a longer index of
+// the same table is not built (devco:D-1147): the longer one serves it.
 //
 // A many-to-many relation (O11) names a list-of-ref field of the owning
 // table; its join table (from_id, to_id, _source) is cache-only, refilled

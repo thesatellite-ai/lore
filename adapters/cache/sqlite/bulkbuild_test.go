@@ -97,7 +97,7 @@ func TestBulkFillMatchesRowByRowBuild(t *testing.T) {
 			if n := pending(t, bulk); n == 0 {
 				t.Fatal("the first Apply of a session into an empty file left nothing for the end: no bulk fill")
 			}
-			for _, name := range []string{"ix__rows_id", "ix__rows_tbl", "ix_memories__0", "_row_meta_src_ins", "_rows_gen_ins"} {
+			for _, name := range []string{"ix__rows_id", "ix__rows_tbl", "ix_memories__2", "_row_meta_src_ins", "_rows_gen_ins"} { // __2: (project_id, repo_id); __0 (_source) is never built (devco:D-1147)
 				if n := count(t, bulk, `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, name); n != 0 {
 					t.Fatalf("%s is still there during the fill", name)
 				}

@@ -75,10 +75,18 @@ func TestRelationsAndOddNames(t *testing.T) {
 		}
 		return false
 	}
-	for _, cols := range [][]string{{"parent_id"}, {"target_id", "target_type"}, {"memory_id"}, {"target_id"}, {colSource}, {"key"}} {
+	for _, cols := range [][]string{{"parent_id"}, {"target_id", "target_type"}, {"memory_id"}, {"target_id"}, {"key"}} {
 		if !indexed("odd_rules", cols...) {
 			t.Errorf("rules: no index on %v", cols)
 		}
+	}
+	// _source (Rebuild deletes by it) is served by the primary key
+	// (_source, id), not an index of its own (H-404, devco:D-1147)
+	if indexed("odd_rules", colSource) {
+		t.Error("rules: an index on _source alone beside the primary key that leads with it")
+	}
+	if got := strings1(t, c, `SELECT name FROM pragma_index_info(?)`, "sqlite_autoindex_odd_rules_1"); !slices.Equal(got, sortedCopy(primaryKey)) {
+		t.Errorf("rules: the primary key index does not lead with _source: %v", got)
 	}
 	for _, col := range []string{joinFrom, joinTo} {
 		if !indexed("rule_memories", col) {

@@ -82,6 +82,14 @@ type plan struct {
 	sql         tableSQL
 	objects     []dbObject
 	fingerprint string
+	// coveredFingerprint is the fingerprint the same table had while it
+	// also built the indexes in covered, and covered their quoted names
+	// (bug hunt H-404, devco:D-1147): a file recorded with it holds the
+	// same rows and columns, so syncTables drops those indexes and records
+	// fingerprint instead of refilling the table. Both empty when nothing
+	// is covered.
+	coveredFingerprint string
+	covered            []string
 }
 
 // tableSQL is every statement the cache runs against one typed table,
@@ -248,11 +256,22 @@ func planFor(def schema.TableDef, view string) (plan, error) {
 	}
 	p.objects = append(p.objects, dbObject{Type: objTable, Name: def.Name.String()})
 
-	idx, err := indexStatements(def)
+	idx, err := indexPlan(def)
 	if err != nil {
 		return plan{}, err
 	}
-	p.create = append(p.create, idx...)
+	// withCovered is p.create as code before H-404 built it: the covered
+	// indexes in their places (coveredFingerprint below).
+	withCovered := slices.Clone(p.create)
+	for _, ix := range idx {
+		withCovered = append(withCovered, ix.create)
+		if ix.covered {
+			p.covered = append(p.covered, ix.name)
+			continue
+		}
+		p.create = append(p.create, ix.create)
+	}
+	tail := len(p.create)
 
 	if err := p.addFTS(); err != nil {
 		return plan{}, err
@@ -278,20 +297,63 @@ func planFor(def schema.TableDef, view string) (plan, error) {
 			sensitive = append(sensitive, f.Name)
 		}
 	}
-	stamp := "layout " + strconv.Itoa(layoutVersion) + "\n" + strings.Join(p.create, ";\n") + "\nsensitive " + strings.Join(sensitive, ",")
+	p.fingerprint = planFingerprint(def, p.create, sensitive)
+	if len(p.covered) > 0 {
+		p.coveredFingerprint = planFingerprint(def, append(withCovered, p.create[tail:]...), sensitive)
+	}
+	return p, nil
+}
+
+// planFingerprint hashes a typed table's DDL with what else decides its
+// rows (the layout, its sensitive fields, a kind table's fill version).
+func planFingerprint(def schema.TableDef, create, sensitive []string) string {
+	stamp := "layout " + strconv.Itoa(layoutVersion) + "\n" + strings.Join(create, ";\n") + "\nsensitive " + strings.Join(sensitive, ",")
 	if !def.Kind.IsZero() {
 		stamp += "\nkindfill " + strconv.Itoa(kindFillVersion)
 	}
 	sum := sha256.Sum256([]byte(stamp))
-	p.fingerprint = hex.EncodeToString(sum[:])
-	return p, nil
+	return hex.EncodeToString(sum[:])
 }
 
-// indexStatements returns the CREATE INDEX statements of def: its declared
-// indexes (never UNIQUE, see the package doc), one per ref field, one per
-// polymorphic (type, id) pair and one on _source (Rebuild deletes by it).
-// Duplicate field lists are created once.
+// indexStmt is one index of a typed table: its quoted name, its CREATE
+// statement and whether a longer index makes it redundant (covered).
+type indexStmt struct {
+	name    string
+	create  string
+	covered bool
+}
+
+// indexStatements returns the CREATE INDEX statements a typed table of def
+// gets (indexPlan's indexes that no other one covers).
 func indexStatements(def schema.TableDef) ([]string, error) {
+	idx, err := indexPlan(def)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(idx))
+	for _, ix := range idx {
+		if !ix.covered {
+			out = append(out, ix.create)
+		}
+	}
+	return out, nil
+}
+
+// indexPlan returns every index of def's typed table: its declared indexes
+// (never UNIQUE, see the package doc), one per ref field, one per
+// polymorphic (type, id) pair and one on _source (Rebuild deletes by it).
+// Duplicate field lists are listed once. An index is named by its place
+// in this list, so dropping a covered one renames no other.
+//
+// Covered (bug hunt H-404, devco:D-1147): an index whose fields are the
+// leading fields of the primary key ("_source", "id") or of another, longer
+// index answers no lookup, range or order the longer one does not, and
+// costs its build (~0.2-0.7 s each at a million rows) and every write; so
+// _source, project_id beside (project_id, repo_id), kind beside (kind,
+// name) and the like are not built. The id index is always built: a bulk
+// fill keeps it while it defers every other index (bulkbuild.go), so a
+// longer index starting with id would be missing exactly when id is read.
+func indexPlan(def schema.TableDef) ([]indexStmt, error) {
 	var lists [][]string
 	add := func(fields ...string) {
 		for _, l := range lists {
@@ -326,7 +388,7 @@ func indexStatements(def schema.TableDef) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(lists))
+	out := make([]indexStmt, 0, len(lists))
 	for n, l := range lists {
 		cols := make([]string, len(l))
 		for i, f := range l {
@@ -338,9 +400,35 @@ func indexStatements(def schema.TableDef) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, "CREATE INDEX "+nq+" ON "+tq+" ("+strings.Join(cols, ", ")+")")
+		out = append(out, indexStmt{
+			name:    nq,
+			create:  "CREATE INDEX " + nq + " ON " + tq + " (" + strings.Join(cols, ", ") + ")",
+			covered: coveredIndex(l, lists),
+		})
 	}
 	return out, nil
+}
+
+// primaryKey is the primary key of every typed table (planFor): SQLite
+// keeps it as a unique index, so it serves lookups by its leading fields.
+var primaryKey = []string{colSource, colID}
+
+// coveredIndex reports whether an index on fields is redundant: its fields
+// lead the primary key or a longer index of lists (indexPlan). Never the
+// id index (see indexPlan).
+func coveredIndex(fields []string, lists [][]string) bool {
+	if slices.Equal(fields, []string{colID}) {
+		return false
+	}
+	if len(fields) <= len(primaryKey) && slices.Equal(fields, primaryKey[:len(fields)]) {
+		return true
+	}
+	for _, l := range lists {
+		if len(l) > len(fields) && slices.Equal(fields, l[:len(fields)]) {
+			return true
+		}
+	}
+	return false
 }
 
 // FTS settings, v0.1.17 parity (saas/pkg/aicoder/fts5): porter stemming
