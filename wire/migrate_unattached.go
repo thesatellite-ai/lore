@@ -59,6 +59,10 @@ type unattachedFolder struct {
 	// readOnly: every entry of the store is read_only here; only its
 	// owner converts it.
 	readOnly bool
+	// clone is the store clone's backend (nil for a folder store): its
+	// full reads in this process count the folder's old rows without
+	// reading its files again (OldRowsKnowledge, devco:D-1135).
+	clone *gitbackend.Backend
 }
 
 // unattachedTag marks a pending line of an unattached folder: doctor
@@ -109,6 +113,7 @@ func (a *App) unattachedFolders(st *state) ([]unattachedFolder, error) {
 	type clone struct {
 		name, url, branch, dir string
 		readOnly               bool
+		backend                *gitbackend.Backend
 	}
 	attached := map[string]bool{} // dir NUL folder
 	byDir := map[string]*clone{}
@@ -134,7 +139,8 @@ func (a *App) unattachedFolders(st *state) ([]unattachedFolder, error) {
 			c.readOnly = c.readOnly && ro // one writable entry makes it writable
 			continue
 		}
-		byDir[dir] = &clone{name: base, url: u, branch: branch, dir: dir, readOnly: ro}
+		gb, _ := concrete(b).(*gitbackend.Backend)
+		byDir[dir] = &clone{name: base, url: u, branch: branch, dir: dir, readOnly: ro, backend: gb}
 		order = append(order, dir)
 	}
 	var out []unattachedFolder
@@ -152,7 +158,7 @@ func (a *App) unattachedFolders(st *state) ([]unattachedFolder, error) {
 			if f == rowfs.FolderRoot {
 				place = c.name + " (store root)"
 			}
-			out = append(out, unattachedFolder{place: place, dir: dir, readOnly: c.readOnly,
+			out = append(out, unattachedFolder{place: place, dir: dir, readOnly: c.readOnly, clone: c.backend,
 				src: attach.Store{Name: store.Source(place), URL: c.url, Branch: c.branch, Folder: f}})
 		}
 	}
@@ -167,8 +173,12 @@ func (a *App) unattachedFolders(st *state) ([]unattachedFolder, error) {
 //
 // keep is where the counts are kept between runs (oldRowsKeep; "" keeps
 // nothing): a table folder whose files did not change is not read again
-// (devco:D-1123).
-func unattachedV1(ctx context.Context, u unattachedFolder, keep string) (map[row.Table]int, int, error) {
+// (devco:D-1123). A table folder the clone's full reads in this process
+// read at HEAD, unchanged on disk since, is not read again either (known,
+// devco:D-1135: the first doctor after the cache was emptied read every
+// file of every unattached folder right after its cache build had read
+// them all).
+func unattachedV1(ctx context.Context, u unattachedFolder, keep string, known oldRowsKnown) (map[row.Table]int, int, error) {
 	root, err := rowfs.Open(u.dir)
 	if err != nil {
 		return nil, 0, err
@@ -177,7 +187,7 @@ func unattachedV1(ctx context.Context, u unattachedFolder, keep string) (map[row
 	if err != nil {
 		return nil, 0, err
 	}
-	v1, err := f.OldRowsKept(ctx, row.FormatVersion, keep)
+	v1, err := f.OldRowsKept(ctx, row.FormatVersion, keep, func() *rowfs.KnownOldRows { return known.of(ctx, u.clone).For(f.DataPath()) })
 	if err != nil {
 		return nil, 0, errs.Prefix("migrate: read "+u.place, err)
 	}
@@ -186,6 +196,29 @@ func unattachedV1(ctx context.Context, u unattachedFolder, keep string) (map[row
 		n += c
 	}
 	return v1, n, nil
+}
+
+// oldRowsKnown is, for one count of the unattached folders, each store
+// clone's OldRowsKnowledge, asked once per clone (one git status for all
+// its folders).
+type oldRowsKnown map[*gitbackend.Backend]*gitbackend.OldRowsKnowledge
+
+// of is clone's knowledge (nil for a folder store, or when the clone's
+// full reads know nothing: the files are then read; a failure to ask
+// git means the same).
+func (k oldRowsKnown) of(ctx context.Context, clone *gitbackend.Backend) *gitbackend.OldRowsKnowledge {
+	if clone == nil || k == nil {
+		return nil
+	}
+	if got, asked := k[clone]; asked {
+		return got
+	}
+	got, err := clone.OldRowsKnowledge(ctx)
+	if err != nil {
+		got = nil
+	}
+	k[clone] = got
+	return got
 }
 
 // OldRowsCacheDir is the folder under the lore home's cache that keeps
@@ -234,11 +267,12 @@ func (a *App) rewriteUnattached(ctx context.Context, st *state, tables []row.Tab
 		return nil, err
 	}
 	found := map[row.Table][]ids.AnyID{}
+	known := oldRowsKnown{}
 	for _, u := range folders {
 		if u.readOnly {
 			continue
 		}
-		if _, n, cerr := unattachedV1(ctx, u, a.oldRowsKeep(u)); cerr != nil || n == 0 {
+		if _, n, cerr := unattachedV1(ctx, u, a.oldRowsKeep(u), known); cerr != nil || n == 0 {
 			continue // nothing to rewrite (an unreadable folder is status's to name)
 		}
 		got, err := a.rewriteFolder(ctx, u, tables, dryRun)
@@ -283,8 +317,9 @@ func (a *App) statusUnattached(ctx context.Context, st *state, out *opsmigrate.S
 	if err != nil {
 		return err
 	}
+	known := oldRowsKnown{}
 	for _, u := range folders {
-		v1, n, cerr := unattachedV1(ctx, u, a.oldRowsKeep(u))
+		v1, n, cerr := unattachedV1(ctx, u, a.oldRowsKeep(u), known)
 		if cerr != nil {
 			out.Notes = append(out.Notes, cerr.Error())
 			continue

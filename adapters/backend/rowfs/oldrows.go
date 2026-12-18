@@ -14,10 +14,9 @@ package rowfs
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
-	"hash/fnv"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,8 +35,100 @@ var oldRowsDecodeHook func(rel string)
 // format below below (row.Row.SourceVersion), reading the files on disk
 // as a full Read does; a file that does not decode is not counted.
 func (f *Folder) OldRows(ctx context.Context, below int) (map[row.Table]int, error) {
-	return f.OldRowsKept(ctx, below, "")
+	return f.OldRowsKept(ctx, below, "", nil)
 }
+
+// KnownOldRows is what a caller already knows of the row files of a
+// folder's table folders without reading them from disk: the counts a
+// read of their content made, for the files they had on disk at At. Why
+// (bug hunt H-397, devco:D-1135): the first lore doctor after the lore
+// home's cache was emptied built the cache from every row file of every
+// store folder, then read each file of each unattached folder from disk
+// again for these counts (13-22 s at 1.26M rows, about two minutes when
+// the files were no longer in the page cache); the build's reads now
+// count them (adapters/backend/git oldrowstap.go).
+type KnownOldRows struct {
+	// Below is the format the counts are below.
+	Below int
+	// At is when the files of Tables were the ones counted: a table
+	// folder holding a file whose time is not older than At by
+	// oldRowsSettle is read from disk (it may have changed since).
+	At time.Time
+	// Tables are the known table folders, by name.
+	Tables map[string]KnownOldTable
+}
+
+// KnownOldTable is what is known of one table folder.
+type KnownOldTable struct {
+	// Names is NameSum over the folder-relative path (<table>/<file>) of
+	// every row file counted: a table folder on disk with another set of
+	// files is read.
+	Names uint64
+	// Files is how many files were counted.
+	Files int
+	// Old counts, per table name, the rows below the format.
+	Old map[string]int
+}
+
+// NameSum adds the folder-relative path rel to the order-free sum of a
+// set of row file paths (KnownOldTable.Names): the sum of each path's
+// 64-bit FNV-1a.
+func NameSum(sum uint64, rel string) uint64 {
+	return sum + fnvString(fnvOffset, rel)
+}
+
+// FNV-1a 64 over strings and numbers without a hasher or a copy of the
+// bytes: OldRowsKept and a full read's tap sum a name (and a size and a
+// time) per row file, 1.26M at a time in a big store, where a hasher and
+// a []byte(rel) were two allocations per file (devco:D-1135). The sums
+// are hash/fnv's New64a ones, byte for byte (kept files stay valid).
+const (
+	fnvOffset uint64 = 14695981039346656037
+	fnvPrime  uint64 = 1099511628211
+)
+
+// fnvString is h with the bytes of s added.
+func fnvString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime
+	}
+	return h
+}
+
+// fnvUint64 is h with the 8 little-endian bytes of v added.
+func fnvUint64(h, v uint64) uint64 {
+	for range 8 {
+		h ^= v & 0xff
+		h *= fnvPrime
+		v >>= 8
+	}
+	return h
+}
+
+// OldRowTable is the table of the row file rel whose content is doc when
+// OldRows counts it (a row in a format below below), "" when it does
+// not: the same answer OldRows gives for a file holding doc.
+func OldRowTable(rel string, doc []byte, below int) row.Table {
+	if v, ok := declaredVersion(doc); ok && v >= below {
+		return "" // current: nothing to count, nothing to decode
+	}
+	if oldRowsDecodeHook != nil {
+		oldRowsDecodeHook(rel)
+	}
+	sr, err := decodeImportable(rel, doc)
+	if err != nil {
+		return ""
+	}
+	if r, err := sr.Decode(); err == nil && r.SourceVersion < below {
+		return sr.Table
+	}
+	return ""
+}
+
+// oldRowsKnown counts the table folders OldRowsKept took from a
+// KnownOldRows, for the tests.
+var oldRowsKnown atomic.Int64
 
 // oldRowsFormat is the layout and the rules of an oldRowsFile: bump it
 // when either changes (what a file's format is: declaredVersion,
@@ -73,8 +164,13 @@ var oldRowsRead atomic.Int64
 // have the names, sizes and times they had when it was last counted is
 // not read again. Why (bug hunt H-385, devco:D-1123): lore doctor read
 // every row file of every unattached folder on each run, ~10 s of a
-// doctor on a 1.25M-row store whose rows had not changed.
-func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string) (map[row.Table]int, error) {
+// doctor on a 1.25M-row store whose rows had not changed. A table folder
+// that is not kept but known (known, nil for none: the same set of files,
+// none changed since its At) takes the known counts, and keeps them.
+// known is asked only when a table folder is not kept: what it knows may
+// cost a git process (devco:D-1135), which a run with every count kept
+// does not start.
+func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string, known func() *KnownOldRows) (map[row.Table]int, error) {
 	files, _, err := f.scan()
 	if err != nil {
 		return nil, err
@@ -83,6 +179,8 @@ func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string) (map[r
 	now := time.Now()
 	type table struct {
 		sum     uint64
+		names   uint64 // NameSum of rels
+		newest  int64  // the newest file time
 		settled bool
 		rels    []string
 	}
@@ -100,25 +198,24 @@ func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string) (map[r
 	}
 	for _, name := range order {
 		t := tables[name]
-		h := fnv.New64a()
-		var buf [8]byte
+		h := fnvOffset
 		for _, rel := range t.rels {
 			e := files[rel]
-			_, _ = h.Write([]byte(rel))
-			binary.LittleEndian.PutUint64(buf[:], uint64(e.size))
-			_, _ = h.Write(buf[:])
-			binary.LittleEndian.PutUint64(buf[:], uint64(e.mtime))
-			_, _ = h.Write(buf[:])
+			h = fnvUint64(fnvUint64(fnvString(h, rel), uint64(e.size)), uint64(e.mtime))
 			if now.Sub(time.Unix(0, e.mtime)) < oldRowsSettle {
 				t.settled = false
 			}
+			t.names = NameSum(t.names, rel)
+			t.newest = max(t.newest, e.mtime)
 		}
-		t.sum = h.Sum64()
+		t.sum = h
 	}
 	kept := readOldRows(keep, below)
 	next := oldRowsFile{Format: oldRowsFormat, Below: below, Tables: map[string]oldRowsTable{}}
 	out := map[row.Table]int{}
 	var read []string // the files of the tables not kept
+	var knew *KnownOldRows
+	asked := false
 	for _, name := range order {
 		t := tables[name]
 		if k, ok := kept.Tables[name]; ok && t.settled && k.Sum == t.sum {
@@ -126,6 +223,19 @@ func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string) (map[r
 				out[row.Table(tb)] += n
 			}
 			next.Tables[name] = k
+			continue
+		}
+		if !asked && known != nil {
+			knew, asked = known(), true
+		}
+		if k, ok := knownTable(knew, below, name, t.names, len(t.rels), t.newest); ok {
+			oldRowsKnown.Add(1)
+			for tb, n := range k.Old {
+				out[row.Table(tb)] += n
+			}
+			if t.settled {
+				next.Tables[name] = oldRowsTable{Sum: t.sum, Old: maps.Clone(k.Old)}
+			}
 			continue
 		}
 		read = append(read, t.rels...)
@@ -137,19 +247,7 @@ func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string) (map[r
 		if err != nil {
 			return
 		}
-		if v, ok := declaredVersion(b); ok && v >= below {
-			return // current: nothing to count, nothing to decode
-		}
-		if oldRowsDecodeHook != nil {
-			oldRowsDecodeHook(read[i])
-		}
-		sr, err := decodeImportable(read[i], b)
-		if err != nil {
-			return
-		}
-		if r, err := sr.Decode(); err == nil && r.SourceVersion < below {
-			old[i] = sr.Table
-		}
+		old[i] = OldRowTable(read[i], b, below)
 	}); err != nil {
 		return nil, err
 	}
@@ -171,6 +269,21 @@ func (f *Folder) OldRowsKept(ctx context.Context, below int, keep string) (map[r
 	}
 	writeOldRows(keep, next)
 	return out, nil
+}
+
+// knownTable is known's table folder name when it may stand in for a
+// read of the table folder whose files on disk have the name sum names,
+// number files and newest time newest: known for below, the same files,
+// and none changed within oldRowsSettle of known.At.
+func knownTable(known *KnownOldRows, below int, name string, names uint64, files int, newest int64) (KnownOldTable, bool) {
+	if known == nil || known.Below != below {
+		return KnownOldTable{}, false
+	}
+	k, ok := known.Tables[name]
+	if !ok || k.Names != names || k.Files != files || !time.Unix(0, newest).Before(known.At.Add(-oldRowsSettle)) {
+		return KnownOldTable{}, false
+	}
+	return k, true
 }
 
 // readOldRows is the counts kept in p for below (empty when none, of

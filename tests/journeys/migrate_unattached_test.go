@@ -13,10 +13,12 @@ package journeys
 // after which nothing is pending.
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -74,6 +76,56 @@ func TestJourneyMigrateUnattachedFolder(t *testing.T) {
 		lap.LoreIn(app, "doctor").
 			Says(t, "row_format: row files at _v: 1 in store folders this repo does not attach", "fix: lore migrate run").
 			Never(t, "older than 0.1.18")
+	})
+
+	// devco:D-1135 (bug hunt H-397): the first lore doctor after the cache
+	// is gone counts the unattached folder's v1 rows from the reads of the
+	// cache build that read every folder of the store (the sql lens), not
+	// from the files again; a row file changed by hand earlier (not
+	// committed, same name) is counted as it is on disk
+	w.Step("day2/after-the-cache-is-gone-the-counts-hold-also-with-a-hand-edit", func() {
+		emptyCache := func() {
+			if err := os.RemoveAll(lap.LorePath("cache")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		emptyCache()
+		lap.LoreIn(app, "doctor").
+			Says(t, "acme/billing (a folder of the store this repo does not attach): memories 1 row, projects 1 row at v1")
+		var memFile string
+		_ = filepath.WalkDir(lap.LorePath("stores"), func(p string, _ fs.DirEntry, err error) error {
+			if err == nil && filepath.Base(p) == muMemID+".json" && filepath.Base(filepath.Dir(filepath.Dir(p))) == "billing" {
+				memFile = p
+			}
+			return nil
+		})
+		if memFile == "" {
+			t.Fatal("the billing memory is in no store clone")
+		}
+		orig, err := os.ReadFile(memFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		earlier := time.Now().Add(-time.Hour)
+		if err := os.WriteFile(memFile, []byte(`{"_table": "memories", "_v": 1, "body": "half an edit`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(memFile, earlier, earlier); err != nil {
+			t.Fatal(err)
+		}
+		emptyCache()
+		lap.LoreIn(app, "doctor").
+			Says(t, "acme/billing (a folder of the store this repo does not attach): projects 1 row at v1").
+			Never(t, "memories 1 row")
+		if err := os.WriteFile(memFile, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(memFile, earlier, earlier); err != nil {
+			t.Fatal(err)
+		}
+		emptyCache()
+		lap.LoreIn(app, "doctor").
+			Says(t, "acme/billing (a folder of the store this repo does not attach): memories 1 row, projects 1 row at v1")
 	})
 
 	// devco D-612: the store is in the default push mode (manual), so the

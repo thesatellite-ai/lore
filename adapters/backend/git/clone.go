@@ -1181,8 +1181,15 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 	rows := make([]store.Row, 0, len(blobs)+len(mirrored.rows)+len(hidden))
 	rows = append(rows, hidden...)
 	var keep []store.MirrorEntry
+	tapOld := from == "" && !hinted
+	var old map[string]row.Table // name ─▶ the table of a row OldRows counts (tapOld)
 	for _, name := range names {
 		if r, ok := mirrored.rows[name]; ok {
+			if tapOld {
+				if t := rowfs.OldRowTable(rels[name], r.Doc, row.FormatVersion); t != "" {
+					old = oldNoted(old, name, t)
+				}
+			}
 			rows = append(rows, auth.creditRow(roots[name], r))
 			continue
 		}
@@ -1190,9 +1197,16 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		if !ok || len(doc) > rowfs.MaxFileSize {
 			continue
 		}
-		r, derr := rowfs.DecodeRowFile(rels[name], doc)
+		r, rr, derr := rowfs.DecodeRowFileRow(rels[name], doc)
 		if derr != nil {
 			continue // reported by Problems
+		}
+		if tapOld && rr.SourceVersion < row.FormatVersion {
+			// a decoded row's SourceVersion is the "_v" it declares: only
+			// a row below the format is looked at again, as OldRows does
+			if t := rowfs.OldRowTable(rels[name], doc, row.FormatVersion); t != "" {
+				old = oldNoted(old, name, t)
+			}
 		}
 		if blob := mirrored.blobOf[name]; blob != "" {
 			keep = append(keep, store.MirrorEntry{Path: rels[name], Blob: blob, Row: r})
@@ -1201,6 +1215,18 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 	}
 	if mirrored.m != nil {
 		_ = mirrored.m.Keep(ctx, keep) // best effort: a read-only cache keeps nothing, the next read decodes again
+	}
+	if tapOld {
+		// lore doctor's old-row counts of an unattached folder take its
+		// row files from here, not from disk again (oldrowstap.go,
+		// devco:D-1135)
+		b.tapOldRows(h, paths, func(name string) bool {
+			if _, ok := mirrored.rows[name]; ok {
+				return true
+			}
+			_, ok := blobs[name]
+			return ok
+		}, old)
 	}
 	if hinted {
 		b.keepTables(h, tables, rows, store.SharedDocs(ctx))
