@@ -213,6 +213,11 @@ type privatePlan struct {
 	// disk as kept (a sync's re-render, render_private_kept.go).
 	inputs    string
 	keptFiles bool
+	// sourceKeys are what each source's rows of a store file are made
+	// from (privateInputs); parts are those rows as listed or kept
+	// (devco:D-1152).
+	sourceKeys map[store.Source]string
+	parts      map[store.Source]privateSourceRows
 }
 
 // privatePin is one pinned row of a private file's core: a must rule or a
@@ -323,7 +328,7 @@ func (h *Host) renderPrivateIn(ctx context.Context, w *strings.Builder, root str
 		kept := map[string]bool{}
 		if p.keptFiles {
 			for _, f := range p.storeFiles() {
-				kept[f.path] = true // on disk as they would be written (readPrivateKept)
+				kept[f.path] = true // on disk as they would be written (privateKept.filesFor)
 			}
 		}
 		for _, f := range p.files {
@@ -570,36 +575,55 @@ func (h *Host) planPrivate(ctx context.Context, root string) (*privatePlan, erro
 	p.setting = h.loadInternalBudget(ctx)
 	p.loreBytes = loreMDShare(root)
 	p.budget = clampInternalBudget(p.setting, p.loreBytes)
+	var reuse map[store.Source]privateSourceRows // devco:D-1152: sources whose rows did not change
 	if len(internal) > 0 && privatePlanWrites(ctx) {
 		// devco:D-1148: what the files are made from, read before any row
-		p.inputs = h.privateInputs(ctx, root, p, repoName)
+		p.inputs, p.sourceKeys = h.privateInputs(ctx, root, p, repoName)
 		if rec := privateReuseOf(ctx); rec != nil {
 			rec.planned = true
+			for _, s := range internal {
+				rec.sources += len(s.sources)
+			}
 			if p.inputs == "" {
 				rec.why = privateWhyUnknown
-			} else if texts, why := readPrivateKept(privateKeptPath(h.loreHome(), root), p.inputs, p.privateStorePaths()); why != "" {
-				rec.why = why
 			} else {
-				rec.kept = true
-				return h.planPrivateKept(ctx, root, p, repoName, texts)
+				k, found := loadPrivateKept(privateKeptPath(h.loreHome(), root))
+				texts, why := k.filesFor(found, p.inputs, p.privateStorePaths())
+				if why == "" {
+					rec.kept = true
+					return h.planPrivateKept(ctx, root, p, repoName, texts)
+				}
+				rec.why = why
+				reuse = k.sourcesFor(p.sourceKeys)
 			}
 		}
 	}
 
 	var imports []string
 	var ex *privateExpander
-	if len(internal) > 0 {
-		if ex, err = h.newPrivateExpander(ctx); err != nil {
-			return nil, err
-		}
-	}
+	p.parts = map[store.Source]privateSourceRows{}
 	bodies := make([]privateBody, 0, len(internal))
 	for _, s := range internal {
-		body, buildErr := h.buildPrivateStore(ctx, ex, privateHead(repoName, p.repoKey, s), s)
-		if buildErr != nil {
-			return nil, buildErr
+		parts := make([]privateSourceRows, 0, len(s.sources))
+		for _, src := range s.sources {
+			part, ok := reuse[src]
+			if !ok {
+				if ex == nil {
+					if ex, err = h.newPrivateExpander(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if part, err = h.listPrivateSource(ctx, ex, src); err != nil {
+					return nil, err
+				}
+				if rec := privateReuseOf(ctx); rec != nil {
+					rec.read++
+				}
+			}
+			p.parts[src] = part
+			parts = append(parts, part)
 		}
-		bodies = append(bodies, body)
+		bodies = append(bodies, h.buildPrivateStore(ctx, privateHead(repoName, p.repoKey, s), s, parts))
 	}
 	if core := coreSize(bodies); core > p.budget {
 		p.fix = h.planBudgetFix(ctx, bodies)
@@ -636,8 +660,8 @@ func (h *Host) finishPrivatePlan(ctx context.Context, root string, p *privatePla
 
 // planPrivateKept is p with the store files kept on disk (texts, in the
 // order of p.stores): the rows are not read, so p's row and pin counts are
-// zero; only the sync's quiet re-render, which prints none of them, takes
-// it (render_private_kept.go).
+// zero; only the sync's quiet re-render and the refresh, which print none
+// of them and write nothing then, take it (render_private_kept.go).
 func (h *Host) planPrivateKept(ctx context.Context, root string, p *privatePlan, repoName string, texts []string) (*privatePlan, error) {
 	p.keptFiles = true
 	imports := make([]string, 0, len(p.stores))
@@ -956,56 +980,128 @@ func (s privateStore) names() []string {
 	return names
 }
 
-// buildPrivateStore renders one internal store's file before the budget:
-// head (privateHead, or the store render's own), the pinned rules and
-// hotfixes in the committed render's format as the core, then every other
-// live row as one bullet per row, by table.
-func (h *Host) buildPrivateStore(ctx context.Context, ex *privateExpander, head string, s privateStore) (privateBody, error) {
-	byTable := map[row.Table][]row.Row{}
-	srcOf := map[string]store.Source{} // row id ─▶ the store it is kept in (a pin's source)
-	var origins []string
+// privateSourceRows is what one source (a store, or one folder of a store
+// clone) gives a store file before the budget: the origin of every row it
+// lists, each row's "Other notes" bullet, and its pinned candidates (must
+// rules, critical and high hotfixes) as expanded rows, each table in the
+// order the source listed it. A sync's re-render keeps it per source and
+// lists again only the sources whose rows changed (devco:D-1152).
+type privateSourceRows struct {
+	origins []string
+	notes   map[row.Table][]privateNote
+	pins    map[row.Table][]row.Row
+	// refs is true when a row expanded a reference: the part reads rows of
+	// other sources, so it is never kept.
+	refs bool
+}
+
+// privateNote is one row's bullet in "Other notes".
+type privateNote struct {
+	id, line string
+}
+
+// privatePinCandidate reports whether r of table t is pinned in a private
+// file: a must rule, or a critical or high hotfix.
+func privatePinCandidate(t row.Table, r row.Row) bool {
+	switch t {
+	case schema.TableRules:
+		return renderField(r, renderFieldSeverity) == renderRuleSeverityMust
+	case schema.TableHotfixes:
+		sev := renderField(r, renderFieldSeverity)
+		return sev == renderHotfixSeverityCritical || sev == renderHotfixSeverityHigh
+	}
+	return false
+}
+
+// listPrivateSource lists what source src gives a store file: every live
+// row of the private tables, expanded (ex), as privateSourceRows.
+func (h *Host) listPrivateSource(ctx context.Context, ex *privateExpander, src store.Source) (privateSourceRows, error) {
+	out := privateSourceRows{notes: map[row.Table][]privateNote{}, pins: map[row.Table][]row.Row{}}
+	mk := newRenderMetaKeys(h.app) // MQ13: internal values show here, sensitive never
+	refs := ex.refs
 	for _, t := range privateTables {
-		for _, src := range s.sources {
-			rows, err := h.app.List(ctx, src, t.table)
-			if err != nil {
-				return privateBody{}, err
+		rows, err := h.app.List(ctx, src, t.table)
+		if err != nil {
+			return privateSourceRows{}, err
+		}
+		for _, r := range rows {
+			if r.Deleted || renderField(r, renderFieldArchivedAt) != "" {
+				continue
 			}
-			for _, r := range rows {
-				if r.Deleted || renderField(r, renderFieldArchivedAt) != "" {
+			if t.table == schema.TableTasks {
+				if st := renderField(r, privateFieldStatus); st == privateTaskDone || st == privateTaskCancelled {
 					continue
 				}
-				if t.table == schema.TableTasks {
-					if st := renderField(r, privateFieldStatus); st == privateTaskDone || st == privateTaskCancelled {
-						continue
-					}
-				}
-				er, err := ex.row(r)
-				if err != nil {
-					return privateBody{}, err
-				}
-				byTable[t.table] = append(byTable[t.table], er)
-				srcOf[r.ID.String()] = src
-				origins = append(origins, renderRow{source: src, Row: r}.origin())
+			}
+			er, err := ex.row(r)
+			if err != nil {
+				return privateSourceRows{}, err
+			}
+			out.origins = append(out.origins, renderRow{source: src, Row: r}.origin())
+			if privatePinCandidate(t.table, er) {
+				out.pins[t.table] = append(out.pins[t.table], er)
+			}
+			mark := ""
+			if sev := renderField(er, renderFieldSeverity); sev != "" {
+				mark = " [" + sev + "]"
+			}
+			if ml := mk.line(ctx, er, true); ml != "" {
+				mark += " (" + ml + ")"
+			}
+			out.notes[t.table] = append(out.notes[t.table], privateNote{id: er.ID.String(), line: fmt.Sprintf("- %s%s `%s`\n", oneLine(privateRowText(er)), mark, er.ID)})
+		}
+	}
+	out.refs = ex.refs != refs
+	return out, nil
+}
+
+// buildPrivateStoreRows is buildPrivateStore over every source of s
+// listed from its rows now (a render that keeps nothing).
+func (h *Host) buildPrivateStoreRows(ctx context.Context, ex *privateExpander, head string, s privateStore) (privateBody, error) {
+	parts := make([]privateSourceRows, 0, len(s.sources))
+	for _, src := range s.sources {
+		part, err := h.listPrivateSource(ctx, ex, src)
+		if err != nil {
+			return privateBody{}, err
+		}
+		parts = append(parts, part)
+	}
+	return h.buildPrivateStore(ctx, head, s, parts), nil
+}
+
+// buildPrivateStore renders one internal store's file before the budget
+// from what each of its sources gives (parts, in s.sources' order): head
+// (privateHead, or the store render's own), the pinned rules and hotfixes
+// in the committed render's format as the core, then every other live row
+// as one bullet per row, by table, each table in the order of the row ids.
+func (h *Host) buildPrivateStore(ctx context.Context, head string, s privateStore, parts []privateSourceRows) privateBody {
+	srcOf := map[string]store.Source{} // row id ─▶ the store it is kept in (a pin's source)
+	var origins []string
+	notes := map[row.Table][]privateNote{}
+	candidates := map[row.Table][]row.Row{}
+	for _, t := range privateTables {
+		for i, part := range parts {
+			notes[t.table] = append(notes[t.table], part.notes[t.table]...)
+			for _, r := range part.pins[t.table] {
+				candidates[t.table] = append(candidates[t.table], r)
+				srcOf[r.ID.String()] = s.sources[i]
 			}
 		}
-		sort.SliceStable(byTable[t.table], func(i, j int) bool {
-			return byTable[t.table][i].ID.String() < byTable[t.table][j].ID.String()
+		sort.SliceStable(notes[t.table], func(i, j int) bool { return notes[t.table][i].id < notes[t.table][j].id })
+		sort.SliceStable(candidates[t.table], func(i, j int) bool {
+			return candidates[t.table][i].ID.String() < candidates[t.table][j].ID.String()
 		})
+	}
+	for _, part := range parts {
+		origins = append(origins, part.origins...)
 	}
 
 	n := 0
 	mk := newRenderMetaKeys(h.app) // MQ13: internal values show here, sensitive never
 	pinned := map[string]bool{}
-	var rules, hotfixes []row.Row
-	for _, r := range byTable[schema.TableRules] {
-		if renderField(r, renderFieldSeverity) == renderRuleSeverityMust {
-			rules = append(rules, r)
-			pinned[r.ID.String()] = true
-		}
-	}
-	for _, r := range byTable[schema.TableHotfixes] {
-		if sev := renderField(r, renderFieldSeverity); sev == renderHotfixSeverityCritical || sev == renderHotfixSeverityHigh {
-			hotfixes = append(hotfixes, r)
+	rules, hotfixes := candidates[schema.TableRules], candidates[schema.TableHotfixes]
+	for _, rs := range [][]row.Row{rules, hotfixes} {
+		for _, r := range rs {
 			pinned[r.ID.String()] = true
 		}
 	}
@@ -1068,24 +1164,17 @@ func (h *Host) buildPrivateStore(ctx context.Context, ex *privateExpander, head 
 	out := privateBody{head: head, pinned: n, pins: pins, origins: origins, nearDups: hidden}
 	for _, t := range privateTables {
 		sec := privateSection{heading: t.heading}
-		for _, r := range byTable[t.table] {
-			if pinned[r.ID.String()] {
+		for _, note := range notes[t.table] {
+			if pinned[note.id] {
 				continue
 			}
-			mark := ""
-			if sev := renderField(r, renderFieldSeverity); sev != "" {
-				mark = " [" + sev + "]"
-			}
-			if ml := mk.line(ctx, r, true); ml != "" {
-				mark += " (" + ml + ")"
-			}
-			sec.lines = append(sec.lines, fmt.Sprintf("- %s%s `%s`\n", oneLine(privateRowText(r)), mark, r.ID))
+			sec.lines = append(sec.lines, note.line)
 		}
 		if len(sec.lines) > 0 {
 			out.sections = append(out.sections, sec)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // privateRowText is a row's one-line text: "title — body", or whichever
@@ -1332,6 +1421,9 @@ var privateExpandFields = []string{renderFieldTitle, renderFieldBody, privateFie
 // Private point).
 type privateExpander struct {
 	opt refpoint.Options
+	// refs counts the row fields that held a reference: a store file
+	// built with one depends on rows of other stores (devco:D-1152).
+	refs int
 	// keys is the registry's sensitive flag by key id (METADATA 3.20: a
 	// ${meta:…} value is masked when its entry OR the registry says so)
 	keys refpoint.KeyFlags
@@ -1372,6 +1464,7 @@ func (e *privateExpander) row(r row.Row) (row.Row, error) {
 		if txt == "" || len(refs.References(txt)) == 0 {
 			continue
 		}
+		e.refs++
 		opt := e.opt
 		opt.Meta = refpoint.MetaOfWith(r, e.keys) // ${meta:…}: the row's own metadata (OV13a), registry-masked (3.20)
 		res, err := refpoint.Expand(opt, r.ID.String()+" "+f, txt)

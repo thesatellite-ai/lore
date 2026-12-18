@@ -41,13 +41,13 @@ const (
 // jSharedSyncBudget bounds lore sync with nothing new beside the
 // handshake it pays (a sync that opens the connection gets
 // jSharedHandshake more); jSharedRowBudget bounds a sync bringing a
-// teammate's row. That one stays at H-410's 3 s: 1.0 s of its 1.8 s is the
-// private context built again from the rows after a store changed
-// (devco:D-1148 keeps the files only while nothing changed), local work
-// no shared connection shortens.
+// teammate's row into one folder. Until devco:D-1152 (bug hunt H-413) that
+// one was 3 s: 1.0 s of its 1.4-1.8 s was the private context built again
+// from every store's rows after one store changed; now only the changed
+// store's file is built from its rows (the trace line says 1 of N).
 const (
 	jSharedSyncBudget = 800 * time.Millisecond
-	jSharedRowBudget  = 3 * time.Second
+	jSharedRowBudget  = 1200 * time.Millisecond
 )
 
 // jSharedSSH plays OpenSSH: -G prints a config with no ControlMaster; a
@@ -152,7 +152,7 @@ func TestJourneyRealShapeSharedSSH(t *testing.T) {
 		var table strings.Builder
 		defer func() { t.Log("\n" + table.String()) }()
 		total, shakes := 0, 0
-		run := func(name string, budget time.Duration, args ...string) {
+		run := func(name string, budget time.Duration, args ...string) string {
 			t.Helper()
 			calls()
 			start := time.Now()
@@ -179,6 +179,7 @@ func TestJourneyRealShapeSharedSSH(t *testing.T) {
 			if bar := testtime.SpeedBar(budget); budget > 0 && took > bar {
 				t.Errorf("%s: lore %s took %.2fs with a %s handshake and %s per call, budget %s\n%s", name, strings.Join(args, " "), took.Seconds(), jSharedHandshake, jSharedCall, bar, r.Stderr)
 			}
+			return r.Stderr
 		}
 		// the shared connection of the steps above is gone (a minute later)
 		socks, _ := filepath.Glob(filepath.Join(lap.Env("TMPDIR"), "lore-ssh-*", "*"))
@@ -201,7 +202,13 @@ func TestJourneyRealShapeSharedSSH(t *testing.T) {
 		rs.mate.Git("add", "-A")
 		rs.mate.Git("commit", "-q", "-m", "lore: memory add")
 		rs.mate.Git("push", "-q", "origin", "main")
-		run("sync, a new row", jSharedRowBudget, "sync")
+		stderr := run("sync, a new row", jSharedRowBudget, "sync")
+		// devco:D-1152: the private render reads the one store that changed
+		if m := jRSPrivateTraceRe.FindStringSubmatch(stderr); m == nil || !strings.Contains(m[1], " 1 of ") {
+			t.Errorf("lore sync bringing one row into one folder built more than that folder's private file from the rows: %q\n%s", m, stderr)
+		} else {
+			fmt.Fprintf(&table, "  private render %s\n", m[1])
+		}
 		run("check after sync", 0, "check", "leaks", "--commit-msg", msg)
 		run("doctor", 0, "doctor")
 		if total < 2 {

@@ -159,7 +159,7 @@ func (h *Host) storeOutBody(ctx context.Context, named string) (string, storeOut
 	bodies := make([]privateBody, 0, len(stores))
 	n := storeOutCounts{}
 	for _, s := range stores {
-		b, berr := h.buildPrivateStore(ctx, ex, storeOutHead(named, s), s)
+		b, berr := h.buildPrivateStoreRows(ctx, ex, storeOutHead(named, s), s)
 		if berr != nil {
 			return "", storeOutCounts{}, berr
 		}

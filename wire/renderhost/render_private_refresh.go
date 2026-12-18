@@ -23,6 +23,13 @@ package renderhost
 // (that stays `lore render`'s job, with its report), and a file edited by
 // hand is left for `lore doctor` to name, as the sync refresh does.
 //
+// Like the sync's re-render (devco:D-1152, bug hunt H-413), the refresh
+// lists only the sources whose rows changed since the files were kept
+// (render_private_kept.go): a write of one row in a store of ~9,800 rows
+// listed every row of it again (~0.9 s on shape A) to rewrite one file.
+// A plan whose files are all as kept writes nothing; what a refresh
+// wrote is kept for the next one.
+//
 // The over-budget warning travels with the refresh (H-196, devco:D-935):
 // render and sync warn only when they change a private file (D-573), so a
 // write that refreshed the file silently took the warning away from every
@@ -74,13 +81,16 @@ func (h *Host) refreshPrivateStale(ctx context.Context, root string) (PrivateRef
 	if wire.RefuseWriteInReadOnlyHome(h.opts.Home) != nil {
 		return res, nil // a read-only home keeps what it has, as render --yes refuses there
 	}
-	ctx = engine.WithAccess(ctx, op.AccessRead)
+	ctx = withPrivatePlanWrites(engine.WithAccess(ctx, op.AccessRead))
+	if privateReuseOf(ctx) == nil {
+		ctx = withPrivateReuse(ctx) // devco:D-1152: list only the sources that changed
+	}
 	p, err := h.planPrivate(ctx, root)
 	if err != nil {
 		return res, err
 	}
-	if len(p.stores) == 0 {
-		return res, nil
+	if len(p.stores) == 0 || p.keptFiles {
+		return res, nil // every file as kept: nothing it is made from changed
 	}
 	for _, f := range p.files {
 		stampIn := privateStampIn
@@ -98,6 +108,9 @@ func (h *Host) refreshPrivateStale(ctx context.Context, root string) (PrivateRef
 			return res, errs.FileIOOr("refresh the private render", f.path, werr)
 		}
 		res.Wrote = append(res.Wrote, f.path)
+	}
+	if len(res.Wrote) > 0 {
+		h.keepPrivate(root, p)
 	}
 	if len(res.Wrote) > 0 && p.overCoreWarns() {
 		res.OverBudget = h.decor.warn(privateOverCoreWarn(p)) // as render and sync warn when they change a file
