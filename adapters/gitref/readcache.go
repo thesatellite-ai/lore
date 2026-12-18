@@ -24,11 +24,22 @@ import (
 //     commit-tree, fetch, push, hash-object, config set, ...), or until
 //     Invalidate. Anything not recognised as a read counts as a write, so a
 //     new plumbing call can only make the cache drop more, never serve stale.
-//   - log and the read forms of config (--get, --get-all, --get-regexp,
-//     --list): run every time and never kept, but they drop nothing either.
-//     Counting them as writes made every identity or remote-url lookup and
-//     every merged-check log wipe the cache mid-operation, so a 5,500-row
-//     list re-ran its whole-tree ls-trees three times and doctor seventeen.
+//   - log, rev-list, status, diff, ls-files, grep, check-ignore, ls-remote
+//     and the read forms of config (--get, --get-all, --get-regexp,
+//     --list), also behind leading "-c name=value" overrides: run every
+//     time and never kept, but they drop nothing either. Counting them as
+//     writes made every identity or remote-url lookup and every
+//     merged-check log wipe the cache mid-operation, so a 5,500-row list
+//     re-ran its whole-tree ls-trees three times and doctor seventeen; a
+//     `rev-list --count` or `status` in a doctor check dropped the live
+//     ref's answer while other checks were still reading it (H-398).
+//
+// The same read asked by several goroutines at once runs git once: the
+// later askers wait for the first one's answer (when no write moved the
+// cache meanwhile). Without it, how many of a command's parallel readers
+// missed together decided how many git processes ran, so the count
+// depended on cores and scheduling: 7 for-each-ref on a 48-core machine,
+// 22-24 on a 4-core CI runner for the same doctor (devco:D-1136).
 //
 // Invariant: after a write that went through this cache returns, no read
 // answer from before it is served again. A read that overlapped a write
@@ -56,6 +67,20 @@ type ReadCache struct {
 	gen uint64
 	// writing counts writes in flight: no read is stored while one runs.
 	writing int
+	// flights are the reads running now, by key; a read asked again while
+	// one runs at the same gen waits for its answer instead of starting a
+	// second git (H-398).
+	flights map[string]*flight
+}
+
+// flight is one read in progress: done closes once out/err are set and
+// kept says whether they may be shared (git exited, no write overlapped).
+type flight struct {
+	gen  uint64
+	done chan struct{}
+	out  []byte
+	err  error
+	kept bool
 }
 
 // cachedAnswer is one remembered git result. out is never handed out
@@ -72,7 +97,7 @@ func NewReadCache(inner Git) *ReadCache {
 	if inner == nil {
 		inner = Exec{}
 	}
-	return &ReadCache{inner: inner, pure: map[string]cachedAnswer{}, reads: map[string]cachedAnswer{}}
+	return &ReadCache{inner: inner, pure: map[string]cachedAnswer{}, reads: map[string]cachedAnswer{}, flights: map[string]*flight{}}
 }
 
 // Invalidate forgets every answer that depends on refs or objects, for a
@@ -113,15 +138,40 @@ var genReads = map[string]bool{
 	"for-each-ref": true, "ls-tree": true, "rev-parse": true, "cat-file": true, "merge-base": true,
 }
 
-// classify sorts an invocation into classWrite, classPure or classRead.
-// Global options before the subcommand ("-C", "-c") and any Env make it a
-// write: they can point git elsewhere or change its config, and nothing
-// that passes them needs the cache.
+// passReads are the subcommands that never move a ref or write an object
+// whatever their flags (status may refresh the index's stat data, which
+// none of the kept answers depends on), so they leave kept answers in
+// place; their own answers are not kept.
+var passReads = map[string]bool{
+	"rev-list": true, "status": true, "diff": true, "ls-files": true, "grep": true, "check-ignore": true, "ls-remote": true,
+}
+
+// classify sorts an invocation into classWrite, classPure, classRead or
+// classPassthrough. Any Env and any global option before the subcommand
+// other than "-c name=value" make it a write ("-C" points git elsewhere).
+// A read behind "-c" overrides is a passthrough: the override changes
+// only how this one git prints, never what it writes, so it drops nothing,
+// and its answer is not kept.
 func classify(inv Invocation) readClass {
-	if len(inv.Args) == 0 || len(inv.Env) != 0 || strings.HasPrefix(inv.Args[0], "-") {
+	if len(inv.Args) == 0 || len(inv.Env) != 0 {
 		return classWrite
 	}
-	sub, rest := inv.Args[0], inv.Args[1:]
+	args, overridden := inv.Args, false
+	for len(args) >= 2 && args[0] == "-c" {
+		args, overridden = args[2:], true
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return classWrite
+	}
+	class := classifySub(args[0], args[1:])
+	if overridden && class != classWrite {
+		return classPassthrough
+	}
+	return class
+}
+
+// classifySub is classify for subcommand sub with arguments rest.
+func classifySub(sub string, rest []string) readClass {
 	switch {
 	case sub == "check-ref-format":
 		return classPure
@@ -129,14 +179,14 @@ func classify(inv Invocation) readClass {
 		return classRead
 	case sub == "symbolic-ref" && symbolicRefReads(rest):
 		return classRead
-	case sub == "log" && logReads(rest), sub == "config" && configReads(rest):
+	case sub == "log" && logReads(rest), sub == "config" && configReads(rest), passReads[sub] && logReads(rest):
 		return classPassthrough
 	}
 	return classWrite
 }
 
-// logReads reports whether log's arguments only print history (no
-// --output file).
+// logReads reports whether log's (or another printing command's)
+// arguments only print (no --output file).
 func logReads(args []string) bool {
 	for _, a := range args {
 		if a == "--output" || strings.HasPrefix(a, "--output=") {
@@ -229,18 +279,49 @@ func (c *ReadCache) Run(ctx context.Context, inv Invocation) ([]byte, error) {
 		return slices.Clone(a.out), a.err
 	}
 	gen, writing := c.gen, c.writing
+	if f, ok := c.flights[key]; ok && writing == 0 && (class == classPure || f.gen == gen) {
+		c.mu.Unlock()
+		if out, shared, err := f.wait(ctx); shared || ctx.Err() != nil {
+			return out, err
+		}
+		// the first asker's answer could not be shared: ask git ourselves
+		return c.inner.Run(ctx, inv)
+	}
+	f := &flight{gen: gen, done: make(chan struct{})}
+	if writing == 0 {
+		c.flights[key] = f
+	}
 	c.mu.Unlock()
 
 	out, err := c.inner.Run(ctx, inv)
-	if !rememberable(ctx, err) {
-		return out, err
-	}
+	keep := rememberable(ctx, err)
 	c.mu.Lock()
-	if class == classPure || (writing == 0 && c.writing == 0 && c.gen == gen) {
+	if keep && (class == classPure || (writing == 0 && c.writing == 0 && c.gen == gen)) {
 		table[key] = cachedAnswer{out: slices.Clone(out), err: err}
+		f.out, f.err, f.kept = slices.Clone(out), err, true
+	}
+	if c.flights[key] == f {
+		delete(c.flights, key)
 	}
 	c.mu.Unlock()
+	close(f.done)
 	return out, err
+}
+
+// wait returns the flight's answer once it is in, a copy for this caller.
+// shared is false when the answer may not be handed on (git did not run
+// to an exit, or a write overlapped it); a ctx that ends first returns its
+// error.
+func (f *flight) wait(ctx context.Context) (out []byte, shared bool, err error) {
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	if !f.kept {
+		return nil, false, nil
+	}
+	return slices.Clone(f.out), true, f.err
 }
 
 // runWrite runs a write and drops the ref-dependent answers both before it

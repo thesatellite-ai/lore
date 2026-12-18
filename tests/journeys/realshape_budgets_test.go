@@ -146,7 +146,10 @@ var jRSModes = []string{"in-process", "git"}
 //     from the row mirror). Since devco:D-1133 (H-395) after an upgrade
 //     ~3.6 s CPU on A in process and 110-116 git processes with git
 //     reading (the doctor's context rows share its read, kept table reads
-//     are not copied, git's location and config answers are kept); left:
+//     are not copied, git's location and config answers are kept). Since
+//     devco:D-1136 (H-398) 98-104 with git reading on A and B on 4 cores
+//     and on 48 alike (parallel readers asking one ref share one git;
+//     rev-list and status no longer empty the read cache); left:
 //     7.0 s CPU on A and 5.2-5.5 s on B with caches empty (the cache's
 //     first build, H-394);
 //   - F3 the post-checkout, post-merge and post-rewrite hooks with git
@@ -306,6 +309,16 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 		if len(gits) > maxGits {
 			row.over = append(row.over, fmt.Sprintf("gits %d > %d", len(gits), maxGits))
 		}
+		if mode == "git" && c.budget == jRSCommandBudget {
+			// devco:D-1136 (H-398): one ref listing per question per clone in
+			// a command, however many of its readers ask at once; a repeat
+			// is a missed or raced memo, and how many raced decided the
+			// count (doctor 107-116 git processes here, 121-125 on a 4-core
+			// runner, for the same code)
+			if again := jRSRepeatedRefReads(gits); len(again) > 0 {
+				t.Errorf("%s on shape %s (%s, %s git) listed the same refs again: %s", c.name, s.Label, state, mode, strings.Join(again, "; "))
+			}
+		}
 		key := fmt.Sprintf("%s/%s/%s/%s", s.Label, c.name, state, mode)
 		if jRSIsLeak(c) && state != "empty cache" {
 			full := strings.HasPrefix(row.how, "full build")
@@ -348,6 +361,25 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 			}
 		})
 	}
+}
+
+// jRSRepeatedRefReads are the for-each-ref command lines (git, directory
+// and arguments) that gits holds more than once, each with its count.
+func jRSRepeatedRefReads(gits []string) []string {
+	seen := map[string]int{}
+	for _, g := range gits {
+		if strings.Contains(g, " for-each-ref ") {
+			seen[g]++
+		}
+	}
+	var again []string
+	for g, n := range seen {
+		if n > 1 {
+			again = append(again, fmt.Sprintf("%dx %s", n, g))
+		}
+	}
+	sort.Strings(again)
+	return again
 }
 
 // jRSOverBudget reports whether any of over is a budget miss (wall, cpu,

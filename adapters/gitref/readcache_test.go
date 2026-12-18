@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // countingGit counts the invocations that reach the real git, by their
@@ -214,11 +215,14 @@ func TestReadCacheOverlappingReadIsNotKept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const ref = "refs/lore/live"
+	// The held read lists the namespace, not the ref itself: the write's
+	// own question about the ref would join a held read of that ref (one
+	// git per question, H-398), and here git is held until after the write.
+	const ref, space = "refs/lore/live", "refs/lore/"
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _, _ = r.ResolveRef(ctx, ref) // answered before the write, returned after it
+		_, _ = r.ListRefs(ctx, space) // answered before the write, returned after it
 	}()
 	<-gate.entered
 	res, err := r.WriteRef(ctx, WriteRequest{Ref: ref, Changes: Changes{Put: map[string][]byte{"a.txt": []byte("a")}}, Message: "w", Signature: testSig})
@@ -227,9 +231,9 @@ func TestReadCacheOverlappingReadIsNotKept(t *testing.T) {
 	}
 	close(gate.release)
 	<-done
-	oid, ok, err := r.ResolveRef(ctx, ref)
-	if err != nil || !ok || oid != res.New {
-		t.Fatalf("after the overlapping read: %s %v %v, want %s", oid, ok, err, res.New)
+	refs, err := r.ListRefs(ctx, space)
+	if err != nil || refs[ref] != res.New {
+		t.Fatalf("after the overlapping read: %v %v, want %s at %s", refs, err, ref, res.New)
 	}
 }
 
@@ -302,6 +306,16 @@ func TestReadCacheClassify(t *testing.T) {
 		{Invocation{Args: []string{"log", "--format=%H", "HEAD"}}, classPassthrough},
 		{Invocation{Args: []string{"log", "--output=f", "HEAD"}}, classWrite},
 		{Invocation{Args: []string{"fetch", "origin"}}, classWrite},
+		{Invocation{Args: []string{"rev-list", "--count", "refs/lore/live"}}, classPassthrough},
+		{Invocation{Args: []string{"status", "--porcelain", "-z", "--", ".lore/data"}}, classPassthrough},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "status", "--porcelain", "-z"}}, classPassthrough},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "for-each-ref", "refs/lore"}}, classPassthrough},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "update-ref", "refs/lore/live", "x"}}, classWrite},
+		{Invocation{Args: []string{"-c", "core.quotePath=false"}}, classWrite},
+		{Invocation{Args: []string{"diff", "--name-only", "-z", "--diff-filter=U"}}, classPassthrough},
+		{Invocation{Args: []string{"diff", "--output=f", "HEAD"}}, classWrite},
+		{Invocation{Args: []string{"ls-files", "-z", "--", ".lore/data"}}, classPassthrough},
+		{Invocation{Args: []string{"check-ignore", "-q", "--", ".lore"}}, classPassthrough},
 		{Invocation{Args: []string{"-C", "/elsewhere", "rev-parse", "HEAD"}}, classWrite},
 		{Invocation{Args: []string{"rev-parse", "HEAD"}, Env: []string{"GIT_INDEX_FILE=x"}}, classWrite},
 		{Invocation{}, classWrite},
@@ -353,5 +367,138 @@ func TestReadCacheReadOnlyCommandsKeepAnswers(t *testing.T) {
 	}
 	if got := counter.count("ls-tree"); got != 2 {
 		t.Errorf("ls-tree ran %d times after a config write, want 2 (a write still drops it)", got)
+	}
+}
+
+// holdGit holds every for-each-ref until release is closed, counting the
+// ones that reached it, so a test can ask the same read from many
+// goroutines while the first one is still running.
+type holdGit struct {
+	inner   Git
+	release chan struct{}
+	runs    atomic.Int32
+}
+
+func (g *holdGit) Run(ctx context.Context, inv Invocation) ([]byte, error) {
+	if len(inv.Args) > 0 && inv.Args[0] == "for-each-ref" {
+		g.runs.Add(1)
+		<-g.release
+	}
+	return g.inner.Run(ctx, inv)
+}
+
+// holdLong is how long a test lets its goroutines reach git before it lets
+// the held read finish: without the shared flight each of them is counted
+// at once, with it they wait, so a slow machine can only make the test
+// pass for the right reason.
+const holdLong = 150 * time.Millisecond
+
+// TestReadCacheSameReadAtOnceRunsGitOnce: a read asked by many goroutines
+// while the first ask is still running starts one git, not one per asker.
+// Before (H-398), how many of doctor's parallel readers missed together
+// decided how many git processes ran: 7 for-each-ref on a 48-core machine,
+// 22-24 on a 4-core runner for the same command, and its budget flaked.
+func TestReadCacheSameReadAtOnceRunsGitOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	plain := newRepo(t, kindNormal)
+	hold := &holdGit{inner: Exec{}, release: make(chan struct{})}
+	r, err := Open(ctx, plain.Dir(), NewReadCache(hold))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const askers = 8
+	var wg sync.WaitGroup
+	answers := make([]string, askers)
+	for i := range askers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			oid, ok, err := r.ResolveRef(ctx, "refs/heads/main")
+			if err != nil || !ok {
+				t.Errorf("asker %d: %v %v", i, ok, err)
+			}
+			answers[i] = oid
+		}()
+	}
+	time.Sleep(holdLong)
+	close(hold.release)
+	wg.Wait()
+	if got := hold.runs.Load(); got != 1 {
+		t.Errorf("for-each-ref ran %d times for %d askers at once, want 1", got, askers)
+	}
+	for i, a := range answers {
+		if a != answers[0] || a == "" {
+			t.Errorf("asker %d got %q, asker 0 %q", i, a, answers[0])
+		}
+	}
+}
+
+// TestReadCacheWaiterAsksAgainAfterInvalidate: an asker that joined a read
+// still running when Invalidate came (another process moved a ref) is not
+// handed that read's answer; it runs git itself and sees the new state.
+func TestReadCacheWaiterAsksAgainAfterInvalidate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	plain := newRepo(t, kindNormal)
+	hold := &holdGit{inner: Exec{}, release: make(chan struct{})}
+	cache := NewReadCache(hold)
+	r, err := Open(ctx, plain.Dir(), cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/lore/live"
+	leader := make(chan string, 1)
+	go func() {
+		oid, _, _ := r.ResolveRef(ctx, ref)
+		leader <- oid
+	}()
+	for hold.runs.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	waiter := make(chan string, 1)
+	go func() {
+		oid, _, _ := r.ResolveRef(ctx, ref)
+		waiter <- oid
+	}()
+	time.Sleep(holdLong)
+	// the leader's git already answered "no such ref"; another process
+	// writes the ref meanwhile and the owner invalidates
+	res, err := plain.WriteRef(ctx, WriteRequest{Ref: ref, Changes: Changes{Put: map[string][]byte{"a.txt": []byte("a")}}, Message: "w", Signature: testSig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.Invalidate()
+	close(hold.release)
+	<-leader
+	if got := <-waiter; got != res.New {
+		t.Errorf("waiter got %q after the invalidate, want %s", got, res.New)
+	}
+}
+
+// TestReadCacheStatusAndRevListKeepAnswers: rev-list and status (also
+// behind -c overrides) run every time and drop nothing. Before (H-398), a
+// doctor check's `rev-list --count` or `status` emptied the cache while
+// other checks still read the live ref, so it was asked again.
+func TestReadCacheStatusAndRevListKeepAnswers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r, _, counter := cachedRepo(t)
+	for range 3 {
+		if _, _, err := r.ResolveRef(ctx, "refs/heads/main"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Run(ctx, Invocation{Args: []string{"rev-list", "--count", "HEAD"}}); err != nil {
+			t.Fatalf("rev-list: %v", err)
+		}
+		if _, err := r.Run(ctx, Invocation{Args: []string{"-c", "core.quotePath=false", "status", "--porcelain", "-z"}}); err != nil {
+			t.Fatalf("status: %v", err)
+		}
+	}
+	if got := counter.count("for-each-ref"); got != 1 {
+		t.Errorf("for-each-ref ran %d times, want 1 (rev-list and status must not drop it)", got)
+	}
+	if got := counter.count("rev-list"); got != 3 {
+		t.Errorf("rev-list ran %d times, want 3 (never answered from the cache)", got)
 	}
 }
