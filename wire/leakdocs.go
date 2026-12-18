@@ -136,6 +136,7 @@ func (a *App) LeakCheckDocs(ctx context.Context, res *OrgResolution, where strin
 // each finding's rule, its full detail and the internal row's source
 // (`lore check leaks|pr-body --explain`, v0.1.17 leakBlockedError).
 func (a *App) LeakCheckDocsExplain(ctx context.Context, res *OrgResolution, where string, docs map[string][]byte, explain bool) error {
+	ctx = withGitReads(ctx) // one answer per git question in the check (H-401)
 	_, err := a.leakCheckDocsAllowed(ctx, res, where, docs, explain)
 	return err
 }

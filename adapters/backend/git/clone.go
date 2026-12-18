@@ -900,6 +900,22 @@ func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) 
 	if own && b.knownCommit(ref) {
 		return ref, nil // a commit id stays one (clonereads.go): asked once per clone, not per folder
 	}
+	if own {
+		// readers asking the same id at once share one git (H-401)
+		wait, done := b.askCommit(ref)
+		if wait != nil {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			if b.knownCommit(ref) {
+				return ref, nil
+			}
+		} else {
+			defer done()
+		}
+	}
 	fileTip, fromFiles := "", false
 	if dir == b.work && strings.HasPrefix(ref, "refs/") {
 		fileTip, fromFiles = RefFromFiles(dir, ref)

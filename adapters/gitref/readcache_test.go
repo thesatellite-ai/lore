@@ -307,6 +307,17 @@ func TestReadCacheClassify(t *testing.T) {
 		{Invocation{Args: []string{"log", "--output=f", "HEAD"}}, classWrite},
 		{Invocation{Args: []string{"fetch", "origin"}}, classWrite},
 		{Invocation{Args: []string{"rev-list", "--count", "refs/lore/live"}}, classPassthrough},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "rev-list", "HEAD"}}, classPassthrough},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "diff-tree", "--stdin", "-p"}}, classWrite},
+		{Invocation{Args: []string{"diff-tree", "--output=f", "HEAD"}}, classWrite},
+		{Invocation{Args: []string{"--no-optional-locks", "status", "--porcelain=v2"}}, classPassthrough},
+		{Invocation{Args: []string{"--no-optional-locks", "for-each-ref", "refs/lore"}}, classRead},
+		{Invocation{Args: []string{"--no-optional-locks", "update-ref", "refs/lore/live", "x"}}, classWrite},
+		{Invocation{Args: []string{"--no-optional-locks"}}, classWrite},
+		{Invocation{Args: []string{"remote", "get-url", "origin"}}, classPassthrough},
+		{Invocation{Args: []string{"remote", "-v"}}, classPassthrough},
+		{Invocation{Args: []string{"remote", "set-url", "origin", "x"}}, classWrite},
+		{Invocation{Args: []string{"remote", "add", "origin", "x"}}, classWrite},
 		{Invocation{Args: []string{"status", "--porcelain", "-z", "--", ".lore/data"}}, classPassthrough},
 		{Invocation{Args: []string{"-c", "core.quotePath=false", "status", "--porcelain", "-z"}}, classPassthrough},
 		{Invocation{Args: []string{"-c", "core.quotePath=false", "for-each-ref", "refs/lore"}}, classPassthrough},
@@ -500,5 +511,67 @@ func TestReadCacheStatusAndRevListKeepAnswers(t *testing.T) {
 	}
 	if got := counter.count("rev-list"); got != 3 {
 		t.Errorf("rev-list ran %d times, want 3 (never answered from the cache)", got)
+	}
+}
+
+// TestReadCacheForCheck: a cache made with ForCheck (a commit or push
+// check) keeps plain rev-list answers until a write, as for-each-ref's
+// (behind a -c override it still runs every time), and a diff-tree that
+// writes no file drops nothing (H-401: each part of a commit or push check
+// asked `rev-list HEAD --not --remotes` or `cat-file -e` again). Without
+// ForCheck both stay as they were.
+func TestReadCacheForCheck(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		inv          Invocation
+		plain, check readClass
+	}{
+		{Invocation{Args: []string{"rev-list", "HEAD", "--not", "--remotes"}}, classPassthrough, classRead},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "rev-list", "HEAD"}}, classPassthrough, classPassthrough},
+		{Invocation{Args: []string{"diff-tree", "-r", "-z", "--name-only", "a", "b"}}, classWrite, classPassthrough},
+		{Invocation{Args: []string{"-c", "core.quotePath=false", "diff-tree", "--stdin", "-p"}}, classWrite, classPassthrough},
+		{Invocation{Args: []string{"diff-tree", "--output=f", "HEAD"}}, classWrite, classWrite},
+		{Invocation{Args: []string{"update-ref", "refs/heads/x", "HEAD"}}, classWrite, classWrite},
+	} {
+		if got := classifyIn(c.inv, false); got != c.plain {
+			t.Errorf("classify(%q) = %v, want %v", c.inv.Args, got, c.plain)
+		}
+		if got := classifyIn(c.inv, true); got != c.check {
+			t.Errorf("classify(%q) for a check = %v, want %v", c.inv.Args, got, c.check)
+		}
+	}
+	ctx := context.Background()
+	plain := newRepo(t, kindNormal)
+	counter := newCountingGit()
+	r, err := Open(ctx, plain.Dir(), NewReadCache(counter, ForCheck()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := r.Run(ctx, Invocation{Args: []string{"rev-list", "--count", "HEAD"}}); err != nil {
+			t.Fatalf("rev-list: %v", err)
+		}
+		if _, err := r.Run(ctx, Invocation{Args: []string{"-c", "core.quotePath=false", "rev-list", "HEAD"}}); err != nil {
+			t.Fatalf("rev-list behind -c: %v", err)
+		}
+	}
+	if got := counter.count("rev-list"); got != 1 {
+		t.Errorf("rev-list ran %d times, want 1 (kept until a write)", got)
+	}
+	if got := counter.count("-c"); got != 3 {
+		t.Errorf("rev-list behind -c ran %d times, want 3 (never kept)", got)
+	}
+	head, _, err := r.ResolveRef(ctx, "refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(ctx, Invocation{Args: []string{"update-ref", "refs/heads/other", head}}); err != nil {
+		t.Fatalf("update-ref: %v", err)
+	}
+	if _, err := r.Run(ctx, Invocation{Args: []string{"rev-list", "--count", "HEAD"}}); err != nil {
+		t.Fatalf("rev-list: %v", err)
+	}
+	if got := counter.count("rev-list"); got != 2 {
+		t.Errorf("rev-list ran %d times after a write, want 2 (a write drops its kept answer)", got)
 	}
 }

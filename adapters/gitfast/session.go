@@ -66,6 +66,10 @@ type Session struct {
 	// each read not yet kept started in. Both are dropped on any write.
 	outs        map[string]Reply
 	outsStarted map[string]uint64
+	// locs holds each folder's location batch (locbatch.go): git's
+	// answers to the common location questions, asked once; dropped on
+	// any write.
+	locs map[string]*locBatch
 
 	// disabled is LORE_GIT_FAST=0: nothing is read in process, only git's
 	// own answers are kept (outmemo.go).
@@ -114,7 +118,7 @@ const EnvOff = "LORE_GIT_FAST"
 // New makes an empty Session.
 func New() *Session {
 	return &Session{repos: map[string]*repo{}, noRepo: map[string]bool{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{},
-		outs: map[string]Reply{}, outsStarted: map[string]uint64{}, disabled: os.Getenv(EnvOff) == "0"}
+		outs: map[string]Reply{}, outsStarted: map[string]uint64{}, locs: map[string]*locBatch{}, disabled: os.Getenv(EnvOff) == "0"}
 }
 
 // With returns ctx carrying s.
@@ -272,6 +276,9 @@ func (s *Session) Answer(ctx context.Context, dir string, args, env []string, st
 			return rep, true
 		}
 	}
+	if rep, ok := s.locBatchAnswer(ctx, inv, env, stdin); ok {
+		return rep, true
+	}
 	return s.outMemoAnswer(inv, args, env, stdin)
 }
 
@@ -375,6 +382,7 @@ func (s *Session) noteWriteStart() {
 	clear(s.configs)
 	clear(s.outs)
 	clear(s.outsStarted)
+	clear(s.locs)
 	s.mu.Unlock()
 }
 
@@ -388,6 +396,7 @@ func (s *Session) noteWriteEnd() {
 	clear(s.configs)
 	clear(s.outs)
 	clear(s.outsStarted)
+	clear(s.locs)
 	s.mu.Unlock()
 }
 

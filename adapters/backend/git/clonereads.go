@@ -71,6 +71,11 @@ type cloneReads struct {
 	diff             []string
 	// commits are full ids known to name a commit in this clone.
 	commits map[string]bool
+	// commitAsks are the commit ids a git is being asked about now
+	// (askCommit): parallel readers of one store (lore doctor's checks)
+	// asked the same `rev-parse <id>^{commit}` together, each missing
+	// commits (bug hunt H-401).
+	commitAsks map[string]chan struct{}
 	// markerAt is the commit marker (the marker file's bytes, found
 	// false when the commit holds none) was read at.
 	markerAt    string
@@ -328,6 +333,30 @@ func (b *Backend) knownCommit(id string) bool {
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
 	return cr.commits[id]
+}
+
+// askCommit starts asking git whether id names a commit of the clone. When
+// another reader asks it now, wait is closed once that git answered (then
+// knownCommit says whether it was one) and done is nil; otherwise wait is
+// nil and the caller asks git, then calls done.
+func (b *Backend) askCommit(id string) (wait <-chan struct{}, done func()) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if ch, ok := cr.commitAsks[id]; ok {
+		return ch, nil
+	}
+	if cr.commitAsks == nil {
+		cr.commitAsks = map[string]chan struct{}{}
+	}
+	ch := make(chan struct{})
+	cr.commitAsks[id] = ch
+	return nil, func() {
+		cr.mu.Lock()
+		delete(cr.commitAsks, id)
+		cr.mu.Unlock()
+		close(ch)
+	}
 }
 
 // keepCommitID notes that id names a commit of the clone (an object never

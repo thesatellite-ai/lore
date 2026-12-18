@@ -52,21 +52,30 @@ var (
 	// pre-push. H-374's 3 s for a full build of the leak index, H-381's
 	// CPU for the first check after an upgrade, and the git processes of
 	// a fixed few per store clone, whatever the folders, rows or layers
-	// (H-376).
-	jRSLeakBudget = jRSBudget{wall: 3 * time.Second, cpu: 4500 * time.Millisecond, gits: 12, gitGits: 90}
+	// (H-376). With git reading 21-53 since devco:D-1139 (H-401: each
+	// question asked once per check), so 60 catches a repeat coming back.
+	jRSLeakBudget = jRSBudget{wall: 3 * time.Second, cpu: 4500 * time.Millisecond, gits: 12, gitGits: 60}
 	// jRSHookBudget: the other hooks (post-commit, post-checkout,
 	// post-merge, post-rewrite): H-377's cold budget and git-process cap.
 	jRSHookBudget = jRSBudget{wall: 3 * time.Second, cpu: 3 * time.Second, gits: 50, gitGits: 50}
 	// jRSCommandBudget: lore doctor, lore render and lore sync with
 	// nothing new on the remote, a person's first command after an upgrade.
-	jRSCommandBudget = jRSBudget{wall: 5 * time.Second, cpu: 5 * time.Second, gits: 60, gitGits: 120}
+	// With git reading 61-93 on A and B since devco:D-1139 (H-401); after
+	// an upgrade they are held to jRSCommandWarmGitGits too.
+	jRSCommandBudget = jRSBudget{wall: 5 * time.Second, cpu: 5 * time.Second, gits: 60, gitGits: 100}
 	// jRSAfterChangeBudget: a leak check right after a sync merged a
 	// teammate's row the store clone had already fetched (the coordinator's
 	// after_change target, 2026-12-17: the Mac canary rebuilt the leak index
 	// in full there, 1.6-5.5 s); its index is brought up to date from the
 	// changed row file.
-	jRSAfterChangeBudget = jRSBudget{wall: time.Second, cpu: 2 * time.Second, gits: 12, gitGits: 90}
+	jRSAfterChangeBudget = jRSBudget{wall: time.Second, cpu: 2 * time.Second, gits: 12, gitGits: 60}
 )
+
+// jRSCommandWarmGitGits caps lore doctor, render and sync with git
+// reading right after an upgrade (the caches lore keeps across commands
+// still there): the owner's target of 90 (devco:D-1139, bug hunt H-401;
+// 98-105 before, 61-87 since).
+const jRSCommandWarmGitGits = 90
 
 // jRSAfterChange is the cache state of a leak check right after a sync
 // that merged rows the store clone had fetched but not merged.
@@ -149,7 +158,11 @@ var jRSModes = []string{"in-process", "git"}
 //     are not copied, git's location and config answers are kept). Since
 //     devco:D-1136 (H-398) 98-104 with git reading on A and B on 4 cores
 //     and on 48 alike (parallel readers asking one ref share one git;
-//     rev-list and status no longer empty the read cache); left:
+//     rev-list and status no longer empty the read cache). Since
+//     devco:D-1139 (H-401) 87 after an upgrade and 93 with caches empty
+//     on A and B (one remote probe per store, one git for a repository's
+//     location questions, one rev-parse per commit id however many checks
+//     ask at once); left:
 //     7.0 s CPU on A and 5.2-5.5 s on B with caches empty (the cache's
 //     first build, H-394);
 //   - F3 the post-checkout, post-merge and post-rewrite hooks with git
@@ -299,6 +312,9 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 		maxGits := budget.gits
 		if mode == "git" {
 			maxGits = budget.gitGits
+			if c.budget == jRSCommandBudget && state == "after upgrade" {
+				maxGits = jRSCommandWarmGitGits
+			}
 		}
 		if bar := testtime.SpeedBar(budget.wall); took > bar {
 			row.over = append(row.over, fmt.Sprintf("wall %.2fs > %s", took.Seconds(), bar))

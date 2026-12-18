@@ -58,8 +58,10 @@ var leakKeptSources = []string{
 // and of CoreTables. Renew it together with a bump of leakRowsFormat or
 // hookSecretsFormat, or for an edit that keeps nothing differently
 // (devco:D-1131: leakCloneDirs, preload and hookSecretInputs open the
-// stores row-only under a hook, the same rows read).
-const leakKeptPin = "fbbc4e2aea1739ce444db8640ec7f252b7d473f3f93310020dc0eea36b46253f"
+// stores row-only under a hook, the same rows read; devco:D-1139:
+// LeakCheckDocsExplain asks git through one read cache per check, the same
+// answers).
+const leakKeptPin = "ae0ea86dac5ae21e676bc7d2dd796c074ea237b4deb159a1a0bff80843bcf307"
 
 // TestLeakKeptAnswersArePinned is devco:D-1126 (hunt H-388): a kept leak
 // index and kept secret rules outlive an upgrade (the config stamp no
