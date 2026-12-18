@@ -17,8 +17,10 @@ package git
 //	                            row file's old version is taken off the
 //	                            counts and its new version added
 //	no kept file, a partial  ─▶ the whole read (ls-tree + grep), counts
-//	clone, many changes or       written for the next run
-//	the kept HEAD is gone
+//	clone, many changes or       written for the next run; what this
+//	the kept HEAD is gone        process's full reads of folders at HEAD
+//	                             already counted is not grepped again
+//	                             (writertap.go, devco:D-1134)
 //
 // Exact by construction: a count is "row files at HEAD naming the writer",
 // and every row file that differs between two trees is in their diff. The
@@ -94,21 +96,42 @@ func writerOfMatch(match []byte) string {
 	return strings.Trim(string(match[bytes.LastIndexByte(match, ':')+1:]), ` "`)
 }
 
+// writerMark is in every match of writerGrep (each field name ends in or
+// holds "_by").
+var writerMark = []byte("_by")
+
 // writersIn is every distinct actor a row file's content names in a writer
 // field. None for a file with a NUL byte: git grep reads it as binary and
-// prints no match of it.
+// prints no match of it. The pattern runs only on the lines that hold
+// writerMark: a match never spans a line, so it finds what one run over the
+// whole content finds, about ten times faster (it runs on every row file
+// of a store a cold lore doctor reads, devco:D-1134).
 func writersIn(content []byte) []string {
 	if bytes.IndexByte(content, 0) >= 0 {
 		return nil
 	}
 	var ids []string
-	for _, m := range writerRe.FindAll(content, -1) {
-		id := writerOfMatch(m)
-		if !containsString(ids, id) {
-			ids = append(ids, id)
+	for rest := content; ; {
+		i := bytes.Index(rest, writerMark)
+		if i < 0 {
+			return ids
 		}
+		start := bytes.LastIndexByte(rest[:i], '\n') + 1
+		end := len(rest)
+		if n := bytes.IndexByte(rest[i:], '\n'); n >= 0 {
+			end = i + n
+		}
+		for _, m := range writerRe.FindAll(rest[start:end], -1) {
+			id := writerOfMatch(m)
+			if !containsString(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+		if end == len(rest) {
+			return ids
+		}
+		rest = rest[end+1:]
 	}
-	return ids
 }
 
 func containsString(list []string, s string) bool {
@@ -140,9 +163,16 @@ func (b *Backend) writerCounts(ctx context.Context, h, keep string) (*writerScan
 			return k, nil
 		}
 	}
-	f, err := b.writerCountsWhole(ctx, h)
+	// the full reads this process made at h counted most rows already
+	// (writertap.go, devco:D-1134)
+	f, ok, err := b.writerCountsTapped(ctx, h)
 	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		if f, err = b.writerCountsWhole(ctx, h); err != nil {
+			return nil, err
+		}
 	}
 	writeWriterScan(keep, f)
 	return f, nil
@@ -234,6 +264,17 @@ func dropZero(m map[string]int) {
 // and its writer fields (one git grep, read as a stream).
 func (b *Backend) writerCountsWhole(ctx context.Context, h string) (*writerScanFile, error) {
 	writerScanFull.Add(1)
+	return b.writerCountsGrep(ctx, h, []string{"*.json"})
+}
+
+// writerGrepSpecs is how many pathspecs one git grep of
+// writerCountsGrep takes (a store of many folders gives thousands).
+const writerGrepSpecs = 1000
+
+// writerCountsGrep is the actors rows of h and the writer fields of its
+// row files under pathspecs (none: no grep), which name each row file at
+// most once (writerCountsTapped's entries beside its taps).
+func (b *Backend) writerCountsGrep(ctx context.Context, h string, pathspecs []string) (*writerScanFile, error) {
 	f := &writerScanFile{Format: writerScanFormat, Commit: h, Writers: map[string]int{}}
 	actors, err := b.actorFilesAt(ctx, h)
 	if err != nil {
@@ -244,7 +285,22 @@ func (b *Backend) writerCountsWhole(ctx context.Context, h string) (*writerScanF
 	// a writer in up to four fields, counted once (a row's matches are
 	// printed together)
 	last, seen := "", []string{}
-	err = b.git.stream(ctx, call{dir: b.work, args: []string{"grep", "-z", "-o", "-E", "-e", writerGrep, h, "--", "*.json"}}, '\n', func(line []byte) error {
+	for len(pathspecs) > 0 {
+		n := min(len(pathspecs), writerGrepSpecs)
+		if err := b.writerGrepRun(ctx, h, pathspecs[:n], f, &last, &seen); err != nil {
+			return nil, err
+		}
+		pathspecs = pathspecs[n:]
+	}
+	return f, nil
+}
+
+// writerGrepRun is one git grep of writerCountsGrep, counted into f.
+func (b *Backend) writerGrepRun(ctx context.Context, h string, pathspecs []string, f *writerScanFile, lastp *string, seenp *[]string) error {
+	last, seen := *lastp, *seenp
+	defer func() { *lastp, *seenp = last, seen }()
+	args := append([]string{"grep", "-z", "-o", "-E", "-e", writerGrep, h, "--"}, pathspecs...)
+	err := b.git.stream(ctx, call{dir: b.work, args: args}, '\n', func(line []byte) error {
 		name, match, ok := bytes.Cut(line, []byte{0})
 		p := strings.TrimPrefix(string(name), h+":")
 		if !ok || !isRowFile(p) || tableOfPath(p) == actorsTable {
@@ -262,10 +318,10 @@ func (b *Backend) writerCountsWhole(ctx context.Context, h string) (*writerScanF
 	})
 	if err != nil {
 		if code, ran := exitCode(err); !ran || code != 1 { // 1: git grep found no match
-			return nil, errs.Wrap(errs.Internal, "git: read the store's writers", err)
+			return errs.Wrap(errs.Internal, "git: read the store's writers", err)
 		}
 	}
-	return f, nil
+	return nil
 }
 
 // actorFilesAt counts, per actor id, the actors row files in commit's

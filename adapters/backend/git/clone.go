@@ -1173,6 +1173,11 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		return nil, "", err
 	}
 	heldDone()
+	if from == "" && !hinted {
+		// lore doctor's writer counts take this folder's row files from
+		// here, not from a grep of the whole clone (devco:D-1134)
+		b.tapWriters(h, pathspecs, paths, blobs)
+	}
 	rows := make([]store.Row, 0, len(blobs)+len(mirrored.rows)+len(hidden))
 	rows = append(rows, hidden...)
 	var keep []store.MirrorEntry

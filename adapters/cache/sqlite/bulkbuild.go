@@ -149,21 +149,23 @@ func recordFillWrites(ctx context.Context, tx *sql.Tx, writes int64) error {
 // computes the task closure, puts `_rows`' triggers back with the
 // metadata copy refilled and the generation moved by the fill's recorded
 // writes (at least one), then clears tblDeferred.
-func finishDeferred(ctx context.Context, tx *sql.Tx) error {
-	return finishDeferredFrom(ctx, tx, "")
+func finishDeferred(ctx context.Context, tx *sql.Tx) (refill bool, err error) {
+	return finishDeferredFrom(ctx, tx, "", nil)
 }
 
 // finishDeferredFrom is finishDeferred whose metadata refill reads `_rows`
 // through read-only connections to the file at path (rowmetarefill.go);
 // "" reads it in tx. Only a transaction that wrote no `_rows` row before
-// passes a path: FinishBuild's own.
-func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string) error {
+// passes a path: FinishBuild's own. sc is this handle's FTS side, if the
+// fill built one (ftsside.go); refill reports FTS tables marked to be
+// filled again in place (the caller's next syncTables does it).
+func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string, sc *sideCopy) (refill bool, err error) {
 	rs, err := tx.QueryContext(ctx, `SELECT name, sql FROM "`+tblDeferred+`" ORDER BY name`)
 	if err != nil {
 		if isMissingTable(err) {
-			return nil
+			return false, nil
 		}
-		return dbErr("read deferred build", err)
+		return false, dbErr("read deferred build", err)
 	}
 	type item struct{ name, sql string }
 	var todo []item
@@ -171,13 +173,13 @@ func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string) error {
 		var it item
 		if err := rs.Scan(&it.name, &it.sql); err != nil {
 			_ = rs.Close()
-			return dbErr("read deferred build", err)
+			return false, dbErr("read deferred build", err)
 		}
 		todo = append(todo, it)
 	}
 	if err := rs.Err(); err != nil {
 		_ = rs.Close()
-		return dbErr("read deferred build", err)
+		return false, dbErr("read deferred build", err)
 	}
 	_ = rs.Close()
 	tree, triggers := false, false
@@ -191,41 +193,46 @@ func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string) error {
 			triggers = true
 			writes, _ = strconv.ParseInt(it.sql, 10, 64) // "" before the first Apply recorded any
 			continue
+		case deferredFTSSide:
+			if refill, err = finishSide(ctx, tx, it.sql, sc); err != nil {
+				return false, err
+			}
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, it.sql); err != nil && !isMissingTable(err) {
-			return dbErr("build deferred index", err)
+			return false, dbErr("build deferred index", err)
 		}
 	}
 	if tree {
 		if err := refreshTaskTree(ctx, tx); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if triggers {
 		for _, q := range append(slices.Clone(rowMetaSrcDDL), rowsGenTriggers...) {
 			if q == qRowMetaSrcRefill {
 				if err := refillRowMetaSrc(ctx, tx, path); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, q); err != nil {
-				return dbErr("restore row triggers", err)
+				return false, dbErr("restore row triggers", err)
 			}
 		}
 		if _, err := tx.ExecContext(ctx, qRowsGenAdd, max(writes, 1)); err != nil {
-			return dbErr("move row generation", err)
+			return false, dbErr("move row generation", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM "`+tblDeferred+`"`); err != nil {
-		return dbErr("clear deferred build", err)
+		return false, dbErr("clear deferred build", err)
 	}
 	if len(todo) > 0 {
 		if _, err := tx.ExecContext(ctx, `PRAGMA cache_size = `+defaultCacheSize); err != nil {
-			return dbErr("fill page cache", err)
+			return false, dbErr("fill page cache", err)
 		}
 	}
-	return nil
+	return refill, nil
 }
 
 var _ store.BuildFinisher = (*Cache)(nil)
@@ -249,11 +256,23 @@ const qRowsGenAdd = `INSERT INTO "` + tblRowsGen + `" (id, n) VALUES (1, ?) ON C
 
 // finishBuildLocked is FinishBuild with c.mu held.
 func (c *Cache) finishBuildLocked(ctx context.Context) error {
+	sc, detach := c.endSideAttached(ctx) // ftsside.go: the side's index copied in the transaction below
+	defer detach()
 	err := c.inTx(ctx, func(tx *sql.Tx) error {
 		// its own transaction, which writes no `_rows` row before the
 		// refill: the refill may read the file's last commit in parallel
-		if err := finishDeferredFrom(ctx, tx, c.writes.path); err != nil {
+		refill, err := finishDeferredFrom(ctx, tx, c.writes.path, sc)
+		if err != nil {
 			return err
+		}
+		if refill { // the side failed: its FTS tables are filled again in place
+			st, err := c.current(ctx, tx)
+			if err != nil {
+				return err
+			}
+			c.st = st
+		} else if sc != nil {
+			c.sideCopies++
 		}
 		c.deferring = false // before the commit, which stamps the file again
 		return nil

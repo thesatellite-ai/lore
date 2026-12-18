@@ -17,10 +17,11 @@ import (
 // (canonical row JSON), committed with plain git: the shapes a store's
 // history goes through, without the cost of lore's own write path.
 type writerScanWorld struct {
-	t    *testing.T
-	b    *Backend
-	keep string
-	rng  *rand.Rand
+	t      *testing.T
+	b      *Backend
+	remote string
+	keep   string
+	rng    *rand.Rand
 	// actors is the pool of writer ids rows name
 	actors []string
 	seq    int
@@ -29,7 +30,8 @@ type writerScanWorld struct {
 // newWriterScanWorld is a clone of a fresh remote with a kept-counts file.
 func newWriterScanWorld(t *testing.T, seed uint64) *writerScanWorld {
 	t.Helper()
-	w := &writerScanWorld{t: t, b: clone(t, newRemote(t, true)), keep: filepath.Join(t.TempDir(), "writers.gob"), rng: rand.New(rand.NewPCG(seed, 7))}
+	remote := newRemote(t, true)
+	w := &writerScanWorld{t: t, b: clone(t, remote), remote: remote, keep: filepath.Join(t.TempDir(), "writers.gob"), rng: rand.New(rand.NewPCG(seed, 7))}
 	for i := range 6 {
 		w.actors = append(w.actors, fmt.Sprintf("act_019a0000000070008000%012x", i+1))
 	}

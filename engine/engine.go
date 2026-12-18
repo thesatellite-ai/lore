@@ -149,6 +149,9 @@ type Engine struct {
 	// readers, when positive, is how many sources RefreshAll reads at once
 	// (a test's setting; refreshReaders picks it from the cores otherwise)
 	readers int
+	// procs, when set, is the cores refreshReaders counts with (a test's
+	// setting; runtime.GOMAXPROCS otherwise)
+	procs func() int
 	// guard is the role check every write passes (writeguard.go).
 	guard WriteGuard
 	// agentOf resolves the writing agent when the caller does not say

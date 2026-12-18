@@ -120,6 +120,14 @@ type Cache struct {
 	deferring   bool
 	fill        *fillIDs
 	fillVersion int64
+	// side builds the FTS tables of this handle's bulk fill on a side file
+	// (ftsside.go, devco:D-1134); nil when the fill indexes in place
+	side *ftsSide
+	// noSide keeps every fill's FTS in place (a test's setting: the same
+	// rows built both ways); sideCopies counts the fills that took their
+	// FTS tables from a side, for the tests
+	noSide     bool
+	sideCopies int
 	// bulkAny lets an Apply of any size start a bulk fill (a test's
 	// setting: its batches are smaller than bulkMinRows)
 	bulkAny bool
@@ -332,7 +340,7 @@ func (c *Cache) init(ctx context.Context) error {
 		if err := backfillTaskTree(ctx, tx); err != nil {
 			return err
 		}
-		if err := finishDeferred(ctx, tx); err != nil { // a bulk fill that never finished (bulkbuild.go)
+		if _, err := finishDeferred(ctx, tx); err != nil { // a bulk fill that never finished (bulkbuild.go); syncTables below refills what it marks
 			return err
 		}
 		if ver != layoutVersion {
@@ -466,12 +474,17 @@ func (c *Cache) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return dbErr("begin", err)
 	}
 	defer trackTx(tx)() // stmtcache.go: each statement prepared once
+	setTxSide(tx, c.side)
 	if err := fn(tx); err != nil {
-		return c.writes.explain(errors.Join(err, ignoreDone(tx.Rollback())))
+		err = c.writes.explain(errors.Join(err, ignoreDone(tx.Rollback())))
+		c.side.end(false) // the side's statements of this transaction go too (ftsside.go)
+		return err
 	}
 	if err := tx.Commit(); err != nil {
+		c.side.end(false)
 		return c.writes.explain(dbErr("commit", err))
 	}
+	c.side.end(true)
 	c.committed = true
 	if c.deferring {
 		// a bulk fill is pending: no open may skip init (and the work it
@@ -550,6 +563,9 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 					fill.ids[maphash.String(fill.seed, id)] = struct{}{}
 				}
 				c.deferring, c.fill = true, fill
+				if err := c.startSide(ctx, tx, st); err != nil {
+					return err
+				}
 			}
 			if seen == nil { // the source holds rows: every held-copy lookup runs
 				seen = &rawSeen{seed: maphash.MakeSeed(), ids: map[uint64]struct{}{}}
@@ -559,8 +575,14 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 		if !bulk && c.deferring {
 			// a bulk fill this handle began and whose session never
 			// finished: complete it before writing on top (bulkbuild.go)
-			if err := finishDeferred(ctx, tx); err != nil {
+			refill, err := finishDeferredFrom(ctx, tx, "", c.endSideIn(tx))
+			if err != nil {
 				return err
+			}
+			if refill { // its FTS tables are filled again in place (ftsside.go)
+				if st, err = c.current(ctx, tx); err != nil {
+					return err
+				}
 			}
 			c.deferring, finished = false, true
 		}
@@ -647,6 +669,7 @@ func (c *Cache) Apply(ctx context.Context, source store.Source, rows []store.Row
 		switch {
 		case started: // rolled back: the file holds no fill
 			c.deferring, c.fill = false, nil
+			c.dropSide()
 		case finished: // rolled back: the fill's work is still left
 			c.deferring = true
 		}
@@ -818,6 +841,7 @@ func (c *Cache) Close() error {
 		// (on failure the file keeps the work for its next open)
 		_ = c.finishBuildLocked(context.Background())
 	}
+	c.dropSide() // left only by a failed finish: the next completion refills its tables (ftsside.go)
 	if putHandle(context.Background(), c) {
 		c.closed = true // handlepool.go: kept idle for the read server's next command (devco:D-890)
 		return nil

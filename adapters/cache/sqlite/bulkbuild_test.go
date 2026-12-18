@@ -322,16 +322,18 @@ func TestBulkFillLooksUpNoHeldIDs(t *testing.T) {
 // buildBudget126k is the gate's bar for filling a cache file from nothing
 // with 126,000 rows (21 sources of 5,000 memories and 1,000 tasks, every
 // memory with its own words) through Apply in one build session, the
-// session's Finish included: about twice what it takes on the gate machine
-// under load (10.7 s; the row-by-row build of the same rows 16.3 s), and
+// session's Finish included: under twice what it takes on the gate machine
+// under load (10.7 s; 10.0 s with the full-text index built on a side
+// file, devco:D-1134; the row-by-row build of the same rows 16.3 s), and
 // testtime.SpeedBar stretches it on a slower machine. A build that grew
 // faster than the rows (a per-row lookup or rebuild that scans what the
 // file already holds) is over it at once.
-const buildBudget126k = 20 * time.Second
+const buildBudget126k = 18 * time.Second
 
 // TestBulkFill126kRowsWithinBudget: the writer's half of a cold first
 // build of a 1.26M-row store, at a tenth of the size (bug hunt H-294,
-// devco:D-1119).
+// devco:D-1119), its full-text index built on a side file and copied in
+// at the end (bug hunt H-396, devco:D-1134).
 func TestBulkFill126kRowsWithinBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a 126k-row cache")
@@ -374,6 +376,9 @@ func TestBulkFill126kRowsWithinBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	took := time.Since(start)
+	if c.sideCopies != 1 {
+		t.Fatalf("the fill took %d side indexes, want 1: its FTS rows were written by the cache writer", c.sideCopies)
+	}
 	if got := count(t, c, `SELECT COUNT(*) FROM _rows`); got != 126000 {
 		t.Fatalf("the cache holds %d rows, want 126000", got)
 	}

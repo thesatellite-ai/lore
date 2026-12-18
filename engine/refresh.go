@@ -84,15 +84,24 @@ func (h *buildHold) end() {
 func (e *Engine) refreshAll(ctx context.Context, sources []store.Source, hold *buildHold) (store.Source, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	readers := e.refreshReaders(len(sources))
 	// every cursor is read before the first Apply: the cache answers a
 	// cursor only between two Applies, so a reader asking it while the
 	// writer applied waited for that Apply, and the reads ran one after
 	// another behind the writer (H-294)
 	cursors := make([]cursorRead, len(sources))
+	fromNothing := false
 	for i, s := range sources {
 		cursors[i].cur, cursors[i].err = e.cache.Cursor(ctx, s)
+		fromNothing = fromNothing || (cursors[i].err == nil && cursors[i].cur == "")
 	}
+	// a build from nothing begins its phase before the readers are
+	// counted: the phase gives the build its cores (lore doctor: up to
+	// eight instead of four), and counted before it the readers were two
+	// (bug hunt H-396, devco:D-1134)
+	if fromNothing {
+		hold.begin(ctx)
+	}
+	readers := e.refreshReaders(len(sources))
 	// each read lands in its source's slot (never blocks); window holds one
 	// token per source read and not yet applied
 	slots := make([]chan refreshRead, len(sources))
@@ -159,7 +168,11 @@ func (e *Engine) refreshReaders(sources int) int {
 	if e.readers > 0 { // a test's setting
 		return max(1, min(e.readers, sources))
 	}
-	return max(1, min(4, runtime.GOMAXPROCS(0)-2, sources))
+	procs := runtime.GOMAXPROCS(0)
+	if e.procs != nil {
+		procs = e.procs()
+	}
+	return max(1, min(4, procs-2, sources))
 }
 
 // refreshRead is the read half of one Refresh: source's rows changed

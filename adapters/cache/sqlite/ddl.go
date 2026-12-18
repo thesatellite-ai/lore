@@ -123,6 +123,14 @@ type tableSQL struct {
 	// snipSearch takes (match) and returns the first chunk's snippet.
 	snipCreate, snipClear, snipSearch string
 	bigText, snipInsert               []string
+	// a bulk fill's side file (ftsside.go): ftsCreate makes the FTS
+	// table; typedRowid takes (source, id), typedRowidsOf the source and
+	// typedRowidsMany a JSON array of [id, source] pairs (each pair's
+	// position and its row's rowid); sideInsertMany takes a JSON array of
+	// [rowid, ftsInsert's cells…] and sideDeleteMany a JSON array of
+	// rowids.
+	ftsCreate, typedRowid, typedRowidsOf, typedRowidsMany string
+	sideInsertMany, sideDeleteMany                        string
 }
 
 // joinPlan is the cache-only join table of one many-to-many relation
@@ -387,7 +395,8 @@ func (p *plan) addFTS() error {
 		cols = append(cols, cq)
 		names = append(names, cq)
 	}
-	p.create = append(p.create, "CREATE VIRTUAL TABLE "+fq+" USING fts5("+strings.Join(cols, ", ")+", tokenize='"+ftsTokenizer+"')")
+	p.sql.ftsCreate = "CREATE VIRTUAL TABLE " + fq + " USING fts5(" + strings.Join(cols, ", ") + ", tokenize='" + ftsTokenizer + "')"
+	p.create = append(p.create, p.sql.ftsCreate)
 	// The FTS row of a typed row has that row's rowid, so one row's FTS
 	// entry is found through the typed table's primary key. A lookup by the
 	// UNINDEXED id and _source columns scans (and reads) the whole FTS
@@ -457,6 +466,18 @@ func (p *plan) addFTS() error {
 	// work); the cells read the same
 	p.sql.ftsInsertMany = "INSERT INTO " + fq + " (rowid, " + strings.Join(names, ", ") + ") SELECT t." + typedRowidCol + ", " + strings.Join(many, ", ") +
 		" FROM jsonb_each(?1) AS j JOIN " + tq + ` AS t ON t."` + colSource + `" = json_extract(j.value, '$[1]') AND t."` + colID + `" = json_extract(j.value, '$[0]')`
+	// a bulk fill's side file (ftsside.go, devco:D-1134): the typed rowids
+	// the statements above read, read on their own, and the FTS writes
+	// with the rowid given
+	p.sql.typedRowid = `SELECT ` + typedRowidCol + ` FROM ` + tq + ` WHERE "` + colSource + `" = ? AND "` + colID + `" = ?`
+	p.sql.typedRowidsOf = `SELECT ` + typedRowidCol + ` FROM ` + tq + ` WHERE "` + colSource + `" = ?`
+	p.sql.typedRowidsMany = `SELECT j.key, t.` + typedRowidCol + ` FROM json_each(?1) AS j JOIN ` + tq + ` AS t ON t."` + colSource + `" = json_extract(j.value, '$[1]') AND t."` + colID + `" = json_extract(j.value, '$[0]') ORDER BY j.key`
+	side := make([]string, len(names))
+	for i := range names {
+		side[i] = "json_extract(j.value, '$[" + strconv.Itoa(i+1) + "]')"
+	}
+	p.sql.sideInsertMany = "INSERT INTO " + fq + " (rowid, " + strings.Join(names, ", ") + ") SELECT json_extract(j.value, '$[0]'), " + strings.Join(side, ", ") + " FROM jsonb_each(?1) AS j"
+	p.sql.sideDeleteMany = "DELETE FROM " + fq + " WHERE rowid IN (SELECT value FROM json_each(?1))"
 	p.objects = append(p.objects, dbObject{Type: objFTS, Name: p.fts})
 	return nil
 }

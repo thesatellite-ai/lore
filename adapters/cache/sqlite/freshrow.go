@@ -6,7 +6,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 )
 
 // A cache build from nothing (the first read after the cache file is
@@ -92,16 +91,17 @@ const ftsBatch = 1000
 
 // ftsQueue is the queued FTS rows of one FTS table.
 type ftsQueue struct {
-	many  string // the plan's ftsInsertMany
+	p     plan // the FTS table's plan (its ftsInsertMany, the side's statements)
 	items []*ftsQueued
 }
 
 // ftsQueued is one queued FTS row: ftsInsert's JSON array. dropped: the
 // full replace path wrote the row after it was queued (markTouched).
 type ftsQueued struct {
-	key     string // ftsKey
-	cells   []byte
-	dropped bool
+	key        string // ftsKey
+	source, id string
+	cells      []byte
+	dropped    bool
 }
 
 // ftsKey names one queued FTS row.
@@ -125,10 +125,10 @@ func queueFTS(ctx context.Context, tx *sql.Tx, p plan, source, id string, cells 
 	}
 	q, ok := s.fts[p.fts]
 	if !ok {
-		q = &ftsQueue{many: p.sql.ftsInsertMany}
+		q = &ftsQueue{p: p}
 		s.fts[p.fts] = q
 	}
-	item := &ftsQueued{key: ftsKey(p.def.Name.String(), source, id), cells: cells}
+	item := &ftsQueued{key: ftsKey(p.def.Name.String(), source, id), source: source, id: id, cells: cells}
 	q.items = append(q.items, item)
 	s.ftsAt[item.key] = item
 	full := len(q.items) >= ftsBatch
@@ -148,7 +148,10 @@ func flushFTS(ctx context.Context, tx *sql.Tx, only string) error {
 		return nil
 	}
 	s := v.(*txStmts)
-	type batch struct{ many, arr string }
+	type batch struct {
+		p    plan
+		rows []ftsRow
+	}
 	var todo []batch
 	s.mu.Lock()
 	names := slices.Sorted(maps.Keys(s.fts))
@@ -157,9 +160,7 @@ func flushFTS(ctx context.Context, tx *sql.Tx, only string) error {
 			continue
 		}
 		q := s.fts[name]
-		var b strings.Builder
-		b.WriteByte('[')
-		n := 0
+		var rows []ftsRow
 		for _, it := range q.items {
 			if s.ftsAt[it.key] == it {
 				delete(s.ftsAt, it.key) // written below: it can no longer be dropped
@@ -167,22 +168,17 @@ func flushFTS(ctx context.Context, tx *sql.Tx, only string) error {
 			if it.dropped {
 				continue
 			}
-			if n > 0 {
-				b.WriteByte(',')
-			}
-			b.Write(it.cells)
-			n++
+			rows = append(rows, ftsRow{source: it.source, id: it.id, cells: it.cells})
 		}
-		b.WriteByte(']')
-		if n > 0 {
-			todo = append(todo, batch{q.many, b.String()})
+		if len(rows) > 0 {
+			todo = append(todo, batch{q.p, rows})
 		}
 		delete(s.fts, name)
 	}
 	s.mu.Unlock()
 	for _, b := range todo {
-		if _, err := txExec(ctx, tx, b.many, b.arr); err != nil {
-			return dbErr("fts insert", err)
+		if err := ftsInsertRows(ctx, tx, b.p, b.rows); err != nil {
+			return err
 		}
 	}
 	return nil

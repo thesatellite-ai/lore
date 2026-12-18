@@ -225,6 +225,7 @@ func (c *Cache) syncTables(ctx context.Context, tx *sql.Tx, st state) error {
 		if _, want := st.plans[row.Table(name)]; want {
 			continue
 		}
+		c.side.unroute(ftsPrefix + name) // a fill's FTS side no longer builds it (ftsside.go)
 		if err := dropObjects(ctx, tx, name, rec.objects); err != nil {
 			return err
 		}
@@ -237,6 +238,7 @@ func (c *Cache) syncTables(ctx context.Context, tx *sql.Tx, st state) error {
 			continue
 		}
 		if ok {
+			c.side.unroute(ftsPrefix + name.String()) // refilled in place below (ftsside.go)
 			if err := dropObjects(ctx, tx, name.String(), rec.objects); err != nil {
 				return err
 			}

@@ -419,8 +419,8 @@ func upsertFTS(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.An
 		return nil
 	}
 	if !fresh {
-		if _, err := txExec(ctx, tx, p.sql.ftsDeleteID, source, id.String()); err != nil {
-			return dbErr("fts delete", err)
+		if err := ftsDelete(ctx, tx, p, source, id.String()); err != nil {
+			return err
 		}
 	}
 	cells := []json.RawMessage{canon.String(id.String()), canon.String(source)}
@@ -438,10 +438,7 @@ func upsertFTS(ctx context.Context, tx *sql.Tx, p plan, source string, id ids.An
 	if fresh {
 		return queueFTS(ctx, tx, p, source, id.String(), arr)
 	}
-	if _, err = txExec(ctx, tx, p.sql.ftsInsert, string(arr)); err != nil {
-		return dbErr("fts insert", err)
-	}
-	return nil
+	return ftsInsertOne(ctx, tx, p, source, id.String(), arr)
 }
 
 // deleteTyped removes source's copy of id from p's table, FTS and join
@@ -453,8 +450,8 @@ func (c *Cache) deleteTyped(ctx context.Context, tx *sql.Tx, p plan, source stri
 	markTouched(tx, p.def.Name.String(), source, id.String())
 	// FTS first: its entry is found through the typed row (addFTS).
 	if p.fts != "" {
-		if _, err := txExec(ctx, tx, p.sql.ftsDeleteID, source, id.String()); err != nil {
-			return dbErr("fts delete", err)
+		if err := ftsDelete(ctx, tx, p, source, id.String()); err != nil {
+			return err
 		}
 	}
 	if _, err := txExec(ctx, tx, p.sql.deleteID, source, id.String()); err != nil {
@@ -486,8 +483,8 @@ func clearSource(ctx context.Context, tx *sql.Tx, p plan, source store.Source) e
 		}
 	}
 	if p.fts != "" {
-		if _, err := txExec(ctx, tx, p.sql.ftsClearSource, string(source)); err != nil {
-			return dbErr("clear fts", err)
+		if err := ftsClear(ctx, tx, p, string(source)); err != nil {
+			return err
 		}
 	}
 	for _, j := range p.joins {
@@ -636,10 +633,7 @@ func ftsInfoFromTables(ctx context.Context, tx *sql.Tx, kind ids.ID[ids.Kind]) (
 func indexResource(ctx context.Context, tx *sql.Tx, p plan, source string, r row.Row, info resFTSInfo) error {
 	if quarantined(r, info.quar) {
 		// RES 3.15: left out of search until fixed.
-		if _, err := txExec(ctx, tx, p.sql.ftsDeleteID, source, r.ID.String()); err != nil {
-			return dbErr("fts delete", err)
-		}
-		return nil
+		return ftsDelete(ctx, tx, p, source, r.ID.String())
 	}
 	vals := map[string]value.Value{}
 	if v, ok := r.Fields[fieldName]; ok {
