@@ -47,8 +47,10 @@ fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-export HOME="$TMP/home"
-mkdir -p "$HOME" "$TMP/bin"
+# devco:D-1140: LORE_REFUSE_REAL_HOME=1 and a home of its own (testhome.sh)
+source "$(dirname "$0")/../lib/testhome.sh"
+testhome_enter "$TMP/home"
+mkdir -p "$TMP/bin"
 ln -s "$LORE" "$TMP/bin/lore"
 export PATH="$TMP/bin:$PATH"
 export LORE_LIVE=0

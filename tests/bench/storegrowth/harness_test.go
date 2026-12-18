@@ -363,6 +363,7 @@ func newWorld(t *testing.T, bin string) *world {
 		"PATH=" + w.bin + ":/usr/local/bin:/usr/bin:/bin",
 		"TMPDIR=" + filepath.Join(root, "tmp"),
 		"TZ=UTC", "LANG=C.UTF-8", "NO_COLOR=1", "LORE_HUMAN=1",
+		"LORE_REFUSE_REAL_HOME=1", // devco:D-1140: a world handed the real home stops at its first lore run
 		"GIT_CONFIG_GLOBAL=" + filepath.Join(w.home, ".gitconfig"), "GIT_CONFIG_NOSYSTEM=1",
 	}
 	w.bare = filepath.Join(root, "hosts", "github.com", "acme-co", "agency.git")

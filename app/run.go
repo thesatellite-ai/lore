@@ -95,6 +95,11 @@ func Main(opts ...Option) {
 	// expected the release version: every call of a released lore was
 	// declined as another lore binary and ran one-shot.
 	applyOptions(opts)
+	// devco:D-1140: under LORE_REFUSE_REAL_HOME=1 nothing below runs in the
+	// account's own home: not the read server, not the session-end hook.
+	if err := refuseRealHome(); err != nil {
+		os.Exit(printHostError(err))
+	}
 	if len(os.Args) == 2 && os.Args[1] == readServerWord {
 		os.Exit(serveReads()) // readserver.go: the local read server the CLI started (D-833)
 	}
@@ -158,6 +163,9 @@ func run(ctx context.Context, args []string) (code int) {
 	}()
 	// One gitfast Session per process (devco:D-418): every git runner asks
 	// it first, so repeated repository reads start no git process.
+	if err := refuseRealHome(); err != nil { // home.go (devco:D-1140): a test or script that forgot its own HOME
+		return printHostError(err)
+	}
 	fast := gitfast.New()
 	defer fast.Close()
 	if home, herr := lorehome.Resolve(); herr == nil {

@@ -10,6 +10,11 @@
 
 set -u
 
+# devco:D-1140: every lore the trial starts refuses the account's own home, and no LORE_HOME or XDG
+# folder of the caller follows a person's HOME back into the real one
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/testhome.sh"
+testhome_scrub
+
 # MARKER_FILE / MARKER_TEXT: the file the wipe puts in the first commit of both
 # trial repos. The guard wipes a remote only when it has no refs at all or when the
 # first commit of its default branch holds exactly this file with exactly this text,

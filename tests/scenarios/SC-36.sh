@@ -29,8 +29,9 @@ fail() {
 }
 
 TMP=$(mktemp -d)
-export HOME="$TMP/home"
-mkdir -p "$HOME"
+# devco:D-1140: LORE_REFUSE_REAL_HOME=1 and a home of its own (testhome.sh)
+source "$(dirname "$0")/../lib/testhome.sh"
+testhome_enter "$TMP/home"
 # The git hooks lore installs call `lore`: put this binary first on PATH.
 mkdir -p "$TMP/bin" && ln -s "$(command -v "$LORE")" "$TMP/bin/lore"
 export PATH="$TMP/bin:$PATH"

@@ -27,7 +27,7 @@ func TestHarnessEnvIsCleanAndAPerson(t *testing.T) {
 			t.Errorf("harness env carries the caller's agent variable %s", kv)
 		}
 	}
-	for _, want := range []string{"HOME=/h", "TMPDIR=/t", "TZ=UTC", "LANG=C.UTF-8", "NO_COLOR=1", "LORE_HUMAN=1", "LORE_NOW=2026-03-04T00:00:00Z"} {
+	for _, want := range []string{"HOME=/h", "TMPDIR=/t", "TZ=UTC", "LANG=C.UTF-8", "NO_COLOR=1", "LORE_HUMAN=1", "LORE_REFUSE_REAL_HOME=1", "LORE_NOW=2026-03-04T00:00:00Z"} { // LORE_REFUSE_REAL_HOME: devco:D-1140
 		if !slices.Contains(env, want) {
 			t.Errorf("harness env misses %s: %v", want, env)
 		}

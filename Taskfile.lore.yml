@@ -241,7 +241,7 @@ tasks:
     desc: "Regenerate docs/reference/cli-commands.md and openapi.json from the 0.1.18 operation registry (the wire drift test fails until this is run). Runs the binary from a temp folder so it never touches this repo's hooks"
     deps: [build]
     cmds:
-      - T="$(mktemp -d)"; (cd "$T" && export HOME="$T" && unset LORE_HOME && {{.LORE_BIN}} spec docs --out {{.ROOT_DIR}}/docs/reference && {{.LORE_BIN}} spec openapi --out {{.ROOT_DIR}}/docs/reference); rc=$?; rm -rf "$T"; exit $rc
+      - T="$(mktemp -d)"; (cd "$T" && export HOME="$T" LORE_REFUSE_REAL_HOME=1 && unset LORE_HOME && {{.LORE_BIN}} spec docs --out {{.ROOT_DIR}}/docs/reference && {{.LORE_BIN}} spec openapi --out {{.ROOT_DIR}}/docs/reference); rc=$?; rm -rf "$T"; exit $rc
 
   build:debug:
     desc: "Build lore (./cmd/lore) with debug symbols"

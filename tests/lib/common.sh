@@ -22,6 +22,9 @@
 
 set -u
 
+# devco:D-1140: every lore a scenario starts refuses the account's own home (testhome.sh)
+source "$(dirname "${BASH_SOURCE[0]}")/testhome.sh"
+
 LORE="${LORE:-aicoder}"
 TMP=""
 LORE_SHIM=""
@@ -155,8 +158,7 @@ repo_cache() {
 }
 
 isolate_home() {
-    export HOME="$TMP/home"
-    mkdir -p "$HOME"
+    testhome_enter "$TMP/home" # LORE_HOME and XDG_* of the caller dropped (devco:D-1140)
     export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
     git config --global user.email person@example.com
     git config --global user.name Person

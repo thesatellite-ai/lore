@@ -55,6 +55,7 @@ var snapRunEnv = map[string]bool{
 	"LORE_NO_DETECT":          true,
 	"LORE_ALLOW_NETWORK_FS":   true,
 	"LORE_ALLOW_ROOT":         true,
+	"LORE_REFUSE_REAL_HOME":   true, // a refused run reads nothing; a run that passes reads as without it (devco:D-1140)
 	"LORE_ALLOW_ROW_DROP":     true,
 	"LORE_GITHUB_API":         true,
 	"LORE_LIVE_AUTOPUSH":      true,
