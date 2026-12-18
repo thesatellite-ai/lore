@@ -64,7 +64,7 @@ func (b *Backend) readBlobsBy(ctx context.Context, names []string, bulk bool) (m
 	if partial {
 		env = []string{noLazyFetchEnv}
 	}
-	missing, err := b.catBatch(ctx, names, env, bulk, out)
+	missing, err := b.catBatchByID(ctx, names, env, bulk, out) // blobids.go: a bulk read by blob id
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func (b *Backend) readBlobsBy(ctx context.Context, names []string, bulk bool) (m
 			if err := b.fetchMissing(ctx, oids); err != nil {
 				return nil, err
 			}
-			if missing, err = b.catBatch(ctx, again, env, bulk, out); err != nil {
+			if missing, err = b.catBatchByID(ctx, again, env, bulk, out); err != nil {
 				return nil, err
 			}
 		} else {
@@ -108,6 +108,9 @@ const bulkBlobs = 256
 // catBatch reads names with one `git cat-file --batch` into out and
 // returns the names cat-file printed "missing" for.
 func (b *Backend) catBatch(ctx context.Context, names, env []string, bulk bool, out map[string][]byte) ([]string, error) {
+	if missing, ok := b.catBatchKept(ctx, names, env, bulk, out); ok {
+		return missing, nil // catbatch.go: the clone's kept cat-file process
+	}
 	stdin := []byte(strings.Join(names, "\n") + "\n")
 	raw, err := b.git.run(ctx, call{dir: b.work, args: []string{"cat-file", "--batch"}, env: env, stdin: stdin, bulk: bulk})
 	if err != nil {

@@ -13,8 +13,10 @@ package wire
 //	store clone refs/heads/* and refs/lore/* (the repo's stores; with
 //	            --all every store clone on the machine, devco:D-1099)
 //	   ─▶ per ref: how many commits name an agent, one example (one git
-//	      log over every ref of the place, gitbackend.AgentRefsAt,
-//	      devco:D-1103: a store of hundreds of lore refs is read once)
+//	      log over every ref of the place, devco:D-1103: a store of
+//	      hundreds of lore refs is read once; kept per ref tip in the lore
+//	      home's cache, gitbackend.AgentRefsKept, devco:D-1118: a later
+//	      run reads only the commits made since)
 //	   ─▶ code repo: git filter-repo over those refs only (name, e-mail
 //	      and message callbacks), then git push --force of each ref
 //	   ─▶ store clone (devco:D-1092): `lore store compact --agent-commits`
@@ -101,7 +103,10 @@ func (a *App) DoctorAgentCommits(ctx context.Context) ([]DoctorFinding, error) {
 	for _, p := range places {
 		// one pass over every ref of the place (devco:D-1103): a store of
 		// hundreds of lore refs over thousands of commits is read once
-		counts, total, err := gitbackend.AgentRefsAt(ctx, p.dir, p.refs...)
+		// devco:D-1118 (bug hunt H-274): counts kept per ref tip in the lore
+		// home's cache, so a run reads only the commits made since the last
+		// one, not the whole history (~30 s at 1M commits on every run)
+		counts, total, err := gitbackend.AgentRefsKept(ctx, p.dir, gitbackend.AgentScanFile(a.opts.Home, p.dir), p.refs...)
 		if err != nil || len(counts) == 0 {
 			continue // a ref it cannot read never fails doctor
 		}

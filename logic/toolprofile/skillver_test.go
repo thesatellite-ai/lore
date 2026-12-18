@@ -22,6 +22,10 @@ func TestCheckSkillVersionTable(t *testing.T) {
 		{"same with v", "0.1.18", true, "v0.1.18", SkillOK, "", false},
 		{"older", "0.1.17", true, "0.1.18", SkillWarn, "skill from lore 0.1.17, binary 0.1.18", false},
 		{"older minor", "0.1.99", true, "0.2.0", SkillWarn, "skill from lore 0.1.99, binary 0.2.0", false},
+		{"older, three-digit patch", "0.1.99", true, "0.1.100", SkillWarn, "skill from lore 0.1.99, binary 0.1.100", false}, // devco:D-1143
+		{"newer, three-digit patch", "0.1.100", true, "0.1.99", SkillWarn, "skill is newer than the binary; upgrade lore (lore upgrade) or reinstall the skill", false},
+		{"same, three-digit patch", "0.1.100", true, "v0.1.100", SkillOK, "", false},
+		{"older, three-digit to minor", "0.1.101", true, "0.2.0", SkillWarn, "skill from lore 0.1.101, binary 0.2.0", false},
 		{"newer", "0.1.19", true, "0.1.18", SkillWarn, "skill is newer than the binary; upgrade lore (lore upgrade) or reinstall the skill", false},
 		{"newer major", "1.0.0", true, "0.9.9", SkillWarn, "skill is newer than the binary; upgrade lore (lore upgrade) or reinstall the skill", false},
 		{"missing line, differs", "", false, "0.1.18", SkillWarn, "no version line, and it differs from lore 0.1.18's skill (older, or edited by hand)", false},

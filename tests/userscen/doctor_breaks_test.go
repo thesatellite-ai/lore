@@ -27,35 +27,54 @@ package userscen
 //     fix → HEALTHY
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	_ "modernc.org/sqlite" // the cache's own driver, to find a page to damage
+
 	"github.com/thesatellite-ai/lore/tests/fakeexec"
 	th "github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
 )
 
-// damageMiddle overwrites pages in the middle of a SQLite file, past the
-// header a plain open reads, so only quick_check sees the damage.
-func damageMiddle(t *testing.T, path string) {
+// damagedIndex is the cache index damageInside overwrites: a typed
+// table's index that no open of the cache and no read before doctor's
+// integrity check walks, so only quick_check sees the damage.
+const damagedIndex = "ix_memories__1"
+
+// damageInside overwrites the root page of damagedIndex in a SQLite file,
+// past the header and the schema a plain open reads, so only quick_check
+// sees the damage. Why not "the middle of the file" (bug hunt H-404,
+// devco:D-1147): which page sits there follows the cache's layout, and
+// once the cache built fewer indexes the middle fell on a page an open
+// reads, so the command moved the cache aside instead of doctor naming it.
+func damageInside(t *testing.T, path string) {
 	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Clean(path))+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page, root int64
+	err = db.QueryRow(`PRAGMA page_size`).Scan(&page)
+	if err == nil {
+		err = db.QueryRow(`SELECT rootpage FROM sqlite_master WHERE type = 'index' AND name = ?`, damagedIndex).Scan(&root)
+	}
+	_ = db.Close()
+	if err != nil {
+		t.Fatalf("cache %s: the root page of %s: %v", path, damagedIndex, err)
+	}
+	if root < 2 {
+		t.Fatalf("cache %s: %s has root page %d; the scenario needs one past the schema page", path, damagedIndex, root)
+	}
 	f, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	const page = 4096
-	if st.Size() < 40*page {
-		t.Fatalf("cache %s is only %d bytes; the scenario needs a cache with many pages", path, st.Size())
-	}
-	junk := []byte(strings.Repeat("\xff", 5*page))
-	if _, err := f.WriteAt(junk, (st.Size()/page/2)*page); err != nil {
+	if _, err := f.WriteAt([]byte(strings.Repeat("\xff", int(page))), (root-1)*page); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -63,7 +82,7 @@ func damageMiddle(t *testing.T, path string) {
 func TestDoctorBreak_CacheDamagedInsideIsBrokenUntilDeleted(t *testing.T) {
 	p := newDoctorPerson(t)
 	cache := p.repoCache()
-	damageMiddle(t, cache)
+	damageInside(t, cache)
 
 	rep, res := p.doctor(t)
 	if rep.Status != "broken" || !hasLine(rep.Errors, "cache "+cache+" is damaged; delete it (and its -wal/-shm files): the next lore command rebuilds it from .lore/data, nothing is lost") {

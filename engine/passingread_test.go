@@ -84,7 +84,9 @@ func (c *paceCache) Apply(ctx context.Context, src store.Source, rows []store.Ro
 // refresh that builds a store's cache from nothing tells the context's
 // CacheBuildPace, which stays begun until the store's rows are applied
 // and is ended once per begin, also when RefreshAll stops at a failing
-// store; a refresh of a cache that holds a cursor begins none.
+// store; a refresh of a cache that holds a cursor begins none. RefreshAll
+// begins one more, held from its first cold store until its build session
+// has finished (bug hunt H-391, devco:D-1129).
 func TestCacheBuildPaceSpansColdRefresh(t *testing.T) {
 	t.Parallel()
 	var open, begun atomic.Int64
@@ -104,8 +106,8 @@ func TestCacheBuildPaceSpansColdRefresh(t *testing.T) {
 	if failed, err := f.eng.RefreshAll(ctx, []store.Source{store.SourceRepo, agency}); err != nil {
 		t.Fatalf("RefreshAll: %s: %v", failed, err)
 	}
-	if begun.Load() != 2 || open.Load() != 0 {
-		t.Fatalf("two cold stores: %d builds begun, %d still open; want 2 and 0", begun.Load(), open.Load())
+	if begun.Load() != 3 || open.Load() != 0 {
+		t.Fatalf("two cold stores: %d builds begun, %d still open; want 3 (one per store, one over the session's end) and 0", begun.Load(), open.Load())
 	}
 	pc.amu.Lock()
 	in := pc.appliedIn[store.SourceRepo] && pc.appliedIn[agency]
@@ -116,8 +118,11 @@ func TestCacheBuildPaceSpansColdRefresh(t *testing.T) {
 	if _, err := f.eng.Refresh(ctx, store.SourceRepo); err != nil { // the cache holds a cursor now
 		t.Fatal(err)
 	}
-	if begun.Load() != 2 {
+	if begun.Load() != 3 {
 		t.Fatalf("a refresh of a built cache began a build (%d)", begun.Load())
+	}
+	if failed, err := f.eng.RefreshAll(ctx, []store.Source{store.SourceRepo, agency}); err != nil || begun.Load() != 3 {
+		t.Fatalf("RefreshAll of built caches: %q %v, %d builds begun (want none more)", failed, err, begun.Load())
 	}
 	for _, s := range []store.Source{store.SourceRepo, agency} {
 		if err := pc.Rebuild(ctx, s); err != nil {

@@ -178,7 +178,7 @@ func (a *App) snapView(ctx context.Context) branchView {
 	} else if err != nil {
 		v.PolicyErr = true
 	}
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the layer wrappers only
 	if err != nil {
 		return branchView{Wrapped: true, PolicyErr: true, Branch: v.Branch}
 	}

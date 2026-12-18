@@ -138,10 +138,10 @@ type Index struct {
 	// files (a commit message, a source file) the id itself is an internal
 	// detail and blocks like any other row id (F-4).
 	actorLabels map[string]string
-	// emails maps a lowercased roster email to its source label (F-4: a
-	// person's address on the org's roster never goes into a client repo
-	// as text; identity trailers aside, see emailHits).
-	emails map[string]string
+	// emails maps a lowercased roster email to its actor and source label
+	// (F-4: a person's address on the org's roster never goes into a
+	// client repo as text; identity trailers aside, see emailHits).
+	emails map[string]rosterEmail
 	// windows are the text rows in index order, each with the hashes of
 	// its MinRunWords-word windows (IndexRow.Windows).
 	windows []rowWindows
@@ -205,15 +205,40 @@ type rowWindows struct {
 // PrepareWindows sets Windows on every row of rows whose text the text
 // rule reads (not a roster, project or repo key row), so they can be kept
 // with the rows (see IndexRow.Windows).
+//
+// A big set is split over the cores (devco:D-1142, bug hunt H-405: the
+// ~10,000 notes of a team store's full build took a tenth of a cold commit
+// check on one core); each row is its own, so the result is the same.
 func PrepareWindows(rows []IndexRow) {
-	for i := range rows {
+	one := func(i int) {
 		r := &rows[i]
 		if r.RepoKey || r.Table == tableActors || r.Table == tableTeams || r.Table == tableProjects {
-			continue
+			return
 		}
 		r.Windows, r.WindowsSet = TextWindows(r.Texts), true
 	}
+	workers := min(runtime.GOMAXPROCS(0), len(rows)/prepareWindowsPerWorker)
+	if workers < 2 {
+		for i := range rows {
+			one(i)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := int(next.Add(1)) - 1; i < len(rows); i = int(next.Add(1)) - 1 {
+				one(i)
+			}
+		})
+	}
+	wg.Wait()
 }
+
+// prepareWindowsPerWorker is how many rows make one more PrepareWindows
+// worker worth its start.
+const prepareWindowsPerWorker = 256
 
 // TextWindows is the sorted set of WindowHash of every MinRunWords-word
 // window of texts that holds words of a note (contentWindow, #265).
@@ -305,7 +330,7 @@ func windowAt(ws []wordPos, i int) uint64 {
 // the text rule (names are not secrets on their own).
 func NewIndex(rows []IndexRow, projectIDs map[string]string) *Index {
 	idx := &Index{IDs: map[string]string{}, ProjectIDs: map[string]string{}, actors: map[string]bool{},
-		actorLabels: map[string]string{}, emails: map[string]string{}, sharedFrom: map[string]string{}}
+		actorLabels: map[string]string{}, emails: map[string]rosterEmail{}, sharedFrom: map[string]string{}}
 	for k, v := range projectIDs {
 		idx.ProjectIDs[k] = v
 	}
@@ -323,7 +348,7 @@ func NewIndex(rows []IndexRow, projectIDs map[string]string) *Index {
 			}
 			for _, e := range r.Emails {
 				if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
-					idx.emails[e] = r.Label
+					idx.emails[e] = rosterEmail{actor: r.ID, label: r.Label}
 				}
 			}
 			continue
@@ -404,6 +429,13 @@ type Finding struct {
 	// Allowed is the text allow that covered this finding (ID set); such a
 	// finding is Warn, so it never blocks, and `lore check leaks` names it.
 	Allowed TextAllow
+	// Literal is the exact row id, roster actor id or lowercased roster
+	// address an id or email finding matched (never printed: the detail
+	// names its owner's store only). Why (devco:D-1121): the commit and
+	// push checks look for it in the commits the remote already has, so
+	// content a commit only carries over (a cherry-pick, a rebase, an edit
+	// beside it) is not refused as new; LiteralIn finds it there.
+	Literal string
 }
 
 // StableKeyBlocks records that a person's stable_key, handle or email in a
@@ -759,7 +791,7 @@ func checkItem(it Item, idx *Index, o Options, secrets SecretScan, projected map
 		out = append(out, checkRowFile(it, m[1], m[2], idx, o)...)
 	} else if idx != nil {
 		out = append(out, idHits(it, content, idx, projected, o.TextAllows)...)
-		out = append(out, emailHits(it, content, idx)...)
+		out = append(out, emailHits(it, content, idx, o.TextAllows)...)
 	}
 	if idx != nil {
 		allowed := allowedRows(it, idx)
@@ -988,7 +1020,7 @@ func idHits(it Item, content string, idx *Index, projected map[string]bool, allo
 			continue
 		}
 		seen[id] = true
-		f := Finding{Rule: RuleID, Where: it.Where, Path: it.Path, Line: lineOf(content, loc[0]), RowID: id, Label: label, Detail: detail}
+		f := Finding{Rule: RuleID, Where: it.Where, Path: it.Path, Line: lineOf(content, loc[0]), RowID: id, Label: label, Detail: detail, Literal: id}
 		if isRow {
 			f.Hash = RowNameHash(id)
 			if a, aok := matchTextAllow(allows, id, f.Hash, it.Path); aok {
@@ -1022,9 +1054,22 @@ var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
 // line does, so the email rule skips it.
 var identityTrailerRe = regexp.MustCompile(`(?i)^[a-z-]+-by:`)
 
+// rosterEmail is the roster actor an address belongs to and its store's
+// label.
+type rosterEmail struct {
+	actor, label string
+}
+
 // emailHits finds roster emails (F-4) in content outside row files. The
-// finding names the store label, never the address's owner.
-func emailHits(it Item, content string, idx *Index) []Finding {
+// finding names the store label, never the address's owner. It carries
+// the actor's id and EmailHash, so an allow in the roster's store (`lore
+// leaks allow --note <actor> --file <path> --match-hash <n>`, printed under
+// the refusal) lets an address that is there on purpose through, as a row
+// id named on purpose is (#261). Why (devco:D-1121): the refusal offered
+// no allow at all, so --no-verify, which turns every check off, was the
+// only way past an address that must be in a file (a config owner line).
+// Such a finding is Warn and names the allow.
+func emailHits(it Item, content string, idx *Index, allows []TextAllow) []Finding {
 	if len(idx.emails) == 0 {
 		return nil
 	}
@@ -1032,7 +1077,7 @@ func emailHits(it Item, content string, idx *Index) []Finding {
 	seen := map[string]bool{}
 	for _, loc := range emailRe.FindAllStringIndex(content, -1) {
 		e := strings.ToLower(content[loc[0]:loc[1]])
-		label, ok := idx.emails[e]
+		who, ok := idx.emails[e]
 		if !ok || seen[e] {
 			continue
 		}
@@ -1041,10 +1086,62 @@ func emailHits(it Item, content string, idx *Index) []Finding {
 			continue
 		}
 		seen[e] = true
-		out = append(out, Finding{Rule: RuleID, Where: it.Where, Line: lineOf(content, loc[0]), Label: label,
-			Detail: DetailRosterEmail + label})
+		f := Finding{Rule: RuleID, Where: it.Where, Line: lineOf(content, loc[0]), RowID: who.actor, Label: who.label,
+			Detail: DetailRosterEmail + who.label, Hash: EmailHash(e), Literal: e}
+		if a, aok := matchTextAllow(allows, who.actor, f.Hash, it.Path); aok {
+			f.Warn, f.Allowed = true, a
+			f.Detail += ", allowed by " + a.ID + allowedWhy(a)
+		}
+		out = append(out, f)
 	}
 	return out
+}
+
+// EmailHash is the hash an allow for a roster address keys it by
+// (devco:D-1121): PassageHashText of the lowercased address, the number a
+// refusal prints and `lore leaks allow --phrase <address>` computes.
+func EmailHash(addr string) uint32 { return PassageHashText(strings.ToLower(strings.TrimSpace(addr))) }
+
+// IsEmail reports whether s is one whole address as the email rule finds
+// it.
+func IsEmail(s string) bool {
+	loc := emailRe.FindStringIndex(s)
+	return loc != nil && loc[0] == 0 && loc[1] == len(s)
+}
+
+// LiteralIn reports whether content holds lit (a Finding.Literal) as a
+// whole token, the way the id or email rule would find it there: an
+// address case-insensitively, a row id exactly.
+func LiteralIn(content, lit string) bool {
+	if lit == "" {
+		return false
+	}
+	if strings.Contains(lit, "@") {
+		for _, m := range emailRe.FindAllString(content, -1) {
+			if strings.EqualFold(m, lit) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range idRe.FindAllString(content, -1) {
+		if m == lit {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowCoversLiteral reports whether an allow of row rowID with hash h lets
+// its literal into the file at path: the check that a copy of an id or
+// address there may be one an allow let in, not one the repo holds on its
+// own (devco:D-1121, as AllowCoversRun is for a passage).
+func AllowCoversLiteral(allows []TextAllow, rowID string, h uint32, path string) bool {
+	if h == 0 {
+		return false
+	}
+	_, ok := matchTextAllow(allows, rowID, h, path)
+	return ok
 }
 
 // textHits finds runs of ≥ MinRunWords words shared with an internal row:

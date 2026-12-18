@@ -22,7 +22,7 @@ func newProcess(b *Backend) {
 	for _, views := range []*struct {
 		sync.Mutex
 		byWork map[string]*authority
-	}{&headViews, &rowViews} {
+	}{&headViews, &rowViews, &hookVerdicts} {
 		views.Lock()
 		delete(views.byWork, b.work)
 		views.Unlock()

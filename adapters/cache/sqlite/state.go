@@ -125,6 +125,9 @@ func (c *Cache) loadState(ctx context.Context, tx *sql.Tx) (state, error) {
 		// 3.14/3.15: a change of allowed values changes no column but does
 		// change which rows are quarantined, so it refills the kind table.
 		p.fingerprint = quarFingerprint(p.fingerprint, info.quar)
+		if p.coveredFingerprint != "" {
+			p.coveredFingerprint = quarFingerprint(p.coveredFingerprint, info.quar)
+		}
 		st.plans[def.Name] = p
 		st.kinds[kindID] = info
 	}
@@ -225,6 +228,7 @@ func (c *Cache) syncTables(ctx context.Context, tx *sql.Tx, st state) error {
 		if _, want := st.plans[row.Table(name)]; want {
 			continue
 		}
+		c.side.unroute(ftsPrefix + name) // a fill's FTS side no longer builds it (ftsside.go)
 		if err := dropObjects(ctx, tx, name, rec.objects); err != nil {
 			return err
 		}
@@ -236,7 +240,16 @@ func (c *Cache) syncTables(ctx context.Context, tx *sql.Tx, st state) error {
 		if ok && rec.fingerprint == p.fingerprint {
 			continue
 		}
+		if ok && p.coveredFingerprint != "" && rec.fingerprint == p.coveredFingerprint {
+			// the same table with indexes it no longer builds (H-404,
+			// devco:D-1147): drop them, keep its rows
+			if err := dropCovered(ctx, tx, p); err != nil {
+				return err
+			}
+			continue
+		}
 		if ok {
+			c.side.unroute(ftsPrefix + name.String()) // refilled in place below (ftsside.go)
 			if err := dropObjects(ctx, tx, name.String(), rec.objects); err != nil {
 				return err
 			}
@@ -252,6 +265,25 @@ func (c *Cache) syncTables(ctx context.Context, tx *sql.Tx, st state) error {
 	// A refill indexes rows in table order, some before meta_keys is
 	// filled: re-index the rows of every sensitive key now (METADATA 3.20).
 	return c.reindexSensitiveKeys(ctx, tx, st)
+}
+
+// dropCovered brings a typed table built while p's covered indexes were
+// still built (planFor's coveredFingerprint) to p: it drops those indexes
+// and records p's fingerprint. The rows, columns and every other object
+// are the same, so the table is not refilled: the upgrade that stopped
+// building them costs each cache file a few DROP INDEX, not a rebuild. (A
+// bulk fill older code left unfinished is completed by init before this,
+// covered indexes and all; they are dropped here like any other.)
+func dropCovered(ctx context.Context, tx *sql.Tx, p plan) error {
+	for _, nq := range p.covered {
+		if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS `+nq); err != nil {
+			return dbErr("drop covered index", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE "`+tblTables+`" SET fingerprint = ? WHERE name = ?`, p.fingerprint, p.def.Name.String()); err != nil {
+		return dbErr("record table", err)
+	}
+	return nil
 }
 
 // readRecorded reads `_tables`.

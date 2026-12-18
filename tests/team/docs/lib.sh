@@ -12,6 +12,9 @@
 
 set -euo pipefail
 
+# devco:D-1140: every lore run below refuses the account's own home (env -i passes the flag on)
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/testhome.sh"
+
 : "${LORE_BIN:?LORE_BIN must point at the lore binary}"
 
 # new_world DIR: start a fresh, empty world in DIR (every example page gets its own).
@@ -92,7 +95,7 @@ CFG
 envfor() {
   local home="$HOMES/$1"
   echo env -i "HOME=$home" "PATH=$SHIM:$HOSTBIN" "USER=$1" "TERM=dumb" "NO_COLOR=1" \
-    "GIT_CONFIG_NOSYSTEM=1" "GIT_TERMINAL_PROMPT=0" "LANG=C.UTF-8" "LORE_HUMAN=1" "LORE_NO_DETECT=1"
+    "GIT_CONFIG_NOSYSTEM=1" "GIT_TERMINAL_PROMPT=0" "LANG=C.UTF-8" "LORE_HUMAN=1" "LORE_NO_DETECT=1" "LORE_REFUSE_REAL_HOME=1"
   # The gate's Go runtime settings for lore processes (LORE_E2E_GOENV, Taskfile.lore.yml; the
   # names tests/e2eenv allows): they change what a lore process costs, never what it prints.
   local kv

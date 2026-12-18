@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"runtime"
+	"sync"
 
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
@@ -18,46 +21,158 @@ func (e *Engine) Refresh(ctx context.Context, source store.Source) (int, error) 
 }
 
 // RefreshAll is Refresh for each of sources in order, the rows of the next
-// source read (and masked) while the cache applies the current one's: a
+// sources read (and masked) while the cache applies the current one's: a
 // cache built from nothing spends about as long reading a store's row
-// files as writing them, and the two now overlap (bug hunt H-282,
-// devco:D-1020). At most two sources are read ahead of the one being
-// applied, so memory holds three sources' rows at most. It stops at the
+// files as writing them, and the two overlap (bug hunt H-282,
+// devco:D-1020). Several sources are read at once (refreshReaders): one
+// reader alone was as slow as the one cache writer, so a big store's first
+// build waited on both (bug hunt H-294, devco:D-1119). The reads are
+// applied in sources' order, and at most refreshReaders+1 sources are read
+// and not yet applied, which bounds the rows memory holds. It stops at the
 // first failure and returns the source that failed with the error; the
 // sources before it stay applied, as with Refresh one by one.
+//
+// The refreshes share one store.BuildSession: a cache filled from nothing
+// builds its indexes and task closure once, when the last source is
+// applied (also after a failure; after a cancel the cache completes it on
+// its next open).
 func (e *Engine) RefreshAll(ctx context.Context, sources []store.Source) (store.Source, error) {
+	ctx, session := store.WithBuildSession(ctx)
+	var hold buildHold
+	defer hold.end()
+	failed, err := e.refreshAll(ctx, sources, &hold)
+	if ctx.Err() != nil {
+		return failed, err
+	}
+	if ferr := session.Finish(ctx); ferr != nil {
+		if err != nil {
+			return failed, errors.Join(err, ferr)
+		}
+		return sources[len(sources)-1], ferr
+	}
+	return failed, err
+}
+
+// buildHold keeps a cache-build phase (CacheBuildPace) from the first
+// source read from nothing until the build session has finished. Why (bug
+// hunt H-391, devco:D-1129): each source's phase ended once its rows were
+// applied, so the session's end, which builds the indexes and the task
+// closure the fill left (about a sixth of a big store's first build), ran
+// with the command's own cores and collector pace again.
+type buildHold struct{ stop func() }
+
+// begin starts the hold once (ctx's CacheBuildPace, if any).
+func (h *buildHold) begin(ctx context.Context) {
+	if h.stop == nil {
+		h.stop = beginCacheBuild(ctx)
+		if h.stop == nil {
+			h.stop = func() {}
+		}
+	}
+}
+
+// end ends the hold, if it began.
+func (h *buildHold) end() {
+	if h.stop != nil {
+		h.stop()
+		h.stop = nil
+	}
+}
+
+// refreshAll is RefreshAll's refreshes, before the session finishes; the
+// first source read from nothing begins hold.
+func (e *Engine) refreshAll(ctx context.Context, sources []store.Source, hold *buildHold) (store.Source, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// one finished read waits while the next is read: an unbuffered hand-off
-	// kept the writer waiting on big folders (1.26M rows: 790 s, not 505 s)
-	ahead := make(chan refreshRead, 1)
+	// every cursor is read before the first Apply: the cache answers a
+	// cursor only between two Applies, so a reader asking it while the
+	// writer applied waited for that Apply, and the reads ran one after
+	// another behind the writer (H-294)
+	cursors := make([]cursorRead, len(sources))
+	fromNothing := false
+	for i, s := range sources {
+		cursors[i].cur, cursors[i].err = e.cache.Cursor(ctx, s)
+		fromNothing = fromNothing || (cursors[i].err == nil && cursors[i].cur == "")
+	}
+	// a build from nothing begins its phase before the readers are
+	// counted: the phase gives the build its cores (lore doctor: up to
+	// eight instead of four), and counted before it the readers were two
+	// (bug hunt H-396, devco:D-1134)
+	if fromNothing {
+		hold.begin(ctx)
+	}
+	readers := e.refreshReaders(len(sources))
+	// each read lands in its source's slot (never blocks); window holds one
+	// token per source read and not yet applied
+	slots := make([]chan refreshRead, len(sources))
+	for i := range slots {
+		slots[i] = make(chan refreshRead, 1)
+	}
+	window := make(chan struct{}, readers+1)
+	var reads sync.WaitGroup
+	started := make(chan int, len(sources)) // indexes whose read started, in order
 	go func() {
-		defer close(ahead)
-		for _, s := range sources {
-			rr := e.readRefresh(ctx, s)
+		defer close(started)
+		for i, s := range sources {
 			select {
-			case ahead <- rr:
+			case window <- struct{}{}:
 			case <-ctx.Done():
-				rr.finish() // never applied
 				return
 			}
+			started <- i
+			reads.Add(1)
+			go func() {
+				defer reads.Done()
+				slots[i] <- e.readRefreshFrom(ctx, s, cursors[i])
+			}()
 		}
 	}()
-	done := 0
-	for rr := range ahead {
-		if _, err := e.applyRefresh(ctx, rr); err != nil {
-			cancel()
-			for left := range ahead { // let the reader stop before returning
-				left.finish()
+	// stop ends the reads after a failure or a cancel: every started read is
+	// waited for and its cache-build phase ended, never applied
+	stop := func(from int) {
+		cancel()
+		for i := range started {
+			if i >= from {
+				rr := <-slots[i]
+				rr.finish()
 			}
+		}
+		reads.Wait()
+	}
+	done := 0
+	for i := range sources {
+		if _, ok := <-started; !ok { // the dispatcher stopped: ctx ended
+			reads.Wait()
+			return sources[done], ctx.Err()
+		}
+		rr := <-slots[i]
+		if rr.endBuild != nil {
+			hold.begin(ctx) // while rr's own phase still runs: no gap
+		}
+		_, err := e.applyRefresh(ctx, rr)
+		<-window
+		if err != nil {
+			stop(i + 1)
 			return rr.source, err
 		}
 		done++
 	}
-	if done < len(sources) { // the reader stopped: ctx ended
-		return sources[done], ctx.Err()
-	}
 	return "", nil
+}
+
+// refreshReaders is how many sources RefreshAll reads at once: the cores
+// beside the one cache writer and the collector, at least one, at most
+// four (more readers only hold more rows while the writer is the bound;
+// lore doctor runs on four cores, where a third reader took the writer's).
+func (e *Engine) refreshReaders(sources int) int {
+	if e.readers > 0 { // a test's setting
+		return max(1, min(e.readers, sources))
+	}
+	procs := runtime.GOMAXPROCS(0)
+	if e.procs != nil {
+		procs = e.procs()
+	}
+	return max(1, min(4, procs-2, sources))
 }
 
 // refreshRead is the read half of one Refresh: source's rows changed
@@ -112,8 +227,21 @@ func beginCacheBuild(ctx context.Context) func() {
 	return p()
 }
 
+// cursorRead is the cache's cursor of one source, or the error reading it.
+type cursorRead struct {
+	cur store.Cursor
+	err error
+}
+
 // readRefresh reads what Refresh applies for source.
 func (e *Engine) readRefresh(ctx context.Context, source store.Source) refreshRead {
+	var c cursorRead
+	c.cur, c.err = e.cache.Cursor(ctx, source)
+	return e.readRefreshFrom(ctx, source, c)
+}
+
+// readRefreshFrom is readRefresh from the cursor the cache held (c).
+func (e *Engine) readRefreshFrom(ctx context.Context, source store.Source, c cursorRead) refreshRead {
 	rr := refreshRead{source: source}
 	a, err := e.attached(source)
 	if err != nil {
@@ -121,7 +249,7 @@ func (e *Engine) readRefresh(ctx context.Context, source store.Source) refreshRe
 		return rr
 	}
 	rr.backend = a.Backend
-	cur, err := e.cache.Cursor(ctx, source)
+	cur, err := c.cur, c.err
 	if err != nil {
 		rr.err = err
 		return rr
@@ -260,6 +388,24 @@ func (e *Engine) Sync(ctx context.Context, source store.Source) (store.SyncRepor
 		return rep, err
 	}
 	return rep, nil
+}
+
+// SyncRows is Sync without the cache refresh: source's changes are
+// exchanged with its remote and the cache is left where it was, so the
+// next Refresh reads what arrived from the cache's cursor.
+//
+// Why (devco:D-1145, bug hunt H-408): `lore sync` opens the stores
+// row-only; refreshing a cache that was never filled after the exchange
+// built it whole (seconds on a big store) for a command that reads none.
+func (e *Engine) SyncRows(ctx context.Context, source store.Source) (store.SyncReport, error) {
+	a, err := e.attached(source)
+	if err != nil {
+		return store.SyncReport{}, err
+	}
+	dropSnapshot(ctx, a)
+	rep, err := a.Backend.Sync(ctx)
+	dropSnapshot(ctx, a) // readsnap.go: the next read sees what arrived
+	return rep, err
 }
 
 // HasOtherWriter is the DOCS O6 test for the one-time `_v:1 → _v:2`

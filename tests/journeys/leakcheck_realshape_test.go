@@ -16,7 +16,10 @@ package journeys
 // files. This journey keeps it within the 2 s budget on that shape:
 //
 //   - a store of 22 folders, ~10,000 notes, 10,600+ commits and 220 layer
-//     refs (open and trashed);
+//     refs (open and trashed); since devco:D-1124 real shape A of
+//     tests/realshape (19 folders + the client's own, 9,834 rows, 9,974
+//     commits with big and agent-signed ones, 96 layer refs, 231 remote
+//     refs);
 //   - the commit-msg and the pre-commit check, warm and cold (right after
 //     a sync that brought a teammate's note), and a real git commit that
 //     runs lore's commit-msg hook, each under 2 s;
@@ -35,8 +38,9 @@ package journeys
 // journey now also times the full build (empty cache; and again with git
 // itself reading, where no folder may be listed table by table), checks
 // that a sync bringing one note reads that one file, and that each change
-// only a full build reads (a policy, a metadata key, a text allow, a team)
-// builds within 3 s. LORE_TRACE=1 names how the index answered.
+// only a full build reads (a policy, a metadata key, a text allow) builds
+// within 3 s, while a team of the roster keeps the index (devco:D-1126).
+// LORE_TRACE=1 names how the index answered.
 //
 // devco:D-1112 (hunt H-376): on a laptop the same first check still took
 // 15.7 s: with git itself reading (a store routed through a setup's ssh
@@ -44,9 +48,19 @@ package journeys
 // listed its tables with its own git processes, 404 for one check. The
 // git-reading build now stays within 3 s and jShapeFallbackGits processes,
 // and no git call is made per folder.
+//
+// devco:D-1117 (hunt H-381): the laptop still took 10.9 s for the first
+// check right after an upgrade (6.8 s with only the leak index emptied)
+// while this machine took 0.5 s, so a wall-time budget here never saw it.
+// The full build named each of the ~10,000 notes "<commit>:<path>" and
+// git walked the trees again for every one; it now reads them by blob
+// id. The store carries two big batch commits (a re-signed history), a
+// step checks the first check after an upgrade (lore installed again at
+// a new path) in both git modes, and the full builds hold CPU budgets
+// (git's included) and git-process caps beside the wall time.
 
 import (
-	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -58,16 +72,20 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/internal/testtime"
-	"github.com/thesatellite-ai/lore/logic/branchlayer"
+	"github.com/thesatellite-ai/lore/tests/realshape"
 	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
 )
 
 const (
-	jShapeOrg     = "acme"
-	jShapeFolders = 21 // + the client's own folder: 22 attached folders
-	jShapeCommits = 10600
-	jShapeLayers  = 150 // open layer refs; jShapeTrash more trashed ones
-	jShapeTrash   = 70
+	jShapeOrg = "acme"
+	// jShapeFolders, jShapeCommits, jShapeLayers and jShapeTrash are real
+	// shape A's (tests/realshape, devco:D-1124): 19 folders (+ the client's
+	// own), 9,974 commits, 64 open and 32 trashed layer refs; jShapeHistory
+	// fails when they drift from it
+	jShapeFolders = 19
+	jShapeCommits = 9974
+	jShapeLayers  = 64
+	jShapeTrash   = 32
 	// jShapeBudget is H-370's budget for one check, warm or cold.
 	jShapeBudget = 2 * time.Second
 	// jShapeFullBudget is H-374's budget for a full build of the leak index
@@ -94,6 +112,22 @@ const (
 	// folders of the store: the one listing of every folder's marker
 	// (lore 0.1.96: one call per folder and table).
 	jShapeFolderCalls = 1
+	// jShapeFullCPU and jShapeFullGitCPU are the CPU time (git's
+	// included) the first check with an empty leak index may spend, read
+	// in process and with git reading (H-381: lore 0.1.98 read the ~10,000
+	// notes by path, 2.4 s and 2.7 s; 1.6 s and 1.8 s since).
+	jShapeFullCPU    = 2 * time.Second
+	jShapeFullGitCPU = 2300 * time.Millisecond
+	// jShapeUpgradeCPU is the CPU time the first check after an upgrade
+	// may spend in either git mode: the full build plus the store history
+	// check the new binary replays (lore 0.1.98: 5.2-5.8 s; 3.7-3.9 s since).
+	jShapeUpgradeCPU = 4500 * time.Millisecond
+	// jShapeUpgradeGits and jShapeUpgradeFallbackGits cap that check's git
+	// processes, in process and with git reading: a fixed few per store
+	// clone, whatever the number of folders, notes or layers (measured 9
+	// and 85).
+	jShapeUpgradeGits         = 12
+	jShapeUpgradeFallbackGits = 90
 	// jShapeWarmGits is how many git processes a warm commit-msg check may
 	// start: the store clone's status and the repo's config listing.
 	jShapeWarmGits = 2
@@ -142,6 +176,16 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		}
 	}
 
+	// cpuWithin holds a check's CPU time (user and system, its git
+	// children included) under bar: what a slower laptop pays as wall
+	// time for the same work, where this machine's wall time says little
+	// (H-381: 0.5 s here, 10.9 s on a laptop)
+	cpuWithin := func(what string, cpu, bar time.Duration) {
+		t.Helper()
+		if bar = testtime.SpeedBar(bar); cpu > bar {
+			t.Errorf("%s spent %s of CPU on a store of %d commits and %d layer refs, want under %s", what, cpu, jShapeCommits, jShapeLayers+jShapeTrash, bar)
+		}
+	}
 	withinFull := func(what string, took time.Duration) {
 		t.Helper()
 		if bar := testtime.SpeedBar(jShapeFullBudget); took > bar {
@@ -196,10 +240,11 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		store = &teamharness.Clone{A: lap.Actor, Dir: filepath.Dir(filepath.Dir(filepath.Dir(seeds["client01"])))}
 	})
 
-	w.Step("day2/years-of-history-and-220-branch-layers-arrive", func() {
+	w.Step("day2/years-of-history-and-branch-layers-arrive", func() {
 		jShapeHistory(t, store.Dir, seeds)
 		store.Git("reset", "-q", "--hard", "main")
 		store.Git("push", "-q", "origin", "main", "+refs/lore/layer/*:refs/lore/layer/*", "+refs/lore/layer-trash/*:refs/lore/layer-trash/*")
+		jShapeTopUp(t, notes.Dir)
 		lap.LoreIn(shop, "sync").OK(t)
 		if n := strings.Count(store.Git("for-each-ref", "refs/lore/"), "\n") + 1; n < jShapeLayers+jShapeTrash {
 			t.Fatalf("the store clone holds %d layer refs, want %d", n, jShapeLayers+jShapeTrash)
@@ -283,6 +328,9 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 		r.OK(t)
 		withinFull("the first lore check leaks --commit-msg with an empty leak index cache", full)
 		wantFullBuild(line, "no kept index")
+		// H-381: and its CPU, git's included (a laptop pays it as wall time)
+		cpuWithin("the first lore check leaks --commit-msg with an empty leak index cache", r.CPU, jShapeFullCPU)
+		fullCPU := r.CPU
 
 		// the same build with git itself reading (where the in-process
 		// reader declines): the notes come from one listing of the clone,
@@ -323,8 +371,56 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 			t.Errorf("a check with git reading ran %d git calls naming folders of the store, want at most %d (one per store clone, not per folder):\n  %s",
 				len(perFolder), jShapeFolderCalls, strings.Join(perFolder, "\n  "))
 		}
-		t.Logf("H-376 git reading: %s, %d git processes", gitReading, gits)
-		t.Logf("H-374 full build of the leak index on %d commits, %d layer refs: %s (%s)", jShapeCommits, jShapeLayers+jShapeTrash, full, line)
+		cpuWithin("the first lore check leaks --commit-msg with an empty leak index cache, git reading", r.CPU, jShapeFullGitCPU)
+		t.Logf("H-376 git reading: %s, %s CPU, %d git processes", gitReading, r.CPU, gits)
+		t.Logf("H-374 full build of the leak index on %d commits, %d layer refs: %s, %s CPU (%s)", jShapeCommits, jShapeLayers+jShapeTrash, full, fullCPU, line)
+	})
+
+	// H-381 (devco:D-1117): right after an upgrade every kept file named
+	// for the old binary is stale (the store history checks, the folder
+	// caches; the leak index too until devco:D-1126 keyed it to its own
+	// format, so this step empties it), and the first check paid for all
+	// of them: 10.9 s on a laptop (6.8 s with only the leak index emptied)
+	// while this machine took 0.5 s. Wall time here says little about a
+	// laptop, so the step also holds the check's CPU time (its git
+	// children included) and its git processes, in both git modes.
+	w.Step("day3/the-first-check-after-an-upgrade-stays-within-3s", func() {
+		for _, gitReading := range []bool{false, true} {
+			jShapeUpgrade(t, w)
+			if err := os.RemoveAll(lap.LorePath("cache", "leakindex")); err != nil {
+				t.Fatal(err)
+			}
+			if gitReading {
+				lap.SetEnv(jShapeGitFastEnv, "0")
+			}
+			replay := filepath.Join(store.Dir, ".git", jShapeReplayFile)
+			kept, kerr := os.Stat(replay)
+			if kerr != nil {
+				t.Fatalf("the store clone keeps no replay of its history before the upgrade: %v", kerr)
+			}
+			r, took, line := traceCheck(fmt.Sprintf("Fix the checkout page after the upgrade (git reading %v)", gitReading))
+			lap.SetEnv(jShapeGitFastEnv, "")
+			r.OK(t)
+			wantFullBuild(line, "no kept index")
+			what := fmt.Sprintf("the first lore check leaks --commit-msg after an upgrade (git reading %v)", gitReading)
+			// H-384 (devco:D-1122): the hook reads with the replay the
+			// earlier lore kept; it replays no history and writes no replay
+			if m := jShapeReplaysRe.FindStringSubmatch(r.Stderr); m == nil || m[1] != "0" {
+				t.Errorf("%s replayed the store's whole history (want none, the earlier lore's replay is kept): %v", what, m)
+			}
+			if now, err := os.Stat(replay); err != nil || !now.ModTime().Equal(kept.ModTime()) {
+				t.Errorf("%s wrote the store clone's replay file (%v)", what, err)
+			}
+			withinFull(what, took)
+			cpuWithin(what, r.CPU, jShapeUpgradeCPU)
+			if limit := map[bool]int{false: jShapeUpgradeGits, true: jShapeUpgradeFallbackGits}[gitReading]; gits > limit {
+				t.Errorf("%s started %d git processes, want at most %d", what, gits, limit)
+			}
+			t.Logf("H-381 first check after an upgrade (git reading %v): %s wall, %s CPU, %d git processes", gitReading, took, r.CPU, gits)
+			if os.Getenv("LORE_JOURNEY_GITLOG") != "" {
+				t.Logf("stderr:\n%s", r.Stderr)
+			}
+		}
 	})
 
 	// H-376 (devco:D-1112): a laptop that reaches the store through an ssh
@@ -368,22 +464,30 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 				t.Fatalf("%s the leak index was built again (%s), so the next check proves nothing", when, line)
 			}
 		}
+		// devco:D-1126 (hunt H-388): only a change that alters what every
+		// row indexes (a metadata key), how the store is read (a policy) or
+		// a text allow builds in full; a team of the roster is no text of
+		// the index, so the kept index follows it
 		for _, c := range []struct {
 			what string
 			args []string
+			full bool
 		}{
-			{"a policy row", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--to", jShapeOrg + "/client05", "--yes"}},
-			{"a metadata key row", []string{"meta", "add", "--name", "release_window", "--type", "text", "--to", jShapeOrg + "/client06", "--yes"}},
-			{"a text allow", []string{"leaks", "allow", "--from-refusal", "--reason", "the gate rota is posted at the gate"}},
-			{"a team of the roster", []string{"team", "add", "--handle", "@ops", "--name", "Ops", "--yes"}},
+			{"a policy row", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--to", jShapeOrg + "/client05", "--yes"}, true},
+			{"a metadata key row", []string{"meta", "add", "--name", "release_window", "--type", "text", "--to", jShapeOrg + "/client06", "--yes"}, true},
+			{"a text allow", []string{"leaks", "allow", "--from-refusal", "--reason", "the gate rota is posted at the gate"}, true},
+			{"a team of the roster", []string{"team", "add", "--handle", "@ops", "--name", "Ops", "--yes"}, false},
 		} {
 			kept("before " + c.what + " changes")
 			lap.LoreIn(shop, c.args...).OK(t)
 			r, took, line := traceCheck("Fix the checkout page after " + c.what)
 			r.OK(t)
 			withinFull("lore check leaks --commit-msg after "+c.what+" changed", took)
-			if !strings.HasPrefix(line, "full build") {
+			switch built := strings.HasPrefix(line, "full build"); {
+			case c.full && !built:
 				t.Errorf("after %s changed the leak index was not built again: %s", c.what, line)
+			case !c.full && built:
+				t.Errorf("after %s changed the leak index was built in full, want it kept or updated: %s", c.what, line)
 			}
 		}
 		r, _ = check("Note: " + secret) // allowed above
@@ -463,6 +567,14 @@ func TestJourneyLeakCheckRealShapeStaysFast(t *testing.T) {
 	})
 }
 
+// jShapeReplaysRe finds the commit check's LORE_TRACE count of the
+// whole-history replays of a store it ran (H-384: none after an upgrade).
+var jShapeReplaysRe = regexp.MustCompile(`trace: store history: (\d+) whole-history replays`)
+
+// jShapeReplayFile is the replay of its history a store clone keeps in
+// its git folder (the git backend's authorityFile).
+const jShapeReplayFile = "lore-authority.gob"
+
 // jShapeTraceRe finds the leak index's LORE_TRACE line (wire leakTrace).
 var jShapeTraceRe = regexp.MustCompile(`trace: leak index: ([^\n]*)`)
 
@@ -481,87 +593,90 @@ func jShapeRow(seed, seedFile, id, seedBody, body string) string {
 	return strings.ReplaceAll(strings.Replace(seed, seedBody, body, 1), old, id)
 }
 
-// jShapeHistory writes, with one git fast-import into the store clone at
-// dir, jShapeCommits commits on main (each a new note in one folder, every
-// tenth an edit of an earlier one) and the layer refs a busy store has:
-// jShapeLayers open layers and jShapeTrash trashed ones, each one commit
-// on top of main that changes a note of its folder, with real trailers.
+// jShapeHistory writes the history of real shape A (tests/realshape,
+// devco:D-1124) into the store clone at dir with one git fast-import: its
+// exact commits and rows over the jShapeFolders seed folders, its big
+// commits (217, 392 and 971 files), agent-signed commits, and its open and
+// trashed layer refs, each one commit on top of main with real trailers.
+// The hand-made history this replaced had one-row commits only, more
+// layers and no agent commits (H-386: each hand-made shape missed what a
+// laptop's store had).
 func jShapeHistory(t *testing.T, dir string, seeds map[string]string) {
 	t.Helper()
-	folders := make([]string, 0, len(seeds))
-	for i := 1; i <= jShapeFolders; i++ {
-		folders = append(folders, fmt.Sprintf("client%02d", i))
+	s := realshape.A
+	if jShapeFolders != s.Folders || jShapeCommits != s.Commits || jShapeLayers+jShapeTrash != s.LayerRefs || jShapeLayers != s.OpenLayers() {
+		t.Fatalf("the jShape constants no longer match real shape A: %+v", s)
 	}
-	tpl := map[string]string{}
-	for _, f := range folders {
+	ctx := context.Background()
+	env := jShapeGitEnv()
+	rows, err := realshape.RowCounts(ctx, dir, env, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base realshape.Base
+	for _, n := range rows {
+		base.Rows += n
+	}
+	rev := exec.Command("git", "-C", dir, "rev-list", "--count", "main")
+	rev.Env = env
+	out, err := rev.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Commits, err = strconv.Atoi(strings.TrimSpace(string(out))); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := realshape.MakePlan(s, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := seeds["client01"]
+	in := realshape.Input{Branch: "main", Admin: realshape.Person{Name: "Ada Lund", Email: "ada@acme.example"}, Tool: "codex",
+		Repos: []string{"github.com/acme-co/app", "github.com/acme-co/web", "github.com/acme-co/api"},
+		End:   time.Now().Add(-time.Hour), SeedUpdated: jRSSeedUpdated(t, first)}
+	for i := 1; i <= jShapeFolders; i++ {
+		f := fmt.Sprintf("client%02d", i)
 		b, err := os.ReadFile(seeds[f])
 		if err != nil {
 			t.Fatal(err)
 		}
-		tpl[f] = string(b)
+		in.Folders = append(in.Folders, realshape.Folder{Name: f, SeedID: strings.TrimSuffix(filepath.Base(seeds[f]), ".json"),
+			SeedBody: "seed note of folder " + f + " about the quarterly plan", Seed: string(b), Table: filepath.Base(filepath.Dir(seeds[f]))})
 	}
-	cmd := exec.Command("git", "-C", dir, "fast-import", "--quiet", "--done")
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	in, err := cmd.StdinPipe()
+	start := time.Now()
+	if _, err := realshape.Import(ctx, dir, env, plan, in); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("real shape A history generated and imported in %s", time.Since(start).Round(time.Millisecond))
+}
+
+// jShapeGitEnv is the environment git runs in for the generator: no
+// config of the machine or of the person running the tests is read.
+func jShapeGitEnv() []string {
+	return append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+}
+
+// jShapeTopUp brings the store's remote to real shape A's remote refs
+// (layers, signals and live refs, and old store branches nobody writes).
+func jShapeTopUp(t *testing.T, remote string) {
+	t.Helper()
+	if err := realshape.TopUpRefs(context.Background(), remote, jShapeGitEnv(), "main", realshape.A.RemoteRefs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// jShapeUpgrade installs the lore under test again at a new path, with a
+// new modification time, and runs w on it: what an upgrade leaves behind
+// (every file kept for the old binary is stale, the leak index included).
+func jShapeUpgrade(t *testing.T, w *World) {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "lore")
+	raw, err := os.ReadFile(loreBin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	if err := os.WriteFile(bin, raw, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bw := bufio.NewWriterSize(in, 1<<20)
-	at := time.Now().Add(-jShapeCommits * 3 * time.Minute).Unix()
-	rowAt := func(f string, n int, text string) (string, string) {
-		seedFile := filepath.Base(seeds[f])
-		seed := strings.TrimSuffix(seedFile, ".json")
-		id := fmt.Sprintf("%s%012x", seed[:len(seed)-12], 0x100000+n)
-		path := f + "/memories/" + id + ".json"
-		return path, jShapeRow(tpl[f], seedFile, id, "seed note of folder "+f+" about the quarterly plan", text)
-	}
-	commit := func(ref, from, subject string, files map[string]string) {
-		fmt.Fprintf(bw, "commit %s\nauthor Ada Lund <ada@acme.example> %d +0000\ncommitter Ada Lund <ada@acme.example> %d +0000\ndata %d\n%s\n", ref, at, at, len(subject), subject)
-		if from != "" {
-			fmt.Fprintf(bw, "from %s\n", from)
-		}
-		for p, body := range files {
-			fmt.Fprintf(bw, "M 100644 inline %s\ndata %d\n%s\n", p, len(body), body)
-		}
-		at += 180
-	}
-	first := true
-	for i := range jShapeCommits {
-		from := ""
-		if first {
-			from = "refs/heads/main^0"
-			first = false
-		}
-		n, verb := i, "add"
-		if i%10 == 9 {
-			n, verb = i/2, "edit" // an edit of an earlier note
-		}
-		f := folders[n%len(folders)]
-		p, body := rowAt(f, n, fmt.Sprintf("imported note %d: the nightly billing worker retries the export queue before deploy %d of %s (rev %d)", n, n, f, i))
-		commit("refs/heads/main", from, "lore: memory "+verb, map[string]string{p: body})
-	}
-	repoKeys := []string{branchlayer.RepoKey("github.com/acme-co/app"), branchlayer.RepoKey("github.com/acme-co/web"), branchlayer.RepoKey("github.com/acme-co/api")}
-	for j := range jShapeLayers + jShapeTrash {
-		f := folders[j%len(folders)]
-		key := branchlayer.Key{StoreBranch: "main", Folder: f, RepoKey: repoKeys[j%len(repoKeys)], Branch: fmt.Sprintf("feat/change-%03d", j)}
-		ref := key.Ref()
-		if j >= jShapeLayers {
-			ref = key.TrashRef(time.Unix(at, 0))
-		}
-		facts := branchlayer.Facts{Repo: "github.com/acme-co/app", Folder: f, Branch: key.Branch, BaseBranch: "main", Started: time.Unix(at, 0)}
-		p, body := rowAt(f, 900000+j, fmt.Sprintf("layer note %d of branch %s", j, key.Branch))
-		commit(ref, "refs/heads/main", "lore: memory add\n\n"+facts.Trailers(), map[string]string{p: body})
-	}
-	fmt.Fprint(bw, "done\n")
-	if err := bw.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	_ = in.Close()
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("git fast-import: %v: %s", err, stderr.String())
-	}
+	w.Bin = bin
 }

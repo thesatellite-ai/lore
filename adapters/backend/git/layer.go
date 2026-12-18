@@ -21,6 +21,7 @@ package git
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -122,9 +123,10 @@ func (b *Backend) LayerOpen(ctx context.Context, key branchlayer.Key) (Layer, er
 	return b.fillFacts(ctx, l)
 }
 
-// fillFacts reads the tip's trailers (facts and base).
+// fillFacts reads the tip's trailers (facts and base). A commit's message
+// never changes, so it is read once per clone and commit (layerMessage).
 func (b *Backend) fillFacts(ctx context.Context, l Layer) (Layer, error) {
-	msg, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "-1", "--format=%B", l.Tip}})
+	msg, err := b.layerMessage(ctx, l.Tip)
 	if err != nil {
 		return Layer{}, errs.Wrap(errs.Internal, "git: read the layer commit", err)
 	}
@@ -575,6 +577,9 @@ func (b *Backend) LayerList(ctx context.Context, repoKey string, trash bool) ([]
 		if err != nil {
 			return nil, err
 		}
+		if !l.Exists() {
+			continue // the ref names no commit (a broken ref git's own listing skips)
+		}
 		e, err := b.layerEntry(ctx, l)
 		if err != nil {
 			return nil, err
@@ -601,6 +606,9 @@ func (b *Backend) LayerList(ctx context.Context, repoKey string, trash bool) ([]
 		tip, err := b.resolve(ctx, b.work, ref)
 		if err != nil {
 			return nil, err
+		}
+		if tip == "" {
+			continue // the ref names no commit (a broken ref git's own listing skips)
 		}
 		l, err := b.fillFacts(ctx, Layer{Key: k, Tip: tip})
 		if err != nil {
@@ -629,8 +637,14 @@ func (b *Backend) layerEntry(ctx context.Context, l Layer) (LayerEntry, error) {
 	return e, nil
 }
 
-// listRefs lists the refs under the given prefixes, sorted.
+// listRefs lists the refs under the given prefixes, sorted: from the
+// clone's ref files when they can answer (RefsUnderFromFiles, no git
+// process: devco:D-1131), else `git for-each-ref`.
 func (b *Backend) listRefs(ctx context.Context, prefixes ...string) ([]string, error) {
+	if named, ok := RefsUnderFromFiles(b.work, prefixes...); ok {
+		refs := slices.Sorted(maps.Keys(named))
+		return refs, nil
+	}
 	args := append([]string{"for-each-ref", "--format=%(refname)"}, prefixes...)
 	out, err := b.git.run(ctx, call{dir: b.work, args: args})
 	if err != nil {
@@ -987,7 +1001,7 @@ func (b *Backend) LayerPush(ctx context.Context) (LayerPushReport, error) {
 // under refs/lore/layer/<prefix> (one folder, or the whole store branch).
 func (b *Backend) layerPushLocked(ctx context.Context, prefix string) (LayerPushReport, error) {
 	var rep LayerPushReport
-	refs, err := b.listRefs(ctx, branchlayer.RefPrefix+prefix)
+	refs, tips, err := b.layerTips(ctx, prefix)
 	if err != nil {
 		return rep, err
 	}
@@ -1011,11 +1025,11 @@ func (b *Backend) layerPushLocked(ctx context.Context, prefix string) (LayerPush
 		return c != "" && len(old) > 0 && b.onReplacedHistory(ctx, c, head, old)
 	}
 	for _, ref := range refs {
-		local, err := b.resolve(ctx, b.work, ref)
+		local, err := tips.commit(ctx, b, ref)
 		if err != nil {
 			return rep, err
 		}
-		remote, err := b.resolve(ctx, b.work, trackingOf(ref))
+		remote, err := tips.commit(ctx, b, trackingOf(ref))
 		if err != nil {
 			return rep, err
 		}
@@ -1103,6 +1117,56 @@ func (b *Backend) layerPushLocked(ctx context.Context, prefix string) (LayerPush
 		}
 	}
 	return rep, nil
+}
+
+// layerTipList is one listing of layer refs: each ref's object id and
+// type, as `git for-each-ref` printed them.
+type layerTipList map[string][2]string
+
+// layerTips lists the local layer refs under refs/lore/layer/<prefix>,
+// sorted, with the tips of those refs and of their fetched copies, in
+// ONE `git for-each-ref`.
+//
+// Why: lore sync pushes the layers of the whole store branch, and it
+// resolved each layer ref and its fetched copy with a `git rev-parse` of
+// its own: on a store with 65 layers and 21 folders, each folder's sync
+// one pass, that was ~2,700 git processes and ~6 s for a sync with nothing
+// to send, where git itself reads the clone (devco:D-1128, bug hunt H-390).
+func (b *Backend) layerTips(ctx context.Context, prefix string) ([]string, layerTipList, error) {
+	local := branchlayer.RefPrefix + prefix
+	fetched := LayerTrackingPrefix + prefix
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", local, fetched}})
+	if err != nil {
+		return nil, nil, errs.Wrap(errs.Internal, "git: list the layer refs", err)
+	}
+	tips := layerTipList{}
+	var refs []string
+	for l := range strings.SplitSeq(trimmed(out), "\n") {
+		f := strings.SplitN(l, " ", 3)
+		if len(f) != 3 {
+			continue
+		}
+		tips[f[2]] = [2]string{f[0], f[1]}
+		if strings.HasPrefix(f[2], local) {
+			refs = append(refs, f[2])
+		}
+	}
+	sort.Strings(refs)
+	return refs, tips, nil
+}
+
+// commit is ref's commit as b.resolve gives it: "" when the listing has
+// no such ref; a ref to another kind of object (never one lore wrote) is
+// resolved by git, which peels a tag to its commit.
+func (t layerTipList) commit(ctx context.Context, b *Backend, ref string) (string, error) {
+	tip, ok := t[ref]
+	switch {
+	case !ok:
+		return "", nil
+	case tip[1] == "commit":
+		return tip[0], nil
+	}
+	return b.resolve(ctx, b.work, ref)
 }
 
 // layerSentOver is the commit a layer push of local is counted over:

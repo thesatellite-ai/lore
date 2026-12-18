@@ -207,6 +207,12 @@ func (r *Runner) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller)
 		ctx = gitbackend.WithNoFetch(gitbackend.WithNoClone(ctx))
 	}
 	run := &Run{Entry: e, Decoder: d, Caller: c, ReadOnly: readOnly, Cmd: r.State.Cmd, Args: r.State.Args, DryRun: dryRunFlag(run0)}
+	if run.DryRun {
+		// H-407 (devco:D-1144): a dry run writes no file, the answers reads
+		// keep across commands included (git status, the authority replay,
+		// the scans): they stay in memory (adapters/backend/git/keepmem.go)
+		ctx = gitbackend.WithKeepInMemory(ctx)
+	}
 	// D7 (B2-20): `lore sync` in a repo lore 0.1.17 wrote and nobody
 	// migrated yet runs as a read: it changes no tracked file, so the
 	// admin's lore fix commit pulls cleanly here (wire/oldrowsread.go)

@@ -9,9 +9,11 @@ package journeys
 // Jan 30 never lists two January dates, and the trash names who deleted
 // rows and carries no spec id in its errors. A recurring task's next
 // instance (a hashed id) lists after the tasks made before it, never by its
-// id's digits (devco:D-460).
+// id's digits (devco:D-460), and the step makes them at distinct times, as a
+// person does, so the order never falls to the ids (devco:D-1137).
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -51,11 +53,56 @@ func TestJourneyRecurringKeepsTheClock(t *testing.T) {
 	})
 
 	w.Step("day1/next-instance-lists-in-creation-order", func() {
+		// Ana adds the tasks a minute apart, as a person does. The World's
+		// clock stands still between commands, so without w.Advance every
+		// row is created at the same instant, task list falls back to the
+		// ids for the tie, and the next instance's hashed id sorts before the
+		// clock-stamped ids of the tasks made before it about once in 160
+		// runs (devco:D-1137). createdAt below checks that premise, so the
+		// step cannot pass by luck again.
+		var made []string
 		for _, title := range []string{"write the notes", "book the room"} {
-			lap.LoreIn(repo, "task", "add", "--title", title).OK(t)
+			w.Advance(time.Minute)
+			made = append(made, id.FindString(lap.LoreIn(repo, "task", "add", "--title", title).OK(t).Stdout))
 		}
+		w.Advance(time.Minute)
 		out := lap.LoreIn(repo, "task", "add", "--title", "water the plants", "--recur", "every week").OK(t)
-		lap.LoreIn(repo, "task", "done", "--id", id.FindString(out.Stdout), "--no-lesson").OK(t)
+		w.Advance(time.Minute)
+		recurring := id.FindString(out.Stdout)
+		lap.LoreIn(repo, "task", "done", "--id", recurring, "--no-lesson").OK(t)
+		var listed struct {
+			Data []struct {
+				ID    string `json:"id"`
+				Title string `json:"title"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(lap.LoreIn(repo, "task", "list", "--json").OK(t).Stdout), &listed); err != nil {
+			t.Fatalf("task list --json: %v", err)
+		}
+		for _, r := range listed.Data {
+			if r.Title == "water the plants" && r.ID != recurring {
+				made = append(made, r.ID)
+			}
+		}
+		createdAt := func(tsk string) time.Time {
+			var shown struct {
+				Data struct {
+					CreatedAt time.Time `json:"created_at"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(lap.LoreIn(repo, "task", "show", "--id", tsk, "--json").OK(t).Stdout), &shown); err != nil {
+				t.Fatalf("task show --id %s --json: %v", tsk, err)
+			}
+			return shown.Data.CreatedAt
+		}
+		if len(made) != 3 {
+			t.Fatalf("want the two tasks and the next instance, got %q", made)
+		}
+		for i := 1; i < len(made); i++ {
+			if a, b := createdAt(made[i-1]), createdAt(made[i]); !a.Before(b) {
+				t.Errorf("the tasks were made a minute apart, but %s was created at %s and %s at %s: the list order would fall to the ids", made[i-1], a, made[i], b)
+			}
+		}
 		list := lap.LoreIn(repo, "task", "list").OK(t).Stdout
 		var order []string
 		for _, title := range []string{"write the notes", "book the room", "water the plants"} {

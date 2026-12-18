@@ -26,6 +26,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/thesatellite-ai/lore/adapters/lorehome"
 )
 
 // envGuardedHome marks a process whose HOME GuardHome already replaced: a
@@ -70,6 +72,9 @@ func GuardHome(prefix string) (finish func(code int) int) {
 		_ = os.Setenv(k, filepath.Join(canary, ".xdg", strings.ToLower(strings.TrimPrefix(k, "XDG_"))))
 	}
 	_ = os.Unsetenv("LORE_HOME")
+	// devco:D-1140: every lore this process starts refuses the account's own
+	// home too, even one a test handed the real HOME by mistake
+	_ = os.Setenv(lorehome.EnvRefuseRealHome, lorehome.RefuseOn)
 	_ = os.Setenv(envGuardedHome, canary)
 	return func(code int) int {
 		defer func() { _ = os.RemoveAll(canary) }()

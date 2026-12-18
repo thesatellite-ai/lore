@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -175,9 +176,9 @@ func TestAuthorityKeptOnDisk(t *testing.T) {
 	sameAuthority(t, again, fullReplay(t, b))
 }
 
-// TestAuthorityOnDiskOfAnotherLoreIsNotUsed: a replay file written by
-// another lore binary, or in another layout, is passed over (a new lore
-// may judge commits by new rules); a broken one too.
+// TestAuthorityOnDiskOfAnotherLoreIsNotUsed: a replay file written by a
+// lore of other rules (authorityRules), or in another layout, is passed
+// over (it may have judged commits by other rules); a broken one too.
 func TestAuthorityOnDiskOfAnotherLoreIsNotUsed(t *testing.T) {
 	o := newOrgTeam(t)
 	b := orgFolderClone(t, o.h.remote)
@@ -199,10 +200,10 @@ func TestAuthorityOnDiskOfAnotherLoreIsNotUsed(t *testing.T) {
 		t.Fatal("this lore's own replay file was not read back")
 	}
 	other := s
-	other.Binary = "another lore"
+	other.Binary = "rules " + strconv.Itoa(authorityRules+1)
 	write(other)
 	if b.loadAuthority() != nil {
-		t.Error("a replay file of another lore binary was used")
+		t.Error("a replay file of other rules was used")
 	}
 	old := s
 	old.Format = authorityFormat + 1

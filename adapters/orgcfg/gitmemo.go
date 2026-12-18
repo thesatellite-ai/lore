@@ -14,13 +14,23 @@ package orgcfg
 //	branch tips       kept with what the local and tracking refs hold (read
 //	                  from git's ref files): the tip, and the merge-base that
 //	                  picks it, are a function of those two ids
+//
+// devco:D-1128 (bug hunt H-390): the org file and roster reads of every
+// command (suggestionAt, the admin check's `git grep` of the roster) named
+// fixed content too, `cat-file -e`, `cat-file blob <blob id>`, `rev-parse
+// <commit>:<path>` and `grep … <commit> -- <paths>`, and ran ~7 git
+// processes each time, 5 times in one lore sync. They are immutable reads
+// now; a `git grep` that matched nothing (exit 1) is kept as that answer.
 
 import (
+	"errors"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/adapters/gitfast"
 )
 
 // gitMemoMaxBytes bounds the answer bytes runs keeps: every commit makes
@@ -42,7 +52,9 @@ var gitMemo = struct {
 	runs  map[string]string  // immutable read argv -> stdout
 	bytes int                // key and answer bytes held in runs
 	tips  map[string]tipMemo // dir NUL branch -> tip
-}{runs: map[string]string{}, tips: map[string]tipMemo{}}
+	// none are immutable `git grep` reads that matched nothing (exit 1)
+	none map[string]error
+}{runs: map[string]string{}, tips: map[string]tipMemo{}, none: map[string]error{}}
 
 // tipMemo is a branch tip with the ref-file fingerprint it was read under.
 type tipMemo struct {
@@ -60,11 +72,23 @@ func immutableRead(args []string) bool {
 	last := rest[len(rest)-1]
 	switch cmd {
 	case "cat-file":
-		if len(rest) != 2 || rest[0] != "blob" {
+		// `cat-file blob <commit>:<path>` or `cat-file blob <blob id>`;
+		// `cat-file -e <commit>:<path>` (kept when the file is there)
+		if len(rest) != 2 || (rest[0] != "blob" && rest[0] != "-e") {
 			return false
 		}
-		rev, _, ok := strings.Cut(last, ":")
-		return ok && fullOID(rev)
+		return fixedName(last, rest[0] == "blob")
+	case "rev-parse":
+		// `rev-parse [--verify --quiet] <commit>:<path>`
+		if len(rest) != 1 && !(len(rest) == 3 && rest[0] == "--verify" && rest[1] == "--quiet") {
+			return false
+		}
+		return fixedName(last, false)
+	case "grep":
+		// `grep <flags> <commit> -- <paths>`: no option reads a file of
+		// the work tree or the index once a commit is named
+		i := slices.Index(rest, "--")
+		return i > 0 && fullOID(rest[i-1]) && !slices.Contains(rest[:i], "--untracked") && !slices.Contains(rest[:i], "--cached")
 	case "ls-tree":
 		// `ls-tree … <commit>`, or `ls-tree … <commit> -- <paths>` (the
 		// folders' markers, listed by every links read: devco:D-1112)
@@ -74,6 +98,16 @@ func immutableRead(args []string) bool {
 		return fullOID(last)
 	}
 	return false
+}
+
+// fixedName reports whether name names fixed content: "<commit>:<path>"
+// with a full commit id, or (bare) a full object id itself.
+func fixedName(name string, bare bool) bool {
+	rev, p, ok := strings.Cut(name, ":")
+	if !ok {
+		return bare && fullOID(name)
+	}
+	return fullOID(rev) && p != ""
 }
 
 // fullOID reports whether s is a full sha1 or sha256 object id.
@@ -152,4 +186,38 @@ func keepTip(dir, branch, fp, tip string, ok bool) {
 	gitMemo.mu.Lock()
 	defer gitMemo.mu.Unlock()
 	gitMemo.tips[dir+"\x00"+branch] = tipMemo{fp: fp, tip: tip, ok: ok}
+}
+
+// memoNone returns the kept "matched nothing" answer of an immutable
+// `git grep` (ok=false: not held).
+func memoNone(args []string) (error, bool) {
+	gitMemo.mu.Lock()
+	defer gitMemo.mu.Unlock()
+	err, ok := gitMemo.none[memoKey(args)]
+	return err, ok
+}
+
+// keepNone keeps err, the exit-1 "matched nothing" of an immutable `git
+// grep`: the content it searched never changes. Bounded like runs.
+func keepNone(args []string, err error) {
+	if len(args) < 3 || args[2] != "grep" || !exitedWith(err, 1) {
+		return
+	}
+	gitMemo.mu.Lock()
+	defer gitMemo.mu.Unlock()
+	if len(gitMemo.none) > gitMemoMaxBytes/1024 {
+		clear(gitMemo.none)
+	}
+	gitMemo.none[memoKey(args)] = err
+}
+
+// exitedWith reports whether err is git's exit with status code, run as a
+// process or answered by gitfast.
+func exitedWith(err error, code int) bool {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode() == code
+	}
+	var fe *gitfast.ExitError
+	return errors.As(err, &fe) && fe.Code == code
 }

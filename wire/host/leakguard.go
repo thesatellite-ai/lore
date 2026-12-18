@@ -316,7 +316,7 @@ func (s *liveSession) sayGuardOff(ctx context.Context, dir string, missing []str
 	if found := s.unguardedLeaks(ctx); found != "" {
 		s.cmdNotice(ctx, found)
 	}
-	wire.MarkReadNotice(s.h.cfg.Home, readKey+guardNoticeSuffix, key)
+	wire.MarkReadNotice(ctx, s.h.cfg.Home, readKey+guardNoticeSuffix, key)
 }
 
 // unguardedLeaks scans the commits of HEAD that no remote-tracking ref

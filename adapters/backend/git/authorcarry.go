@@ -180,15 +180,13 @@ func (b *Backend) missingWriters(ctx context.Context, remote, tip string) ([]mis
 // actorsAt is the set of actor ids that have an actors row in commit's
 // tree, in any folder; some is false when the tree holds no actors row.
 func (b *Backend) actorsAt(ctx context.Context, commit string) (held map[string]bool, some bool, err error) {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", "--name-only", commit}})
+	files, err := b.actorFilesAt(ctx, commit)
 	if err != nil {
-		return nil, false, errs.Wrap(errs.Internal, "git: list the store's actors", err)
+		return nil, false, err
 	}
-	held = map[string]bool{}
-	for _, p := range strings.Split(string(out), "\x00") {
-		if isRowFile(p) && tableOfPath(p) == actorsTable {
-			held[strings.TrimSuffix(p[strings.LastIndex(p, "/")+1:], ".json")] = true
-		}
+	held = make(map[string]bool, len(files))
+	for id := range files {
+		held[id] = true
 	}
 	return held, len(held) > 0, nil
 }
@@ -529,9 +527,19 @@ const writerGrep = `"(created_by|updated_by|created_by_actor_id|updated_by_actor
 // OrphanWriters lists, by id, the actors the row files at the clone's HEAD
 // name as creator or last writer that have no actors row in any folder of
 // the store, for `lore doctor` (devco:D-1057). Empty for a store with no
-// actors rows, in repo mode and for an unborn clone. One git grep reads
-// every row, so a large store costs one process, not one read per row.
+// actors rows, in repo mode and for an unborn clone. It reads the whole
+// HEAD (one git grep, one ls-tree of the actors folders);
+// OrphanWritersKept reads only what changed since the last run.
 func (b *Backend) OrphanWriters(ctx context.Context) ([]OrphanWriter, error) {
+	return b.OrphanWritersKept(ctx, "")
+}
+
+// OrphanWritersKept is OrphanWriters with its counts kept in the file keep
+// (WriterScanFile; "" keeps nothing): a later run at the same HEAD reads no
+// row, one after a few commits only the row files they changed (bug hunt
+// H-385, devco:D-1123: the whole read was ~25 s and ~730 MB of git at 1M
+// commits, in every lore doctor).
+func (b *Backend) OrphanWritersKept(ctx context.Context, keep string) ([]OrphanWriter, error) {
 	if b.mode != modeClone {
 		return nil, nil
 	}
@@ -539,41 +547,20 @@ func (b *Backend) OrphanWriters(ctx context.Context) ([]OrphanWriter, error) {
 	if err != nil || h == "" {
 		return nil, err
 	}
-	held, some, err := b.actorsAt(ctx, h)
-	if err != nil || !some {
+	counts, err := b.writerCounts(ctx, h, keep)
+	if err != nil || len(counts.Actors) == 0 {
 		return nil, err
 	}
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"grep", "-z", "-o", "-E", "-e", writerGrep, h, "--", "*.json"}})
-	if err != nil {
-		if code, ran := exitCode(err); ran && code == 1 {
-			return nil, nil // git grep: no match
-		}
-		return nil, errs.Wrap(errs.Internal, "git: read the store's writers", err)
-	}
-	// each match is "<commit>:<path>\0<match>\n"
-	rows := map[string]map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		name, match, ok := strings.Cut(line, "\x00")
-		p := strings.TrimPrefix(name, h+":")
-		if !ok || !isRowFile(p) || tableOfPath(p) == actorsTable {
+	var list []OrphanWriter
+	for id, rows := range counts.Writers {
+		if counts.Actors[id] > 0 || reservedWriter(id) {
 			continue
 		}
-		id := strings.Trim(match[strings.LastIndex(match, ":")+1:], ` "`)
-		if held[id] || reservedWriter(id) {
-			continue
-		}
-		if rows[id] == nil {
-			rows[id] = map[string]bool{}
-		}
-		rows[id][p] = true
-	}
-	list := make([]OrphanWriter, 0, len(rows))
-	for id, paths := range rows {
 		p, _, _, lerr := b.lostActor(ctx, id)
 		if lerr != nil {
 			return nil, lerr
 		}
-		list = append(list, OrphanWriter{Actor: id, Rows: len(paths), InHistory: p != ""})
+		list = append(list, OrphanWriter{Actor: id, Rows: rows, InHistory: p != ""})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Actor < list[j].Actor })
 	return list, nil

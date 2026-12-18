@@ -109,7 +109,7 @@ func (d liveDoctor) Base(ctx context.Context, fix bool) (opsdoctor.Base, error) 
 	case errors.Is(s.blocked, live.ErrRemoteLiveGone):
 		warn(liveGoneText + "; live writes are stopped: " + liveGoneHint)
 	case s.blocked != nil:
-		warn("the remote live ref was deleted or rewritten; writes are stopped until `lore live restore`")
+		warn("the remote live ref was deleted or rewritten; live writes are stopped until `lore live restore` (" + liveStoppedOthersGoOn + ")")
 	}
 	now := s.clk.Now()
 	if at := live.FetchStamp(s.stateDir); !at.IsZero() {

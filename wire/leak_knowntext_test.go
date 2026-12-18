@@ -105,3 +105,53 @@ func TestKnownPassageIsNotNew(t *testing.T) {
 		t.Fatalf("an allow for another file must not hide the place: block %d known %d", len(b), len(k))
 	}
 }
+
+// TestKnownRosterAddressIsNotNew (devco:D-1121, hunt H-383): a roster
+// address (or an id) a file of a commit the remote has already holds is
+// let through, in any file including its own (a release cherry-pick of a
+// commit that edits a config line beside the address), named as already
+// on the remote; an address no such commit holds, one the remote holds
+// only in a file an allow let it into (D-906), one in lore's own
+// _meta.json (its fix is migrate run, D-705), and every address of a check
+// with no known commits still refuse. Break-verified: with the literal
+// case removed from splitKnownPassages the first check fails.
+func TestKnownRosterAddressIsNotNew(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const addr = "ada@acme.example"
+	gitT(t, dir, "init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, "deploy.yaml"), []byte("owner: Ada@Acme.example  # v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, dir, "add", ".")
+	gitT(t, dir, "-c", "user.name=Ann", "-c", "user.email=ann@example.test", "commit", "-q", "-m", "config")
+
+	const act = "act_00000000000000000000000000000001"
+	email := func(path, lit string) leakcheck.Finding {
+		return leakcheck.Finding{Rule: leakcheck.RuleID, Path: path, Line: 1, RowID: act, Hash: leakcheck.EmailHash(lit), Literal: lit,
+			Detail: leakcheck.DetailRosterEmail + "store acme/org"}
+	}
+	ctx := WithKnownText(context.Background(), dir, func() []string { return []string{"HEAD"} })
+	fs := []leakcheck.Finding{email("deploy.yaml", addr), email("notify.yaml", addr), email("notify.yaml", "bob@acme.example"), email(".lore/data/_meta.json", addr)}
+	block, known := splitKnownPassages(ctx, fs, nil)
+	if len(known) != 2 || known[0].Path != "deploy.yaml" || known[1].Path != "notify.yaml" || !known[0].Warn {
+		t.Fatalf("known = %+v, want the address in deploy.yaml and notify.yaml, as warnings", known)
+	}
+	if d := known[0].Detail; !strings.HasPrefix(d, leakcheck.DetailRosterEmail) || !strings.Contains(d, "already in deploy.yaml at ") || !strings.Contains(d, "shares nothing new") || strings.Contains(d, addr) {
+		t.Fatalf("detail %q does not name the file that holds the address (or names the address)", d)
+	}
+	if len(block) != 2 || block[0].Literal != "bob@acme.example" || block[1].Path != ".lore/data/_meta.json" {
+		t.Fatalf("block = %+v, want the new address and lore's own _meta.json", block)
+	}
+	if b, k := splitKnownPassages(context.Background(), fs, nil); len(b) != len(fs) || len(k) != 0 {
+		t.Fatalf("with no known commits every finding must refuse: block %d known %d", len(b), len(k))
+	}
+	allowed := []leakcheck.TextAllow{{ID: "sal_x", RowID: act, Hash: leakcheck.EmailHash(addr), Path: "deploy.yaml"}}
+	if b, k := splitKnownPassages(ctx, fs[1:2], allowed); len(b) != 1 || len(k) != 0 {
+		t.Fatalf("an address the remote holds only where an allow let it in passed in another file: block %d known %d", len(b), len(k))
+	}
+	id := leakcheck.Finding{Rule: leakcheck.RuleID, Path: "notes.md", Line: 1, RowID: act, Literal: act}
+	if b, _ := splitKnownPassages(ctx, []leakcheck.Finding{id}, nil); len(b) != 1 {
+		t.Fatalf("an id the remote does not hold passed: %+v", b)
+	}
+}

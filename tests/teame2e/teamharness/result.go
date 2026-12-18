@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Exit codes the spec fixes for coordination errors (LORE_TEAM_SPEC.md §1
@@ -42,6 +43,11 @@ type Result struct {
 	// e.g. `lore actor register` before it exists); empty otherwise. Every
 	// assertion on such a Result marks the test PENDING, never a pass.
 	Unbuilt string
+	// CPU is the user and system time the process spent, with the git
+	// and other children it waited for: what a slower laptop pays for the
+	// same work, where the wall time of this machine says little
+	// (devco:D-1117).
+	CPU time.Duration
 }
 
 // pendingIfUnbuilt stops the test as PENDING (or fails it with

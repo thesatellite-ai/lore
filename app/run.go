@@ -95,6 +95,11 @@ func Main(opts ...Option) {
 	// expected the release version: every call of a released lore was
 	// declined as another lore binary and ran one-shot.
 	applyOptions(opts)
+	// devco:D-1140: under LORE_REFUSE_REAL_HOME=1 nothing below runs in the
+	// account's own home: not the read server, not the session-end hook.
+	if err := refuseRealHome(); err != nil {
+		os.Exit(printHostError(err))
+	}
 	if len(os.Args) == 2 && os.Args[1] == readServerWord {
 		os.Exit(serveReads()) // readserver.go: the local read server the CLI started (D-833)
 	}
@@ -158,15 +163,23 @@ func run(ctx context.Context, args []string) (code int) {
 	}()
 	// One gitfast Session per process (devco:D-418): every git runner asks
 	// it first, so repeated repository reads start no git process.
+	if err := refuseRealHome(); err != nil { // home.go (devco:D-1140): a test or script that forgot its own HOME
+		return printHostError(err)
+	}
 	fast := gitfast.New()
 	defer fast.Close()
 	if home, herr := lorehome.Resolve(); herr == nil {
 		fast.SetCacheDir(filepath.Join(home.Dir, "cache")) // kept answers live in the lore home, never in a repo
 	}
+	if dryRunArgs(args) {
+		fast.KeepInMemory() // dryrunkeep.go: a --dry-run writes no kept git answer under the lore home (H-407)
+	}
 	ctx = gitfast.With(ctx, fast)
-	ctx = withCacheBuildPace(ctx, os.Getenv) // gcbuild.go: a cache built from nothing collects in proportion to what it keeps (H-284)
-	defer gitfast.Install(fast)()            // callers that start from context.Background()
-	if err := refuseRoot(); err != nil {     // guard.go: E_ROOT_REFUSED unless LORE_ALLOW_ROOT=1
+	// gcbuild.go: a cache built from nothing collects in proportion to what
+	// it keeps (H-284), with progress lines on a terminal (H-403)
+	ctx = withCacheBuildPace(ctx, os.Getenv, newBuildProgress(os.Stderr))
+	defer gitfast.Install(fast)()        // callers that start from context.Background()
+	if err := refuseRoot(); err != nil { // guard.go: E_ROOT_REFUSED unless LORE_ALLOW_ROOT=1
 		return printHostError(err)
 	}
 	if err := refuseRelativeHome(); err != nil { // home.go: E_INVALID_INPUT for a relative HOME (E-GAPS-1 S2)
@@ -175,10 +188,11 @@ func run(ctx context.Context, args []string) (code int) {
 	if _, err := lorehome.Resolve(); err != nil { // E_INVALID_INPUT for an empty, relative or ~ LORE_HOME
 		return printHostError(err)
 	}
-	defer offlineFixDryRun(args)() // fixoffline.go: lore fix --dry-run reaches no remote (owner bug 14) and writes nothing
-	capDoctorProcs(args)           // doctorprocs.go: doctor runs on at most min(4, CPUs) cores
-	paceDoctorGC(args, os.Getenv)  // doctorprocs.go: doctor collects at the Go default pace under a soft memory limit (H-277, H-278)
-	cleanOldBinary()               // winold.go: an upgrade's lore.exe.old, on Windows (8.3)
+	defer offlineFixDryRun(args)()   // fixoffline.go: lore fix --dry-run reaches no remote (owner bug 14) and writes nothing
+	defer keepDryRunInMemory(args)() // dryrunkeep.go: a --dry-run writes no kept answer under the lore home (H-407)
+	capDoctorProcs(args)             // doctorprocs.go: doctor runs on at most min(4, CPUs) cores
+	paceDoctorGC(args, os.Getenv)    // doctorprocs.go: doctor collects at the Go default pace under a soft memory limit (H-277, H-278)
+	cleanOldBinary()                 // winold.go: an upgrade's lore.exe.old, on Windows (8.3)
 	// `lore init --path <path>` runs the whole command in that folder (initpath.go).
 	if p, rest, ok := initPathArg(args); ok {
 		if err := enterInitDir(p); err != nil {

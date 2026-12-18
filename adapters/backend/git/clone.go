@@ -191,6 +191,7 @@ func OpenClone(ctx context.Context, remote, dir, folder string, o store.OpenOpti
 	// chosen once the clone exists (a first open just made it): a person's
 	// own clone keeps its replay in the lore home (devco:D-812)
 	b.keepAuthorityAt(authorityFileFor(dir, o.Home, cfg.own))
+	b.statusAt = statusFileFor(dir, o.Home)
 	if b.root, err = rowfs.Open(dir, append(lockOpts, rowfs.WithClock(cfg.now))...); err != nil {
 		return nil, err
 	}
@@ -242,6 +243,7 @@ const rowfsLockMode = 0o600
 func openCloneReadOnly(ctx context.Context, cfg config, bin, remote, dir, folder string, o store.OpenOptions, lockOpts []rowfs.Option, denied error) (*Backend, error) {
 	b := &Backend{cfg: cfg, git: runner{bin: bin, owned: true}, mode: modeClone, readOnly: true, unwritable: true, work: dir}
 	b.keepAuthorityAt(authorityFileFor(dir, o.Home, true)) // lore may not write this clone (devco:D-812)
+	b.statusAt = statusFileFor(dir, o.Home)
 	b.git.remote = remote
 	b.readOnlyErr = unwritableErr(dir, o.Home, denied)
 	b.handPending, b.identityRemote = true, remote // set up by the first write lore may make
@@ -327,23 +329,27 @@ func (b *Backend) setup(ctx context.Context, remote string) error {
 	} else if err := b.ensureRemote(ctx, remote); err != nil {
 		return err
 	}
-	if fresh || GitSetUp(ctx) {
+	// devco:D-1128: a setup or sync run sets each clone up once, not once
+	// per folder of it (handgit.go gitSetUpRun)
+	run, key := setUpRunOf(ctx), b.setUpKey(remote, true)
+	switch {
+	case !fresh && run.has(key):
+		// another folder of this clone set it up earlier in this run
+	case fresh || GitSetUp(ctx):
 		// the clone lore makes now gets its hook and driver with it (D-534,
 		// owner use pass weak 10), whichever command made it: it is lore's
 		// own folder, created at this moment; a read never sets up a clone
-		// that already exists (owner bug 6)
+		// that already exists (owner bug 6). Its identity too: the clone
+		// lore makes now, or an explicit setup or sync.
 		if err := b.ensureHandGit(ctx); err != nil {
 			return err
 		}
-	} else {
-		b.handPending = true // a read sets nothing up (owner bug 6); the first write does
-	}
-	if fresh || GitSetUp(ctx) {
-		// the clone lore makes now, or an explicit setup or sync
 		if err := b.ensureCloneIdentity(ctx, remote); err != nil {
 			return err
 		}
-	} else {
+		run.mark(key)
+	default:
+		b.handPending = true      // a read sets nothing up (owner bug 6); the first write does
 		b.identityRemote = remote // a read writes no identity (owner bug 6); the first write does
 	}
 	branch, err := b.headBranch(ctx) // once per clone while HEAD is the same (clonereads.go)
@@ -882,10 +888,43 @@ func (b *Backend) OpenFetchFresh(ctx context.Context) bool { return b.openFetchF
 func (b *Backend) pushed() { b.openScope.Store(nil) }
 
 // resolve returns the commit a ref names, "" when it does not exist.
+//
+// devco:D-1128 (bug hunt H-390): a full ref name of the clone is read from
+// its ref files first (RefFromFiles): a ref that is not there names
+// nothing, and a tip the clone already knows names a commit is that
+// commit, with no git process. Every folder of a store asks for the same
+// tracking and branch tips; where git itself reads that was a `git
+// rev-parse` each time.
 func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) {
 	own := dir == b.work && isOID(ref)
 	if own && b.knownCommit(ref) {
 		return ref, nil // a commit id stays one (clonereads.go): asked once per clone, not per folder
+	}
+	if own {
+		// readers asking the same id at once share one git (H-401)
+		wait, done := b.askCommit(ref)
+		if wait != nil {
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			if b.knownCommit(ref) {
+				return ref, nil
+			}
+		} else {
+			defer done()
+		}
+	}
+	fileTip, fromFiles := "", false
+	if dir == b.work && strings.HasPrefix(ref, "refs/") {
+		fileTip, fromFiles = RefFromFiles(dir, ref)
+		switch {
+		case fromFiles && fileTip == "":
+			return "", nil // no such ref
+		case fromFiles && b.knownCommit(fileTip):
+			return fileTip, nil
+		}
 	}
 	out, err := b.git.run(ctx, call{dir: dir, args: []string{"rev-parse", "--verify", "--quiet", ref + "^{commit}"}})
 	if err != nil {
@@ -895,8 +934,8 @@ func (b *Backend) resolve(ctx context.Context, dir, ref string) (string, error) 
 		return "", err
 	}
 	id := trimmed(out)
-	if own && id == ref {
-		b.keepCommitID(id)
+	if (own && id == ref) || (fromFiles && id == fileTip) {
+		b.keepCommitID(id) // the ref's own object is a commit
 	}
 	return id, nil
 }
@@ -1129,23 +1168,81 @@ func (b *Backend) readCommits(ctx context.Context, cursor store.Cursor) ([]store
 		}
 		hidden = tombs
 	}
-	blobs, err := b.readBlobs(ctx, names)
+	// a full or table read takes each row file the row mirror holds under
+	// its blob id from the mirror, and reads and decodes only the others
+	// (mirrorRows, devco:D-1130)
+	var mirrored mirroredRead
+	toRead := names
+	if from == "" {
+		mirrored = b.mirrorRows(ctx, h, names, rels, roots)
+		if len(mirrored.rows) > 0 {
+			toRead = make([]string, 0, len(names)-len(mirrored.rows))
+			for _, name := range names {
+				if _, ok := mirrored.rows[name]; !ok {
+					toRead = append(toRead, name)
+				}
+			}
+		}
+	}
+	blobs, err := b.readBlobs(ctx, toRead)
 	if err != nil {
 		return nil, "", err
 	}
 	heldDone()
-	rows := make([]store.Row, 0, len(blobs)+len(hidden))
+	if from == "" && !hinted {
+		// lore doctor's writer counts take this folder's row files from
+		// here, not from a grep of the whole clone (devco:D-1134)
+		b.tapWriters(h, pathspecs, paths, blobs)
+	}
+	rows := make([]store.Row, 0, len(blobs)+len(mirrored.rows)+len(hidden))
 	rows = append(rows, hidden...)
+	var keep []store.MirrorEntry
+	tapOld := from == "" && !hinted
+	var old map[string]row.Table // name ─▶ the table of a row OldRows counts (tapOld)
 	for _, name := range names {
+		if r, ok := mirrored.rows[name]; ok {
+			if tapOld {
+				if t := rowfs.OldRowTable(rels[name], r.Doc, row.FormatVersion); t != "" {
+					old = oldNoted(old, name, t)
+				}
+			}
+			rows = append(rows, auth.creditRow(roots[name], r))
+			continue
+		}
 		doc, ok := blobs[name]
 		if !ok || len(doc) > rowfs.MaxFileSize {
 			continue
 		}
-		r, derr := rowfs.DecodeRowFile(rels[name], doc)
+		r, rr, derr := rowfs.DecodeRowFileRow(rels[name], doc)
 		if derr != nil {
 			continue // reported by Problems
 		}
+		if tapOld && rr.SourceVersion < row.FormatVersion {
+			// a decoded row's SourceVersion is the "_v" it declares: only
+			// a row below the format is looked at again, as OldRows does
+			if t := rowfs.OldRowTable(rels[name], doc, row.FormatVersion); t != "" {
+				old = oldNoted(old, name, t)
+			}
+		}
+		if blob := mirrored.blobOf[name]; blob != "" {
+			keep = append(keep, store.MirrorEntry{Path: rels[name], Blob: blob, Row: r})
+		}
 		rows = append(rows, auth.creditRow(roots[name], r)) // C35: the committer named as the writer
+	}
+	if mirrored.m != nil {
+		_ = mirrored.m.Keep(ctx, keep) // best effort: a read-only cache keeps nothing, the next read decodes again
+	}
+	if tapOld {
+		// lore doctor's old-row counts of an unattached folder take its
+		// row files from here, not from disk again (oldrowstap.go,
+		// devco:D-1135)
+		b.tapOldRows(h, paths, func(name string) bool {
+			if _, ok := mirrored.rows[name]; ok {
+				return true
+			}
+			_, ok := blobs[name]
+			return ok
+		}, old)
 	}
 	if hinted {
 		b.keepTables(h, tables, rows, store.SharedDocs(ctx))

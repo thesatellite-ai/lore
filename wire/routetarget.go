@@ -21,7 +21,7 @@ func (a *App) DefaultTargetOf(ctx context.Context, table row.Table) (store.Sourc
 	if a.opts.DefaultTarget == nil && !a.convertedModeBRepo(ctx) {
 		return "", nil
 	}
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the policy rows are read from the row files (writeQuery)
 	if err != nil {
 		return "", err
 	}

@@ -115,6 +115,18 @@ func TestLeakFullBuildReadsEachCloneOnce(t *testing.T) {
 	if len(clones.rows) < 2 || clones.stats.listed != 0 {
 		t.Errorf("the org's folders were not all read from their clone: read %v, %d store tables listed one by one", keysOf(clones.rows), clones.stats.listed)
 	}
+	// devco:D-1142 (bug hunt H-405): the clones are read at once and each
+	// clone's files a chunk at a time, decoded while git reads the next;
+	// one file per chunk indexes the same as one chunk for all
+	defer func(old int) { leakReadChunk = old }(leakReadChunk)
+	leakReadChunk = 1
+	chunked := newLeakCloneReader(app, snapOf())
+	if chunkRows, chunkAllows := read(chunked); !reflect.DeepEqual(chunkRows, wantRows) || !reflect.DeepEqual(chunkAllows, wantAllows) {
+		t.Errorf("the index read a file per chunk differs from the engine's lists:\n got %+v\nwant %+v", chunkRows, wantRows)
+	}
+	if chunked.stats != clones.stats {
+		t.Errorf("read a file per chunk: %+v, want what one chunk read: %+v", chunked.stats, clones.stats)
+	}
 
 	b, err := os.ReadFile(file)
 	if err != nil {

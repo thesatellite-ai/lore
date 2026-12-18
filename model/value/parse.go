@@ -110,13 +110,17 @@ func Infer(raw []byte) (Value, error) {
 // canon.Inspect or canon.MembersInspected (p must be raw's result), so a
 // row decode parses each field once (BUG-TIME-BENCH).
 func InferInspected(raw []byte, p canon.Parsed) (Value, error) {
+	// devco:D-1142 (bug hunt H-405): a scalar is built from the parse the
+	// caller already made, never parsed again: p.Compact is a number's or a
+	// bool's canonical literal (what Parse would compact raw to) and p.Str
+	// a string's text (what Parse would unmarshal raw to).
 	switch p.Kind {
 	case canon.KindString:
-		return Parse(KindText, raw)
+		return TextOf(p.Str)
 	case canon.KindNumber:
-		return Parse(KindNumber, raw)
+		return Number{lit: string(p.Compact)}, nil
 	case canon.KindBool:
-		return Parse(KindBool, raw)
+		return BoolOf(string(p.Compact) == "true"), nil
 	case canon.KindNull:
 		return Null{}, nil
 	case canon.KindObject:

@@ -315,6 +315,15 @@ func (st *state) pickUpThenSync(ctx context.Context, opts Options) error {
 		return nil
 	}
 	st.pickUpHandEdits(ctx, opts.Notice)
+	return st.syncStoreCaches(ctx)
+}
+
+// syncStoreCaches reads the cache of every store with a remote again, so
+// each store clone syncs per its push mode (pickUpThenSync).
+func (st *state) syncStoreCaches(ctx context.Context) error {
+	if os.Getenv(EnvGitHook) != "" {
+		return nil // lore's hook in a person's `git commit` (pickUpThenSync)
+	}
 	for _, name := range st.eng.Stores() {
 		if b := st.byName[name]; b == nil || !b.Capabilities().Remote {
 			continue

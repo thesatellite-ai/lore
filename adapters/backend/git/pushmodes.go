@@ -21,6 +21,7 @@ package git
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -142,11 +143,23 @@ func (b *Backend) Unpushed(ctx context.Context) (int, error) {
 	if err != nil || h == "" {
 		return 0, err
 	}
-	remote, err := b.resolve(ctx, b.work, trackingRefNS+b.branch)
+	remote, err := b.trackingTip(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return b.countCommits(ctx, remote, h)
+}
+
+// trackingTip is the commit of the clone's tracking ref of its branch, ""
+// when there is none. It is read from the clone's ref files when they can
+// answer (RefFromFiles), as head is: every folder of a store asks after a
+// sync whether commits wait, a `git rev-parse` each where git itself
+// reads (devco:D-1128, bug hunt H-390).
+func (b *Backend) trackingTip(ctx context.Context) (string, error) {
+	if oid, ok := RefFromFiles(b.work, trackingRefNS+b.branch); ok {
+		return oid, nil
+	}
+	return b.resolve(ctx, b.work, trackingRefNS+b.branch)
 }
 
 // Unpulled counts the commits the clone's tracking ref holds that its
@@ -160,7 +173,7 @@ func (b *Backend) Unpulled(ctx context.Context) (int, error) {
 	if b.mode == modeRepo {
 		return 0, nil
 	}
-	remote, err := b.resolve(ctx, b.work, trackingRefNS+b.branch)
+	remote, err := b.trackingTip(ctx)
 	if err != nil || remote == "" {
 		return 0, err
 	}
@@ -182,9 +195,14 @@ func (b *Backend) OldestUnpushed(ctx context.Context) (time.Time, error) {
 	if err != nil || h == "" {
 		return time.Time{}, err
 	}
-	remote, err := b.resolve(ctx, b.work, trackingRefNS+b.branch)
+	remote, err := b.trackingTip(ctx)
 	if err != nil {
 		return time.Time{}, err
+	}
+	// every folder of a store asks it (batchDue): read once per HEAD and
+	// tracking tip in a process (clonereads.go, devco:D-1130)
+	if t, ok := b.keptOldest(h, remote); ok {
+		return t, nil
 	}
 	// %at too: a batch commit a push squashed but could not send keeps its
 	// first write's author date (squashOnto)
@@ -206,6 +224,7 @@ func (b *Backend) OldestUnpushed(ctx context.Context) (time.Time, error) {
 			oldest = t
 		}
 	}
+	b.keepOldest(h, remote, oldest)
 	return oldest, nil
 }
 
@@ -234,6 +253,9 @@ func (b *Backend) commitsAfter(ctx context.Context, from, to string, after time.
 // countCommits counts commits reachable from to and not from from ("" =
 // every commit of to).
 func (b *Backend) countCommits(ctx context.Context, from, to string) (int, error) {
+	if from != "" && from == to {
+		return 0, nil // a commit holds no commit it does not hold (devco:D-1128: no git process)
+	}
 	args := []string{"rev-list", "--count", to}
 	if from != "" {
 		args = append(args, "^"+from)
@@ -760,11 +782,27 @@ func (b *Backend) recoverMerge(ctx context.Context) error {
 	if err := b.refusePersonGitOp(ctx, b.work); err != nil {
 		return err
 	}
+	if noMergeHead(b.work) {
+		b.clearOwnMerge(ctx)
+		return nil // no merge in progress: no MERGE_HEAD file (devco:D-1128, no git process)
+	}
 	if _, err := b.git.run(ctx, call{dir: b.work, args: []string{"rev-parse", "-q", "--verify", "MERGE_HEAD"}}); err != nil {
 		b.clearOwnMerge(ctx)
 		return nil // no merge in progress
 	}
 	return b.abortMerge(ctx)
+}
+
+// noMergeHead reports whether the clone at dir surely has no merge in
+// progress: a plain clone (its .git a folder) with no MERGE_HEAD file.
+// false when that cannot be told from the files (git is asked).
+func noMergeHead(dir string) bool {
+	gitDir := filepath.Join(dir, gitDirName)
+	if fi, err := os.Stat(gitDir); err != nil || !fi.IsDir() {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(gitDir, "MERGE_HEAD"))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // adoptEpoch handles a remote whose history was compacted (or a

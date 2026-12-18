@@ -33,6 +33,13 @@ func TestPathLoreOlder(t *testing.T) {
 		{"0.2.0", "0.1.99", false},
 		{"0.1.10", "0.1.9", false}, // numeric, not lexical
 		{"0.1.9", "0.1.10", true},
+		{"0.1.99", "0.1.100", true}, // the first three-digit patch (devco:D-1143)
+		{"0.1.100", "0.1.99", false},
+		{"0.1.100", "0.1.101", true},
+		{"0.1.101", "0.2.0", true},
+		{"0.1.100", "0.1.100", false},
+		{"0.1.100", "0.1.100-dev", false},
+		{"0.1.99", "0.1.100-3-gabc1234", true},
 		{"0.1.17", "dev", false},          // unstamped build: no claim
 		{"0.1.17", "", false},             // no version
 		{"0.1.17", "abc1234", false},      // bare hash

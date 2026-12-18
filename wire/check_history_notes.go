@@ -295,6 +295,9 @@ func historyNoteAllow(f leakcheck.Finding) string {
 		if rowNameAllowable(f) { // #261: a row id named on purpose
 			return "naming " + f.RowID + " there on purpose? " + leakAllowCmd(f, LeakWhereCommit)
 		}
+		if rosterEmailAllowable(f) { // devco:D-1121: an address meant to be there
+			return "an address meant to be there? " + leakAllowCmd(f, LeakWhereCommit)
+		}
 	}
 	return ""
 }

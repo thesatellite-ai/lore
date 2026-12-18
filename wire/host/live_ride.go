@@ -295,7 +295,11 @@ func (h *liveHost) prePush(ctx context.Context, stdin io.Reader, args []string) 
 	cwd, cerr := os.Getwd()
 	if cerr == nil {
 		top, _ := livePlace(cwd)
-		if repo, oerr := gitref.Open(ctx, top, h.git()); oerr == nil && !repo.Bare() {
+		// The three checks only read, and ask the same questions (does the
+		// remote's old tip exist here, is it an ancestor, what does the
+		// push send): one read cache answers each once (bug hunt H-401:
+		// `cat-file -e <old tip>^{commit}` ran six times per push).
+		if repo, oerr := gitref.Open(ctx, top, gitref.NewReadCache(h.git(), gitref.ForCheck())); oerr == nil && !repo.Bare() {
 			remote := ""
 			if len(args) > 0 {
 				remote = args[0]

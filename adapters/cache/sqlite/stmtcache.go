@@ -31,6 +31,9 @@ type txStmts struct {
 	// queued row by table, source and id (freshrow.go).
 	fts   map[string]*ftsQueue
 	ftsAt map[string]*ftsQueued
+	// side: a bulk fill's FTS writes of its routed tables go there
+	// (ftsside.go); nil writes them in place
+	side *ftsSide
 }
 
 // deletesRun counts the DELETE statements txExec ran and queriesRun the

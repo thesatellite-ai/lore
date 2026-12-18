@@ -33,10 +33,12 @@ package wire
 import (
 	"bytes"
 	"context"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
@@ -63,6 +65,9 @@ type leakCloneReader struct {
 	rows map[store.Source]map[row.Table][]row.Row
 	// stats counts what the build read (leakTrace).
 	stats leakBuildStats
+	// layerRefs are the layer refs the read went through, by clone folder,
+	// with the commit each named (layerReadRefs, devco:D-1126)
+	layerRefs map[string]map[string]string
 }
 
 var (
@@ -78,7 +83,7 @@ func newLeakCloneReader(a *App, snap storeSnap) *leakCloneReader {
 	for _, c := range snap.Clones {
 		heads[c.Dir] = c
 	}
-	return &leakCloneReader{a: a, heads: heads, rows: map[store.Source]map[row.Table][]row.Row{}}
+	return &leakCloneReader{a: a, heads: heads, rows: map[store.Source]map[row.Table][]row.Row{}, layerRefs: map[string]map[string]string{}}
 }
 
 // StoreIdentities implements leakReader.
@@ -113,7 +118,7 @@ type leakCloneMember struct {
 // clone, no HEAD yet) is left to List; a clone that cannot be read
 // refuses, as the engine's read would.
 func (r *leakCloneReader) preload(ctx context.Context, names []store.Source) error {
-	st, err := r.a.state(ctx)
+	st, err := r.a.hookRowsState(ctx) // the clones are read here, not through a cache
 	if err != nil {
 		return nil // List reads through the App, which says why
 	}
@@ -131,44 +136,63 @@ func (r *leakCloneReader) preload(ctx context.Context, names []store.Source) err
 		}
 		byDir[dir] = append(byDir[dir], leakCloneMember{name: n, gb: gb, lb: layerOf(b)})
 	}
-	for _, dir := range dirs {
-		if err := r.readClone(ctx, dir, byDir[dir]); err != nil {
+	// every clone is read and decoded at once (each has its own git and
+	// its own files), then the layers are laid over each in turn
+	// (devco:D-1142, bug hunt H-405: a client repo of two team stores read
+	// them one after the other)
+	fetched := make([]leakCloneFetch, len(dirs))
+	var wg sync.WaitGroup
+	for i, dir := range dirs {
+		wg.Go(func() { fetched[i] = r.fetchClone(ctx, dir, byDir[dir]) })
+	}
+	wg.Wait()
+	for i, dir := range dirs {
+		if err := r.finishClone(ctx, dir, byDir[dir], fetched[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// readClone reads the row files of every member's folder from the clone
-// at dir: the tree at HEAD once, then the files git status lists.
-func (r *leakCloneReader) readClone(ctx context.Context, dir string, ms []leakCloneMember) error {
+// leakReadChunk is how many row files of a clone one read asks git for
+// while the files of the read before are decoded (fetchClone). A var: a
+// test reads a few files per chunk.
+var leakReadChunk = 1024
+
+// leakCloneFetch is one clone's row files as fetchClone read and decoded
+// them: read[i] the rows of member i, files how many row files it
+// decoded, skip that the clone is left to List, err why it cannot be read.
+type leakCloneFetch struct {
+	read  [][]leakReadRow
+	files int
+	skip  bool
+	err   error
+}
+
+// fetchClone reads the row files of every member's folder from the clone
+// at dir and decodes them: the tree at HEAD once, then the files git
+// status lists. It touches nothing of r but r.heads, so clones are
+// fetched at once.
+func (r *leakCloneReader) fetchClone(ctx context.Context, dir string, ms []leakCloneMember) leakCloneFetch {
 	c, ok := r.heads[dir]
 	if !ok {
 		head, found := gitbackend.RefFromFiles(dir, "HEAD")
 		if !found {
-			return nil // left to List (an unborn clone, or refs git alone can read)
+			return leakCloneFetch{skip: true} // left to List (an unborn clone, or refs git alone can read)
 		}
 		c = cloneSnap{Dir: dir, Head: head}
 	}
 	if c.Head == "" {
-		return nil // no commit yet: List reads the empty store
+		return leakCloneFetch{skip: true} // no commit yet: List reads the empty store
 	}
-	failed := func(err error) error { return leakCannotCheckErr("store "+string(ms[0].name), err) }
+	failed := func(err error) leakCloneFetch {
+		return leakCloneFetch{err: leakCannotCheckErr("store "+string(ms[0].name), err)}
+	}
 	paths, err := ms[0].gb.TreeFiles(ctx, c.Head)
 	if err != nil {
 		return failed(err)
 	}
 	owners := leakOwnersOf(ms)
-	var want []string
-	for _, p := range paths {
-		if len(owners(p)) > 0 {
-			want = append(want, p)
-		}
-	}
-	docs, err := ms[0].gb.FilesAt(ctx, c.Head, want)
-	if err != nil {
-		return failed(err)
-	}
 	// the files to decode: every row file at HEAD, and a row file the work
 	// tree changes (a hand edit not committed yet), read from disk: its
 	// text is in the clone as much as the committed one
@@ -176,33 +200,22 @@ func (r *leakCloneReader) readClone(ctx context.Context, dir string, ms []leakCl
 		p   string
 		doc []byte
 		own []int // the members holding p (owners is not safe for the workers)
+		ok  bool  // read: the commit holds the file
 	}
-	jobs := make([]job, 0, len(want)+len(c.Dirty))
-	for _, p := range want {
-		if doc, ok := docs[p]; ok {
-			jobs = append(jobs, job{p, doc, owners(p)})
+	var jobs []job
+	for _, p := range paths {
+		if own := owners(p); len(own) > 0 {
+			jobs = append(jobs, job{p: p, own: own})
 		}
 	}
-	for _, p := range c.Dirty {
-		own := owners(p)
-		if len(own) == 0 {
-			continue
-		}
-		doc, rerr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
-		if rerr != nil || bytes.Equal(doc, docs[p]) {
-			continue // removed, a folder, or the committed text again
-		}
-		jobs = append(jobs, job{p, doc, own})
-	}
-	r.stats.clones++
-	r.stats.files += len(jobs)
+	committed := len(jobs)
+	decodedRows := make([]leakReadRow, committed, committed+len(c.Dirty))
+	usable := make([]bool, committed, committed+len(c.Dirty))
 	// decoding is most of a full build: spread over the cores, each file
 	// decoded once whatever number of folders hold it
-	decodedRows := make([]leakReadRow, len(jobs))
-	usable := make([]bool, len(jobs))
-	parallelEach(len(jobs), func(j int) {
+	decode := func(j int) {
 		jb := jobs[j]
-		if len(jb.doc) > rowfs.MaxFileSize {
+		if !jb.ok || len(jb.doc) > rowfs.MaxFileSize {
 			return // as Read: a file past the limit is not a row
 		}
 		rel, ok := ms[jb.own[0]].gb.FolderRel(jb.p)
@@ -214,7 +227,52 @@ func (r *leakCloneReader) readClone(ctx context.Context, dir string, ms []leakCl
 			return // one lore cannot read is reported by doctor, as Read skips it
 		}
 		decodedRows[j], usable[j] = leakReadRow{sr: sr, r: rr}, true
-	})
+	}
+	// the files are asked of git a chunk at a time, and each chunk is
+	// decoded while git reads the next (devco:D-1142: reading every blob,
+	// then decoding every one, added the two)
+	files := 0
+	var wg sync.WaitGroup
+	for start := 0; start < committed; start += leakReadChunk {
+		end := min(start+leakReadChunk, committed)
+		names := make([]string, 0, end-start)
+		for _, jb := range jobs[start:end] {
+			names = append(names, jb.p)
+		}
+		docs, err := ms[0].gb.FilesAt(ctx, c.Head, names)
+		if err != nil {
+			wg.Wait()
+			return failed(err)
+		}
+		for j := start; j < end; j++ {
+			jobs[j].doc, jobs[j].ok = docs[jobs[j].p]
+			if jobs[j].ok {
+				files++
+			}
+		}
+		wg.Go(func() { parallelEach(end-start, func(k int) { decode(start + k) }) })
+	}
+	wg.Wait()
+	atHead := make(map[string][]byte, committed)
+	for _, jb := range jobs {
+		if jb.ok {
+			atHead[jb.p] = jb.doc
+		}
+	}
+	for _, p := range c.Dirty {
+		own := owners(p)
+		if len(own) == 0 {
+			continue
+		}
+		doc, rerr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+		if rerr != nil || bytes.Equal(doc, atHead[p]) {
+			continue // removed, a folder, or the committed text again
+		}
+		jobs = append(jobs, job{p: p, doc: doc, own: own, ok: true})
+		decodedRows, usable = append(decodedRows, leakReadRow{}), append(usable, false)
+		files++
+	}
+	parallelEach(len(jobs)-committed, func(k int) { decode(committed + k) })
 	read := make([][]leakReadRow, len(ms))
 	for j, jb := range jobs {
 		if !usable[j] {
@@ -224,10 +282,32 @@ func (r *leakCloneReader) readClone(ctx context.Context, dir string, ms []leakCl
 			read[i] = append(read[i], decodedRows[j])
 		}
 	}
+	return leakCloneFetch{read: read, files: files}
+}
+
+// finishClone lays each member's branch layer over its rows as fetchClone
+// read them and keeps them in r (one clone at a time).
+func (r *leakCloneReader) finishClone(ctx context.Context, dir string, ms []leakCloneMember, f leakCloneFetch) error {
+	if f.err != nil {
+		return f.err
+	}
+	if f.skip {
+		return nil
+	}
+	r.stats.clones++
+	r.stats.files += f.files
 	for i, m := range ms {
-		rows, err := leakLayerOverlay(ctx, m.lb, read[i])
+		rows, err := leakLayerOverlay(ctx, m.lb, f.read[i])
 		if err != nil {
 			return leakCannotCheckErr("store "+string(m.name), err)
+		}
+		if m.lb != nil {
+			if refs := m.lb.readRefs(); len(refs) > 0 {
+				if r.layerRefs[dir] == nil {
+					r.layerRefs[dir] = map[string]string{}
+				}
+				maps.Copy(r.layerRefs[dir], refs)
+			}
 		}
 		tables := map[row.Table][]row.Row{}
 		for _, dr := range rows {

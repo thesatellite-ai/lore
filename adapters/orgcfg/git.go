@@ -30,9 +30,14 @@ func gitRun(ctx context.Context, args ...string) (string, error) {
 	if out, ok := memoRun(args); ok {
 		return out, nil // gitmemo.go: fixed content, read once per run
 	}
+	if err, ok := memoNone(args); ok {
+		return "", err // gitmemo.go: a grep of fixed content that matched nothing
+	}
 	out, err := gitRunEnv(ctx, nil, args...)
 	if err == nil {
 		keepRun(args, out)
+	} else {
+		keepNone(args, err)
 	}
 	return out, err
 }

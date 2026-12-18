@@ -61,6 +61,54 @@ type snapFill struct {
 	// byTable is rows grouped by table (table), made on first use.
 	groupOnce sync.Once
 	byTable   map[row.Table][]store.Row
+	// shown is each table's rows as the engine reads them (readTable:
+	// purged and trashed rows hidden), made once per fill (keptShown)
+	shownMu sync.Mutex
+	shown   map[row.Table]shownRows
+}
+
+// shownRows is one table's rows of a fill as readTable returns them, with
+// the size of the purged set they were hidden by.
+type shownRows struct {
+	purged int
+	rows   []store.Row
+}
+
+// keptShown is table's rows of f as readTable made them under a purged set
+// of purged ids, if kept. The slice is shared with f and every other
+// reader (read-only, capacity clipped so an append copies): readTable
+// hands its callers their own copy, a reader that only looks (readTableView)
+// takes it as it is.
+func (f *snapFill) keptShown(table row.Table, purged int) ([]store.Row, bool) {
+	if f == nil {
+		return nil, false
+	}
+	f.shownMu.Lock()
+	defer f.shownMu.Unlock()
+	k, ok := f.shown[table]
+	if !ok || k.purged != purged {
+		return nil, false
+	}
+	return slices.Clip(k.rows), true
+}
+
+// keepShown keeps table's rows of f as readTable made them. Why (bug hunt
+// H-392, devco:D-1130): lore doctor lists each table of every attached
+// store, and through hideMoveLeftovers once more per other attached store;
+// each read hid purged and trashed rows again (a scan of every document
+// for deleted_at): ~2.2 s of a 3.5 s doctor on a store of 21 folders.
+// The rows are those of f, so a write through the engine, which drops f,
+// drops them too.
+func (f *snapFill) keepShown(table row.Table, purged int, rows []store.Row) {
+	if f == nil {
+		return
+	}
+	f.shownMu.Lock()
+	defer f.shownMu.Unlock()
+	if f.shown == nil {
+		f.shown = map[row.Table]shownRows{}
+	}
+	f.shown[table] = shownRows{purged: purged, rows: slices.Clone(rows)}
 }
 
 type readSnapshotKey struct{}
@@ -201,7 +249,7 @@ func (f *snapFill) table(t row.Table) []store.Row {
 			f.byTable[r.Table] = append(f.byTable[r.Table], r)
 		}
 	})
-	return slices.Clone(f.byTable[t])
+	return slices.Clip(f.byTable[t]) // shared, read-only: readOneTable copies it
 }
 
 // startedFull is st's full read in s when a reader started one already
@@ -251,11 +299,12 @@ func (s *readSnapshot) fill(ctx context.Context, st Attached, f *snapFill) {
 
 // readTableShared is st's read of table through a table snapshot s: the
 // first reader reads (narrowed to table), the others wait for it and
-// share its rows (each gets its own slice). A failed read is not kept.
-func (s *readSnapshot) readTableShared(ctx context.Context, st Attached, table row.Table) ([]store.Row, error) {
+// share its rows (read-only; readOneTable copies them). A failed read is
+// not kept.
+func (s *readSnapshot) readTableShared(ctx context.Context, st Attached, table row.Table) ([]store.Row, *snapFill, error) {
 	if !keyable(st.Backend) {
 		rows, _, err := st.Backend.Read(store.WithTables(withMirror(ctx, st), table), "")
-		return rows, err
+		return rows, nil, err
 	}
 	k := tableFillKey{b: st.Backend, table: table}
 	s.mu.Lock()
@@ -277,22 +326,22 @@ func (s *readSnapshot) readTableShared(ctx context.Context, st Attached, table r
 				delete(s.tables, k)
 			}
 			s.mu.Unlock()
-			return nil, f.err
+			return nil, nil, f.err
 		}
 		s.keepFill(nil, &k, f)
 	} else {
 		select {
 		case <-f.done:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		if f.err != nil {
 			rows, _, err := st.Backend.Read(store.WithTables(withMirror(ctx, st), table), "")
-			return rows, err
+			return rows, nil, err
 		}
 		s.touch(f)
 	}
-	return slices.Clone(f.rows), nil
+	return slices.Clip(f.rows), f, nil // shared, read-only: readOneTable copies it
 }
 
 // errFillAborted is what waiters see of a fill whose read panicked.
@@ -311,22 +360,37 @@ var errFillAborted = errs.New(errs.Internal, "a shared store read did not finish
 // the folder's whole snapshot, so doctor read every row blob of every
 // folder: 67 s and 2 GB at 100k commits, minutes at 1M.
 func readOneTable(ctx context.Context, st Attached, table row.Table) ([]store.Row, error) {
+	rows, f, err := readOneTableFill(ctx, st, table)
+	if f != nil {
+		rows = slices.Clone(rows) // the caller's own slice
+	}
+	return rows, err
+}
+
+// readOneTableFill is readOneTable with the snapshot read the rows came
+// from (nil when they were read by themselves), which keeps what readTable
+// makes of them (keepShown). Rows of a snapshot read (f not nil) are
+// shared with it and every other reader: read-only. Why (bug hunt H-395,
+// devco:D-1133): each read copied its table's rows though readTable only
+// filters them into a new slice; with hideMoveLeftovers' reads of every
+// other store's table those copies were ~280 MB of a doctor's ~1.9 GB.
+func readOneTableFill(ctx context.Context, st Attached, table row.Table) ([]store.Row, *snapFill, error) {
 	if s := snapshotOf(ctx); s != nil {
 		if s.tablesOnly {
 			return s.readTableShared(ctx, st, table)
 		}
 		if f, ok, err := s.startedFull(ctx, st); ok {
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return f.table(table), nil
+			return f.table(table), f, nil
 		}
 		if keyable(st.Backend) {
 			return s.readTableShared(ctx, st, table)
 		}
 	}
 	rows, _, err := st.Backend.Read(store.WithTables(withMirror(ctx, st), table), "")
-	return rows, err
+	return rows, nil, err
 }
 
 // readAllOf is st.Backend.Read(ctx, ""), with the store's row mirror handed

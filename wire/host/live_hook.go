@@ -765,18 +765,30 @@ func runWireMode(run *Run) wireMode {
 		}
 		return wireAuto
 	}
-	fix := false
-	if run.Cmd != nil {
-		f, err := run.Cmd.Flags().GetBool(doctorFixFlag)
-		fix = err == nil && f
-	} else if d, ok := run.Decoder.(op.JSONDecoder); ok && len(strings.TrimSpace(string(d.Body))) > 0 {
-		var in opsdoctor.RunIn
-		fix = json.Unmarshal(d.Body, &in) == nil && in.Fix
-	}
-	if fix {
+	if DoctorFixes(run) {
 		return wireInstall
 	}
 	return wireRead // doctor without --fix reads
+}
+
+// DoctorFixes reports whether run is `lore doctor --fix` (CLI flag or
+// REST body). It is false for any other command and for an input it
+// cannot read. Why exported (bug hunt H-395, devco:D-1133): doctor's
+// context hook shares the plain doctor's read snapshot and needs the same
+// answer the wiring mode uses.
+func DoctorFixes(run *Run) bool {
+	if run.Entry.Spec().Name != opsdoctor.OpRun {
+		return false
+	}
+	if run.Cmd != nil {
+		f, err := run.Cmd.Flags().GetBool(doctorFixFlag)
+		return err == nil && f
+	}
+	if d, ok := run.Decoder.(op.JSONDecoder); ok && len(strings.TrimSpace(string(d.Body))) > 0 {
+		var in opsdoctor.RunIn
+		return json.Unmarshal(d.Body, &in) == nil && in.Fix
+	}
+	return false
 }
 
 // renderReadFlags are the flags of `lore render` that write nothing: the
@@ -1239,11 +1251,9 @@ func staleRowsAnswer(e op.Entry, err error, storeWrites int) bool {
 	return storeWrites == 0 && refetchesOnNotFound(e) && errs.Has(err, errs.NotFound)
 }
 
-// migrateOpPrefix starts the name of every `lore migrate …` operation.
-const migrateOpPrefix = "migrate."
-
 // refuse is the pre-run part of v0.1.17 livePreRun: the offline note, and
-// for a write the rewritten-remote and version-floor refusals.
+// for a write the version-floor refusal (a stopped live ref refuses only
+// live writes, in the live backend).
 func (h *liveHost) refuse(ctx context.Context, s *liveSession, spec op.Spec) error {
 	if s.fetchErr != nil {
 		if age := s.fetchAge(); age != "" {
@@ -1264,20 +1274,13 @@ func (h *liveHost) refuse(ctx context.Context, s *liveSession, spec op.Spec) err
 	if spec.Access != op.AccessWrite || opslive.IsOp(spec.Name) {
 		return nil // reads, and `lore live …` (restore is the repair), always run
 	}
-	if s.blocked != nil && !live.RemoteGone(s.blocked) {
-		// #136 (devco D-913): when the remote has no live ref any more
-		// (a new repository at the same url, or the ref deleted) only
-		// live writes stop, in the live backend; rows that never touch
-		// the live ref are written as usual.
-		// A-6: a project still on the 0.1.17 format refuses the write
-		// anyway; that refusal comes first, so nobody pushes a live ref
-		// (`lore live restore`) for a write that cannot happen (lore
-		// migrate itself is the format's repair and keeps its own path)
-		if ferr := wire.ProjectWriteRefusal(s.top); ferr != nil && !strings.HasPrefix(spec.Name, migrateOpPrefix) {
-			return ferr
-		}
-		return rewrittenError(errs.ReadOnly, s.blocked)
-	}
+	// A stopped live ref (s.blocked: the remote's live ref deleted, a new
+	// repository at the same url, or the ref replaced by other history) is
+	// no refusal here: only live writes stop, in the live backend, before
+	// any row of their batch is written (#136 devco D-913; H-387 devco
+	// D-1125: a rewritten ref used to stop every write, `--to me` and
+	// `--to <store>` included). Rows bound for a store or the branch never
+	// touch the live ref, so they go on.
 	if err := s.ref.CheckFloor(ctx, h.cfg.Version); errors.Is(err, live.ErrBelowFloor) {
 		return errs.Wrap(errs.OldLore, "this lore is too old to write live rows here (read-only)", err).
 			WithHint("run `lore upgrade`; reading still works")

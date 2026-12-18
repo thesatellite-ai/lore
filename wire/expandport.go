@@ -15,7 +15,7 @@ import (
 
 // RefResolver returns a resolver over the App's row files.
 func (a *App) RefResolver(ctx context.Context) (refs.Resolver, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the resolver reads row files (devco:D-1145: lore sync's render check)
 	if err != nil {
 		return nil, err
 	}
@@ -27,7 +27,7 @@ func (a *App) RefResolver(ctx context.Context) (refs.Resolver, error) {
 // task notes: the team rules plus the personal rows (a personal off or
 // change applies, BATCH 8: own captures).
 func (a *App) OutputScanner(ctx context.Context) (scan.Scanner, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the rules are read from the row files (devco:D-1145: lore sync's render check)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (a *App) OutputScanner(ctx context.Context) (scan.Scanner, error) {
 // the person's captures and checks"; stricter is the safe side, and a
 // migrated pii-patterns.txt keeps blocking).
 func (a *App) HookScanner(ctx context.Context) (scan.Scanner, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the rules are read from the row files (scanner.go): a hook fills no cache for them
 	if err != nil {
 		// Item 45: a repo lore is not set up in (no .lore, often a brand-new
 		// repo with no commit yet) still gets the commit hook's secret check:

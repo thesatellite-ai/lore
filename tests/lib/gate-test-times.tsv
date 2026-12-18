@@ -127,6 +127,8 @@ tests/journeys	TestJourneyLand7DAgentAfterEmail	19.0	parallel
 tests/journeys	TestJourneyLand7DGitNameUpgrade	10.0	parallel
 tests/journeys	TestJourneyLand7DTwoActors	6.4	parallel
 tests/journeys	TestJourneyLeakHistoryNamesFileAndRemote	3.3	parallel
+tests/journeys	TestJourneyLeakIndexRealShapeA	132.0	parallel
+tests/journeys	TestJourneyLeakIndexRealShapeB	66.0	parallel
 tests/journeys	TestJourneyLeftReadsTakeStore	15.2	parallel
 tests/journeys	TestJourneyLinkedFolderOfAnotherStore	11.0	parallel
 tests/journeys	TestJourneyLinkedOwnRepoGetsItsNotes	8.7	parallel
@@ -208,6 +210,10 @@ tests/journeys	TestJourneyReadServerKeepsItsMemoryBounded	6.4	parallel
 tests/journeys	TestJourneyReadServerKeptOpenSeesHandEdits	3.5	parallel
 tests/journeys	TestJourneyReadServerLimitsFollowWhatItKeeps	46.5	parallel
 tests/journeys	TestJourneyReadServerStaysFlatAcrossWritesToABigFolder	20.0	parallel
+tests/journeys	TestJourneyRealShapeBudgetsA	226.0	parallel
+tests/journeys	TestJourneyRealShapeBudgetsB	122.0	parallel
+tests/journeys	TestJourneyRealShapePendingKeysAreReal	0.0	parallel
+tests/journeys	TestJourneyRealShapeWorldIsTheShape	15.0	parallel
 tests/journeys	TestJourneyRecurringKeepsTheClock	5.6	parallel
 tests/journeys	TestJourneyRefusedPushKeepsLive	5.0	parallel
 tests/journeys	TestJourneyRelativeDates	1.8	parallel
@@ -489,6 +495,7 @@ tests/stories	TestStoryOLeakAllowReason	11.3	parallel
 tests/stories	TestStoryOLeakGuardMetaDate	12.4	parallel
 tests/stories	TestStoryOLeakGuardSharedClientStore	16.2	parallel
 tests/stories	TestStoryOLeakKnownPassage	12.0	parallel
+tests/stories	TestStoryOLeakRosterEmailKnown	20.0	parallel
 tests/stories	TestStoryOLinkAfterStoreInitWrites	5.7	parallel
 tests/stories	TestStoryOLinkedRepoWithLeftoverNotes	27.5	parallel
 tests/stories	TestStoryOLinkedRepoWritesToItsFolder	7.9	parallel

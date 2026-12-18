@@ -56,7 +56,7 @@ func noLayerFolderLine(top string) string {
 // branchTarget is the layer wrapper of the repo's project folder and its
 // store's name.
 func (a *App) branchTarget(ctx context.Context) (*state, *layerBackend, store.Source, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the setup only: lore sync's layer sweep fills no cache for it (devco:D-1145)
 	if err != nil {
 		return nil, nil, "", err
 	}

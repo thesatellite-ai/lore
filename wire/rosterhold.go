@@ -52,7 +52,7 @@ type heldChange struct {
 // cloned on this machine (setupHeldChanges): before (devco:D-858), doctor
 // there skipped every store check and a hold showed only in sync.
 func (a *App) heldChanges(ctx context.Context) []heldChange {
-	if _, err := a.state(ctx); err != nil {
+	if _, err := a.hookRowsState(ctx); err != nil { // the clones only: lore sync fills no cache for it (devco:D-1145)
 		return a.setupHeldChanges(ctx)
 	}
 	a.mu.Lock()

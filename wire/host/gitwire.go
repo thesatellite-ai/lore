@@ -96,6 +96,35 @@ func mergeDriverConfig(bin string) [][2]string {
 	}
 }
 
+// driverConfigHeld reads the clone's own merge driver config in ONE `git
+// config --local --get-regexp` and answers, per key of mergeDriverConfig,
+// its value and whether it is set, as `git config --local --get <key>`
+// would (the last value of a key set twice). Why (devco:D-1128, bug hunt
+// H-390): one `git config` per key, four reads, on every first command
+// after an upgrade. When the one read fails (not "none set"), each key is
+// asked on its own as before.
+func (s *liveSession) driverConfigHeld(ctx context.Context) func(key string) (string, bool) {
+	out, err := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--local", "--get-regexp", `^merge\.(` + mergeDriverLore + `|` + mergeDriverKeepOurs + `)\.(name|driver)$`}})
+	if code, ran := gitref.ExitCode(err); err != nil && (!ran || code != 1) {
+		return func(key string) (string, bool) {
+			cur, gerr := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--local", "--get", key}})
+			return string(cur), gerr == nil
+		}
+	}
+	held := map[string]string{}
+	for _, l := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		if k, v, ok := strings.Cut(l, " "); ok {
+			held[strings.ToLower(k)] = v
+		} else if l != "" {
+			held[strings.ToLower(l)] = "" // a key with no value
+		}
+	}
+	return func(key string) (string, bool) {
+		v, ok := held[strings.ToLower(key)]
+		return v, ok
+	}
+}
+
 // mergeDriverBinary is the program written into the driver config for this
 // executable: the bare name when `lore` on PATH is this file, else its
 // absolute path single-quoted for git's shell (reposync.DriverBinary).
@@ -441,9 +470,10 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 	wired = append(wired, paths[:2]...)
 	wired = append(wired, paths[3:]...)
 	before := wiredFiles(wired)
+	held := s.driverConfigHeld(ctx)
 	for _, kv := range mergeDriverConfig(bin) {
-		cur, gerr := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--local", "--get", kv[0]}})
-		if !driverConfigAction(mode, kv[0], kv[1], string(cur), gerr == nil) {
+		cur, found := held(kv[0])
+		if !driverConfigAction(mode, kv[0], kv[1], cur, found) {
 			continue
 		}
 		if _, serr := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--local", kv[0], kv[1]}}); serr != nil {
@@ -568,7 +598,7 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 	}
 	if skipped != "" && !wire.ReadNoticeSaid(s.h.cfg.Home, stamp+trackedNoticeSuffix, fp) {
 		s.cmdNotice(ctx, fmt.Sprintf(trackedHooksSkipped, skipped, dir))
-		wire.MarkReadNotice(s.h.cfg.Home, stamp+trackedNoticeSuffix, fp)
+		wire.MarkReadNotice(ctx, s.h.cfg.Home, stamp+trackedNoticeSuffix, fp)
 	}
 	if private {
 		s.sayPrivate(ctx, root, stamp, fp)
@@ -659,9 +689,10 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 	}
 	var missing []string
 	attrsStep := ""
+	held := s.driverConfigHeld(ctx)
 	for _, kv := range mergeDriverConfig(bin) {
-		cur, gerr := s.repo.Run(ctx, gitref.Invocation{Args: []string{"config", "--local", "--get", kv[0]}})
-		if driverConfigAction(wireAuto, kv[0], kv[1], string(cur), gerr == nil) {
+		cur, found := held(kv[0])
+		if driverConfigAction(wireAuto, kv[0], kv[1], cur, found) {
 			missing = append(missing, "merge drivers "+mergeDriverLore+" and "+mergeDriverKeepOurs+" in "+cfgPath)
 			break
 		}
@@ -733,7 +764,7 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 			s.cmdNotice(ctx, "git ignores lore data, so teammates will not receive it (`lore sync` refuses until it is fixed); a read leaves "+gitignoreName+" as it is: `lore doctor --fix` re-includes "+dataRel+" (then commit "+gitignoreName+"):\n  "+strings.Join(shown, "\n  ")+more)
 		}
 	}
-	wire.MarkReadNotice(s.h.cfg.Home, readKey, fp)
+	wire.MarkReadNotice(ctx, s.h.cfg.Home, readKey, fp)
 }
 
 // hookBlockStale reports whether ensureHookBlock would change the hook
@@ -998,7 +1029,7 @@ func (s *liveSession) sayPrivate(ctx context.Context, root, stamp, fp string) {
 	// ignored .lore/data still holds
 	rowsHere := wire.HoldsLoreData(root) && !dataignore.IsLinked(ctx, s.h.cfg.RepoLinked)
 	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root), rowsHere))
-	wire.MarkReadNotice(s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
+	wire.MarkReadNotice(ctx, s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
 }
 
 // ignoredDataByWrite is the warning a plain write gives when git ignores

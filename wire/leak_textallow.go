@@ -136,9 +136,31 @@ func metaAllowFix(f leakcheck.Finding, where string) string {
 
 // rowNameAllowable reports whether f is a row id named in a file that an
 // allow can clear (#261): the id rule with the row's RowNameHash; a
-// person's roster id and a row file carry no hash.
+// person's roster id and a row file carry no hash, and a roster address
+// has its own line (rosterEmailAllowable).
 func rowNameAllowable(f leakcheck.Finding) bool {
-	return f.Rule == leakcheck.RuleID && leakcheck.Allowable(f)
+	return f.Rule == leakcheck.RuleID && leakcheck.Allowable(f) && !rosterEmailFinding(f)
+}
+
+// rosterEmailFinding reports whether f is the email rule's finding.
+func rosterEmailFinding(f leakcheck.Finding) bool {
+	return f.Rule == leakcheck.RuleID && strings.HasPrefix(f.Detail, leakcheck.DetailRosterEmail)
+}
+
+// rosterEmailAllowable reports whether f is a roster address in a file
+// that an allow can clear (devco:D-1121): the email rule's finding with
+// its EmailHash, outside lore's own _meta.json (whose fix is `lore migrate
+// run`, metaEmailFix).
+func rosterEmailAllowable(f leakcheck.Finding) bool {
+	return rosterEmailFinding(f) && leakcheck.Allowable(f) && !metaEmailHit(f)
+}
+
+// rosterEmailAllowFix is the second way out of a roster address in a file
+// (devco:D-1121): when the address is meant to be there (a config owner
+// line the client already knows), the command that allows that address in
+// this file, kept in the roster's store with the person's actor row.
+func rosterEmailAllowFix(f leakcheck.Finding, where string) string {
+	return "if that address is meant to be in the file: " + leakAllowCmd(f, where)
 }
 
 // rowNameAllowFix is the second way out of a row id named in a file

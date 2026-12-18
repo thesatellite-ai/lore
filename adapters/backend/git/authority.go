@@ -1022,11 +1022,18 @@ func (b *Backend) authorityOf(ctx context.Context, head string) (*authority, err
 			return nil, err
 		}
 	}
+	if a == nil && HookRead(ctx) {
+		// a git hook after an upgrade: the verdicts the earlier lore saved,
+		// held apart from authorityCache (hookread.go, devco:D-1122)
+		if a, err = b.hookAuthority(ctx, head, orgHead); err != nil || a != nil {
+			return a, err
+		}
+	}
 	if a == nil {
 		if a, err = b.fullReplay(ctx, head); err != nil {
 			return nil, err
 		}
-		b.saveAuthority(a)
+		b.saveAuthority(ctx, a)
 	}
 	if b.holdViewsOnly(a) {
 		return a, nil
@@ -1130,7 +1137,7 @@ func (b *Backend) replayOverHeld(ctx context.Context, held *authority, head, org
 		return nil, err
 	}
 	a.head = head
-	b.saveAuthority(a)
+	b.saveAuthority(ctx, a)
 	return a, nil
 }
 
@@ -1168,7 +1175,7 @@ func (b *Backend) replayFromDisk(ctx context.Context, head, orgHead string) (*au
 		}
 		if a.head == head {
 			if p != saved {
-				b.saveAuthority(a) // the replay saved last is behind or unreadable: this one replaces it
+				b.saveAuthority(ctx, a) // the replay saved last is behind or unreadable: this one replaces it
 			}
 			return a, nil
 		}
@@ -1180,7 +1187,7 @@ func (b *Backend) replayFromDisk(ctx context.Context, head, orgHead string) (*au
 			return nil, err
 		}
 		a.head = head
-		b.saveAuthority(a)
+		b.saveAuthority(ctx, a)
 		return a, nil
 	}
 	return nil, nil
@@ -2335,6 +2342,9 @@ func (b *Backend) heldRecheck(ctx context.Context, a *authority, head string, ch
 		names[head+":"+p] = p // a cache that took the stated writer gets the committer
 	}
 	done = func() {
+		if KeepInMemory(ctx) {
+			return // a dry run writes no mark (devco:D-1144): the next run serves the holds again
+		}
 		if os.MkdirAll(filepath.Dir(seen), authorityDirMode) == nil {
 			_ = os.WriteFile(seen, []byte(sig), 0o600) // best effort: the worst case is serving the holds again
 		}

@@ -228,7 +228,7 @@ func (a *App) RepoHomeStore(ctx context.Context) (src store.Source, linked bool,
 	if top == "" {
 		return store.SourceRepo, false, nil
 	}
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // eng.List reads the row files
 	if err != nil {
 		return "", true, err
 	}
@@ -263,8 +263,13 @@ func (a *App) RepoHomeStore(ctx context.Context) (src store.Source, linked bool,
 // client-class store, pointing at the folder's project (F15 refused it),
 // and the commit check never read the folder's allows either. A folder not
 // attached here is E_STORE_UNREACHABLE, never a write into the repo.
+// It reads only what the open settles (linkedByRemote, repoTop, byName),
+// so a commit check asks it through the row-only open (hookRowsState):
+// through the full open, the cold first check in a client repo filled
+// the SQLite row cache of every attached store for the secret allows'
+// home (devco:D-1142: 2.2 s of a 2.6 s check on 16,000 row files).
 func (a *App) remoteLinkedHome(ctx context.Context) (store.Source, bool, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx)
 	if err != nil || st.linkedByRemote == "" {
 		return "", false, nil
 	}

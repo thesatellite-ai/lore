@@ -277,7 +277,7 @@ func lastCommitOf(ctx context.Context, top, rel string) string {
 
 // untrustedLines are the lines for the stores left out at this open.
 func (a *App) untrustedLines(ctx context.Context) []string {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the open's setup only: lore sync fills no cache for it (devco:D-1145)
 	if err != nil || st == nil {
 		return nil
 	}

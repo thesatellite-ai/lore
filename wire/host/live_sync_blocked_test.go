@@ -1,10 +1,12 @@
 package host
 
 // live_sync_blocked_test.go — G-SYNC-3: while the remote live ref was
-// deleted or rewritten (session blocked), `lore sync` and `lore land`
-// refuse with the same E_READ_ONLY as every live write, naming the local
-// backup and `lore live restore`; sync never answers "· already in sync"
-// then (it used to, silently).
+// deleted or rewritten (session blocked), `lore land` refuses with the
+// same E_READ_ONLY as every live write, naming the local backup and `lore
+// live restore`; `lore sync` reports the live rows not sent with the same
+// reason and restore and does the rest (H-387, devco D-1125: it used to
+// refuse, so the attached stores stopped syncing too); it never answers
+// "· already in sync" then (it used to, silently).
 
 import (
 	"errors"
@@ -18,8 +20,8 @@ import (
 )
 
 // TestLiveSyncRefusesWhileRewritten: matrix over the verb (sync, land
-// --all, land <id>, land --dry-run) with the session blocked, with and
-// without a backup ref named in the cause; and unblocked sync answers.
+// --all, land <id>) with the session blocked, with and without a backup
+// ref named in the cause; and unblocked sync answers.
 func TestLiveSyncRefusesWhileRewritten(t *testing.T) {
 	backup := live.RefBackupPrefix + "20261106T000000"
 	causes := []struct {
@@ -29,11 +31,24 @@ func TestLiveSyncRefusesWhileRewritten(t *testing.T) {
 		{"backup named", backup, fmt.Errorf("%w (%s%s)", live.ErrRemoteRewritten, backupKeptAs, backup)},
 		{"no backup named", live.RefBackupPrefix, live.ErrRemoteRewritten},
 	}
+	// sync reports instead of refusing: its report line carries the
+	// refusal's text (message, then hint) so the checks below read it
+	syncReport := func(l liveSync, f ltFixture) error {
+		out, err := l.SyncRun(f.ctx, opssync.RunIn{})
+		if err != nil {
+			return fmt.Errorf("sync failed instead of reporting: %w", err)
+		}
+		msg, hint, ok := strings.Cut(strings.Join(out.Lines, "\n"), "\n  ")
+		if !ok || !strings.HasPrefix(msg, "! live rows not sent: ") {
+			return fmt.Errorf("sync report %q: want the live rows not sent", out.Lines)
+		}
+		return errs.Wrap(errs.ReadOnly, msg, errors.New("lore sync report")).WithHint(hint)
+	}
 	verbs := []struct {
 		name string
 		run  func(l liveSync, f ltFixture) error
 	}{
-		{"sync", func(l liveSync, f ltFixture) error { _, err := l.SyncRun(f.ctx, opssync.RunIn{}); return err }},
+		{"sync", syncReport},
 		{"land --all", func(l liveSync, f ltFixture) error { _, err := l.Land(f.ctx, opssync.LandIn{All: true}); return err }},
 		{"land id", func(l liveSync, f ltFixture) error { _, err := l.Land(f.ctx, opssync.LandIn{ID: ltTaskA}); return err }},
 	}

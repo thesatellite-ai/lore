@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 
+	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
@@ -67,6 +68,7 @@ func (l *standaloneLeaks) appOf() (*App, error) {
 
 // CheckText implements opscheck.Checker (check.pr_body).
 func (l *standaloneLeaks) CheckText(ctx context.Context, in opscheck.TextIn) error {
+	ctx = withGitReads(ctx) // one answer per git question in the check (H-401)
 	a, err := l.appOf()
 	if err != nil {
 		return err
@@ -87,6 +89,9 @@ func (l *standaloneLeaks) CheckText(ctx context.Context, in opscheck.TextIn) err
 
 // CheckLeaks implements opscheck.Checker.
 func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (opscheck.LeaksOut, error) {
+	// the check only reads the repo: each git question is asked once in
+	// it, however many of its parts ask (bug hunt H-401)
+	ctx = withGitReads(ctx)
 	root, err := os.Getwd()
 	if err != nil {
 		return opscheck.LeaksOut{}, errs.Wrap(errs.Internal, "getwd", err)
@@ -127,6 +132,13 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 		}
 		return opscheck.LeaksOut{Message: AsClientClean}, nil
 	}
+	// the commit hooks' check: its reads never replay a store's whole
+	// history, so the first commit after an upgrade does not pay for it
+	// (hookread.go in the git backend, devco:D-1122)
+	ctx = gitbackend.WithHookRead(ctx)
+	defer func() {
+		leakTrace(os.Stderr)(fmt.Sprintf("store history: %d whole-history replays", gitbackend.FullReplays()))
+	}()
 	docs := map[string][]byte{}
 	if in.CommitMsg != "" {
 		b, rerr := os.ReadFile(filepath.Clean(commitMsgFile(ctx, root, in.CommitMsg)))

@@ -29,8 +29,9 @@ if ! command -v script >/dev/null 2>&1; then
 fi
 
 TMP=$(mktemp -d)
-export HOME="$TMP/home"
-mkdir -p "$HOME"
+# devco:D-1140: LORE_REFUSE_REAL_HOME=1 and a home of its own (testhome.sh)
+source "$(dirname "$0")/../lib/testhome.sh"
+testhome_enter "$TMP/home"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.test GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.test
 mkdir -p "$TMP/repo" && cd "$TMP/repo"
 git init -q .

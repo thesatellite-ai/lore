@@ -67,7 +67,7 @@ func (h *Host) policySet(ctx context.Context) (policy.Set, bool) {
 	if h.app == nil {
 		return policy.Set{}, false
 	}
-	eng, err := h.app.Engine(ctx)
+	eng, err := h.app.RowsEngine(ctx) // the policy rows are read from the row files (devco:D-1145)
 	if err != nil {
 		return policy.Set{}, false
 	}

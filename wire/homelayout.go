@@ -17,8 +17,10 @@ import (
 	"strings"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"github.com/thesatellite-ai/lore/adapters/identity"
+	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	opscache "github.com/thesatellite-ai/lore/ops/cache"
 )
 
@@ -49,6 +51,18 @@ const (
 	whatCorruptBak = "a damaged cache file moved aside (lore built a new one); lore removes it once it is a week old"
 )
 
+// RefreshStampDir is where, under the lore home, a render notes what it
+// rendered each project from, so the post-checkout, post-merge and
+// post-rewrite hooks do nothing when git changed none of it (devco:D-1127,
+// renderhost refresh_stamp.go). Slash-separated.
+const RefreshStampDir = "state/refresh"
+
+// PrivateKeptDir is where, under the lore home, a private render notes
+// what each repo's private store files were made from, so the re-render
+// after a sync that changed none of it reads no row (devco:D-1148,
+// renderhost render_private_kept.go). Slash-separated.
+const PrivateKeptDir = "state/private-render"
+
 // homeLayout is the lore home, specific entries first.
 var homeLayout = []homeEntry{
 	{Pattern: HomeReadmeFile, What: "this map of lore's home, written by lore and rewritten when the layout changes", ByHand: "safe to delete: lore writes it again", Readme: true},
@@ -78,6 +92,12 @@ var homeLayout = []homeEntry{
 	{Pattern: "state/audit", Dir: true, Collapse: true, What: "the audit log of writes, one .jsonl file per store", ByHand: "deleting a file loses that store's local audit trail", Readme: true},
 	{Pattern: "state/batches", Dir: true, Collapse: true, What: "records of coordinated batch writes, so a batch can be undone", ByHand: "deleting them loses the undo of those batches", Readme: true},
 	{Pattern: "state/session-start", Dir: true, Collapse: true, What: "when each repo's last agent session started (for \"changed since your last session\")", ByHand: "safe to delete: the next session lists a little more", Readme: true},
+	// devco:D-1127: what a render of each project read, for the
+	// post-checkout, post-merge and post-rewrite hooks (renderhost refresh_stamp.go)
+	{Pattern: RefreshStampDir, Dir: true, Collapse: true, What: "what lore last rendered each repo's .lore/LORE.md from (its .lore files, live refs and render files), so a checkout, pull or rebase that changed none of it renders nothing", ByHand: "safe to delete: the next checkout, pull or rebase renders once", Readme: true},
+	// devco:D-1148: what each repo's private render was made from, for
+	// the re-render after a sync (renderhost render_private_kept.go)
+	{Pattern: PrivateKeptDir, Dir: true, Collapse: true, What: "what lore last made each repo's private context files under render/ from (the stores' state, the settings and the files' hashes), so a sync that changed none of it reads no row to write them again", ByHand: "safe to delete: the next sync renders the private context from the rows once", Readme: true},
 	{Pattern: identity.BindingsDir, Dir: true, Collapse: true, What: "the coding-tool sessions `lore agent start` bound to an agent, one file per session (<tool>-<hash of its session id>.json), so each new shell of that session writes as the agent", ByHand: "deleting one makes that session's next commands yours, via the tool (`lore agent stop` does it cleanly); lore removes one a month old", Readme: true},
 	{Pattern: identity.BindingsDir + "/.bind-*", What: "a half-written agent binding", ByHand: byHandTemp},
 	{Pattern: "state/hook-seen", Dir: true, Collapse: true, What: "the rows already sent to an agent in its current session", ByHand: "safe to delete: the agent gets them again", Readme: true},
@@ -92,7 +112,17 @@ var homeLayout = []homeEntry{
 	{Pattern: "cache/**/*.corrupt-*", What: whatCorruptBak, ByHand: "safe to delete"},
 	{Pattern: "cache/" + machineCacheFile + "*", What: "the cache of state/machine.db, arranged for search", ByHand: byHandRebuilt, Readme: true},
 	// devco:D-812: the roster replay of a clone lore does not own
-	{Pattern: "cache/" + gitbackend.AuthorityCacheDir, Dir: true, Collapse: true, What: "the store history check of each store clone lore does not own (your own clone set with `lore store use`, a clone lore may not write), one file per clone (<folder>-<hash of its path>.gob, with a small <file>.rows beside it that a row read uses instead and a <file>.view the org file check uses), so a read never writes into that clone; lore's own clones keep it in their .git folder (lore-authority.gob, lore-authority.gob.rows, lore-authority.gob.view, and lore-authority.gob.base: the check at the remote tip a push builds on)", ByHand: "safe to delete: the next command checks the store history again and writes it back", Readme: true},
+	{Pattern: "cache/" + gitbackend.AuthorityCacheDir, Dir: true, Collapse: true, What: "the store history check of each store clone lore does not own (your own clone set with `lore store use`, a clone lore may not write), one file per clone (<folder>-<hash of its path>.gob, with a small <file>.rows beside it that a row read uses instead, and a <file>.view the org file check uses), so a read never writes into that clone; lore's own clones keep it in their .git folder (lore-authority.gob, lore-authority.gob.rows, lore-authority.gob.view, and lore-authority.gob.base: the check at the remote tip a push builds on); every clone, lore's own too, keeps its last git status here (<file>.status, with the stat of its files, so a command over an unchanged clone runs no git status: devco:D-1123)", ByHand: "safe to delete: the next command checks the store history again and writes it back", Readme: true},
+	{Pattern: "cache/" + gitbackend.AgentScanCacheDir, Dir: true, Collapse: true, What: "lore doctor's count of old agent-signed commits (agent_commits) per ref of each repo and store clone it checked, one file per git folder (<folder>-<hash of its path>.gob), so a later run reads only the commits made since (devco:D-1118)", ByHand: "safe to delete: the next lore doctor reads the refs' whole history once and writes it back", Readme: true},
+	// devco:D-1123: lore doctor's author_actor counts per store clone
+	{Pattern: "cache/" + gitbackend.WriterScanCacheDir, Dir: true, Collapse: true, What: "lore doctor's count of the rows naming each writer and of the actors rows (author_actor) of each store clone it checked, at the commit it read, one file per clone (<folder>-<hash of its path>.gob), so a later run reads only the rows changed since (devco:D-1123)", ByHand: "safe to delete: the next lore doctor reads every row of the store once and writes it back", Readme: true},
+	// devco:D-1123: lore doctor's ok quick_check answers per cache file
+	{Pattern: "cache/" + sqlite.QuickCheckKeptFile, What: "lore doctor's last ok integrity check (quick_check) of each cache file, with the file's size and time, so an unchanged cache is not read again (each is read again after a week)", ByHand: "safe to delete: the next lore doctor checks every cache again", Readme: true},
+	{Pattern: "cache/" + sqlite.QuickCheckKeptFile + ".tmp-*", What: "a half-written " + sqlite.QuickCheckKeptFile, ByHand: byHandTemp},
+	// devco:D-1123: lore doctor's count of old-format rows per unattached store folder
+	{Pattern: "cache/" + OldRowsCacheDir, Dir: true, Collapse: true, What: "lore doctor's count of rows in an older row format (row_format) in each store folder this repo does not attach, per table with the size and time of its files, one file per folder (<clone>-<hash of the clone and folder>.gob), so a later run reads only the tables whose files changed (devco:D-1123)", ByHand: "safe to delete: the next lore doctor reads those folders once and writes it back", Readme: true},
+	// devco:D-1123: the check that a store clone holds only lore files, per commit
+	{Pattern: "cache/" + orgcfg.StoreScanCacheDir, Dir: true, Collapse: true, What: "the check that each store clone lore made holds only lore files (its marker and any file a store may not hold), at the commit it read, one file per clone (<folder>-<hash of its path>.json), so a later command reads only the files changed since (devco:D-1123)", ByHand: "safe to delete: the next command lists the store's files once and writes it back", Readme: true},
 	// devco:D-1001: the clone `lore store reclone` replaced, kept a week
 	{Pattern: "cache/" + gitbackend.ReplacedClonesName, Dir: true, Collapse: true, What: "store clones `lore store reclone` replaced (<folder>-<time>), kept a week in case the new clone misses something; the daily maintenance pass removes each after that", ByHand: "safe to delete once the new clone works", Readme: true},
 	// B4-7: 0.1.17 mirrored each store folder's checkout here
@@ -120,7 +150,7 @@ var homeLayout = []homeEntry{
 	// devco:D-902: lore ask's row vectors (adapters/vecfile)
 	{Pattern: "cache/" + askVectorsFile, What: "the meaning vectors of the rows lore ask read, by a hash of each row's text, so a call computes only the vectors of rows that are new or changed", ByHand: "safe to delete: the next lore ask computes them again", Readme: true},
 	{Pattern: "cache/" + askVectorsFile + ".tmp-*", What: "a vector file being written (left by a stopped lore ask)", ByHand: "safe to delete while no lore command runs"},
-	{Pattern: "cache/" + leakRowsCacheDir, Dir: true, Collapse: true, What: "what the commit hooks read from the stores, kept with what it was read from so a hook opens no store while it holds: the leak check's index of the internal notes a repo's commits are checked against (" + leakRowsCacheDir + "/<hash of the repo and the stores it reads>.gob) and the secret check's rules and allows (" + leakRowsCacheDir + "/secrets-<hash of the repo>.gob), one of each per repo; a note that changed is read alone, a change to a store's setup reads them all again, and the oldest go past 16 files", ByHand: "safe to delete: the next lore check leaks builds it again", Readme: true},
+	{Pattern: "cache/" + leakRowsCacheDir, Dir: true, Collapse: true, What: "what the commit hooks read from the stores, kept with what it was read from so a hook opens no store while it holds: the leak check's index of the internal notes a repo's commits are checked against (" + leakRowsCacheDir + "/<hash of the repo and the stores it reads>.gob) and the secret check's rules and allows (" + leakRowsCacheDir + "/secrets-<hash of the repo>.gob), one of each per repo; a note that changed is read alone, a change to a store's setup reads them all again (an upgrade of lore does not), and the oldest go past 16 files", ByHand: "safe to delete: the next lore check leaks builds it again", Readme: true},
 	{Pattern: "cache/doctor-health.json", What: "the last `lore doctor` summary, for the setup page", ByHand: "safe to delete", Readme: true},
 	{Pattern: "cache/prj_*", What: "a cache from lore 0.1.17; `lore cache prune` removes it", ByHand: "safe to delete"},
 	{Pattern: "cache/links-*.json", What: "lore 0.1.17's index of an org's store links; this lore reads the links from the store clones; `lore cache prune` removes it", ByHand: "safe to delete"},

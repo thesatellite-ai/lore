@@ -121,7 +121,7 @@ func (e *Engine) hideMoveLeftovers(ctx context.Context, source store.Source, tab
 		if name == source || (loc != "" && e.stores[name].Location == loc) {
 			continue
 		}
-		other, err := e.readTable(ctx, name, table)
+		other, err := e.readTableView(ctx, name, table) // only looked at: no copy
 		if err != nil {
 			continue
 		}

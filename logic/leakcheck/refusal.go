@@ -9,6 +9,7 @@ package leakcheck
 
 import (
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -39,12 +40,17 @@ type RefusedPassage struct {
 	// Rule is the finding's rule; Words the run length of a text finding.
 	Rule  Rule `json:"rule"`
 	Words int  `json:"words,omitempty"`
+	// Address marks the email rule's finding (devco:D-1121): Note is the
+	// person's actor and Hash their address's EmailHash, so the approval
+	// names it as an address, not as a row id.
+	Address bool `json:"address,omitempty"`
 }
 
 // Allowable reports whether `lore leaks allow` can approve f: a text,
-// exact-token or key-pair finding naming its row and hash, or a row id
-// named in a file (id rule with RowNameHash, #261; a person's roster id
-// and a row file carry no hash, so they never are).
+// exact-token or key-pair finding naming its row and hash, a row id
+// named in a file (id rule with RowNameHash, #261), or a roster address
+// in a file (EmailHash, devco:D-1121); a person's roster id and a row file
+// carry no hash, so they never are.
 func Allowable(f Finding) bool {
 	return f.RowID != "" && f.Hash != 0 && (f.Rule == RuleText || f.Rule == RuleExactToken || f.Rule == RuleKeyPair || f.Rule == RuleID)
 }
@@ -59,7 +65,7 @@ func NewRefusal(where string, fs []Finding, withFile bool, at time.Time) Refusal
 		if !Allowable(f) || f.Warn {
 			continue
 		}
-		p := RefusedPassage{Note: f.RowID, Hash: f.Hash, Rule: f.Rule, Words: f.Words, At: f.Where}
+		p := RefusedPassage{Note: f.RowID, Hash: f.Hash, Rule: f.Rule, Words: f.Words, At: f.Where, Address: f.Rule == RuleID && strings.HasPrefix(f.Detail, DetailRosterEmail)}
 		if f.Line > 0 {
 			p.At += ":" + strconv.Itoa(f.Line)
 		}

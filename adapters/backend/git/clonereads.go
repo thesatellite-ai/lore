@@ -16,26 +16,31 @@ package git
 //
 // Now, when the clone's reads cost a process (byProcess):
 //
-//	listing at a commit   ONE `git ls-tree -r --name-only <commit>`; every
+//	listing at a commit   ONE `git ls-tree -r <commit>`; every
 //	                      listing of a folder or a table at that commit
 //	                      is cut from it, in git's own order
 //	diff between commits  ONE `git diff --name-status --no-renames <a> <b>`;
 //	                      each folder's changed files are cut from it
 //
 // and in every mode a full commit id is resolved once, the marker file is
-// read once per commit, origin's url is read once while .git/config is the
+// read once per commit, the oldest unpushed commit once per HEAD and
+// tracking tip (each folder's batch-push check asked it: 21 `git log` on
+// a store of 21 folders, devco:D-1130, bug hunt H-392), origin's url is read once while .git/config is the
 // same file, and the branch once while HEAD holds the same text. Listings
 // and diffs are keyed by object ids, so a kept answer never goes stale; a
 // listing past cloneListMax paths is not kept (bounded memory on a huge
 // store: its folders list themselves as before).
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"github.com/thesatellite-ai/lore/model/errs"
@@ -54,6 +59,10 @@ type cloneReads struct {
 	listAt string
 	list   []string
 	under  map[string][]int
+	// blobs are the blob ids of list's files at listAt, by path (a
+	// submodule or other non-blob entry has none): a bulk read of
+	// "<listAt>:<path>" names asks git for these ids instead (blobids.go)
+	blobs map[string]string
 	// tooBig are commits whose listing was past cloneListMax.
 	tooBig map[string]bool
 	// diffFrom..diffTo is the commit pair diff (name-status fields) was
@@ -62,6 +71,11 @@ type cloneReads struct {
 	diff             []string
 	// commits are full ids known to name a commit in this clone.
 	commits map[string]bool
+	// commitAsks are the commit ids a git is being asked about now
+	// (askCommit): parallel readers of one store (lore doctor's checks)
+	// asked the same `rev-parse <id>^{commit}` together, each missing
+	// commits (bug hunt H-401).
+	commitAsks map[string]chan struct{}
 	// markerAt is the commit marker (the marker file's bytes, found
 	// false when the commit holds none) was read at.
 	markerAt    string
@@ -75,6 +89,16 @@ type cloneReads struct {
 	// headText is HEAD's text branch was read under.
 	headText string
 	branch   string
+	// batches are the clone's kept cat-file processes, by git binary and
+	// arguments (catbatch.go).
+	batches map[string]*keptBatch
+	// oldestFor is the "<head> <tracking tip>" pair oldest (OldestUnpushed)
+	// was read for: commits never change, so the pair names the answer.
+	oldestFor string
+	oldest    time.Time
+	// layerMsgs are layer commits' messages (their facts and base), by
+	// commit id (layerMessage).
+	layerMsgs map[string]string
 }
 
 // cloneReadsByDir holds every clone's shared reads, by clean clone path.
@@ -158,17 +182,48 @@ func fileKey(p string) string { return "\x00" + p }
 // keepListing reads the clone's whole listing at commit into cr (cr.mu
 // held). A listing past cloneListMax marks the commit too big instead.
 func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string) error {
-	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", "--name-only", commit}})
-	if err != nil {
-		return errs.Wrap(errs.Internal, "git: list the clone's files", err)
-	}
-	files := splitZ(out)
-	if len(files) > cloneListMax {
+	// with each file's object id (devco:D-1117): the same one listing
+	// also turns a bulk read's paths into blob ids (blobids.go). Not read
+	// at all for a clone whose index is past cloneListMax entries, and its
+	// entries kept only up to cloneListMax (bug hunt H-385, devco:D-1123):
+	// a store of 1.25M row files held its whole listing (~155 MB, then a
+	// path and a blob id per file, ~440 MB in all) only to find it too big
+	// to keep.
+	if b.indexPastListMax(ctx) {
+		// gitfast answers a listing whole, in process: a clone whose index
+		// already holds more files than a kept listing may is not listed
 		if cr.tooBig == nil {
 			cr.tooBig = map[string]bool{}
 		}
 		cr.tooBig[commit] = true
 		return nil
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"ls-tree", "-r", "-z", commit}})
+	if err != nil {
+		return errs.Wrap(errs.Internal, "git: list the clone's files", err)
+	}
+	var files []string
+	blobs := map[string]string{}
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		listingEntries.Add(1)
+		path, blob, ok := parseTreeEntry(entry)
+		if !ok {
+			return errs.New(errs.Internal, "git: unexpected ls-tree output")
+		}
+		if len(files) >= cloneListMax {
+			if cr.tooBig == nil {
+				cr.tooBig = map[string]bool{}
+			}
+			cr.tooBig[commit] = true
+			return nil
+		}
+		files = append(files, path)
+		if blob != "" {
+			blobs[path] = blob
+		}
 	}
 	under := make(map[string][]int, len(files)/8+1)
 	for i, p := range files {
@@ -182,9 +237,31 @@ func (b *Backend) keepListing(ctx context.Context, cr *cloneReads, commit string
 			under[d] = append(under[d], i)
 		}
 	}
-	cr.listAt, cr.list, cr.under = commit, files, under
+	cr.listAt, cr.list, cr.under, cr.blobs = commit, files, under, blobs
 	return nil
 }
+
+// indexEntryMax is more than an index entry of a store's row file takes
+// (62 bytes of stat data and id, the path, padding): an index of more
+// than cloneListMax times this many bytes holds more files than a kept
+// listing may.
+const indexEntryMax = 256
+
+// indexPastListMax reports whether the clone's index file is bigger than
+// cloneListMax entries could make it: its listing at any commit near HEAD
+// is past cloneListMax, and is not read to find that out. A guess on the
+// cheap side only: a clone whose index cannot be read is listed.
+func (b *Backend) indexPastListMax(ctx context.Context) bool {
+	files := b.statusFiles(ctx)
+	if len(files) == 0 {
+		return false
+	}
+	fi, err := os.Stat(files[0])
+	return err == nil && fi.Size() > int64(cloneListMax)*indexEntryMax
+}
+
+// listingEntries counts the entries keepListing read, for the tests.
+var listingEntries atomic.Int64
 
 // treeFilesKept is TreeFiles from the clone's kept listing (read now when
 // not kept); ok false when the listing is too big to keep.
@@ -258,6 +335,30 @@ func (b *Backend) knownCommit(id string) bool {
 	return cr.commits[id]
 }
 
+// askCommit starts asking git whether id names a commit of the clone. When
+// another reader asks it now, wait is closed once that git answered (then
+// knownCommit says whether it was one) and done is nil; otherwise wait is
+// nil and the caller asks git, then calls done.
+func (b *Backend) askCommit(id string) (wait <-chan struct{}, done func()) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if ch, ok := cr.commitAsks[id]; ok {
+		return ch, nil
+	}
+	if cr.commitAsks == nil {
+		cr.commitAsks = map[string]chan struct{}{}
+	}
+	ch := make(chan struct{})
+	cr.commitAsks[id] = ch
+	return nil, func() {
+		cr.mu.Lock()
+		delete(cr.commitAsks, id)
+		cr.mu.Unlock()
+		close(ch)
+	}
+}
+
 // keepCommitID notes that id names a commit of the clone (an object never
 // stops being one).
 func (b *Backend) keepCommitID(id string) {
@@ -271,6 +372,27 @@ func (b *Backend) keepCommitID(id string) {
 		clear(cr.commits)
 	}
 	cr.commits[id] = true
+}
+
+// keptOldest is OldestUnpushed's answer for HEAD h and tracking tip
+// remote, if kept.
+func (b *Backend) keptOldest(h, remote string) (time.Time, bool) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if cr.oldestFor == "" || cr.oldestFor != h+" "+remote {
+		return time.Time{}, false
+	}
+	return cr.oldest, true
+}
+
+// keepOldest keeps OldestUnpushed's answer for HEAD h and tracking tip
+// remote.
+func (b *Backend) keepOldest(h, remote string, oldest time.Time) {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.oldestFor, cr.oldest = h+" "+remote, oldest
 }
 
 // keptMarker is the marker file read at commit h, if kept.
@@ -361,4 +483,39 @@ func (b *Backend) headBranch(ctx context.Context) (string, error) {
 		cr.mu.Unlock()
 	}
 	return br, nil
+}
+
+// cloneLayerMsgsMax bounds the kept layer commit messages of a clone (a
+// message is a few hundred bytes; a store has a layer ref per open code
+// branch and folder).
+const cloneLayerMsgsMax = 1 << 14
+
+// layerMessage is the message of layer commit id, read once per clone and
+// commit: a commit's message never changes.
+//
+// Why (devco:D-1131, bug hunt H-393): every folder backend of a clone
+// opened the same layer tips again (LayerOpen per read, per listing, per
+// parent guess), each a `git log -1` where git itself reads.
+func (b *Backend) layerMessage(ctx context.Context, id string) (string, error) {
+	cr := b.shared()
+	cr.mu.Lock()
+	msg, ok := cr.layerMsgs[id]
+	cr.mu.Unlock()
+	if ok {
+		return msg, nil
+	}
+	out, err := b.git.run(ctx, call{dir: b.work, args: []string{"log", "-1", "--format=%B", id}})
+	if err != nil {
+		return "", err
+	}
+	msg = string(out)
+	if isOID(id) {
+		cr.mu.Lock()
+		if cr.layerMsgs == nil || len(cr.layerMsgs) >= cloneLayerMsgsMax {
+			cr.layerMsgs = map[string]string{}
+		}
+		cr.layerMsgs[id] = msg
+		cr.mu.Unlock()
+	}
+	return msg, nil
 }

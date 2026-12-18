@@ -63,6 +63,7 @@ const (
 // commit, on the remote for a push) go to the notice sink: one line for
 // rows, and one per remote ref naming each plain file's path and line.
 func (a *App) HookSecrets(ctx context.Context, root, where string, docs map[string][]byte) error {
+	ctx = withGitReads(ctx) // one answer per git question in the check (H-401)
 	old, err := a.hookSecrets(ctx, root, where, docs)
 	for _, l := range historyLines(old, where) {
 		a.notice(l)
@@ -371,7 +372,7 @@ func (a *App) linkedAllows(ctx context.Context) linkedAllowSet {
 		return linkedAllowSet{}
 	}
 	out := linkedAllowSet{home: a.StoreLabel(src)}
-	eng, err := a.Engine(ctx)
+	eng, err := a.hookRowsEngine(ctx) // eng.List reads the row files
 	if err != nil {
 		return out
 	}

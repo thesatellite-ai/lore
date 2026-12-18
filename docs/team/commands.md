@@ -1675,7 +1675,7 @@ Whether a row is live (seen by everyone at once, whatever branch they are on) de
 | `LORE_LIVE_AUTOPUSH` | `0` = lore never touches the network on its own (same as `live.autopush: false`); live writes wait locally, coordination writes fail with `E_OFFLINE` |
 | `LORE_LIVE` | `0` = no live rows at all in this shell: every row behaves as before live rows existed (an escape hatch for a repo that cannot use them yet) |
 | `LORE_LIVE_REMOTE` | the remote that carries `refs/lore/*` (default `origin`; for forks and tests) |
-| `LORE_TRACE` | `1` = like `--trace`: print every git command lore runs for live rows and every fetch, push and ls-remote to a store, with timing and the host reached (the setup's ssh alias for a store it owns); `lore check leaks` also prints how its leak index answered (kept, updated, or built in full and why) and how many row files it read |
+| `LORE_TRACE` | `1` = like `--trace`: print every git command lore runs for live rows and every fetch, push and ls-remote to a store, with timing and the host reached (the setup's ssh alias for a store it owns); `lore check leaks` also prints how its leak index answered (kept, updated, or built in full and why) and how many row files it read, and whether its secret rules were kept or read from the open stores (why, and how long) |
 | `LORE_RIDE_ACTIVE` | set by lore itself while it makes a ride-along commit, so its own hooks do not run again; never set it by hand |
 | `LORE_NOW` | a fixed clock (RFC 3339), read only by test builds (`-tags loretest`); release binaries ignore it |
 

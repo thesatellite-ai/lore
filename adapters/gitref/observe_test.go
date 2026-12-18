@@ -28,8 +28,8 @@ func (o *recordingObserver) seen() []string {
 // TestExecTellsTheObserverAboutWrites: Exec under a context with a
 // WriteObserver calls it before and after every command ReadCache would not
 // keep (a ref update, a global option, extra Env), and never for a read it
-// keeps, so the observer's owner drops its cache exactly when the cache
-// itself would have.
+// keeps or passes through, so the observer's owner drops its cache exactly
+// when the cache itself would have.
 func TestExecTellsTheObserverAboutWrites(t *testing.T) {
 	t.Parallel()
 	plain := newRepo(t, kindNormal)
@@ -47,9 +47,12 @@ func TestExecTellsTheObserverAboutWrites(t *testing.T) {
 		inv  Invocation
 	}{
 		{"update-ref", Invocation{Dir: plain.Dir(), Args: []string{"update-ref", "refs/heads/side", head}}},
-		{"global option", Invocation{Dir: plain.Dir(), Args: []string{"-c", "core.quotePath=false", "rev-parse", "HEAD"}}},
+		{"global option", Invocation{Dir: plain.Dir(), Args: []string{"-C", plain.Dir(), "rev-parse", "HEAD"}}},
 		{"env", Invocation{Dir: plain.Dir(), Args: []string{"rev-parse", "HEAD"}, Env: []string{"GIT_AUTHOR_NAME=x"}}},
 		{"check-ref-format is pure", Invocation{Args: []string{"check-ref-format", "refs/heads/ok"}}},
+		// a -c override only changes how this git prints (H-398)
+		{"a read behind -c writes nothing", Invocation{Dir: plain.Dir(), Args: []string{"-c", "core.quotePath=false", "rev-parse", "HEAD"}}},
+		{"status writes nothing", Invocation{Dir: plain.Dir(), Args: []string{"-c", "core.quotePath=false", "status", "--porcelain"}}},
 	}
 	for _, c := range cases {
 		before := len(obs.seen())
@@ -58,7 +61,8 @@ func TestExecTellsTheObserverAboutWrites(t *testing.T) {
 		}
 		got := obs.seen()[before:]
 		want := 2
-		if c.name == "check-ref-format is pure" {
+		switch c.name {
+		case "check-ref-format is pure", "a read behind -c writes nothing", "status writes nothing":
 			want = 0
 		}
 		if len(got) != want {

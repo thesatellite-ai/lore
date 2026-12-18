@@ -22,10 +22,12 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/adapters/gitfast"
 )
 
 // GitignoreLines are the lore paths every project's .gitignore lists: the
@@ -94,8 +96,16 @@ const localExcludeMode = 0o644
 // Any git failure counts the line as missing (the doctor finding then
 // says so; adding a line twice is harmless).
 func MissingGitignoreLines(ctx context.Context, root string) []string {
+	lines, _ := missingGitignoreLines(ctx, root)
+	return lines
+}
+
+// missingGitignoreLines is MissingGitignoreLines with, for each line it
+// returns, whether git ignores it already through the clone's own
+// info/exclude (an earlier read added it there).
+func missingGitignoreLines(ctx context.Context, root string) ([]string, map[string]bool) {
 	if LoreDirIgnored(ctx, root) {
-		return nil // devco:D-856: git ignores all of .lore/ here; a line would only change the tracked .gitignore
+		return nil, nil // devco:D-856: git ignores all of .lore/ here; a line would only change the tracked .gitignore
 	}
 	existing := ""
 	// through an os.Root, as the append does: a .gitignore committed as a
@@ -106,7 +116,7 @@ func MissingGitignoreLines(ctx context.Context, root string) []string {
 		}
 		_ = r.Close() // read-only handle
 	}
-	var out []string
+	var asked []string
 	for _, line := range GitignoreLines {
 		if gitignoreOnlyIfThere[line] && !localPathExists(root, line) {
 			continue
@@ -114,28 +124,90 @@ func MissingGitignoreLines(ctx context.Context, root string) []string {
 		if gitignoreOnlyWithData[line] && !HoldsLoreData(root) {
 			continue
 		}
-		if strings.Contains(existing, line) || sharedIgnores(ctx, root, line) {
-			continue
+		if !strings.Contains(existing, line) {
+			asked = append(asked, line)
+		}
+	}
+	sources := ignoreSources(ctx, root, asked)
+	var out []string
+	local := map[string]bool{}
+	for _, line := range asked {
+		source, ignored := sources[line]
+		if ignored && !strings.HasSuffix(filepath.ToSlash(source), localExcludePath) {
+			continue // a rule other than the clone's own info/exclude ignores it
 		}
 		out = append(out, line)
+		local[line] = ignored
 	}
-	return out
+	return out, local
 }
 
 // sharedIgnores reports whether a rule other than the clone's own
 // info/exclude ignores path in root (a folder pattern is probed with a
 // path inside it).
 func sharedIgnores(ctx context.Context, root, path string) bool {
-	probe := strings.TrimSuffix(path, "/")
-	if strings.HasSuffix(path, "/") {
-		probe += "/x" // check-ignore needs a path inside an ignored folder
+	source, ok := ignoreSources(ctx, root, []string{path})[path]
+	return ok && !strings.HasSuffix(filepath.ToSlash(source), localExcludePath)
+}
+
+// ignoreProbe is the path check-ignore is asked about for a GitignoreLines
+// entry: a folder pattern is probed with a path inside it (check-ignore
+// needs one).
+func ignoreProbe(line string) string {
+	probe := strings.TrimSuffix(line, "/")
+	if strings.HasSuffix(line, "/") {
+		probe += "/x"
 	}
-	out, err := gitRun{dir: root, args: []string{"check-ignore", "-v", "--", probe}}.output(ctx)
-	if err != nil {
-		return false // exit 1: not ignored
+	return probe
+}
+
+// ignoreSources is, for each GitignoreLines entry of lines git ignores in
+// root, the file of the rule that ignores it, asked of git in ONE `git
+// check-ignore -v -n --stdin` (devco:D-1128, bug hunt H-390: one call per
+// line, twice, was ~15 git processes in every lore sync and render). A
+// line git does not ignore is absent; when the one call fails each line
+// is asked on its own, as before (any failure there: not ignored).
+func ignoreSources(ctx context.Context, root string, lines []string) map[string]string {
+	out := map[string]string{}
+	if len(lines) == 0 {
+		return out
 	}
-	source, _, _ := strings.Cut(strings.TrimSpace(string(out)), ":")
-	return !strings.HasSuffix(filepath.ToSlash(source), localExcludePath)
+	var in strings.Builder
+	for _, line := range lines {
+		in.WriteString(ignoreProbe(line) + "\x00")
+	}
+	raw, err := gitRun{dir: root, args: []string{"check-ignore", "-v", "-n", "-z", "--stdin"}, stdin: []byte(in.String())}.output(ctx)
+	if err == nil {
+		// -z -v: source, line number, pattern and path, each NUL-ended;
+		// a path no rule ignores (-n) has an empty source
+		f := strings.Split(string(raw), "\x00")
+		byProbe := map[string]string{}
+		for i := 0; i+3 < len(f); i += 4 {
+			if f[i] != "" {
+				byProbe[f[i+3]] = f[i]
+			}
+		}
+		for _, line := range lines {
+			if source, ok := byProbe[ignoreProbe(line)]; ok {
+				out[line] = source
+			}
+		}
+		return out
+	}
+	var ee *gitfast.ExitError
+	var xe *exec.ExitError
+	if (errors.As(err, &ee) && ee.Code == 1) || (errors.As(err, &xe) && xe.ExitCode() == 1) {
+		return out // exit 1: git ignores none of them
+	}
+	for _, line := range lines {
+		o, lerr := gitRun{dir: root, args: []string{"check-ignore", "-v", "--", ignoreProbe(line)}}.output(ctx)
+		if lerr != nil {
+			continue // exit 1: not ignored
+		}
+		source, _, _ := strings.Cut(strings.TrimSpace(string(o)), ":")
+		out[line] = source
+	}
+	return out
 }
 
 // EnsureLocalExclude appends to the clone's info/exclude every
@@ -161,12 +233,9 @@ func localPathExists(root, line string) bool {
 // ensureLocalExclude is EnsureLocalExclude.
 func ensureLocalExclude(ctx context.Context, root string) ([]string, error) {
 	var add []string
-	for _, line := range MissingGitignoreLines(ctx, root) {
-		probe := strings.TrimSuffix(line, "/")
-		if strings.HasSuffix(line, "/") {
-			probe += "/x"
-		}
-		if _, err := (gitRun{dir: root, args: []string{"check-ignore", "-q", "--", probe}}).output(ctx); err == nil {
+	missing, local := missingGitignoreLines(ctx, root)
+	for _, line := range missing {
+		if local[line] {
 			continue // already excluded here (an earlier read)
 		}
 		add = append(add, line)

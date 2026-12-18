@@ -20,7 +20,7 @@ import (
 // left out too: a caller that reads the repo store and these would read
 // the folder twice (devco D-479).
 func (a *App) ShareableStores(ctx context.Context) ([]store.Source, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the stores' markers only (devco:D-1145: lore sync's render check)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +107,7 @@ func (a *App) ResourceStores() []store.Source {
 // App if needed), for surfaces outside the core that list store rows
 // (RES 3.9: the old external rows must leave resources out there).
 func (a *App) ClientRepo(ctx context.Context) (bool, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the setup only: lore sync fills no cache for it (devco:D-1145)
 	if err != nil {
 		return false, err
 	}

@@ -14,9 +14,11 @@ package wire
 //	   .lore/data (one batch, journaled with the run), counted by status
 //
 // A row the live ref also holds is left to MigrateLive (live rows are in
-// lore.db too). Once 0.1.18 has written a row here (any `_v: 2` row file)
-// the database is not read at all (it is a copy from before,
-// and a row deleted or purged since must not come back). The database is opened read-only and never changed or removed: v0.1.17
+// lore.db too). Once the repo is past 0.1.17 (_meta.json records format 2,
+// or 0.1.18 wrote any `_v: 2` row file here), or once it is linked to a
+// store folder, the database is not read at all (repoDBStale: it is a copy
+// from before, a row moved, deleted or purged since must not come back,
+// and a linked repo's lore.db holds the store's rows, never the repo's). The database is opened read-only and never changed or removed: v0.1.17
 // may still use it, and a rollback leaves it as the run found it. A row
 // .lore/data already holds (any version, a tombstone too) is never
 // overwritten: the row file is the newer copy (v0.1.17 exported from the
@@ -76,8 +78,8 @@ func (a *App) repoDBRows(ctx context.Context) (repoDB, error) {
 	if b == nil {
 		return repoDB{}, nil
 	}
-	if moved, merr := holdsCurrentRows(ctx, b); merr != nil || moved {
-		return repoDB{}, merr // 0.1.18 wrote here: the old database is stale (see the file comment)
+	if stale, serr := a.repoDBStale(ctx, top, b); serr != nil || stale {
+		return repoDB{}, serr // see repoDBStale: nothing in it is this repo's to import
 	}
 	pid, err := repoMetaProject(top)
 	if err != nil {
@@ -134,6 +136,32 @@ type repoDB struct {
 	// it (SeedRepoMeta, as lore init does) to keep the repo on that project.
 	needsMeta bool
 	rows      []store.Change
+}
+
+// repoDBStale reports whether the checkout's lore.db is no source of rows
+// for its .lore/data (devco:D-1120, H-382: `lore fix --all --migrate` wrote
+// a linked store's 164 task_lists and 8 actors from it into a linked
+// client repo, and tried the same in another one the leak guard stopped).
+// The answer never depends on .lore/data being empty or on what lore.db
+// holds, only on what the repo is:
+//
+//	_meta.json records format 2 (or a lore minimum) ─▶ stale: the repo was
+//	   migrated, so every row lore.db had reached .lore/data then; a row
+//	   moved to a store or removed since must not come back
+//	the repo is linked to a store folder ──────────▶ stale: its rows live
+//	   in that folder, and lore.db holds the store's rows its reads cached
+//	   (0.1.17 kept them in the same database); none is the repo's to own
+//	.lore/data holds a `_v: 2` row ────────────────▶ stale (as before)
+//
+// Only a repo on the 0.1.17 format, unlinked, with no current row reads it.
+func (a *App) repoDBStale(ctx context.Context, top string, b store.Backend) (bool, error) {
+	if pf, err := rowfs.ReadProjectFormat(top); err == nil && pf.Format >= rowfs.ProjectFormatCurrent {
+		return true, nil
+	}
+	if a.linkedFolderTarget(ctx, top) != "" {
+		return true, nil
+	}
+	return holdsCurrentRows(ctx, b)
 }
 
 // holdsCurrentRows reports whether b holds a row in the current format

@@ -95,6 +95,9 @@ func parseReplayRecord(rec string) (replayCommit, bool) {
 // chunk at a time (streamReplayLog). Why (bug hunt H-279, devco:D-1017):
 // see the file comment.
 func (b *Backend) fullReplay(ctx context.Context, head string) (*authority, error) {
+	fullReplays.Lock()
+	fullReplays.n++
+	fullReplays.Unlock()
 	paceReplayGC()
 	a, err := b.newReplay(ctx, head)
 	if err != nil {

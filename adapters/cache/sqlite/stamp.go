@@ -206,6 +206,7 @@ func readStamp(path string, reg *schema.Registry) (fileStamp, stampFit) {
 // c.db must be usable (init done, or a commit just made).
 func (c *Cache) writeStamp(ctx context.Context) {
 	c.stamped = stampFrom(ctx, c.db, c.writes.path, c.base)
+	c.noteFresh(ctx, c.stamped) // freshfile.go
 }
 
 // stampedFiles is what a stamp's files looked like when it was written
@@ -247,7 +248,18 @@ func (c *Cache) restamp(ctx context.Context) {
 	if !currentLayout(ctx, db, path) {
 		return
 	}
-	stampFrom(ctx, db, path, c.base)
+	s := stampFrom(ctx, db, path, c.base)
+	if c.createdHere {
+		// freshfile.go: the close folded this process's own WAL into the
+		// file; its new look is still this process's writing alone
+		freshFiles.Lock()
+		if abs, err := filepath.Abs(path); err == nil && s.main != "" && freshFiles.m != nil {
+			if _, ok := freshFiles.m[abs]; ok {
+				freshFiles.m[abs] = s
+			}
+		}
+		freshFiles.Unlock()
+	}
 }
 
 // currentLayout reports whether the file db reads is in this code's layout

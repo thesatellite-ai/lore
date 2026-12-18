@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Object types as git names them in cat-file and ls-tree output.
@@ -48,9 +49,20 @@ type object struct {
 type objectStore struct {
 	dirs []string // objects/ folder first, then alternates
 
+	// files guards the pack list and its open files: a read holds it
+	// shared for as long as it reads packs, loading packs and closing
+	// take it alone. Lock order: files before mu, never the other way.
+	files  sync.RWMutex
+	packs  []*pack // loaded lazily, reloaded when a lookup misses
+	seen   map[string]bool
+	loaded bool // packs were listed once
+
+	// mu guards the decoded objects below. It is held only to look up and
+	// keep an object, never across a file read or an inflate. Why (bug
+	// hunt H-391, devco:D-1129): it was held for the whole read, so the
+	// readers of a cache built from nothing, which read one clone's row
+	// files from several goroutines, inflated one object at a time.
 	mu    sync.Mutex
-	packs []*pack // loaded lazily, reloaded when a lookup misses
-	seen  map[string]bool
 	cache map[string]*cachedObject
 	// bytes is the content bytes held in cache plus the estimated size of
 	// the tree indexes in trees (a kept store is dropped past
@@ -58,6 +70,9 @@ type objectStore struct {
 	bytes int
 	// trees indexes parsed trees by id (treeIndex)
 	trees map[string]*treeIdx
+	// bases is the delta-base cache of the packs' OFS delta chains
+	// (deltabase.go, devco:D-1118)
+	bases deltaBases
 	// use counts the Sessions that took this store (beginUse); every cached
 	// tree, commit and tree index records the use that last read it, so a
 	// kept store can drop the versions no recent call read (objpool.go,
@@ -105,22 +120,92 @@ func newObjectStore(dir string) (*objectStore, error) {
 	return s, nil
 }
 
-// read returns the object id (40 lowercase hex).
+// read returns the object id (40 lowercase hex). Reads of different
+// objects run at once (objectStore.mu is not held while a pack is read).
 func (s *objectStore) read(id string) (object, error) {
+	if o, ok := s.cached(id); ok {
+		return o, nil
+	}
+	if len(id) != 40 {
+		return object{}, errUnsupported
+	}
+	raw, err := hex.DecodeString(id)
+	if err != nil {
+		return object{}, errUnsupported
+	}
+	o, err := s.readLoose(id)
+	if errors.Is(err, errMissing) {
+		o, err = s.readPackedShared(raw)
+	}
+	if err != nil {
+		return object{}, err
+	}
+	s.keep(id, o)
+	return o, nil
+}
+
+// cached is the decoded object id when s keeps it.
+func (s *objectStore) cached(id string) (object, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.readLocked(id, 0)
+	c, ok := s.cache[id]
+	if !ok {
+		return object{}, false
+	}
+	c.used = s.use
+	return c.o, true
+}
+
+// keep records the decoded object o as id (another read may have kept it
+// first: the same bytes, kept once).
+func (s *objectStore) keep(id string, o object) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.cache[id]; ok {
+		return
+	}
+	s.cache[id] = &cachedObject{o: o, used: s.use}
+	s.bytes += len(o.data)
+	if s.bytes > objectCacheMaxBytes {
+		s.startOver()
+	}
+}
+
+// readPackedShared finds raw in the packs, holding s.files shared; when no
+// listed pack has it, the pack list is read again (a pack may have been
+// written since it was read) and the lookup repeated once.
+func (s *objectStore) readPackedShared(raw []byte) (object, error) {
+	s.files.RLock()
+	err := errMissing
+	var o object
+	if s.loaded {
+		o, err = s.readPacked(raw, 0)
+	}
+	s.files.RUnlock()
+	if !errors.Is(err, errMissing) {
+		return o, err
+	}
+	s.files.Lock()
+	rerr := s.loadPacks()
+	s.files.Unlock()
+	if rerr != nil {
+		return object{}, rerr
+	}
+	s.files.RLock()
+	defer s.files.RUnlock()
+	return s.readPacked(raw, 0)
 }
 
 // maxDeltaDepth bounds delta chains (git's own default limit is 50; packs
 // written with --depth larger are rare, and a cycle must not hang).
 const maxDeltaDepth = 10000
 
-// readLocked is read with s.mu held.
-func (s *objectStore) readLocked(id string, depth int) (object, error) {
-	if c, ok := s.cache[id]; ok {
-		c.used = s.use
-		return c.o, nil
+// readNested is read for the base of a REF delta, inside a pack read
+// (s.files held shared): kept, loose or in a listed pack, never listing
+// the packs again (the outer read does that on a miss).
+func (s *objectStore) readNested(id string, depth int) (object, error) {
+	if o, ok := s.cached(id); ok {
+		return o, nil
 	}
 	if depth > maxDeltaDepth {
 		return object{}, errUnsupported
@@ -132,22 +217,11 @@ func (s *objectStore) readLocked(id string, depth int) (object, error) {
 	o, err := s.readLoose(id)
 	if errors.Is(err, errMissing) {
 		o, err = s.readPacked(raw, depth)
-		if errors.Is(err, errMissing) {
-			// a pack may have been written since the list was read
-			if rerr := s.loadPacks(); rerr != nil {
-				return object{}, rerr
-			}
-			o, err = s.readPacked(raw, depth)
-		}
 	}
 	if err != nil {
 		return object{}, err
 	}
-	s.cache[id] = &cachedObject{o: o, used: s.use}
-	s.bytes += len(o.data)
-	if s.bytes > objectCacheMaxBytes {
-		s.startOver()
-	}
+	s.keep(id, o)
 	return o, nil
 }
 
@@ -246,8 +320,9 @@ var idxInMemoryMax int64 = 8 << 20
 // idxHeader is the size of an idx v2 header plus its fanout table.
 const idxHeader = 8 + 256*4
 
-// loadPacks reads every pack index not yet loaded.
+// loadPacks reads every pack index not yet loaded; s.files is held alone.
 func (s *objectStore) loadPacks() error {
+	s.loaded = true
 	for _, d := range s.dirs {
 		entries, err := os.ReadDir(filepath.Join(d, "pack"))
 		if errors.Is(err, os.ErrNotExist) {
@@ -409,13 +484,8 @@ func (p *pack) find(id []byte) (int64, bool) {
 	return int64(off), true
 }
 
-// readPacked finds id in a loaded pack.
+// readPacked finds id in a loaded pack; s.files is held (shared or alone).
 func (s *objectStore) readPacked(id []byte, depth int) (object, error) {
-	if len(s.packs) == 0 {
-		if err := s.loadPacks(); err != nil {
-			return object{}, err
-		}
-	}
 	for _, p := range s.packs {
 		if off, ok := p.find(id); ok {
 			return s.readAt(p, off, depth)
@@ -489,7 +559,7 @@ func (s *objectStore) readAt(p *pack, off int64, depth int) (object, error) {
 		if err != nil {
 			return object{}, err
 		}
-		base, err := s.readAt(p, off-rel, depth+1)
+		base, err := s.baseAt(p, off-rel, depth+1)
 		if err != nil {
 			return object{}, err
 		}
@@ -507,7 +577,7 @@ func (s *objectStore) readAt(p *pack, off int64, depth int) (object, error) {
 		if err != nil {
 			return object{}, err
 		}
-		base, err := s.readLocked(baseID, depth+1)
+		base, err := s.readNested(baseID, depth+1)
 		if err != nil {
 			return object{}, err
 		}
@@ -520,8 +590,41 @@ func (s *objectStore) readAt(p *pack, off int64, depth int) (object, error) {
 	return object{}, errUnsupported
 }
 
+// baseAt is readAt for the base of an OFS delta: from the delta-base
+// cache when a chain read before passed through it (deltabase.go). s.mu is
+// held only for the cache lookup and the put, not for the read.
+func (s *objectStore) baseAt(p *pack, off int64, depth int) (object, error) {
+	k := baseKey{p: p, off: off}
+	s.mu.Lock()
+	o, ok := s.bases.get(k)
+	s.mu.Unlock()
+	if ok {
+		return o, nil
+	}
+	o, err := s.readAt(p, off, depth)
+	if err != nil {
+		return object{}, err
+	}
+	s.mu.Lock()
+	s.bases.put(k, o)
+	s.mu.Unlock()
+	return o, nil
+}
+
+// packInflates counts the pack entries inflateAt inflated (tests read
+// it: the delta-base cache inflates a shared chain once).
+var packInflates atomic.Int64
+
+// inflateHook, when set (tests only), runs at the start of every pack
+// entry inflate: a test holds reads there to see them run at once.
+var inflateHook func()
+
 // inflateAt inflates the zlib stream at off that holds size bytes.
 func inflateAt(f *os.File, off int64, size uint64) ([]byte, error) {
+	packInflates.Add(1)
+	if inflateHook != nil {
+		inflateHook()
+	}
 	out := make([]byte, size)
 	err := inflate(io.NewSectionReader(f, off, 1<<62), func(zr io.Reader) error {
 		_, rerr := io.ReadFull(zr, out)
@@ -648,11 +751,14 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 
 // close releases the open pack files.
 func (s *objectStore) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.files.Lock()
+	defer s.files.Unlock()
 	for _, p := range s.packs {
 		p.close()
 	}
-	s.packs = nil
+	s.packs, s.loaded = nil, false
 	clear(s.seen)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bases.reset()
 }

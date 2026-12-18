@@ -70,6 +70,10 @@ func parseInvocation(dir string, args []string) (invocation, bool) {
 			i++
 		case a == "--literal-pathspecs":
 			inv.literal = true
+		case a == "--no-optional-locks":
+			// only keeps a read from refreshing the index: no answer
+			// changes, and it is no write (bug hunt H-401: a status with it
+			// counted as one and dropped every kept answer mid-hook)
 		case strings.HasPrefix(a, "-"):
 			return inv, false
 		default:
@@ -104,6 +108,8 @@ func isRead(inv invocation) bool {
 		return configReads(inv.args)
 	case "symbolic-ref":
 		return true
+	case "remote":
+		return remoteReads(inv.args)
 	}
 	if readSubs[inv.sub] {
 		for _, a := range inv.args {
@@ -114,6 +120,21 @@ func isRead(inv invocation) bool {
 		return true
 	}
 	return false
+}
+
+// remoteReads reports whether `git remote` with args only prints: the
+// list (`git remote`, `-v`) or a url (`get-url`). Any other form (add,
+// set-url, remove, rename, prune, update) changes config or refs. Bug
+// hunt H-401: lore doctor's `git remote get-url origin` counted as a write
+// and dropped every kept location and config answer mid-command.
+func remoteReads(args []string) bool {
+	switch {
+	case len(args) == 0:
+		return true
+	case len(args) == 1 && (args[0] == "-v" || args[0] == "--verbose"):
+		return true
+	}
+	return args[0] == "get-url"
 }
 
 // immutableKey returns the memo key of a read whose answer depends on

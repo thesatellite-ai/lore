@@ -10,6 +10,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/logic/auditfill"
 	"github.com/thesatellite-ai/lore/logic/trash"
@@ -295,8 +297,20 @@ func (e *Engine) readRows(ctx context.Context, name store.Source, cursor store.C
 // (policies, actors) then never searches every big row file's bytes for a
 // trash mark (BUG-TIME-BENCH).
 func (e *Engine) readTable(ctx context.Context, name store.Source, table row.Table) ([]store.Row, error) {
+	rows, err := e.readTableView(ctx, name, table)
+	return slices.Clone(rows), err // the caller's own slice: the view may be shared with the snapshot
+}
+
+// readTableView is readTable for a reader that only looks at the rows:
+// they may be shared with ctx's read snapshot and other readers, so it
+// never writes into the slice (an append copies: its capacity is clipped).
+// Why (bug hunt H-395, devco:D-1133): hideMoveLeftovers reads every other
+// attached store's table once per List, and each read copied the kept
+// rows (~140 MB of a doctor on a 19-folder store, paid again in its
+// collections).
+func (e *Engine) readTableView(ctx context.Context, name store.Source, table row.Table) ([]store.Row, error) {
 	st := e.stores[name]
-	all, err := readOneTable(ctx, st, table)
+	all, fill, err := readOneTableFill(ctx, st, table)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +318,10 @@ func (e *Engine) readTable(ctx context.Context, name store.Source, table row.Tab
 	if err != nil {
 		return nil, err
 	}
+	if rows, ok := fill.keptShown(table, len(set)); ok {
+		return rows, nil // this snapshot read's rows were hidden once (readsnap.go keepShown)
+	}
+	shownBuilds.Add(1)
 	var rows []store.Row
 	for _, sr := range all {
 		if sr.Table != table {
@@ -317,8 +335,13 @@ func (e *Engine) readTable(ctx context.Context, name store.Source, table row.Tab
 		}
 		rows = append(rows, sr)
 	}
-	return rows, nil
+	fill.keepShown(table, len(set), rows)
+	return slices.Clip(rows), nil
 }
+
+// shownBuilds counts the tables readTable hid purged and trashed rows of
+// (tests read it: under a snapshot each store's table is hidden once).
+var shownBuilds atomic.Int64
 
 // Resurrected is one row file that holds a live row of an id its folder
 // lists as purged: an old clone or a hand copy brought it back. Reads hide

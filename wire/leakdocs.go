@@ -136,6 +136,7 @@ func (a *App) LeakCheckDocs(ctx context.Context, res *OrgResolution, where strin
 // each finding's rule, its full detail and the internal row's source
 // (`lore check leaks|pr-body --explain`, v0.1.17 leakBlockedError).
 func (a *App) LeakCheckDocsExplain(ctx context.Context, res *OrgResolution, where string, docs map[string][]byte, explain bool) error {
+	ctx = withGitReads(ctx) // one answer per git question in the check (H-401)
 	_, err := a.leakCheckDocsAllowed(ctx, res, where, docs, explain)
 	return err
 }
@@ -172,6 +173,7 @@ func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, wher
 	if len(fs) == 0 {
 		return append(textAllowed(all), known...), nil
 	}
+	fs = metaEmailsUnallowed(fs)
 	repo := leakRepoOf(s) // devco:D-1049: the refusal names the repo by its kind
 	if moved {
 		return nil, leakBlockedIn(repo, leakWhereMove, fs, explain)
@@ -404,6 +406,9 @@ func leakBlockedIn(repo leakRepo, where string, fs []leakcheck.Finding, explain 
 		if rowNameAllowable(f) && where != leakWhereMove {
 			h += "; " + rowNameAllowFix(f, where) // #261: a row id named on purpose
 		}
+		if rosterEmailAllowable(f) && where != leakWhereMove {
+			h += "; " + rosterEmailAllowFix(f, where) // devco:D-1121: an address meant to be there
+		}
 		if !seen[h] {
 			seen[h] = true
 			hints = append(hints, h)
@@ -486,6 +491,21 @@ const metaEmailFix = rowfs.RepoMetaPath + " names a person's email in migrated_b
 func metaEmailHit(f leakcheck.Finding) bool {
 	return strings.HasPrefix(f.Detail, leakcheck.DetailRosterEmail) &&
 		(f.Path == rowfs.RepoMetaPath || strings.HasSuffix(f.Path, "/"+rowfs.RepoMetaPath))
+}
+
+// metaEmailsUnallowed is fs with the allow hash of every roster address in
+// lore's own _meta.json dropped (a copy; fs is not changed): its fix is
+// `lore migrate run` (metaEmailFix), so neither the refusal nor `lore
+// leaks allow --from-refusal` offers an allow for it (devco:D-1121 gave
+// the email rule an allow for addresses in a person's own files).
+func metaEmailsUnallowed(fs []leakcheck.Finding) []leakcheck.Finding {
+	out := slices.Clone(fs)
+	for i := range out {
+		if metaEmailHit(out[i]) {
+			out[i].Hash = 0
+		}
+	}
+	return out
 }
 
 // otherProjectFix is the fix of a "row of another project" finding: the
@@ -692,6 +712,13 @@ func leakRosterRows(ctx context.Context, a leakReader, src store.Source, label s
 	if err != nil {
 		return nil, leakCannotCheckErr("store "+string(src), err)
 	}
+	return leakRosterIndex(actors, contacts, src, label), nil
+}
+
+// leakRosterIndex is leakRosterRows over rows already read: a full build's
+// and a kept index's roster read again from its folder (leakRowsUpdate,
+// devco:D-1126) make the same rows.
+func leakRosterIndex(actors, contacts []row.Row, src store.Source, label string) []leakcheck.IndexRow {
 	emails := map[string][]string{}
 	for _, c := range contacts {
 		if c.Deleted || fieldText(c, schema.FieldContactType) != schema.ContactKindEmail {
@@ -712,7 +739,7 @@ func leakRosterRows(ctx context.Context, a leakReader, src store.Source, label s
 		}
 		out = append(out, leakcheck.IndexRow{ID: id, Table: string(schema.TableActors), Label: label, Source: string(src), Emails: es})
 	}
-	return out, nil
+	return out
 }
 
 // Roster fields leakRosterRows reads.

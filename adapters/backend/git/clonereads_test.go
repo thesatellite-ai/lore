@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -231,5 +232,51 @@ func TestRouteOnlyOnCallsThatReachTheRemoteD1112(t *testing.T) {
 	}
 	if (runner{}).routed(call{args: []string{"fetch"}}) {
 		t.Error("a store with no route routed a call")
+	}
+}
+
+// TestKeepListingStopsPastTheLimit is devco:D-1123 (bug hunt H-385): a
+// clone whose listing is past cloneListMax is marked too big after reading
+// at most cloneListMax entries of it, never held whole (a 1.25M-row store
+// held ~440 MB of listing only to drop it), and a listing within the limit
+// is kept with every path.
+func TestKeepListingStopsPastTheLimit(t *testing.T) {
+	b, g, ctx := clone(t, newRemote(t, true)), newGen(t), context.Background()
+	for i := range 60 {
+		write(t, b, store.Change{Row: g.row(newID(t), "note "+strconv.Itoa(i), hlc.HLC{})})
+	}
+	h, err := b.head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(keep int) { cloneListMax = keep }(cloneListMax)
+	for _, c := range []struct {
+		name     string
+		limit    int
+		wantRead int64
+	}{
+		{"an index past the limit: not listed", 10, 0},
+		{"an index within reach: no more than the limit is kept", 40, 41},
+	} {
+		cloneListMax = c.limit
+		if past := b.indexPastListMax(ctx); past != (c.wantRead == 0) {
+			t.Fatalf("%s: index past the limit %v", c.name, past)
+		}
+		cr := &cloneReads{}
+		before := listingEntries.Load()
+		if err := b.keepListing(ctx, cr, h); err != nil {
+			t.Fatal(err)
+		}
+		if read := listingEntries.Load() - before; !cr.tooBig[h] || read > c.wantRead || cr.list != nil {
+			t.Fatalf("%s: too big %v, %d entries read (at most %d), %d kept", c.name, cr.tooBig[h], read, c.wantRead, len(cr.list))
+		}
+	}
+	cloneListMax = 1 << 18
+	cr := &cloneReads{}
+	if err := b.keepListing(ctx, cr, h); err != nil {
+		t.Fatal(err)
+	}
+	if cr.tooBig[h] || cr.listAt != h || len(cr.list) < 60 || len(cr.blobs) < 60 {
+		t.Fatalf("within the limit: too big %v, %d paths, %d blob ids kept at %q", cr.tooBig[h], len(cr.list), len(cr.blobs), cr.listAt)
 	}
 }

@@ -136,10 +136,11 @@ func TestKeptHookFilesRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	snap := storeSnap{Config: "c", Clones: []cloneSnap{{Dir: "/x", Head: "h", Dirty: []string{"org/memories/a.json"}, Stamp: "s", Refs: "r"}}}
 	rows := leakRowsFile{Format: leakRowsFormat, Scope: "scope", Snap: snap, Layered: true, Built: 1,
-		Stores:   []leakStoreRec{{Name: "acme", Dir: "/x", Folder: "org", Label: "store acme", WithMeta: true, Keys: map[string]leakKeyRec{"key_1": {Type: "text", Internal: true}}}},
-		Rows:     []leakcheck.IndexRow{{ID: "mem_1", Table: "memories", Label: "store acme", Source: "acme", Texts: []string{"a note"}, Tokens: []leakcheck.Token{{Value: "v", Key: "k"}}}},
-		Allows:   []leakcheck.TextAllow{{ID: "sal_1", RowID: "mem_1", Hash: 7, Path: "README.md", Reason: "public", By: "Ada"}},
-		RepoKeys: []leakRepoKey{{ID: "key_2", Name: "region", Scope: "repo"}}}
+		Stores:    []leakStoreRec{{Name: "acme", Dir: "/x", Folder: "org", Label: "store acme", WithMeta: true, Keys: map[string]leakKeyRec{"key_1": {Type: "text", Internal: true}}}},
+		Rows:      []leakcheck.IndexRow{{ID: "mem_1", Table: "memories", Label: "store acme", Source: "acme", Texts: []string{"a note"}, Tokens: []leakcheck.Token{{Value: "v", Key: "k"}}}},
+		Allows:    []leakcheck.TextAllow{{ID: "sal_1", RowID: "mem_1", Hash: 7, Path: "README.md", Reason: "public", By: "Ada"}},
+		RepoKeys:  []leakRepoKey{{ID: "key_2", Name: "region", Scope: "repo"}},
+		LayerRefs: map[string]map[string]string{"/x": {"refs/lore/layer/acme/feature": "abc"}}, LayerRefsKept: true}
 	p := filepath.Join(dir, "rows.gob")
 	writeLeakRowsFile(p, rows)
 	got, ok := readLeakRowsFile(p, "scope")
@@ -148,7 +149,8 @@ func TestKeptHookFilesRoundTrip(t *testing.T) {
 	}
 	sec := hookSecretsKept{Format: hookSecretsFormat, Scope: "scope", Snap: snap, Layered: true, RepoTop: "/repo",
 		Rules:  []keptRule{{Store: "acme", Level: "folder", Row: gitleaks.RuleRow{RuleID: "r", Regex: "x+", Keywords: []string{"x"}, Entropy: 3, State: "on"}}},
-		Linked: []keptAllow{{RowID: "", Field: "file:a.txt", RuleID: "r", MatchHash: 9}}, LinkedHome: "acme/shop"}
+		Linked: []keptAllow{{RowID: "", Field: "file:a.txt", RuleID: "r", MatchHash: 9}}, LinkedHome: "acme/shop",
+		LayerRefs: map[string]map[string]string{"/x": {"refs/lore/layer/acme/feature": "abc"}}, LayerRefsKept: true}
 	q := filepath.Join(dir, "secrets.gob")
 	writeHookSecrets(q, sec)
 	back, ok := readHookSecrets(q, "scope")

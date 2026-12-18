@@ -78,6 +78,7 @@ func (a *App) DoctorStoreAccessFix(ctx context.Context, fix bool) ([]DoctorFindi
 	resolve := sshAliasResolver(ctx)
 	out := a.hostWideFindings(ctx, fix)
 	seen := map[string]bool{}
+	probed := remoteProbes{}
 	for _, t := range a.accessTargets(ctx) {
 		k, ok := storeKey(t.URL)
 		if !ok || seen[k+"#"+t.Where] {
@@ -88,7 +89,7 @@ func (a *App) DoctorStoreAccessFix(ctx context.Context, fix bool) ([]DoctorFindi
 			out = append(out, aliasInSharedFinding(t, c))
 			continue
 		}
-		if f, bad := a.unreachableFinding(ctx, t); bad {
+		if f, bad := a.unreachableFinding(ctx, t, probed); bad {
 			out = append(out, f)
 		}
 	}
@@ -292,9 +293,30 @@ func aliasInSharedFinding(t accessTarget, c orgconf.Canonicalized) DoctorFinding
 		Fix:     "change the url in " + t.Where + " to " + c.URL + " (then `lore org refresh` on each machine), and add to " + lorehome.Shown() + "/config.yaml so this machine keeps using the alias:\n" + fix.YAML + "\n(or once for every program: " + fix.GitCommand + ")"}
 }
 
-// unreachableFinding probes a cloned store's remote; bad is false when it
-// answered, or the store has no clone here.
-func (a *App) unreachableFinding(ctx context.Context, t accessTarget) (DoctorFinding, bool) {
+// remoteProbes keeps one ProbeRemote answer per clone folder and url for
+// one run of the check. A store named both in an org's lore-org.yaml and
+// in the repo's stores.yaml is two targets (each finding names where it is
+// configured) but one remote: each target ran its own `git ls-remote`,
+// two network calls per lore doctor for the same answer (bug hunt H-401).
+type remoteProbes map[string]error
+
+// probe is ProbeRemote of url from the clone at dir, asked once per run.
+func (p remoteProbes) probe(ctx context.Context, a *App, dir, url string) error {
+	key := dir + "\x00" + url
+	if err, ok := p[key]; ok {
+		return err
+	}
+	err := gitbackend.ProbeRemote(ctx, dir, url, gitbackend.WithRoute(func(ctx context.Context, remote string) ([]string, []string) {
+		return cloneRoute(ctx, a.opts.Home, a.projectDir(), remote)
+	}))
+	p[key] = err
+	return err
+}
+
+// unreachableFinding probes a cloned store's remote (once per clone and
+// url in probed); bad is false when it answered, or the store has no
+// clone here.
+func (a *App) unreachableFinding(ctx context.Context, t accessTarget, probed remoteProbes) (DoctorFinding, bool) {
 	if gitenv.NoStoreFetch(os.Environ()) {
 		// LORE_OFFLINE (a dry run reaches no remote) or LORE_NO_STORE_FETCH
 		// (the --all parent fetched every clone just now): not probed again
@@ -307,9 +329,7 @@ func (a *App) unreachableFinding(ctx context.Context, t accessTarget) (DoctorFin
 	if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
 		return DoctorFinding{}, false
 	}
-	perr := gitbackend.ProbeRemote(ctx, dir, t.URL, gitbackend.WithRoute(func(ctx context.Context, remote string) ([]string, []string) {
-		return cloneRoute(ctx, a.opts.Home, a.projectDir(), remote)
-	}))
+	perr := probed.probe(ctx, a, dir, t.URL)
 	if perr == nil {
 		return DoctorFinding{}, false
 	}

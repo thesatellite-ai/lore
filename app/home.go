@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 
+	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
 
@@ -39,4 +40,11 @@ func refuseRelativeHome() error {
 	name := homeEnvName()
 	return errs.New(errs.InvalidInput, name+" is the relative path "+strconv.Quote(uh)+"; it must be an absolute folder").
 		WithHint("set " + name + " to an absolute path (for example the output of `cd \"$" + name + "\" && pwd`)")
+}
+
+// refuseRealHome is lorehome's LORE_REFUSE_REAL_HOME=1 refusal against the
+// account's home (accounthome_*.go): a test or script that gave a lore run
+// no home of its own stops before anything opens (devco:D-1140).
+func refuseRealHome() error {
+	return lorehome.System().RefuseRealHome(accountHome())
 }

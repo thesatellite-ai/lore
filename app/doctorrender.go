@@ -39,6 +39,16 @@ const (
 // sent the person to a command that cannot work in that folder.
 func doctorRenderHook(rend *lateRender, wd, home string) hosthooks.Hook {
 	return hosthooks.Hook{Name: hookDoctorRender, Around: func(ctx context.Context, run *hosthooks.Run, next hosthooks.Next) (op.Result, error) {
+		if run.Entry.Spec().Name == opsdoctor.OpRun && !hosthooks.DoctorFixes(run) {
+			// Bug hunt H-395 (devco:D-1133): a plain doctor's checks share
+			// one read snapshot (ops/doctor runRepo keeps the one ctx
+			// carries), and the context rows below list the project's rows
+			// too. Made here, the snapshot is the same for both: started
+			// inside the op, the rows were read and decoded once more after
+			// it (~10k rows of a 19-folder store). A fixing run writes, so
+			// its context rows read afresh, as before.
+			ctx = engine.EnsureReadSnapshot(ctx)
+		}
 		res, err := next(ctx)
 		if err != nil || run.Entry.Spec().Name != opsdoctor.OpRun || rend.h == nil {
 			return res, err

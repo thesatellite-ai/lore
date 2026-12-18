@@ -160,6 +160,12 @@ func TestVersionBelow(t *testing.T) {
 		{"garbage", "0.1.0", true}, // fail closed on our side
 		{"0.1.0", "garbage", false},
 		{"0.1.0", "", false},
+		// the first three-digit patch (devco:D-1143)
+		{"0.1.99", "0.1.100", true},
+		{"0.1.100", "0.1.99", false},
+		{"0.1.100", "0.1.101", true},
+		{"0.1.101", "0.2.0", true},
+		{"v0.1.100", "0.1.100", false},
 	}
 	for _, c := range cases {
 		if got := VersionBelow(c.bin, c.floor); got != c.want {

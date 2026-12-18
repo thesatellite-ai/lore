@@ -227,7 +227,7 @@ func (s *Session) configSnapshot(ctx context.Context, inv invocation) (*configSn
 			persistAt = "" // a blob or stdin origin: not fingerprinted
 		}
 	}
-	if persistAt != "" && writing == 0 {
+	if persistAt != "" && writing == 0 && !s.memOnly { // a dry run's session writes no file (KeepInMemory)
 		savePersistedConfig(persistAt, r, snap, origins)
 	}
 	s.mu.Lock()

@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesatellite-ai/lore/op"
 	opssync "github.com/thesatellite-ai/lore/ops/sync"
+	"github.com/thesatellite-ai/lore/wire"
 	hosthooks "github.com/thesatellite-ai/lore/wire/host"
 )
 
@@ -36,6 +37,10 @@ func syncRenderHook(rend *lateRender, wd string) hosthooks.Hook {
 		}
 		// SOURCE_OF_TRUTH rows 10, 11: LORE.md when its stamp no longer
 		// matches its rows, then the private files and import lines.
+		// devco:D-1145: the checks below read the setup and row files
+		// (wire.WithSyncRun), so a sync builds no cache for them; a step
+		// that queries a cache (a stale render's own render) builds it
+		ctx = wire.WithSyncRun(ctx)
 		rend.h.RerenderStaleQuiet(ctx, wd)
 		// devco:D-231: a committed render the sync kept as it is (K-8)
 		// is named with what brings it up to date.

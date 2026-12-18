@@ -61,16 +61,41 @@ type Session struct {
 	// ran is not kept.
 	gen     uint64
 	writing int
+	// outs holds git's own answers to location and config reads, with
+	// LORE_GIT_FAST=0 too (outmemo.go); outsStarted is the generation
+	// each read not yet kept started in. Both are dropped on any write.
+	outs        map[string]Reply
+	outsStarted map[string]uint64
+	// locs holds each folder's location batch (locbatch.go): git's
+	// answers to the common location questions, asked once; dropped on
+	// any write.
+	locs map[string]*locBatch
 
+	// disabled is LORE_GIT_FAST=0: nothing is read in process, only git's
+	// own answers are kept (outmemo.go).
 	disabled bool
 
 	// cacheDir is where answers are kept across processes (SetCacheDir);
 	// "" = only for this process.
 	cacheDir string
+
+	// memOnly keeps new answers in memory only (KeepInMemory): a dry
+	// run reads the kept files and writes none.
+	memOnly bool
 }
 
 // CacheDirName is the Session's folder under the lore home's cache folder.
 const CacheDirName = "gitfast"
+
+// KeepInMemory makes s read the answers kept in its cache folder but write
+// no new one: the session of a --dry-run, which writes no file under the
+// lore home (bug hunt H-407, devco:D-1144). Its answers stay in memory for
+// the run, as every session's do.
+func (s *Session) KeepInMemory() {
+	if s != nil {
+		s.memOnly = true
+	}
+}
 
 // SetCacheDir lets s keep answers across processes in dir/gitfast. dir is
 // the lore home's cache folder; it must exist already (a read never
@@ -106,7 +131,8 @@ const EnvOff = "LORE_GIT_FAST"
 
 // New makes an empty Session.
 func New() *Session {
-	return &Session{repos: map[string]*repo{}, noRepo: map[string]bool{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{}, disabled: os.Getenv(EnvOff) == "0"}
+	return &Session{repos: map[string]*repo{}, noRepo: map[string]bool{}, immutable: map[string]Reply{}, configs: map[string]*configSnap{},
+		outs: map[string]Reply{}, outsStarted: map[string]uint64{}, locs: map[string]*locBatch{}, disabled: os.Getenv(EnvOff) == "0"}
 }
 
 // With returns ctx carrying s.
@@ -247,9 +273,11 @@ func partialClone(path string) (promisor, ok bool) {
 
 // Answer answers one git invocation without a process when it can.
 // handled=false: run git as usual, then call Record. A write (anything not
-// known to be a read) drops the config snapshots before it runs.
+// known to be a read) drops the config snapshots and git's kept answers
+// before it runs. With LORE_GIT_FAST=0 only git's own kept answers of
+// location and config reads are given (outmemo.go).
 func (s *Session) Answer(ctx context.Context, dir string, args, env []string, stdin []byte) (Reply, bool) {
-	if s == nil || s.disabled {
+	if s == nil {
 		return Reply{}, false
 	}
 	inv, ok := parseInvocation(dir, args)
@@ -257,6 +285,19 @@ func (s *Session) Answer(ctx context.Context, dir string, args, env []string, st
 		s.noteWriteStart()
 		return Reply{}, false
 	}
+	if !s.disabled {
+		if rep, ok := s.answerRead(ctx, inv, env, stdin); ok {
+			return rep, true
+		}
+	}
+	if rep, ok := s.locBatchAnswer(ctx, inv, env, stdin); ok {
+		return rep, true
+	}
+	return s.outMemoAnswer(inv, args, env, stdin)
+}
+
+// answerRead is Answer's in-process answer of inv, a read.
+func (s *Session) answerRead(ctx context.Context, inv invocation, env []string, stdin []byte) (Reply, bool) {
 	index := ""
 	if len(env) != 0 {
 		var leaves bool
@@ -316,7 +357,7 @@ func (s *Session) Answer(ctx context.Context, dir string, args, env []string, st
 // content-addressed answers are kept; a write moves the generation.
 // exited=false (git did not run to an exit status) records nothing.
 func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byte, code int, exited bool) {
-	if s == nil || s.disabled {
+	if s == nil {
 		return
 	}
 	inv, ok := parseInvocation(dir, args)
@@ -325,14 +366,19 @@ func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byt
 		return
 	}
 	if !exited || len(env) != 0 {
-		return // an answer given under extra env is never kept
+		s.outMemoKeep(inv, args, env, stdin, out, -1) // forgets the started read
+		return                                        // an answer given under extra env is never kept
+	}
+	s.outMemoKeep(inv, args, env, stdin, out, code)
+	if s.disabled {
+		return
 	}
 	if key, imm := immutableKey(inv, stdin); imm {
 		s.mu.Lock()
 		s.immutable[key] = clone(Reply{Out: out, Code: code})
 		s.mu.Unlock()
 	}
-	if persistable(inv, stdin) && (code == 0 || (code == 1 && inv.sub == "grep")) {
+	if !s.memOnly && persistable(inv, stdin) && (code == 0 || (code == 1 && inv.sub == "grep")) {
 		if r := s.repoFor(inv.dir); r != nil {
 			if path := s.persistPath(r, inv); path != "" {
 				persistPut(path, out, code)
@@ -341,12 +387,16 @@ func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byt
 	}
 }
 
-// noteWriteStart drops config snapshots before a write runs.
+// noteWriteStart drops config snapshots and git's kept answers before a
+// write runs.
 func (s *Session) noteWriteStart() {
 	s.mu.Lock()
 	s.writing++
 	s.gen++
 	clear(s.configs)
+	clear(s.outs)
+	clear(s.outsStarted)
+	clear(s.locs)
 	s.mu.Unlock()
 }
 
@@ -358,6 +408,9 @@ func (s *Session) noteWriteEnd() {
 	}
 	s.gen++
 	clear(s.configs)
+	clear(s.outs)
+	clear(s.outsStarted)
+	clear(s.locs)
 	s.mu.Unlock()
 }
 
@@ -427,8 +480,8 @@ func Output(ctx context.Context, dir string, args, env []string, stdin []byte, r
 // it, so a write drops the config snapshots like any other.
 func Bracket(ctx context.Context, dir string, args, env []string, stdin []byte, run func() ([]byte, error)) ([]byte, error) {
 	s := From(ctx)
-	if s == nil || s.disabled {
-		return run()
+	if s == nil {
+		return run() // with LORE_GIT_FAST=0 too: a write drops git's kept answers (outmemo.go)
 	}
 	inv, ok := parseInvocation(dir, args)
 	write := !ok || !isRead(inv) || !envHarmless(env)

@@ -80,6 +80,31 @@ func TestStoryOCopiedIDShowsTheNewestCopy(t *testing.T) {
 		ada.Lore(bc.Dir, "doctor").Says(t, "copied_id: ")
 	})
 
+	// devco:D-1141 (hunt H-403): doctor's copied_id check builds no cache
+	// of the folders only lists read (it names the row files at HEAD and
+	// reads the copies by id); with every cache gone it still finds the
+	// copy, and the lore sql after it builds that cache and reads the row
+	s.Step("D-1141/cold-doctor-finds-the-copy-sql-builds-the-cache", func() {
+		copied := func() string {
+			out := ada.Lore(bc.Dir, "doctor").Out()
+			for _, l := range strings.Split(out, "\n") {
+				if strings.Contains(l, "copied_id: ") {
+					return strings.TrimSpace(l)
+				}
+			}
+			t.Fatalf("doctor names no copied_id:\n%s", out)
+			return ""
+		}
+		warm := copied()
+		if err := os.RemoveAll(filepath.Join(ada.Home, ".lore", "cache")); err != nil {
+			t.Fatal(err)
+		}
+		cold := copied()
+		oCheck(t, "D-1141/cold-doctor-same-copies", cold == warm, "with every cache gone doctor said\n%s\nwant what it said with them\n%s", cold, warm)
+		ada.Lore(bc.Dir, "sql", "--query", "select body from memories_all where id = '"+id+"'").OK(t).Says(t, "every hourly batch", "(1 row)") // the newest copy, as lists show
+		oCheck(t, "D-1141/doctor-after-sql", copied() == warm, "doctor after lore sql built the cache differs from\n%s", warm)
+	})
+
 	s.Step("D-934/a-move-never-keeps-the-stale-copy", func() {
 		ada.Lore(bc.Dir, "row", "move", "--from", "repo", "--where", "id="+id, "--to", "notes/"+folder, "--yes").
 			Refused(t, "E_REFUSED", "the copy in repo is newer", "nothing moved",

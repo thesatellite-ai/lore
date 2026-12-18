@@ -56,7 +56,7 @@ type conflictDataDir interface {
 // repoDataRoot opens the repo store's data dir; ok is false for a repo
 // store that is not rowfs-based.
 func (a *App) repoDataRoot(ctx context.Context) (*os.Root, conflictDataDir, bool, error) {
-	st, err := a.state(ctx)
+	st, err := a.hookRowsState(ctx) // the setup only: lore sync fills no cache for it (devco:D-1145)
 	if err != nil {
 		return nil, nil, false, err
 	}

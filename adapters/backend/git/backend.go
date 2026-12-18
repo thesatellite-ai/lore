@@ -76,6 +76,10 @@ type Backend struct {
 	// (authorityFileFor: never inside a clone lore does not own); ""
 	// looks up the choice of an open of the same clone (authorityPath).
 	authorityAt string
+	// statusAt is where HandChanges keeps the clone's last git status
+	// between commands (statusstamp.go): always under the lore home's
+	// cache, so a read never writes into a clone; "" keeps it in memory.
+	statusAt string
 	// authorityReadAt is a replay file this backend may read but never
 	// writes: a temporary backend (cloneAuthority) reads the replay kept in
 	// the clone's own git folder when no open of the clone named its file

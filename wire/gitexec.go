@@ -11,6 +11,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
 	"github.com/thesatellite-ai/lore/adapters/gitlock"
+	"github.com/thesatellite-ai/lore/adapters/gitref"
 	"github.com/thesatellite-ai/lore/logic/gitenv"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
@@ -44,6 +45,15 @@ type gitRun struct {
 // (bug hunt H-311): a lock a git left behind is removed and git runs
 // again; one lore leaves in place fails E_STORE_LOCKED naming the file.
 func (g gitRun) output(ctx context.Context) ([]byte, error) {
+	if c, ok := ctx.Value(gitReadsKey{}).(*gitref.ReadCache); ok {
+		return g.throughReads(ctx, c)
+	}
+	return g.run(ctx)
+}
+
+// run is output without a scope's read cache: one git, retried past a
+// lock file git left behind.
+func (g gitRun) run(ctx context.Context) ([]byte, error) {
 	for try := 1; ; try++ {
 		out, err := g.outputOnce(ctx)
 		if err == nil || try >= gitlock.Tries {
@@ -101,6 +111,55 @@ func (g gitRun) outputOnce(ctx context.Context) ([]byte, error) {
 		return nil, errs.Wrap(errs.Internal, "wire: git "+sub+": "+msg, rerr)
 	}
 	return stdout.Bytes(), nil
+}
+
+// gitReadsKey is the context key of withGitReads.
+type gitReadsKey struct{}
+
+// withGitReads is ctx with one gitref.ReadCache for every gitRun under it
+// (kept until ctx ends: the caller's scope). A leak check (lore check
+// leaks, the commit-msg and pre-commit checks, the pre-push check) asks
+// the client repo the same questions from several parts: the commits it
+// counts as history (historyBases: HEAD, the remote refs, two rev-lists)
+// for the secret history, the added lines and the known text, each part
+// asking git again (bug hunt H-401: 6 of a pre-commit check's 40 git
+// processes with LORE_GIT_FAST=0 were repeats). Only a scope that does
+// not change the repository behind gitRun's back may carry it: every
+// write that runs through gitRun goes through the cache and drops what it
+// kept, but a write made any other way (the git backend, another process)
+// is not seen. A ctx already carrying one is returned as it is.
+func withGitReads(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(gitReadsKey{}).(*gitref.ReadCache); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, gitReadsKey{}, gitref.NewReadCache(gitRunGit{}, gitref.ForCheck()))
+}
+
+// throughReads runs g through the scope's read cache c. A leading
+// "-C <dir>" with no dir is moved into the directory (the same git), so
+// liveGit's reads are kept too instead of counting as writes. outInErr
+// changes the error text a result is given with, so such a call bypasses
+// the cache and, as it may write (git push), drops what it kept.
+func (g gitRun) throughReads(ctx context.Context, c *gitref.ReadCache) ([]byte, error) {
+	if g.outInErr {
+		c.Invalidate()
+		defer c.Invalidate()
+		return g.run(ctx)
+	}
+	dir, args := g.dir, g.args
+	if dir == "" && len(args) >= 2 && args[0] == "-C" {
+		dir, args = args[1], args[2:]
+	}
+	return c.Run(ctx, gitref.Invocation{Dir: dir, Args: args, Env: g.env, Stdin: g.stdin})
+}
+
+// gitRunGit is gitRun as a gitref.Git: the git a scope's read cache runs
+// on a miss and for every write.
+type gitRunGit struct{}
+
+// Run implements gitref.Git.
+func (gitRunGit) Run(ctx context.Context, inv gitref.Invocation) ([]byte, error) {
+	return gitRun{dir: inv.Dir, args: inv.Args, env: inv.Env, stdin: inv.Stdin}.run(ctx)
 }
 
 // runCancellable starts cmd and kills it when ctx ends first; it returns

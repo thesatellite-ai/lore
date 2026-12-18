@@ -27,6 +27,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
@@ -57,8 +58,17 @@ const orgRefreshLockWait = 200 * time.Millisecond
 // afterAttach runs the source-of-truth steps of an open (openAttached):
 // refresh the org entries from their stores' lore-org.yaml, then refuse
 // writes to a second address of a store id.
+//
+// A git hook's open (gitbackend.HookRead) skips the refresh: the copy is
+// for the commands after it (the hook decides with the org entry it read
+// before the open), and judging lore-org.yaml needs the store's verdicts,
+// which a new lore's first open replays from the whole history (bug hunt
+// H-384, devco:D-1122). The next other command, or the sync that fetched
+// the file, refreshes the entry.
 func afterAttach(ctx context.Context, home, top string, opened []attach.Opened, urls map[store.Source]string) {
-	refreshOrgSources(ctx, home, urls)
+	if !gitbackend.HookRead(ctx) {
+		refreshOrgSources(ctx, home, urls)
+	}
 	markSplitAddresses(home, top, opened, urls)
 }
 
