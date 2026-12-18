@@ -335,12 +335,15 @@ tasks:
         exit $rc
 
   test:all:
-    desc: "Every Go test of the root module without -race, incl. cmd/lore's docs drift test (the team suite is lore:test:team)"
+    desc: "Every Go test of the root module without -race, incl. cmd/lore's docs drift test (the team suite is lore:test:team), under a hostile caller environment (tests/lib/hostile-env.sh: LORE_HOME, XDG, GIT_DIR set; the tests must not see them)"
     cmds:
       # No -count=1: go test reruns a package when its code, the env vars or the files it reads change.
       # -p 8: at most eight package test binaries at once (each runs its parallel tests on every
       # core), the cap of one go test process in the gate's load budget.
-      - go test -p 8 -timeout $({{.TEST_TIME}} 10m) ./...
+      # tests/lib/hostile-env.sh: the run's own environment has a LORE_HOME, LORE_SETUP, XDG folders and a
+      # git hook's GIT_DIR set, as a caller's shell may; every test package drops them
+      # (internal/testenv/hermetic), so the tests pass as in a clean shell (devco:D-1153).
+      - tests/lib/hostile-env.sh go test -p 8 -timeout $({{.TEST_TIME}} 10m) ./...
 
   check:tidy:
     desc: "Fail when `go mod tidy` would change go.mod or go.sum (go mod tidy -diff: never writes them)"

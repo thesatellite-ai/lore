@@ -64,8 +64,8 @@ const appDir = "app"
 var appImporters = map[string]bool{"cmd": true, appDir: true}
 
 // internalDir holds test-only helpers (this package and internal/testtime);
-// only the test suites under tests/ (test-only themselves) may import it,
-// never product code.
+// only the test suites under tests/ and the other helpers (test-only
+// themselves) may import it, never product code.
 const internalDir = "internal"
 
 // testsDir is the folder of the test suites and their harness packages.
@@ -166,8 +166,11 @@ func violations(p pkg) []string {
 			continue
 		}
 		if itop == internalDir {
-			if top == testsDir {
-				continue // a test harness may use the test-only helpers (D-410: internal/testtime)
+			if top == testsDir || top == internalDir {
+				// a test harness may use the test-only helpers (D-410:
+				// internal/testtime), and one helper another (devco:D-1153:
+				// internal/testenv uses internal/testenv/hermetic)
+				continue
 			}
 			out = append(out, p.ImportPath+" imports test-only "+imp)
 			continue
