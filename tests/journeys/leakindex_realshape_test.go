@@ -8,7 +8,8 @@ package journeys
 // on lore 0.1.98:
 //
 //   - cold: the kept index gone (cache/leakindex emptied): 42.6 s on a
-//     laptop, the rows of the store clones read from scratch;
+//     laptop, the rows of the store clones read from scratch (3.48 s on
+//     v0.1.99, devco:D-1142: held to 1 s and 1.5 s of CPU here);
 //   - post_upgrade: lore installed again at a new path: 7.7 s, a full
 //     build because the kept index was keyed to lore's binary ("lore's
 //     setup changed");
@@ -44,8 +45,13 @@ type jLIBudget struct {
 
 var (
 	// jLICold: the leak index built in full (H-374's 3 s; jRSLeakBudget's
-	// CPU and git processes)
-	jLICold = jLIBudget{wall: 3 * time.Second, cpu: 4500 * time.Millisecond, gits: 12, gitGits: 90}
+	// CPU and git processes). devco:D-1142 (bug hunt H-405): the v0.1.99
+	// laptop canary took 3.48 s for it, about six times this machine, so
+	// the bar here is the owner's 1 s and 1.5 s of CPU: 0.33-0.45 s and
+	// 0.80-1.16 s CPU on A and B since the row decode parses each file
+	// once and the clones are read and decoded at once (1.75-1.9 s CPU on
+	// A before, most of it parsing each field of each row file again)
+	jLICold = jLIBudget{wall: time.Second, cpu: 1500 * time.Millisecond, gits: 12, gitGits: 90}
 	// jLIUpgrade: the first check after an upgrade keeps the index
 	jLIUpgrade = jLIBudget{wall: 3 * time.Second, cpu: 3 * time.Second, gits: 12, gitGits: 90}
 	// jLIChange: a check after a sync brought changes: the index brought

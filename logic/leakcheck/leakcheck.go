@@ -205,15 +205,40 @@ type rowWindows struct {
 // PrepareWindows sets Windows on every row of rows whose text the text
 // rule reads (not a roster, project or repo key row), so they can be kept
 // with the rows (see IndexRow.Windows).
+//
+// A big set is split over the cores (devco:D-1142, bug hunt H-405: the
+// ~10,000 notes of a team store's full build took a tenth of a cold commit
+// check on one core); each row is its own, so the result is the same.
 func PrepareWindows(rows []IndexRow) {
-	for i := range rows {
+	one := func(i int) {
 		r := &rows[i]
 		if r.RepoKey || r.Table == tableActors || r.Table == tableTeams || r.Table == tableProjects {
-			continue
+			return
 		}
 		r.Windows, r.WindowsSet = TextWindows(r.Texts), true
 	}
+	workers := min(runtime.GOMAXPROCS(0), len(rows)/prepareWindowsPerWorker)
+	if workers < 2 {
+		for i := range rows {
+			one(i)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := int(next.Add(1)) - 1; i < len(rows); i = int(next.Add(1)) - 1 {
+				one(i)
+			}
+		})
+	}
+	wg.Wait()
 }
+
+// prepareWindowsPerWorker is how many rows make one more PrepareWindows
+// worker worth its start.
+const prepareWindowsPerWorker = 256
 
 // TextWindows is the sorted set of WindowHash of every MinRunWords-word
 // window of texts that holds words of a note (contentWindow, #265).

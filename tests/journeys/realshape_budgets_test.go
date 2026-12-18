@@ -54,7 +54,11 @@ var (
 	// a fixed few per store clone, whatever the folders, rows or layers
 	// (H-376). With git reading 21-53 since devco:D-1139 (H-401: each
 	// question asked once per check), so 60 catches a repeat coming back.
-	jRSLeakBudget = jRSBudget{wall: 3 * time.Second, cpu: 4500 * time.Millisecond, gits: 12, gitGits: 60}
+	// devco:D-1142 (bug hunt H-405): 0.6-1.3 s wall and 1.26-1.63 s CPU
+	// on A and B with caches empty since the row decode parses each file
+	// once (the laptop canary of v0.1.99 took 3.48 s, about six times
+	// this machine), so 2 s and 2.5 s of CPU.
+	jRSLeakBudget = jRSBudget{wall: 2 * time.Second, cpu: 2500 * time.Millisecond, gits: 12, gitGits: 60}
 	// jRSHookBudget: the other hooks (post-commit, post-checkout,
 	// post-merge, post-rewrite): H-377's cold budget and git-process cap.
 	jRSHookBudget = jRSBudget{wall: 3 * time.Second, cpu: 3 * time.Second, gits: 50, gitGits: 50}

@@ -62,10 +62,13 @@ type Member struct {
 }
 
 // node is the parsed tree: a scalar keeps its canonical literal, an array
-// its elements, an object its members in input order (sorted on write).
+// its elements, an object its members in input order (sorted on write). A
+// string keeps its decoded text too (str), so a caller that needs the text
+// never parses the literal again (devco:D-1142).
 type node struct {
 	kind    Kind
 	lit     []byte
+	str     string
 	elems   []node
 	members []member
 }
@@ -158,7 +161,7 @@ func MembersInspected(b []byte) (members []Member, parsed []Parsed, err error) {
 // form, already written by the caller.
 func (n node) inspected(compact []byte) Parsed {
 	if n.kind != KindArray {
-		return Parsed{Kind: n.kind, Compact: compact}
+		return Parsed{Kind: n.kind, Compact: compact, Str: n.str}
 	}
 	elems := make([][]byte, len(n.elems))
 	for i, e := range n.elems {
@@ -187,11 +190,17 @@ func Elements(b []byte) ([][]byte, error) {
 // Parsed is one JSON value parsed once (Inspect): its kind and its
 // canonical form. For an array, Elems holds each element's canonical
 // compact form and Compact is nil; for every other kind Compact holds the
-// value's canonical compact form and Elems is nil.
+// value's canonical compact form and Elems is nil. For a string, Str is
+// its decoded text (what json.Unmarshal of Compact into a string gives).
+// Why Str (devco:D-1142, bug hunt H-405): a row decode read every string
+// field's text by parsing its literal twice more (value.Parse's kind check
+// and json.Unmarshal), most of the CPU of a cold commit check that decodes
+// every row file of a team store.
 type Parsed struct {
 	Kind    Kind
 	Compact []byte
 	Elems   [][]byte
+	Str     string
 }
 
 // Inspect parses b once and returns its kind with its canonical form, so a
@@ -262,8 +271,20 @@ func indent(compact []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// parse reads exactly one JSON value from b.
+// parse reads exactly one JSON value from b: the byte scanner of
+// fastparse.go, or for what it leaves (an error, a \u escape, bytes that
+// are not UTF-8, nesting past MaxDepth, a repeated key) parseStd, whose
+// answer and error are the ones every caller has always had.
 func parse(b []byte) (node, error) {
+	if n, ok := parseFast(b); ok {
+		return n, nil
+	}
+	return parseStd(b)
+}
+
+// parseStd reads exactly one JSON value from b with encoding/json's
+// tokenizer.
+func parseStd(b []byte) (node, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	n, err := parseValue(dec, 0)
@@ -288,7 +309,7 @@ func parseValue(dec *json.Decoder, depth int) (node, error) {
 	case json.Delim:
 		return parseComposite(dec, v, depth+1)
 	case string:
-		return node{kind: KindString, lit: String(v)}, nil
+		return node{kind: KindString, lit: String(v), str: v}, nil
 	case json.Number:
 		return node{kind: KindNumber, lit: []byte(v.String())}, nil
 	case bool:

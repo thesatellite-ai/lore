@@ -137,12 +137,15 @@ func decode(b []byte) (Row, error) {
 	if err != nil {
 		return Row{}, errs.Wrap(errs.InvalidInput, "row: not a JSON object", err)
 	}
-	by := make(map[string][]byte, len(ms))
-	for _, m := range ms {
-		by[m.Key] = m.Raw
+	by := envelope{raw: make(map[string][]byte, len(ms)), text: make(map[string]string, len(ms))}
+	for i, m := range ms {
+		by.raw[m.Key] = m.Raw
+		if parsed[i].Kind == canon.KindString {
+			by.text[m.Key] = parsed[i].Str
+		}
 	}
 	var r Row
-	if r.SourceVersion, err = decodeVersion(by[KeyVersion]); err != nil {
+	if r.SourceVersion, err = decodeVersion(by.raw[KeyVersion]); err != nil {
 		return Row{}, err
 	}
 	if err = r.decodeHeader(by); err != nil {
@@ -180,7 +183,7 @@ func decodeVersion(raw []byte) (int, error) {
 }
 
 // decodeHeader reads _table, id, _hlc and _deleted.
-func (r *Row) decodeHeader(by map[string][]byte) error {
+func (r *Row) decodeHeader(by envelope) error {
 	s, err := str(by, KeyTable, true)
 	if err != nil {
 		return err
@@ -200,7 +203,7 @@ func (r *Row) decodeHeader(by map[string][]byte) error {
 	if r.HLC, err = hlc.Parse(s); err != nil {
 		return err
 	}
-	if raw, ok := by[KeyDeleted]; ok {
+	if raw, ok := by.raw[KeyDeleted]; ok {
 		if string(raw) != "true" {
 			return bad("_deleted must be true when present")
 		}
@@ -210,7 +213,7 @@ func (r *Row) decodeHeader(by map[string][]byte) error {
 }
 
 // decodeAudit reads the four audit fields.
-func (r *Row) decodeAudit(by map[string][]byte) error {
+func (r *Row) decodeAudit(by envelope) error {
 	var err error
 	if r.CreatedAt, err = timeField(by, KeyCreatedAt); err != nil {
 		return err
@@ -231,11 +234,17 @@ func (r *Row) decodeBody(ms []canon.Member, parsed []canon.Parsed) error {
 	for i, m := range ms {
 		switch {
 		case m.Key == KeyOrigin:
-			o, err := value.JSONOf(m.Raw)
-			if err != nil || !o.IsObject() {
+			// the parse already made says it is an object; its value is
+			// what JSONOf would compact it to (devco:D-1142)
+			if parsed[i].Kind != canon.KindObject {
 				return bad("_o is not an object")
 			}
-			r.Origin = o
+			o, err := value.InferInspected(m.Raw, parsed[i])
+			j, isJSON := o.(value.JSON)
+			if err != nil || !isJSON {
+				return bad("_o is not an object")
+			}
+			r.Origin = j
 		case m.Key == KeyMeta:
 			if err := r.decodeMeta(m.Raw); err != nil {
 				return err
@@ -289,28 +298,37 @@ func (r *Row) decodeMeta(raw []byte) error {
 	return nil
 }
 
+// envelope is a decoded document's members by key: raw holds each one's
+// canonical compact value, text the decoded text of each string member.
+// Why text (devco:D-1142, bug hunt H-405): the header and audit fields
+// were each parsed twice more to read their text, a large share of the
+// decode of every row file a cold commit check reads.
+type envelope struct {
+	raw  map[string][]byte
+	text map[string]string
+}
+
 // str reads a JSON string member; absent is "" unless required.
-func str(by map[string][]byte, key string, required bool) (string, error) {
-	raw, ok := by[key]
-	if !ok {
+func str(by envelope, key string, required bool) (string, error) {
+	if _, ok := by.raw[key]; !ok {
 		if required {
 			return "", bad("missing " + key)
 		}
 		return "", nil
 	}
-	v, err := value.Parse(value.KindText, raw)
-	if err != nil {
-		return "", bad(key + " is not a string")
-	}
-	t, ok := v.(value.Text)
+	s, ok := by.text[key]
 	if !ok {
+		return "", bad(key + " is not a string") // a number, an object, null, ...
+	}
+	t, err := value.TextOf(s)
+	if err != nil {
 		return "", bad(key + " is not a string")
 	}
 	return t.String(), nil
 }
 
 // timeField reads an optional RFC 3339 time member, in UTC.
-func timeField(by map[string][]byte, key string) (time.Time, error) {
+func timeField(by envelope, key string) (time.Time, error) {
 	s, err := str(by, key, false)
 	if err != nil || s == "" {
 		return time.Time{}, err
@@ -323,7 +341,7 @@ func timeField(by map[string][]byte, key string) (time.Time, error) {
 }
 
 // actorField reads an optional actor id member.
-func actorField(by map[string][]byte, key string) (ids.ID[ids.Actor], error) {
+func actorField(by envelope, key string) (ids.ID[ids.Actor], error) {
 	s, err := str(by, key, false)
 	if err != nil || s == "" {
 		return ids.ID[ids.Actor]{}, err

@@ -436,8 +436,12 @@ func (v JSON) Raw() []byte { return append([]byte(nil), v.raw...) }
 // IsZero reports the zero JSON (no bytes; not the JSON null).
 func (v JSON) IsZero() bool { return len(v.raw) == 0 }
 
-// IsObject reports whether the value is a JSON object.
-func (v JSON) IsObject() bool { return canon.KindOf(v.raw) == canon.KindObject }
+// IsObject reports whether the value is a JSON object. A JSON holds
+// canonical compact bytes or none (JSONOf, InferInspected, inferElements
+// build every one), so its first byte names its kind: no parse
+// (devco:D-1142, bug hunt H-405: a row decode parsed _o twice more only to
+// ask this).
+func (v JSON) IsObject() bool { return len(v.raw) > 0 && v.raw[0] == '{' }
 
 // Kind implements Value.
 func (JSON) Kind() Kind { return KindJSON }
