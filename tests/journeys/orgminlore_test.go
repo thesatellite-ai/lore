@@ -135,8 +135,9 @@ func TestJourneyOrgMinLoreVersion(t *testing.T) {
 	w.Step("day2/only-an-admin-declares-it-and-never-above-their-own-lore", func() {
 		tt.lore(tlAnn, "org", "config", "set", "--org", tlOrg, "--key", "min_lore_version", "--value", "0.1.20", "--yes").
 			Refused(t, "only an admin of "+tlOrg)
-		tt.lore(tlLee, "org", "config", "set", "--org", tlOrg, "--key", "min_lore_version", "--value", "0.1.99", "--yes").
-			Refused(t, "below 0.1.99", "would turn read-only on "+tlOrg+"'s stores itself", "lore upgrade")
+		// a floor far above any build (not "the next release": a source build counts as SourceRelease)
+		tt.lore(tlLee, "org", "config", "set", "--org", tlOrg, "--key", "min_lore_version", "--value", "99.0.0", "--yes").
+			Refused(t, "below 99.0.0", "would turn read-only on "+tlOrg+"'s stores itself", "lore upgrade")
 		tt.lore(tlLee, "org", "config", "set", "--org", tlOrg, "--key", "min_lore_version", "--value", "soon", "--yes").
 			Refused(t, "is not a release version")
 	})

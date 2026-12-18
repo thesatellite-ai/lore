@@ -28,7 +28,8 @@ func TestOrgFloorDevBuild(t *testing.T) {
 	if msg := v.Err().Error(); !strings.Contains(msg, "needs lore 0.1.20 or later to write (this is 0.1.19)") || !strings.Contains(msg, "Reading works") {
 		t.Errorf("refusal = %q", msg)
 	}
-	if MayWrite("dev", "0.1.99") || MayWrite("0.1.19", "0.1.20") {
+	// a floor far above any source build (not "the next release": a dev build counts as SourceRelease, devco v0.1.99 round)
+	if MayWrite("dev", "99.0.0") || MayWrite("0.1.19", "0.1.20") {
 		t.Error("MayWrite passes a floor above the binary")
 	}
 }
