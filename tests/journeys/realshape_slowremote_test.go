@@ -69,17 +69,7 @@ func TestJourneyRealShapeSlowRemote(t *testing.T) {
 		lap.SetEnv("GIT_SSH_VARIANT", "simple")
 		lap.SetEnv("FAKE_SSH_LOG", log)
 		lap.SetEnv("FAKE_SSH_RTT", fmt.Sprintf("%.3f", jSlowRTT.Seconds()))
-		cfg := lap.LorePath("config.yaml")
-		was, err := os.ReadFile(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		slow := strings.ReplaceAll(string(was), "via: "+filepath.Dir(rs.notes.Dir)+"/", "via: ssh://slowhost"+filepath.Dir(rs.notes.Dir)+"/")
-		slow = strings.ReplaceAll(slow, "via: "+filepath.Dir(rs.shop.Dir)+"/", "via: ssh://slowhost"+filepath.Dir(rs.shop.Dir)+"/")
-		if slow == string(was) {
-			t.Fatalf("no access rule to route through the slow host:\n%s", was)
-		}
-		jWrite(t, cfg, slow)
+		jRouteViaSSHHost(t, rs, "slowhost")
 		// a laptop's day before the upgrade: its commit checks ran, it
 		// synced, its checkout holds its render (LORE.md and the private
 		// context files a sync re-renders)
@@ -147,4 +137,22 @@ func TestJourneyRealShapeSlowRemote(t *testing.T) {
 			run(fmt.Sprintf("doctor-%d", i), 1, jSlowBudget, "doctor")
 		}
 	})
+}
+
+// jRouteViaSSHHost points the access rules of rs's laptop that reach the
+// store and the code repo at ssh://<host>, so every git network call of
+// lore goes through the ssh program git runs.
+func jRouteViaSSHHost(t *testing.T, rs *jRSWorld, host string) {
+	t.Helper()
+	cfg := rs.lap.LorePath("config.yaml")
+	was, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	via := strings.ReplaceAll(string(was), "via: "+filepath.Dir(rs.notes.Dir)+"/", "via: ssh://"+host+filepath.Dir(rs.notes.Dir)+"/")
+	via = strings.ReplaceAll(via, "via: "+filepath.Dir(rs.shop.Dir)+"/", "via: ssh://"+host+filepath.Dir(rs.shop.Dir)+"/")
+	if via == string(was) {
+		t.Fatalf("no access rule to route through %s:\n%s", host, was)
+	}
+	jWrite(t, cfg, via)
 }

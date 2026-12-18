@@ -48,6 +48,10 @@ exit 1
 `
 
 const sshScript = `#!/bin/sh
+# OpenSSH's -G (lore's ssh program asks it for the host's config): this
+# config sets ControlPath none, so lore shares no connection and every call
+# reaches the fake as it is
+case " $* " in *" -G "*) echo "controlpath none"; exit 0;; esac
 W="$FAKE_W"
 key=""; host=""; T=0
 while [ $# -gt 0 ]; do

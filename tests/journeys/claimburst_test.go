@@ -75,7 +75,7 @@ func TestJourneyClaimBurst(t *testing.T) {
 			lap.LoreIn(c, "task", "add", "--title", fmt.Sprintf("burst item %d", i), "--mission", mission, "--commitment", "accepted").OK(t)
 		}
 		lap.LoreIn(c, "sync").OK(t)
-		if err := os.WriteFile(filepath.Join(remote.Dir, "hooks", "pre-receive"), []byte(slowPushHook), 0o755); err != nil { //nolint:gosec // a git hook must be executable
+		if err := jWriteExec(filepath.Join(remote.Dir, "hooks", "pre-receive"), []byte(slowPushHook), 0o755); err != nil { //nolint:gosec // a git hook must be executable
 			t.Fatal(err)
 		}
 	})

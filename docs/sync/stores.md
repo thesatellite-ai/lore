@@ -244,6 +244,8 @@ When lore keeps a store's push on this machine (a removed member's later writes,
 
 A store that cannot be reached or fails does not stop the others: its line says why, and when any store failed `lore sync` ends with an error naming each failed store and its next step (exit non-zero, `E_STORE_UNREACHABLE` for a store it could not reach).
 
+Every git call of one lore command to an ssh host shares one ssh connection, so a sync with three stores on one git host pays one ssh handshake, not one per store and call. lore puts its own small ssh program (`~/.lore/run/ssh-share/ssh`) in `GIT_SSH` for the command: for each host it asks `ssh -G` for your ssh config and, unless that sets `ControlMaster` or `ControlPath` (your own sharing wins), adds `-o ControlMaster=auto -o ControlPath=<socket> -o ControlPersist=60s`. The socket is named by your whole config for the host, so two aliases of one host with different keys never share a connection. git prefers your own `GIT_SSH_COMMAND` or `core.sshCommand` to `GIT_SSH`, so those are left exactly as they are, and so is lore's own key route (`github.ssh_key` of a setup); a `GIT_SSH` of your own turns it off too. The connection is not closed when the command ends: it serves the next lore command or git hook within 60 s, then ends by itself. The sockets live in `~/.lore/run/ssh-share` (or, when that path is too long for a socket, a private `lore-ssh-<uid>` folder in your temp folder). lore writes the program only into a lore home that is already there, and a help, version or `--dry-run` call writes nothing for it. `LORE_SSH_SHARE=0` turns it off; on Windows it is off.
+
 ```
 $ cd ~/code && lore sync
 store agency: up to date

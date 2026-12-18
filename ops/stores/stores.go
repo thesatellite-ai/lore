@@ -785,7 +785,10 @@ func unattachedName(synced, folder string) string {
 }
 
 // SyncAll syncs every attached store except the repo store (the person
-// pushes their code), or only the store named only. Refused rows end in
+// pushes their code), or only the store named only, in order (syncEach).
+// A store that fails stops no other: each failure is named in the error
+// (joinStoreErrors), the others' reports are returned with it. Refused
+// rows end in
 // E_STALE so scripts see a non-zero exit; both sides are kept. A refusal
 // is reported once, by the folder that holds the row; every other folder
 // of that store says it is held (HeldLine), since its push waited too.
@@ -802,19 +805,22 @@ func SyncAll(ctx context.Context, s Syncer, only string) (SyncOut, error) {
 		name store.Source
 		rep  store.SyncReport
 	}
-	var done []synced
-	var serr error
+	todo := make([]store.Source, 0, len(names))
 	for _, n := range names {
-		if n == store.SourceRepo {
+		if n != store.SourceRepo {
+			todo = append(todo, n)
+		}
+	}
+	var done []synced
+	var failed []*errs.Error
+	for i, res := range syncEach(ctx, s, todo) {
+		if res.err != nil {
+			failed = append(failed, errs.Prefix("sync: "+string(todo[i]), res.err))
 			continue
 		}
-		rep, err := s.Sync(ctx, n)
-		if err != nil {
-			serr = errs.Prefix("sync: "+string(n), err)
-			break
-		}
-		done = append(done, synced{n, rep})
+		done = append(done, synced{todo[i], res.rep})
 	}
+	serr := joinStoreErrors(failed)
 	// The attached name of the folder that reports each refused row.
 	owner := map[ids.AnyID]string{}
 	for _, d := range done {
