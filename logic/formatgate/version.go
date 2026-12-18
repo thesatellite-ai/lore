@@ -14,7 +14,13 @@ const versionParts = 3
 // the release that introduced it, so a development build of 0.1.18 that
 // reports "0.1.17-34-gabc" (git describe) or "0.1.0-dev" is never locked
 // out of the format it writes itself. DECISION FMT-EFF (ov1-format).
-func effective(binary string) string {
+func effective(binary string) string { return effectiveAt(binary, SourceRelease) }
+
+// effectiveAt is effective with the source tree's release passed in, so a
+// test can play the release after this one: a source build of 0.1.100 must
+// count as 0.1.100, above 0.1.99, compared by number and never as text
+// (devco:D-1143, the first three-digit patch).
+func effectiveAt(binary, source string) string {
 	top := ""
 	for _, f := range known {
 		top = MaxVersion(top, f.Since)
@@ -24,7 +30,7 @@ func effective(binary string) string {
 		// (devco:D-735): an org that declares min_lore_version 0.1.20 must
 		// not lock out a `go build` of 0.1.20's own source, which stamps
 		// "dev" and knows no feature newer than 0.1.18
-		return MaxVersion(MaxVersion(binary, top), SourceRelease)
+		return MaxVersion(MaxVersion(binary, top), source)
 	}
 	return MaxVersion(binary, top)
 }

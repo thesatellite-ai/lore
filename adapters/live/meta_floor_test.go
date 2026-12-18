@@ -119,6 +119,24 @@ func TestMergeMetaTakesHigherFloorAndUnion(t *testing.T) {
 	if m := decodeMeta(t, out[MetaPath]); m.MinLoreVersion != "0.1.19" {
 		t.Fatalf("string max instead of version max: %+v", m)
 	}
+	// and 0.1.100 beats 0.1.99, on either side (devco:D-1143)
+	p99 := []byte(`{"features":["live"],"min_lore_version":"0.1.99"}`)
+	p100 := []byte(`{"features":["live"],"min_lore_version":"0.1.100"}`)
+	for _, sides := range [][2][]byte{{p99, p100}, {p100, p99}} {
+		out, _, err := MergeTrees(Tree{}, Tree{MetaPath: sides[0]}, Tree{MetaPath: sides[1]}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := decodeMeta(t, out[MetaPath]); m.MinLoreVersion != "0.1.100" {
+			t.Fatalf("0.1.99 against 0.1.100 merged to %+v", m)
+		}
+	}
+	if raised, changed, err := RaiseMetaFloor(p99, "0.1.100"); err != nil || !changed || decodeMeta(t, raised).MinLoreVersion != "0.1.100" {
+		t.Fatalf("raise 0.1.99 to 0.1.100: changed=%v err=%v", changed, err)
+	}
+	if _, changed, err := RaiseMetaFloor(p100, "0.1.99"); err != nil || changed {
+		t.Fatalf("0.1.100 lowered to 0.1.99: changed=%v err=%v", changed, err)
+	}
 }
 
 // The write itself: the commit that adds a v2 row with a parent also

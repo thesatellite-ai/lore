@@ -302,10 +302,35 @@ func TestReleaseLess(t *testing.T) {
 		{"v0.1.11", "v0.1.11", false},
 		{"v0.9.0", "v1.0.0", true},
 		{"v1.2.3", "v1.10.0", true},
+		// the first three-digit patch (devco:D-1143)
+		{"v0.1.99", "v0.1.100", true},
+		{"v0.1.100", "v0.1.99", false},
+		{"v0.1.100", "v0.1.101", true},
+		{"v0.1.101", "v0.2.0", true},
+		{"v0.1.100", "v0.1.100", false},
 	} {
 		if got := releaseLess(tc.a, tc.b); got != tc.want {
 			t.Fatalf("%s < %s = %v", tc.a, tc.b, got)
 		}
+	}
+}
+
+// TestRefreshThreeDigitPatch: a v0.1.99 pin moves to v0.1.100 when a
+// developer runs lore 0.1.100, and a lore 0.1.99 never moves a v0.1.100
+// pin back (devco:D-1143: compared by number, never as text).
+func TestRefreshThreeDigitPatch(t *testing.T) {
+	t.Parallel()
+	dir := gitInitRepo(t)
+	file := installAt(t, dir, syncActionOptions{loreVersion: "v0.1.99"})
+	if r := refresh(t, dir, "0.1.100"); r.From != "v0.1.99" || r.To != "v0.1.100" {
+		t.Fatalf("0.1.100 on a v0.1.99 pin: %+v", r)
+	}
+	before := readFile(t, file)
+	if r := refresh(t, dir, "0.1.99"); r != (PinRefresh{}) || readFile(t, file) != before {
+		t.Fatalf("0.1.99 moved a v0.1.100 pin: %+v", r)
+	}
+	if r := refresh(t, dir, "0.1.101"); r.From != "v0.1.100" || r.To != "v0.1.101" {
+		t.Fatalf("0.1.101 on a v0.1.100 pin: %+v", r)
 	}
 }
 

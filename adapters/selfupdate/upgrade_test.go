@@ -329,6 +329,9 @@ func TestUpgradeDowngradeAsks(t *testing.T) {
 		{"downgrade locked out, confirmed", "0.1.19", "0.1.18", locked, true, true, false},
 		{"downgrade still writes", "0.1.19", "0.1.18", projectMeta{}, true, false, false},
 		{"downgrade outside a project", "0.1.19", "0.1.18", locked, false, false, false},
+		// the first three-digit patch (devco:D-1143)
+		{"upgrade to a three-digit patch", "0.1.99", "0.1.100", projectMeta{MinLoreVersion: "0.1.100"}, true, false, false},
+		{"downgrade from a three-digit patch locked out", "0.1.100", "0.1.99", projectMeta{MinLoreVersion: "0.1.100"}, true, false, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -38,36 +38,55 @@ const (
 	knownUpToFlag = "github.com/thesatellite-ai/lore/logic/formatgate.knownUpTo"
 )
 
+// stampedBuild is one lore build stamped as a release, built once per
+// test binary run.
+type stampedBuild struct {
+	once      sync.Once
+	path, err string
+}
+
 var (
-	stampedOnce sync.Once
-	stampedPath string
-	stampedErr  string
+	stampedMu     sync.Mutex
+	stampedBuilds = map[string]*stampedBuild{}
 )
 
 // stampedLore is this tree's lore built with version omOldStamp (an old
 // client by its version: the format gate compares the stamp), knowing
 // only the format features that release had: a feature from a later
 // release would count it as that release (devco:D-1010).
-func stampedLore(t testing.TB) string {
+func stampedLore(t testing.TB) string { return stampedLoreAt(t, omOldStamp) }
+
+// stampedLoreAt is this tree's lore stamped as release version (and knowing
+// only the format features up to it), so a journey can play any release,
+// older or newer than the tree (devco:D-1143 plays 0.1.99, 0.1.100 and
+// 0.1.101 side by side).
+func stampedLoreAt(t testing.TB, version string) string {
 	t.Helper()
-	stampedOnce.Do(func() {
+	stampedMu.Lock()
+	b := stampedBuilds[version]
+	if b == nil {
+		b = &stampedBuild{}
+		stampedBuilds[version] = b
+	}
+	stampedMu.Unlock()
+	b.once.Do(func() {
 		dir, err := os.MkdirTemp("", "journeys-stamped-")
 		if err != nil {
-			stampedErr = err.Error()
+			b.err = err.Error()
 			return
 		}
-		stampedPath = filepath.Join(dir, "lore")
-		c := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-tags", "loretest", "-ldflags", "-X main.version="+omOldStamp+" -X "+knownUpToFlag+"="+omOldStamp, "-o", stampedPath, "./cmd/lore")
+		b.path = filepath.Join(dir, "lore")
+		c := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-tags", "loretest", "-ldflags", "-X main.version="+version+" -X "+knownUpToFlag+"="+version, "-o", b.path, "./cmd/lore")
 		c.Dir = filepath.Join("..", "..")
 		c.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := c.CombinedOutput(); err != nil {
-			stampedErr = err.Error() + ": " + string(out)
+			b.err = err.Error() + ": " + string(out)
 		}
 	})
-	if stampedErr != "" {
-		t.Fatalf("build lore %s: %s", omOldStamp, stampedErr)
+	if b.err != "" {
+		t.Fatalf("build lore %s: %s", version, b.err)
 	}
-	return stampedPath
+	return b.path
 }
 
 // withBin runs bin (instead of the lore under test) in clone c.

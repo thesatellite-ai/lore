@@ -168,3 +168,32 @@ func newCountingServer(t *testing.T, h http.Handler, hits *int) string {
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
+
+// TestUpgradeNoticeThreeDigitPatch: lore 0.1.99 hears of 0.1.100, and
+// 0.1.100 never hears of 0.1.99 as an upgrade (devco:D-1143: compared by
+// number, never as text).
+func TestUpgradeNoticeThreeDigitPatch(t *testing.T) {
+	t.Setenv(envCI, "")
+	t.Setenv(EnvNoUpgradeNotice, "")
+	t.Setenv(envVersionPin, "")
+	for _, c := range []struct {
+		have, newest, want string
+	}{
+		{"0.1.99", "v0.1.100", "lore 0.1.100 is available (you have 0.1.99)"},
+		{"0.1.100", "v0.1.101", "lore 0.1.101 is available (you have 0.1.100)"},
+		{"0.1.101", "v0.2.0", "lore 0.2.0 is available (you have 0.1.101)"},
+		{"0.1.100", "v0.1.99", ""},
+		{"0.1.100", "v0.1.100", ""},
+	} {
+		rel := &fakeRelease{tag: c.newest}
+		hits := 0
+		srv := newCountingServer(t, rel.handler(), &hits)
+		n := Notice{Updater: Updater{Version: c.have, Home: t.TempDir(), Dir: t.TempDir(), ReleaseBase: srv}, Args: []string{"task", "list"},
+			StderrTTY: true, Settings: DefaultNoticeSettings()}
+		var buf bytes.Buffer
+		n.Run(context.Background(), &buf)
+		if c.want == "" && buf.Len() != 0 || c.want != "" && !strings.Contains(buf.String(), c.want) {
+			t.Errorf("lore %s, newest %s: %q, want %q", c.have, c.newest, buf.String(), c.want)
+		}
+	}
+}

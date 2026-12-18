@@ -17,7 +17,7 @@ func TestCheckMatrix(t *testing.T) {
 		{"empty", Declared{}, true},
 		{"known", Declared{Features: []string{Live, HLC, Meta}, MinLoreVersion: "0.1.18"}, true},
 		{"unknown feature", Declared{Features: []string{Live, "zz_future"}}, false},
-		{"floor above", Declared{Features: []string{Live}, MinLoreVersion: "0.2.0"}, false},
+		{"floor above", Declared{Features: []string{Live}, MinLoreVersion: "99.0.0"}, false}, // far above any source build (a dev build counts as SourceRelease, devco:D-1143)
 		{"bad floor + unknown", Declared{Features: []string{"zz_future"}, MinLoreVersion: "garbage"}, false},
 		{"bad floor only", Declared{MinLoreVersion: "garbage"}, true},
 		{"plugin only", Declared{Features: []string{"plugin/infra"}}, true},
