@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
 	"github.com/thesatellite-ai/lore/engine"
@@ -652,21 +653,45 @@ func (a *App) openStoreOnlyOn(ctx context.Context, one attach.Store, here store.
 }
 
 // readWithoutProject reports whether ctx is a run whose full open refuses
-// a git repo with no .lore/ at its top and no store linking it by its
-// remote (open.go: such a repo opens read-only instead): a read
+// a git repo with no lore project for its folder and no store linking it
+// by its remote (open.go: such a repo opens read-only instead): a read
 // (WithNoCreate) or a write that may not set a repo up (WithNoSetUp, S-2).
 // Either is served by the org store alone: the roster lives there, so
 // `lore team invite --setup <admin>` from a fresh clone writes the invite
 // and leaves the clone untouched (R-12).
+//
+// The project is looked for where the open finds it (projectRootOf: the
+// nearest .lore/ from the folder up to the work tree top), not at the top
+// only. devco:D-1150 (public #53): a project in a subfolder of its repo
+// (mono/notes/.lore) was written to, yet with a personal store set up
+// every read there counted the repo as having no project and was served
+// by the personal store alone ("searched: me", "(no matches)").
 func readWithoutProject(ctx context.Context, opts Options) bool {
 	if !NoCreate(ctx) {
 		return false
 	}
-	top := gitTopLevel(ctx, opts.RepoDir)
-	if top == "" || loreFolderAt(top) {
+	root := projectRootOf(ctx, opts)
+	if root == "" || loreFolderAt(root) {
 		return false
 	}
 	return opts.RepoLinkedByRemote == nil || opts.RepoLinkedByRemote(ctx) == ""
+}
+
+// projectRootOf is the folder whose .lore/ holds the lore project of a
+// command run in opts.RepoDir, found as the repo store's open finds it
+// (git.RepoRoot: the nearest folder from RepoDir up to the work tree top
+// holding .lore/, else the top; the lore home never counts), "" outside a
+// git work tree. Why one rule: a read that looks for the project anywhere
+// else than the write that made it misses the project's rows (D-1150).
+func projectRootOf(ctx context.Context, opts Options) string {
+	if gitTopLevel(ctx, opts.RepoDir) == "" { // the read run's memory: no second git outside a repo
+		return ""
+	}
+	root, err := git.RepoRoot(ctx, opts.RepoDir, opts.Home)
+	if err != nil {
+		return ""
+	}
+	return root
 }
 
 // insideWorkTree reports whether dir is inside a git work tree. A git that
