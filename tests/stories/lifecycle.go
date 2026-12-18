@@ -149,7 +149,7 @@ var lcSteps = map[string]lcStep{
 		Run: func(w *lcWorld) { w.rows(1) },
 	},
 	"settings": {
-		Name: "settings", Doc: "every settings kind written with no --to (resource kind, field, resource, metadata key, variable, secret rule, policy) and read back",
+		Name: "settings", Doc: "every settings kind written with no --to (resource kind, field, resource and a resource import, metadata key, variable, secret rule added, edited, turned off and on, a secret allow for a repo file, policy set, unset and set again) and read back",
 		Ready: func(m lcModel) bool { return m.linked },
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.settings() },
@@ -352,6 +352,10 @@ var lcNamed = []struct{ Name, Order string }{
 	// (where they wrote the code repo's .lore/data)
 	{"h355-linked-no-init-settings", "link,settings,sync"},
 	{"h355-init-link-settings", "init,link,settings,rows,sync"},
+	// devco:D-1146 (H-355): every settings writer (import, rule edit, off
+	// and on, allow --file, policy unset) in a repo that kept notes, was
+	// linked and moved them all to the folder before its settings
+	{"h355-init-rows-link-move-settings", "init,rows,link,move,settings,sync"},
 	// devco:D-1096 (H-360, owner decision 20): an own repo on a shared
 	// remote lands through branch lore/land, before and after more rows
 	{"h360-own-repo-lands-through-pr", "init,rows,sync,landpr,rows2,sync"},
@@ -507,6 +511,10 @@ func (w *lcWorld) add(args []string, fact, query string) *lcRow {
 // back from the folder).
 func (w *lcWorld) settings() {
 	t := w.t()
+	csv := filepath.Join(t.TempDir(), "hosts.csv")
+	writeFile(t, csv, "name,provider\nhub_stag,hetzner\n")
+	writeFile(t, filepath.Join(w.app.Dir, "fixtures.env"), "TOKEN=fixture\n")
+	w.app.CommitAll("add a fixtures file")
 	for _, s := range []struct {
 		table string
 		args  []string
@@ -518,6 +526,16 @@ func (w *lcWorld) settings() {
 		{"vars", []string{"vars", "set", "--name", "api_host", "--value", "api.example.com"}},
 		{"secret_rules", []string{"secrets", "rule", "add", "--id", "acme-token", "--regex", "acmetok_[0-9a-z]{24}", "--yes"}},
 		{"policies", []string{"policy", "set", "--key", "trash.retention_days", "--value", "365", "--yes"}},
+		// devco:D-1146 (H-355): the rest of the settings writers, each with
+		// no --to: a resource import, a secret rule changed, turned off and on
+		// again, a finding in a repo file allowed, and a policy unset and set
+		{"resources", []string{"resource", "import", "--kind", "host", "--file", csv, "--yes"}},
+		{"secret_rules", []string{"secrets", "rule", "edit", "--id", "acme-token", "--description", "acme tokens", "--yes"}},
+		{"secret_rules", []string{"secrets", "rule", "off", "--id", "acme-token", "--reason", "too noisy for now", "--yes"}},
+		{"secret_rules", []string{"secrets", "rule", "on", "--id", "acme-token", "--yes"}},
+		{"secret_allows", []string{"secrets", "allow", "--file", "fixtures.env", "--rule", "acme-token", "--match", "acmetok_" + strings.Repeat("a", 24), "--reason", "a test fixture", "--yes"}},
+		{"policies", []string{"policy", "unset", "--key", "trash.retention_days", "--yes"}},
+		{"policies", []string{"policy", "set", "--key", "trash.retention_days", "--value", "180", "--yes"}},
 	} {
 		w.lore(s.args...).OK(t)
 		if s.table == "policies" {
@@ -528,11 +546,12 @@ func (w *lcWorld) settings() {
 		}
 	}
 	w.lore("resource", "kinds").OK(t).Says(t, lcFolder)
-	w.lore("resource", "list", "--kind", "host").OK(t).Says(t, "hub_prod")
+	w.lore("resource", "list", "--kind", "host").OK(t).Says(t, "hub_prod").Says(t, "hub_stag")
 	w.lore("meta", "keys").OK(t).Says(t, "priority_band")
 	w.lore("vars", "show", "--id", "api_host").OK(t).Says(t, "in "+lcFolder)
-	w.lore("secrets", "rules").OK(t).Says(t, lcFolder)
-	w.lore("policy", "show", "--id", "trash").OK(t).Says(t, "folder "+lcFolder)
+	w.lore("secrets", "rules").OK(t).Says(t, lcFolder).Says(t, "acme tokens")
+	w.lore("secrets", "allow", "list").OK(t).Says(t, "file fixtures.env")
+	w.lore("policy", "show", "--id", "trash").OK(t).Says(t, "180").Says(t, "folder "+lcFolder)
 }
 
 // rows writes batch n: a tag, a task linked to HEAD and a memory with that
