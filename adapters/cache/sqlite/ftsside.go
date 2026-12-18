@@ -141,7 +141,7 @@ func (s *ftsSide) start(ctx context.Context, creates []string) error {
 	if err != nil {
 		return err
 	}
-	q := "_pragma=journal_mode(MEMORY)&_pragma=synchronous(OFF)&_pragma=cache_size(" + fillCacheSize + ")"
+	q := "_pragma=journal_mode(MEMORY)&_pragma=synchronous(OFF)&_pragma=cache_size(" + sideCacheSize + ")"
 	if !tempUsable() {
 		q += "&_pragma=temp_store(MEMORY)"
 	}

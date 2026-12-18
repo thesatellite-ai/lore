@@ -45,18 +45,36 @@ var refillsParallel int64
 // a reader that fails (or sees other rowids than tx) leaves the refill to
 // the one statement.
 func refillRowMetaSrc(ctx context.Context, tx *sql.Tx, path string) error {
-	var lo, hi sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT min(rowid), max(rowid) FROM "`+tblRows+`"`).Scan(&lo, &hi); err != nil {
-		return dbErr("refill row metadata", err)
+	lo, hi, readers, parallel, err := refillPlan(ctx, tx, path)
+	if err != nil {
+		return err
 	}
-	readers := min(runtime.GOMAXPROCS(0), refillReadersMax)
-	if path == "" || !lo.Valid || hi.Int64-lo.Int64+1 < refillParallelMin || readers < 2 {
+	if !parallel {
 		return refillInTx(ctx, tx)
 	}
-	parts, ok := readMetaSrc(ctx, path, lo.Int64, hi.Int64, readers)
+	parts, ok := readMetaSrc(ctx, path, lo, hi, readers)
 	if !ok {
 		return refillInTx(ctx, tx)
 	}
+	return writeMetaSrc(ctx, tx, parts)
+}
+
+// refillPlan reads in tx the bounds of `_rows`' rowids and says whether
+// the refill reads them in parallel (parallel), with how many readers.
+func refillPlan(ctx context.Context, tx *sql.Tx, path string) (lo, hi int64, readers int, parallel bool, err error) {
+	var a, b sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT min(rowid), max(rowid) FROM "`+tblRows+`"`).Scan(&a, &b); err != nil {
+		return 0, 0, 0, false, dbErr("refill row metadata", err)
+	}
+	readers = min(runtime.GOMAXPROCS(0), refillReadersMax)
+	if path == "" || !a.Valid || b.Int64-a.Int64+1 < refillParallelMin || readers < 2 {
+		return 0, 0, 0, false, nil
+	}
+	return a.Int64, b.Int64, readers, true, nil
+}
+
+// writeMetaSrc inserts in tx the rows readers found, in rowid order.
+func writeMetaSrc(ctx context.Context, tx *sql.Tx, parts [][]metaSrcRow) error {
 	for _, part := range parts {
 		for _, r := range part {
 			if _, err := txExec(ctx, tx, `INSERT INTO "`+tblRowMetaSrc+`" (source, tbl, id, meta) VALUES (?, ?, ?, ?)`, r.source, r.tbl, r.id, r.meta); err != nil {

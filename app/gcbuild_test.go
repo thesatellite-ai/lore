@@ -118,7 +118,7 @@ func TestAfterBuildLimitFor(t *testing.T) {
 	}
 }
 
-// TestBuildLimitFor: a build's room is twice the kept heap, between
+// TestBuildLimitFor: a build's room is as much as the kept heap (H-400), between
 // minBuildRoom and cacheBuildRoom, and never less than the command's own
 // pace (its soft limit or its GOGC target, whichever is lower).
 func TestBuildLimitFor(t *testing.T) {
@@ -129,12 +129,13 @@ func TestBuildLimitFor(t *testing.T) {
 		percent     int
 		want        int64
 	}{
-		{"big build under doctor after a replay", 150 * mb, 256 * mb, 50, 450 * mb},
-		{"small build under doctor: doctor's own pace", 50 * mb, 256 * mb, 100, 150 * mb},
+		{"big build under doctor after a replay", 150 * mb, 256 * mb, 50, 300 * mb},
+		{"small build under doctor: doctor's own pace", 50 * mb, 256 * mb, 100, 100 * mb},
 		{"kept heap past the cap", 1024 * mb, 256 * mb, 50, 1024*mb + 384*mb},
 		{"CLI pace is already roomier", 100 * mb, 2048 * mb, 400, 500 * mb},
 		{"tiny heap: the least room", 4 * mb, 256 * mb, 100, 36 * mb},
-		{"percent off: the follower's limit", 100 * mb, 256 * mb, -1, 300 * mb},
+		{"percent off: the follower's limit", 100 * mb, 256 * mb, -1, 256 * mb},
+		{"room as much as the kept heap, not twice (H-400)", 200 * mb, 256 * mb, 100, 400 * mb},
 	} {
 		if got := buildLimitFor(c.live, c.floor, c.percent); got != c.want {
 			t.Errorf("%s: buildLimitFor(%d MB, %d MB, %d) = %d MB, want %d MB", c.name, c.live/mb, c.floor/mb, c.percent, got/mb, c.want/mb)

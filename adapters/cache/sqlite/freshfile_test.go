@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/thesatellite-ai/lore/logic/fileuri"
+	"github.com/thesatellite-ai/lore/logic/tasktree"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -152,4 +155,114 @@ func TestBulkFillRefillsMetadataInParallel(t *testing.T) {
 		t.Fatalf("the world holds %d rows with metadata, want at least 22", n)
 	}
 	sameCache(t, f, bulk, rows)
+}
+
+// TestBulkFillReadsItsEndAhead: the end of a bulk fill reads the task
+// closure and the metadata refill on read-only connections while the
+// writer builds the deferred indexes (bug hunt H-400, devco:D-1138), and
+// leaves the file exactly as the row-by-row build does: the closure of a
+// chain, a cycle and a task held by two sources included. Not parallel:
+// it lowers refillParallelMin so the small world reads ahead.
+func TestBulkFillReadsItsEndAhead(t *testing.T) {
+	old := refillParallelMin
+	refillParallelMin = 1
+	t.Cleanup(func() { refillParallelMin = old })
+	f := newFixture(t)
+	batches := freshWorld(f)
+	chain := []ids.AnyID{newTsk(), newTsk(), newTsk(), newTsk()}
+	loopA, loopB := newTsk(), newTsk()
+	var tasks []store.Row
+	for i, id := range chain {
+		parent := ""
+		if i > 0 {
+			parent = chain[i-1].String()
+		}
+		tasks = append(tasks, f.taskRow(id, parent, "", false))
+	}
+	tasks = append(tasks, f.taskRow(loopA, loopB.String(), "", false), f.taskRow(loopB, loopA.String(), "", false))
+	for i := range 40 {
+		tasks = append(tasks, f.memory(newMem(), newPrj(), fmt.Sprintf("plain ahead row %d", i)))
+	}
+	batches = append(batches, freshBatch{"c", "1", tasks}, freshBatch{"d", "1", []store.Row{f.taskRow(chain[2], "", "", false)}})
+	bulk, rows := f.openBulk("bulk.db"), f.open("rows.db")
+	ctx, session := store.WithBuildSession(f.ctx)
+	for _, b := range batches {
+		if err := bulk.Apply(ctx, b.source, b.rows, store.Cursor(b.cursor)); err != nil {
+			t.Fatal(err)
+		}
+		f.apply(rows, b.source, b.cursor, b.rows...)
+	}
+	aheadReads.Lock()
+	tree, meta := aheadReads.tree, aheadReads.meta
+	aheadReads.Unlock()
+	if err := session.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aheadReads.Lock()
+	tree, meta = aheadReads.tree-tree, aheadReads.meta-meta
+	aheadReads.Unlock()
+	if tree != 1 || meta != 1 {
+		t.Fatalf("the fill's end used %d closure and %d metadata reads made beside its index builds, want 1 and 1", tree, meta)
+	}
+	if n := count(t, bulk, `SELECT COUNT(*) FROM "`+tblTaskTree+`" WHERE depth = 3`); n < 1 {
+		t.Fatalf("the closure holds no depth-3 row: the chain was not walked")
+	}
+	sameCache(t, f, bulk, rows)
+}
+
+// TestClosureOfMatchesRefresh: the closure computed beside the writer
+// holds exactly the rows refreshTaskTree inserts for the same nodes, one
+// per (ancestor, descendant), sorted by task_tree's key.
+func TestClosureOfMatchesRefresh(t *testing.T) {
+	nodes := []tasktree.Node{{ID: "a"}, {ID: "b", Parent: "a"}, {ID: "c", Parent: "b"}, {ID: "x", Parent: "y"}, {ID: "y", Parent: "x"}, {ID: "z", Parent: "gone"}}
+	tr := tasktree.Build(nodes)
+	var want []string
+	for _, n := range nodes {
+		want = append(want, n.ID+">"+n.ID+"@0")
+		for d, a := range tr.Ancestors(n.ID) {
+			want = append(want, a+">"+n.ID+"@"+strconv.Itoa(d+1))
+		}
+	}
+	slices.Sort(want)
+	var got []string
+	for _, r := range closureOf(tr, nodes) {
+		got = append(got, r.ancestor+">"+r.descendant+"@"+strconv.Itoa(r.depth))
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("closure beside the writer:\n%v\nrefreshTaskTree's rows:\n%v", got, want)
+	}
+}
+
+// TestBulkFillPageCacheStaysSmall: the writer's page cache during a bulk
+// fill is at most 16 MB (bug hunt H-400, devco:D-1138): it lives outside
+// Go's heap, beside the build's soft limit, and 64 MB put ~90 MB on a
+// 126k-row store's first doctor for no time gained; the fill's end puts
+// SQLite's own back.
+func TestBulkFillPageCacheStaysSmall(t *testing.T) {
+	f := newFixture(t)
+	bulk := f.openBulk("bulk.db")
+	ctx, session := store.WithBuildSession(f.ctx)
+	b := freshWorld(f)[0]
+	if err := bulk.Apply(ctx, b.source, b.rows, store.Cursor(b.cursor)); err != nil {
+		t.Fatal(err)
+	}
+	if !bulk.deferring {
+		t.Fatal("the Apply started no bulk fill")
+	}
+	var kib int64
+	if err := bulk.db.QueryRowContext(f.ctx, `PRAGMA cache_size`).Scan(&kib); err != nil {
+		t.Fatal(err)
+	}
+	if kib >= 0 || -kib > 16<<10 {
+		t.Fatalf("the writer's page cache during a fill is cache_size %d, want at most 16 MB (-16384)", kib)
+	}
+	if err := session.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := bulk.db.QueryRowContext(f.ctx, `PRAGMA cache_size`).Scan(&kib); err != nil {
+		t.Fatal(err)
+	}
+	if strconv.FormatInt(kib, 10) != defaultCacheSize {
+		t.Fatalf("after the fill the page cache is cache_size %d, want SQLite's own %s", kib, defaultCacheSize)
+	}
 }

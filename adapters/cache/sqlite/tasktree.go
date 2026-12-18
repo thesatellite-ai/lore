@@ -50,7 +50,7 @@ const (
 // internalDDL's set, kept here beside the code that fills them).
 var taskTreeDDL = []string{
 	`CREATE TABLE IF NOT EXISTS "` + tblTaskTree + `" (ancestor_id TEXT NOT NULL, descendant_id TEXT NOT NULL, depth INTEGER NOT NULL, PRIMARY KEY (ancestor_id, descendant_id))`,
-	`CREATE INDEX IF NOT EXISTS "ix_task_tree_desc" ON "` + tblTaskTree + `" (descendant_id)`,
+	qTreeDescIndex,
 	`CREATE TABLE IF NOT EXISTS "` + tblTaskNodes + `" (source TEXT NOT NULL, id TEXT NOT NULL, parent TEXT NOT NULL, rank TEXT NOT NULL, PRIMARY KEY (source, id))`,
 	// a write's update looks nodes up by id and by parent (devco:D-1019)
 	`CREATE INDEX IF NOT EXISTS "ix_task_nodes_id" ON "` + tblTaskNodes + `" (id, source)`,
@@ -267,7 +267,8 @@ func insertChain(ctx context.Context, tx *sql.Tx, id string, ancestors []string)
 }
 
 // treeNodes reads every node of the file (an id held by two sources counts
-// once, the first by (id, source)).
+// once, the first by (id, source)) in q: the writer's transaction, or a
+// read-only one beside it (finishahead.go).
 func treeNodes(ctx context.Context, q *sql.Tx) ([]tasktree.Node, error) {
 	rs, err := q.QueryContext(ctx, qTreeTasks)
 	if err != nil {

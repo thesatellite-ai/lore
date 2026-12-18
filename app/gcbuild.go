@@ -8,12 +8,14 @@ package app
 // ~150 MB. Under lore doctor's 256 MB soft limit, and GOGC 50 once a long
 // history was replayed (git backend), the collector ran about every
 // 100 MB allocated and took 42% of the CPU. While a build runs
-// (engine.CacheBuildPace) the heap may grow twice what the last collection
+// (engine.CacheBuildPace) the heap may grow by what the last collection
 // kept, up to cacheBuildRoom, before the next one, and never less than the
 // command's own pace allows; the pace the command had comes back when the
 // last build ends. Room in proportion to the kept heap: a fixed 384 MB
 // raised a 20,000-row store's first doctor from ~310 to ~500 MB for no
-// time gained. A person's GOGC or GOMEMLIMIT wins: no pace is set then.
+// time gained; twice the kept heap put a 126k-row store's first doctor at
+// ~800 MB for no time gained either (H-400: as much again). A person's
+// GOGC or GOMEMLIMIT wins: no pace is set then.
 
 import (
 	"context"
@@ -25,7 +27,8 @@ import (
 )
 
 // cacheBuildRoom is the most room a cache build gets above what the last
-// collection kept (twice the kept heap, up to this); minBuildRoom the least.
+// collection kept (as much as the kept heap, up to this); minBuildRoom the
+// least.
 const (
 	cacheBuildRoom = 384 << 20
 	minBuildRoom   = 32 << 20
@@ -76,15 +79,20 @@ var buildPace struct {
 // heap that keeps live bytes, in a command whose own pace is floor (the
 // follower's) and percent (its GOGC before the build; -1: off): where the
 // command would collect (the lower of its soft limit and its percent
-// target), or live plus twice live (minBuildRoom to cacheBuildRoom of
+// target), or live plus as much again (minBuildRoom to cacheBuildRoom of
 // room), whichever is higher. The percent pace is off during the build, so
-// this limit alone decides when the collector runs.
+// this limit alone decides when the collector runs. Why as much again, not
+// twice (bug hunt H-400, devco:D-1138): the limit counts only Go's heap,
+// and the build's SQLite page caches come on top; with twice the kept heap
+// a 126k-row store's first doctor peaked at ~800 MB, with as much again
+// ~650 MB in the same time, and a big store's room is cacheBuildRoom
+// either way.
 func buildLimitFor(live, floor int64, percent int) int64 {
 	own := limitFor(live, floor)
 	if percent >= 0 {
 		own = min(own, live+live*int64(percent)/100)
 	}
-	return max(own, live+min(cacheBuildRoom, max(minBuildRoom, 2*live)))
+	return max(own, live+min(cacheBuildRoom, max(minBuildRoom, live)))
 }
 
 // buildPercent is the GOGC the command had before its first running

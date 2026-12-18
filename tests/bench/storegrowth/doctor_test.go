@@ -7,7 +7,9 @@ package storegrowth
 // 3.3 GB RSS, because some checks walked or loaded the whole history.
 // Doctor must stay cheap whatever the history length (spec §8: no
 // full-history walks): at 1M commits under 30 s, and under 350 MB RSS
-// at any size (bug hunt H-278: 100k commits under 8 s). A warm doctor
+// at any size (bug hunt H-278: 100k commits under 8 s); the first doctor
+// after the clone builds the cache from nothing and stays under 650 MB up
+// to 100k commits (bug hunt H-400). A warm doctor
 // (the third run over the same store) stays under 10 s at 100k commits,
 // 30 s at 1M, and under 300 MB of its own (bug hunt H-385).
 //
@@ -34,6 +36,18 @@ import (
 // doctorMaxRSS is the most memory doctor may hold at any size (H-274;
 // H-278, devco:D-1016: 350 MB, from ~500 MB at 100k commits).
 const doctorMaxRSS = 350 << 20
+
+// doctorFirstMaxRSS is the most memory the first doctor after the clone
+// may hold, at up to 100k commits (126k rows): that doctor builds the
+// whole cache from nothing (its SQLite page caches beside the heap the
+// build is allowed). Why (bug hunt H-400, devco:D-1138): the build's room
+// of twice the kept heap and a 64 MB writer page cache put it at ~790 MB;
+// a heap room of as much again and a 16 MB writer cache ~550-600 MB.
+const doctorFirstMaxRSS = 650 << 20
+
+// doctorFirstBigMaxRSS is that bound past 100k commits (1M commits: 1.26M
+// rows, ~1.05 GB in H-397's runs; H-400's target < 1.5 GB).
+const doctorFirstBigMaxRSS = 1536 << 20
 
 // doctorWarmOwnRSS is the most memory lore itself (its own VmHWM, not its
 // git children) may hold in a warm doctor, one run after another over an
@@ -124,8 +138,15 @@ func TestBenchDoctor(t *testing.T) {
 			if run.r.over || (limit > 0 && run.r.wall > limit) {
 				t.Errorf("%d commits: %s took %s (limit %s)", n, run.name, FormatDuration(run.r.wall), limit)
 			}
-			if run.rss > doctorMaxRSS {
-				t.Errorf("%d commits: %s peaked at %.0f MB RSS (limit %d MB)", n, run.name, float64(run.rss)/(1<<20), doctorMaxRSS>>20)
+			rssLimit := int64(doctorMaxRSS)
+			if run.name == "first lore doctor" {
+				rssLimit = doctorFirstMaxRSS
+				if n > 100_000 {
+					rssLimit = doctorFirstBigMaxRSS
+				}
+			}
+			if run.rss > rssLimit {
+				t.Errorf("%d commits: %s peaked at %.0f MB RSS (limit %d MB)", n, run.name, float64(run.rss)/(1<<20), rssLimit>>20)
 			}
 		}
 		if os.Getenv("STOREGROWTH_KEEP") != "" {

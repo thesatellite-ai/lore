@@ -121,6 +121,7 @@ func deferBuild(ctx context.Context, tx *sql.Tx, st state) error {
 	}
 	// a fill writes a dozen tables' pages at once: SQLite's default 2 MB
 	// page cache sent most writes back to the file before the commit
+	// (fillCacheSize)
 	if _, err := tx.ExecContext(ctx, `PRAGMA cache_size = `+fillCacheSize); err != nil {
 		return dbErr("fill page cache", err)
 	}
@@ -128,9 +129,15 @@ func deferBuild(ctx context.Context, tx *sql.Tx, st state) error {
 }
 
 // fillCacheSize is the page cache of the connection while it fills a file
-// (64 MB, in SQLite's negative-KiB form); defaultCacheSize SQLite's own.
+// (16 MB, in SQLite's negative-KiB form), sideCacheSize the FTS side's
+// (ftsside.go, 64 MB); defaultCacheSize SQLite's own. Why 16 MB, not the
+// side's 64 (bug hunt H-400, devco:D-1138): the page cache lives outside
+// Go's heap, beside the build's soft limit, and 64 MB on the writer put
+// ~90 MB on a 126k-row store's first doctor (~650 -> ~550 MB) with no time
+// gained there or at 1.26M rows.
 const (
-	fillCacheSize    = "-65536"
+	fillCacheSize    = "-16384"
+	sideCacheSize    = "-65536"
 	defaultCacheSize = "-2000"
 )
 
@@ -183,14 +190,20 @@ func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string, sc *sideCo
 	}
 	_ = rs.Close()
 	tree, triggers := false, false
+	for _, it := range todo {
+		tree = tree || it.name == deferredTree
+		triggers = triggers || it.name == deferredTriggers
+	}
+	// the closure and the metadata refill are read beside the index
+	// builds below (finishahead.go, H-400)
+	ahead := startFinishAhead(ctx, tx, path, tree, triggers)
+	defer ahead.stop()
 	var writes int64
 	for _, it := range todo {
 		switch it.name {
 		case deferredTree:
-			tree = true
 			continue
 		case deferredTriggers:
-			triggers = true
 			writes, _ = strconv.ParseInt(it.sql, 10, 64) // "" before the first Apply recorded any
 			continue
 		case deferredFTSSide:
@@ -204,14 +217,14 @@ func finishDeferredFrom(ctx context.Context, tx *sql.Tx, path string, sc *sideCo
 		}
 	}
 	if tree {
-		if err := refreshTaskTree(ctx, tx); err != nil {
+		if err := ahead.taskTree(ctx, tx); err != nil {
 			return false, err
 		}
 	}
 	if triggers {
 		for _, q := range append(slices.Clone(rowMetaSrcDDL), rowsGenTriggers...) {
 			if q == qRowMetaSrcRefill {
-				if err := refillRowMetaSrc(ctx, tx, path); err != nil {
+				if err := ahead.refill(ctx, tx, path); err != nil {
 					return false, err
 				}
 				continue

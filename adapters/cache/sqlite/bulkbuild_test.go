@@ -324,11 +324,13 @@ func TestBulkFillLooksUpNoHeldIDs(t *testing.T) {
 // memory with its own words) through Apply in one build session, the
 // session's Finish included: under twice what it takes on the gate machine
 // under load (10.7 s; 10.0 s with the full-text index built on a side
-// file, devco:D-1134; the row-by-row build of the same rows 16.3 s), and
+// file, devco:D-1134; the row-by-row build of the same rows 16.3 s; the
+// end's closure and metadata read beside its index builds, devco:D-1138:
+// 8.8-9.1 -> 7.9-8.3 s on the dev box), and
 // testtime.SpeedBar stretches it on a slower machine. A build that grew
 // faster than the rows (a per-row lookup or rebuild that scans what the
 // file already holds) is over it at once.
-const buildBudget126k = 18 * time.Second
+const buildBudget126k = 16 * time.Second
 
 // TestBulkFill126kRowsWithinBudget: the writer's half of a cold first
 // build of a 1.26M-row store, at a tenth of the size (bug hunt H-294,
