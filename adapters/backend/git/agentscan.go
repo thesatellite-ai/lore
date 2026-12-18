@@ -171,7 +171,9 @@ func AgentRefsKept(ctx context.Context, dir, keep string, namespaces ...string) 
 			res = append(res, RefCount{Ref: ref, Agent: len(k.ids), Example: k.example})
 		}
 	}
-	writeAgentScan(keep, current)
+	if !KeepInMemory(ctx) { // a dry run writes no kept scan (devco:D-1144)
+		writeAgentScan(keep, current)
+	}
 	return res, len(all), nil
 }
 

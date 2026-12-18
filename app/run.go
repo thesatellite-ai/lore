@@ -171,6 +171,9 @@ func run(ctx context.Context, args []string) (code int) {
 	if home, herr := lorehome.Resolve(); herr == nil {
 		fast.SetCacheDir(filepath.Join(home.Dir, "cache")) // kept answers live in the lore home, never in a repo
 	}
+	if dryRunArgs(args) {
+		fast.KeepInMemory() // dryrunkeep.go: a --dry-run writes no kept git answer under the lore home (H-407)
+	}
 	ctx = gitfast.With(ctx, fast)
 	// gcbuild.go: a cache built from nothing collects in proportion to what
 	// it keeps (H-284), with progress lines on a terminal (H-403)
@@ -185,10 +188,11 @@ func run(ctx context.Context, args []string) (code int) {
 	if _, err := lorehome.Resolve(); err != nil { // E_INVALID_INPUT for an empty, relative or ~ LORE_HOME
 		return printHostError(err)
 	}
-	defer offlineFixDryRun(args)() // fixoffline.go: lore fix --dry-run reaches no remote (owner bug 14) and writes nothing
-	capDoctorProcs(args)           // doctorprocs.go: doctor runs on at most min(4, CPUs) cores
-	paceDoctorGC(args, os.Getenv)  // doctorprocs.go: doctor collects at the Go default pace under a soft memory limit (H-277, H-278)
-	cleanOldBinary()               // winold.go: an upgrade's lore.exe.old, on Windows (8.3)
+	defer offlineFixDryRun(args)()   // fixoffline.go: lore fix --dry-run reaches no remote (owner bug 14) and writes nothing
+	defer keepDryRunInMemory(args)() // dryrunkeep.go: a --dry-run writes no kept answer under the lore home (H-407)
+	capDoctorProcs(args)             // doctorprocs.go: doctor runs on at most min(4, CPUs) cores
+	paceDoctorGC(args, os.Getenv)    // doctorprocs.go: doctor collects at the Go default pace under a soft memory limit (H-277, H-278)
+	cleanOldBinary()                 // winold.go: an upgrade's lore.exe.old, on Windows (8.3)
 	// `lore init --path <path>` runs the whole command in that folder (initpath.go).
 	if p, rest, ok := initPathArg(args); ok {
 		if err := enterInitDir(p); err != nil {

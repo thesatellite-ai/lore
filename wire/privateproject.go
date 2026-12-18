@@ -32,6 +32,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/thesatellite-ai/lore/adapters/backend/git"
 )
 
 // LoreDirIgnored reports whether git ignores the .lore folder of the
@@ -85,6 +87,9 @@ func LoreDirIgnoredMemo(ctx context.Context, root, memoFile string, inputs []str
 	ans := memoNotIgnored
 	if ignored {
 		ans = memoIgnored
+	}
+	if git.KeepInMemory(ctx) {
+		return ignored // a dry run writes no memo (devco:D-1144): the next run asks git again
 	}
 	if err := os.MkdirAll(filepath.Dir(memoFile), memoDirMode); err == nil {
 		_ = os.WriteFile(memoFile, []byte(key+" "+ans+"\n"), memoFileMode) // a lost memo only means git is asked again

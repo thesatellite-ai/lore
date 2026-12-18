@@ -25,6 +25,7 @@ package git
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
@@ -392,14 +393,18 @@ func orEmpty[K comparable, V any](m map[K]V) map[K]V {
 
 // saveAuthority writes a to authorityFile (write to a temp file, then
 // rename: a reader sees the old file or the new one, never half of one).
-// A failure is passed over: the next process replays again.
-func (b *Backend) saveAuthority(a *authority) { b.saveAuthorityAs(a, binaryStamp()) }
+// A failure is passed over: the next process replays again. A dry run's
+// ctx (KeepInMemory) writes nothing: the replay stays in memory
+// (devco:D-1144).
+func (b *Backend) saveAuthority(ctx context.Context, a *authority) {
+	b.saveAuthorityAs(ctx, a, binaryStamp())
+}
 
 // saveAuthorityAs is saveAuthority with the stamp bin (a test keeps a
 // replay as a lore of other rules would, hookread_test.go).
-func (b *Backend) saveAuthorityAs(a *authority, bin string) {
+func (b *Backend) saveAuthorityAs(ctx context.Context, a *authority, bin string) {
 	p := b.authorityPath()
-	if p == "" || bin == "" || a == nil {
+	if p == "" || bin == "" || a == nil || KeepInMemory(ctx) {
 		return
 	}
 	s, index, ok := a.savedHeader(bin)

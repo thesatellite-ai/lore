@@ -39,9 +39,11 @@ func ReadNoticeSaid(home, key, fingerprint string) bool {
 }
 
 // MarkReadNotice remembers that a read gave the notice for key with this
-// fingerprint. Best effort: a lost mark only repeats the notice.
-func MarkReadNotice(home, key, fingerprint string) {
-	if home == "" || git.NoClone(context.Background()) { // a dry run writes nothing (B4-14)
+// fingerprint. Best effort: a lost mark only repeats the notice. A dry run
+// writes no mark (B4-14; any --dry-run, devco:D-1144): the next run says
+// it again.
+func MarkReadNotice(ctx context.Context, home, key, fingerprint string) {
+	if home == "" || git.NoClone(ctx) || git.KeepInMemory(ctx) {
 		return
 	}
 	p := readNoticePath(home, key)

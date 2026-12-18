@@ -259,8 +259,10 @@ var keptStatuses = struct {
 // that nothing changed (bug hunt H-385, devco:D-1123). The file holds the
 // stamp and the answer; it is read only when memory has none, and used
 // only when its stamp is the one taken now, so it is exactly as safe as
-// the answer kept in memory.
-func statusKept(key, disk string, in func() stampInput, run func() ([]byte, error)) ([]byte, error) {
+// the answer kept in memory. A dry run's ctx (KeepInMemory) reads the
+// file but writes none: its answer is kept in memory only (bug hunt H-407,
+// devco:D-1144: a --dry-run wrote the file once the clone had settled).
+func statusKept(ctx context.Context, key, disk string, in func() stampInput, run func() ([]byte, error)) ([]byte, error) {
 	before := stampOf(in(), time.Now())
 	keptStatuses.mu.Lock()
 	k, ok := keptStatuses.by[key]
@@ -290,7 +292,9 @@ func statusKept(key, disk string, in func() stampInput, run func() ([]byte, erro
 	if index, ok := indexStampOf(in(), time.Now()); ok {
 		k := keptStatus{stamp: treeStamp{tree: before.tree, index: index, settled: true}, out: out}
 		keptStatuses.by[key] = k
-		writeStatusFile(disk, key, k)
+		if !KeepInMemory(ctx) {
+			writeStatusFile(disk, key, k)
+		}
 	}
 	return out, nil
 }

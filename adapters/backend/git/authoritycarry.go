@@ -114,7 +114,7 @@ func (b *Backend) carryReplay(ctx context.Context, a *authority, oldTip, snap st
 	if c == nil {
 		return
 	}
-	b.saveAuthority(c)
+	b.saveAuthority(ctx, c)
 	authorityCache.Lock()
 	authorityCache.byWork[b.work] = c
 	authorityCache.Unlock()

@@ -152,6 +152,9 @@ func actorOfPath(p string) string {
 // kept in the file keep ("" keeps nothing: the whole read).
 func (b *Backend) writerCounts(ctx context.Context, h, keep string) (*writerScanFile, error) {
 	k := readWriterScan(keep)
+	if KeepInMemory(ctx) {
+		keep = "" // a dry run reads the kept scan and writes none (devco:D-1144)
+	}
 	if k != nil && k.Commit == h {
 		return k, nil
 	}

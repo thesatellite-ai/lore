@@ -95,7 +95,7 @@ func (a *App) MoveOldLayout(ctx context.Context, w io.Writer) {
 		}
 		a.flattenPersonal(ctx, p, firstRunLocal, say)
 	}
-	a.oldLayoutNotices(home, say)
+	a.oldLayoutNotices(ctx, home, say)
 }
 
 // personalMarkerOld reports a personal store clone whose marker is lore
@@ -108,7 +108,7 @@ func personalMarkerOld(dir string) bool {
 // oldLayoutNotices says once per store (a read notice, remembered under
 // the lore home) that a store clone is still on lore 0.1.17's layout and
 // which command upgrades it (D16): the first-run step no longer does.
-func (a *App) oldLayoutNotices(home string, say func(string)) {
+func (a *App) oldLayoutNotices(ctx context.Context, home string, say func(string)) {
 	found, err := git.ScanClones(home)
 	if err != nil {
 		return
@@ -122,7 +122,7 @@ func (a *App) oldLayoutNotices(home string, say func(string)) {
 			continue
 		}
 		say(StoreFormatOldErr(filepath.Base(c.Paths.Dir)).(*errs.Error).Message)
-		MarkReadNotice(home, key, "1")
+		MarkReadNotice(ctx, home, key, "1")
 	}
 }
 

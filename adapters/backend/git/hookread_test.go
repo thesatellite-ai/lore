@@ -16,7 +16,7 @@ import (
 // command after an upgrade that changed the rules finds.
 func earlierRules(t *testing.T, b *Backend, a *authority) {
 	t.Helper()
-	b.saveAuthorityAs(a, "rules of an earlier lore")
+	b.saveAuthorityAs(context.Background(), a, "rules of an earlier lore")
 	if b.loadAuthority() != nil {
 		t.Fatal("the replay kept under an earlier lore's stamp is still read as this lore's")
 	}

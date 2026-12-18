@@ -108,7 +108,7 @@ func TestSavedReplayHoldsOneSmallRecordPerFile(t *testing.T) {
 	if len(a.accepted) < rows {
 		t.Fatalf("the replay holds %d files, want at least %d: the fixture lost its point", len(a.accepted), rows)
 	}
-	b.saveAuthority(a)
+	b.saveAuthority(context.Background(), a)
 	info, err := os.Stat(b.authorityPath())
 	if err != nil {
 		t.Fatal(err)

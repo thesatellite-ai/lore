@@ -78,10 +78,24 @@ type Session struct {
 	// cacheDir is where answers are kept across processes (SetCacheDir);
 	// "" = only for this process.
 	cacheDir string
+
+	// memOnly keeps new answers in memory only (KeepInMemory): a dry
+	// run reads the kept files and writes none.
+	memOnly bool
 }
 
 // CacheDirName is the Session's folder under the lore home's cache folder.
 const CacheDirName = "gitfast"
+
+// KeepInMemory makes s read the answers kept in its cache folder but write
+// no new one: the session of a --dry-run, which writes no file under the
+// lore home (bug hunt H-407, devco:D-1144). Its answers stay in memory for
+// the run, as every session's do.
+func (s *Session) KeepInMemory() {
+	if s != nil {
+		s.memOnly = true
+	}
+}
 
 // SetCacheDir lets s keep answers across processes in dir/gitfast. dir is
 // the lore home's cache folder; it must exist already (a read never
@@ -364,7 +378,7 @@ func (s *Session) Record(dir string, args, env []string, stdin []byte, out []byt
 		s.immutable[key] = clone(Reply{Out: out, Code: code})
 		s.mu.Unlock()
 	}
-	if persistable(inv, stdin) && (code == 0 || (code == 1 && inv.sub == "grep")) {
+	if !s.memOnly && persistable(inv, stdin) && (code == 0 || (code == 1 && inv.sub == "grep")) {
 		if r := s.repoFor(inv.dir); r != nil {
 			if path := s.persistPath(r, inv); path != "" {
 				persistPut(path, out, code)

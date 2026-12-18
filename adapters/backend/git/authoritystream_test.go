@@ -172,7 +172,7 @@ func TestSavedReplayInParts(t *testing.T) {
 	authorityPartRows = 1
 	t.Cleanup(func() { authorityPartRows = was })
 	a := authorityNow(t, b)
-	b.saveAuthority(a)
+	b.saveAuthority(context.Background(), a)
 	raw, err := os.ReadFile(b.authorityPath())
 	if err != nil {
 		t.Fatal(err)

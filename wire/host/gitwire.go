@@ -598,7 +598,7 @@ func (s *liveSession) ensureGitWiring(ctx context.Context, root string, mode wir
 	}
 	if skipped != "" && !wire.ReadNoticeSaid(s.h.cfg.Home, stamp+trackedNoticeSuffix, fp) {
 		s.cmdNotice(ctx, fmt.Sprintf(trackedHooksSkipped, skipped, dir))
-		wire.MarkReadNotice(s.h.cfg.Home, stamp+trackedNoticeSuffix, fp)
+		wire.MarkReadNotice(ctx, s.h.cfg.Home, stamp+trackedNoticeSuffix, fp)
 	}
 	if private {
 		s.sayPrivate(ctx, root, stamp, fp)
@@ -764,7 +764,7 @@ func (s *liveSession) readWiring(ctx context.Context, root, hooks string, shared
 			s.cmdNotice(ctx, "git ignores lore data, so teammates will not receive it (`lore sync` refuses until it is fixed); a read leaves "+gitignoreName+" as it is: `lore doctor --fix` re-includes "+dataRel+" (then commit "+gitignoreName+"):\n  "+strings.Join(shown, "\n  ")+more)
 		}
 	}
-	wire.MarkReadNotice(s.h.cfg.Home, readKey, fp)
+	wire.MarkReadNotice(ctx, s.h.cfg.Home, readKey, fp)
 }
 
 // hookBlockStale reports whether ensureHookBlock would change the hook
@@ -1029,7 +1029,7 @@ func (s *liveSession) sayPrivate(ctx context.Context, root, stamp, fp string) {
 	// ignored .lore/data still holds
 	rowsHere := wire.HoldsLoreData(root) && !dataignore.IsLinked(ctx, s.h.cfg.RepoLinked)
 	s.cmdNotice(ctx, wire.PrivateProjectNotice(root, loreDirIgnoreRule(ctx, root), rowsHere))
-	wire.MarkReadNotice(s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
+	wire.MarkReadNotice(ctx, s.h.cfg.Home, stamp+privateNoticeSuffix, fp)
 }
 
 // ignoredDataByWrite is the warning a plain write gives when git ignores
