@@ -92765,6 +92765,27 @@
                     "id": {
                       "type": "string"
                     },
+                    "leftover": {
+                      "type": "integer"
+                    },
+                    "leftover_tables": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "rows": {
+                            "type": "integer"
+                          },
+                          "table": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "table",
+                          "rows"
+                        ]
+                      }
+                    },
                     "links": {
                       "type": "integer"
                     },

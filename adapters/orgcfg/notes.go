@@ -30,7 +30,23 @@ const holdsNotesScanMax = 2000
 // .lore/data (D-723); this is the evidence that the repo's notes live in
 // its linked folder.
 func HoldsNotes(dir string, note func(table string) bool) bool {
-	data := filepath.Join(dir, loreDir, dataDir)
+	return holdsNotes(filepath.Join(dir, loreDir, dataDir), note, holdsNotesScanMax)
+}
+
+// HoldsNotesIn is HoldsNotes over a row folder itself (data holds the
+// <table>/<id>.json files: a store folder, or a repo's .lore/data), read
+// to the end: no cap. Why (devco:D-1160, hunt H-421): lore doctor said a
+// personal store folder "holds notes" after `lore move --from` had moved
+// every note out, because it counted the tombstones and bookkeeping rows
+// the move leaves; doctor runs once, so it reads every file rather than
+// guessing past a cap.
+func HoldsNotesIn(data string, note func(table string) bool) bool {
+	return holdsNotes(data, note, 0)
+}
+
+// holdsNotes walks data for a live row of a note table; limit > 0 stops
+// after that many row files and answers true.
+func holdsNotes(data string, note func(table string) bool, limit int) bool {
 	seen, holds := 0, false
 	_ = filepath.WalkDir(data, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || holds {
@@ -52,7 +68,7 @@ func HoldsNotes(dir string, note func(table string) bool) bool {
 			return nil // _meta.json and other top-level files
 		}
 		seen++
-		if seen > holdsNotesScanMax || !tombstone(p) {
+		if (limit > 0 && seen > limit) || !tombstone(p) {
 			holds = true
 			return filepath.SkipAll
 		}

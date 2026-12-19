@@ -99,5 +99,5 @@ tomas (work/clients)$ lore store folder remove --store team --folder client_old 
   committed in this machine's copy of the store; push manual sends it with the store's next push (`lore sync` sends it now)
 tomas (work/clients)$ lore store folder remove --store team --folder client_north --yes
 ERROR: [E_REFUSED] store folder remove: folder client_north of agency holds 1 repo link; nothing was removed
-  hint: unlink each repo with `lore org unlink --org <org> --project client_north` run in that repo; or remove it with everything in it: `lore store folder remove --store agency --folder client_north --purge` (the rows go to the store's trash first)
+  hint: unlink each repo with `lore org unlink --org <org> --project client_north` run in that repo; or remove it with everything in it: `lore store folder remove --store agency --folder client_north --purge --confirm` (the rows go to the store's trash first)
 (exit 23)

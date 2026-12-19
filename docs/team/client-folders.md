@@ -127,7 +127,7 @@ A repo whose `.lore/` holds only the `stores.yaml` that `lore store init` or `lo
 
 ## Step 6 — Remove a folder made by mistake
 
-Folder names are unique across all of an org's stores, so a folder made in the wrong store blocks that name everywhere else. `lore store folder remove --store <store> --folder <folder>` removes an empty folder (no rows, no repo links) after asking (`--yes` without a terminal), as one store commit, pushed per the store's push mode; `lore store folder list` stops showing it and the name is free again. A folder that holds rows or repo links is refused with the counts and the next step:
+Folder names are unique across all of an org's stores, so a folder made in the wrong store blocks that name everywhere else. `lore store folder remove --store <store> --folder <folder>` removes an empty folder (no notes, no repo links; the folder's own bookkeeping rows, such as its project row, and the tombstones a `lore move` left go with it, and the question names them) after asking (`--yes` without a terminal), as one store commit, pushed per the store's push mode; `lore store folder list` stops showing it and the name is free again. A folder that holds rows or repo links is refused with the counts and the next step:
 
 <!-- example: client-folders#remove-a-folder-made-by-mistake -->
 ```console
@@ -140,12 +140,12 @@ $ lore store folder remove --store team --folder client_old --yes
   committed in this machine's copy of the store; push manual sends it with the store's next push (`lore sync` sends it now)
 $ lore store folder remove --store team --folder client_north --yes
 ERROR: [E_REFUSED] store folder remove: folder client_north of agency holds 1 repo link; nothing was removed
-  hint: unlink each repo with `lore org unlink --org <org> --project client_north` run in that repo; or remove it with everything in it: `lore store folder remove --store agency --folder client_north --purge` (the rows go to the store's trash first)
+  hint: unlink each repo with `lore org unlink --org <org> --project client_north` run in that repo; or remove it with everything in it: `lore store folder remove --store agency --folder client_north --purge --confirm` (the rows go to the store's trash first)
 (exit 23)
 ```
 <!-- /example -->
 
-- Keep what is in it: move the rows with `lore move --id <id> --to <store>/<folder>`, and unlink each repo with `lore org unlink --org <org> --project <folder>` run in that repo; then remove the empty folder.
+- Keep what is in it: move the notes with `lore move --from <store>/<folder> --to <store>` (all of them in one commit), and unlink each repo with `lore org unlink --org <org> --project <folder>` run in that repo; then remove the empty folder.
 - Or remove it with everything in it: `lore store folder remove --store <store> --folder <folder> --purge --confirm`. The live rows go to the store's trash first (one `bat_` batch), the repo links and the folder's id are dropped. To bring the rows back, make the folder again with `lore store folder add --store <store> --folder <folder>` (it gets the same id), attach it to a repo, then `lore trash restore --id <bat_…>`.
 - The org folder (`org_folder`, which holds the roster, teams and `lore-org.yaml`) is never removed.
 - For an org store only the org's admin removes folders; for any other store, whoever can push to it. `agents.person_only` can keep coding agents out (`lore policy set --key agents.person_only --value '[store.folder.remove]'`).
