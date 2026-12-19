@@ -104,6 +104,10 @@ func (a *App) StoreKeysNow(ctx context.Context, own, shared []row.Table) (StoreK
 		sh.WriteString("refs " + c.Refs + "\n")
 		// route puts one path's line in the key it belongs to
 		route := func(p, line string) {
+			use, _ := storeFileUseOf(p)
+			if use == storeFileInert {
+				return // a purge record, a starter file: no read reads it (devco:D-1154)
+			}
 			for _, d := range datas {
 				rel, in := dataRel(p, d)
 				if !in {
@@ -125,7 +129,19 @@ func (a *App) StoreKeysNow(ctx context.Context, own, shared []row.Table) (StoreK
 				}
 				return // a row of another table: never read
 			}
-			sh.WriteString(line) // outside every attached folder (lore-org.yaml)
+			// outside every attached folder. devco:D-1154 (bug hunt H-416):
+			// a row of a folder the repo does not attach was a change of
+			// every source's key, so a teammate's note in any other folder
+			// of the store built every store file from the rows again; its
+			// own tables are listed per attached source only, and only its
+			// shared tables (the setup, keys, policies) may reach a file
+			switch t := rowTableOf(p); {
+			case use == storeFileRow && !sharedT[t]:
+				return
+			case use == storeFileFolder:
+				return // another folder's identity: which folders attach is the setup's (configStamp)
+			}
+			sh.WriteString(line) // the org file (lore-org.yaml), the marker, a shared table's row
 		}
 		if c.Head != "" {
 			out, lerr := gitRun{dir: dir, args: []string{"-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--full-tree", c.Head}}.output(ctx)

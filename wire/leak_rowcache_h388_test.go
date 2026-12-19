@@ -61,8 +61,10 @@ var leakKeptSources = []string{
 // stores row-only under a hook, the same rows read; devco:D-1139:
 // LeakCheckDocsExplain asks git through one read cache per check, the same
 // answers; devco:D-1142: a full build reads the clones at once, in chunks
-// decoded while git reads the next, the same rows and stats).
-const leakKeptPin = "e39ba2512549a4fb0f6da28e1b8bf660b790397863bcd4063d51810edb28be76"
+// decoded while git reads the next, the same rows and stats; devco:D-1154:
+// a purge record, a starter file or another folder's _meta.json updates a
+// kept index instead of building it, the same rows).
+const leakKeptPin = "728f95aa82b8396863e1d7aedc601212c6381c97d29d4bafbc174bceee606c4b"
 
 // TestLeakKeptAnswersArePinned is devco:D-1126 (hunt H-388): a kept leak
 // index and kept secret rules outlive an upgrade (the config stamp no

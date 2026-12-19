@@ -166,7 +166,11 @@ func hookSecretsStillHold(ctx context.Context, k *hookSecretsKept, d snapDelta) 
 	ruleOrAllow := func(p string) bool {
 		_, rel, ok := rowfs.LayoutStore.SplitRowPath(p)
 		if !ok {
-			return true // a store or folder file: which rules attach may have changed
+			// a store or folder file: which rules attach may have changed,
+			// unless no read reads it (a purge record, a starter file;
+			// devco:D-1154, storefileuse.go)
+			use, _ := storeFileUseOf(p)
+			return use != storeFileInert
 		}
 		table, _, _ := rowfs.ParseRowPath(rel)
 		return table == schema.TableSecretRules || table == schema.TableSecretAllows
