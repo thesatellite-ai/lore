@@ -108,3 +108,67 @@ func TestRepoTargetsLocalFilesD1164(t *testing.T) {
 		t.Errorf("no Local: %s (%s); want the wired codex", names(sel.Profiles), sel.Reason)
 	}
 }
+
+// TestRepoTargetsOwnProfilesD1167: devco:D-1167 (bug hunt H-428). With no
+// context.targets row, a Shared choice (the committed render's targets)
+// sees the built-in profiles only: a clone whose machine defines a profile
+// for a tracked MYTOOL.md picks what a clone without that profile picks.
+// The own tool is named in Selection.Own; lore init (not Shared) and a row
+// still see every profile.
+func TestRepoTargetsOwnProfilesD1167(t *testing.T) {
+	mine, err := New([]Profile{{Name: "mytool", PointerFile: "MYTOOL.md", Import: ImportRead, Budget: 8000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, probe := range []mapProbe{
+		{"MYTOOL.md": FileWired, "GEMINI.md": FileWired},     // both wired by an earlier render
+		{"MYTOOL.md": FilePresent, "GEMINI.md": FilePresent}, // a fresh repo: both detected
+		{"MYTOOL.md": FileWired},                             // only the own tool: the fallback
+	} {
+		a, err := mine.RepoTargets(RepoTargetsIn{Probe: probe, Shared: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := bare.RepoTargets(RepoTargetsIn{Probe: probe, Shared: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names(a.Profiles) != names(b.Profiles) || a.Reason != b.Reason {
+			t.Errorf("%v: the machine with the profile picks %s (%s), the one without %s (%s); want the same", probe, names(a.Profiles), a.Reason, names(b.Profiles), b.Reason)
+		}
+		if got := names(a.Own); got != "mytool" || len(b.Own) != 0 {
+			t.Errorf("%v: Own = %q / %q, want mytool / none", probe, got, names(b.Own))
+		}
+	}
+	// a setup listing the own tool in a repo with no tool file: the fallback
+	sel, err := mine.RepoTargets(RepoTargetsIn{Probe: mapProbe{}, Setup: []string{"mytool"}, Shared: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names(sel.Profiles) != FallbackName || names(sel.Own) != "mytool" {
+		t.Errorf("setup of an own tool: %s own %s; want the fallback and mytool named", names(sel.Profiles), names(sel.Own))
+	}
+	if note := sel.Own[0].OwnNote("lore render --add-target"); !strings.Contains(note, "tool profile of your own config.yaml") || !strings.HasSuffix(note, "lore render --add-target mytool") {
+		t.Errorf("OwnNote = %q", note)
+	}
+	// lore init's choice (not Shared) is saved as the row: every profile
+	init, err := mine.RepoTargets(RepoTargetsIn{Probe: mapProbe{"MYTOOL.md": FilePresent}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names(init.Profiles) != "mytool" || len(init.Own) != 0 {
+		t.Errorf("init: %s own %s, want mytool", names(init.Profiles), names(init.Own))
+	}
+	// a row naming the own tool decides alone
+	row, err := mine.RepoTargets(RepoTargetsIn{Row: []string{"mytool"}, RowSet: true, Probe: mapProbe{"MYTOOL.md": FileWired}, Shared: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names(row.Profiles) != "mytool" || row.Reason != ReasonSetting {
+		t.Errorf("row: %s (%s)", names(row.Profiles), row.Reason)
+	}
+}

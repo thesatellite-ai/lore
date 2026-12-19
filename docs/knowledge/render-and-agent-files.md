@@ -33,7 +33,7 @@ context:
     - name: windsurf
       pointer_file: .windsurfrules
       import: read        # at (import line), read, mdc or none
-      budget: 16000       # optional; 16000 when left out
+      budget: 16000       # optional; sizes no committed file (see below)
 ```
 
 Which tools a repo uses is read from the repo itself, so every clone agrees:
@@ -41,6 +41,8 @@ Which tools a repo uses is read from the repo itself, so every clone agrees:
 1. the tool files that already carry lore's pointer block;
 2. if none does yet, the tool files that exist in the repo;
 3. if there are none, `AGENTS.md`, the file several tools read.
+
+A profile of your own counts in that choice only once the repo lists it (`lore render --add-target windsurf`, saved in the repo's `context.targets` setting): your `~/.lore/config.yaml` is on your machine only, so until then render names its file and that command instead of wiring it, and every clone renders the committed `.lore/LORE.md` the same. Its size in the committed file is the repo's `context.budget.default` setting (16000 when unset), never the profile's `budget:`, for the same reason; `lore init`, which saves what it picks as the setting, does see your profiles.
 
 `lore init` wires those tools for you and says which ones and why. A tool file you add later is never wired behind your back: `lore render` names it and the command that adds it (`lore render --target <profile>`).
 

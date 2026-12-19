@@ -713,6 +713,11 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 	for _, p := range pick.sel.Local {
 		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.LocalNote("lore render --add-target"))
 	}
+	// devco:D-1167: a tool of the user's own config.yaml profiles did not
+	// choose them either; the committed row is how every clone wires it.
+	for _, p := range pick.sel.Own {
+		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.OwnNote("lore render --add-target"))
+	}
 }
 
 // resolveTargets turns --target values into tool files, or, with none,
@@ -744,7 +749,10 @@ func (h *Host) pickTargets(ctx context.Context, root string, values []string, se
 		if serr != nil {
 			return targetPick{}, serr
 		}
-		in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: rootProbe{root: root}, Local: local}
+		// devco:D-1167: a choice that sets the committed render (every
+		// caller but lore init, whose nil local saves its pick as the row)
+		// is Shared: the user's own config.yaml profiles do not choose it.
+		in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: rootProbe{root: root}, Local: local, Shared: local != nil}
 		if !ok {
 			// A-9 / D-711: no row, so the guided setup that applies here
 			// takes part (the same rule `lore init` and directive install use).

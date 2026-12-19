@@ -290,6 +290,16 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.toolFiles() },
 	},
+	// devco:D-1167 (H-428): a tool profile in Alice's ~/.lore/config.yaml
+	// only, for a tracked MYTOOL.md, and no context.targets row: every
+	// clone must render the committed .lore/LORE.md the same (check: Bob's
+	// render changes nothing)
+	"ownprofile": {
+		Name: "ownprofile", Doc: "a tracked GEMINI.md and MYTOOL.md, a profile for MYTOOL.md in Alice's config.yaml only, and no context.targets row; lore render, committed",
+		Ready: func(m lcModel) bool { return m.writable() && !m.done["ownprofile"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.ownProfile() },
+	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
 		Ready: func(m lcModel) bool { return m.bobAdmin },
@@ -351,6 +361,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1164 (H-425): an ignored AGENTS.md on Alice's machine only, a
 	// tracked GEMINI.md, no context.targets row; Bob joins and renders
 	{"h425-ignored-tool-file", "init,toolfiles,rows,link,sync,join,rows2,sync"},
+	// devco:D-1167 (H-428): a profile of Alice's config.yaml only for a
+	// tracked MYTOOL.md, no context.targets row; Bob joins and renders
+	{"h428-own-profile", "init,ownprofile,rows,link,sync,join,rows2,sync"},
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
@@ -462,6 +475,7 @@ type lcState struct {
 	agentRows                              []string // the rows Bob's agent wrote (D-1114)
 	approved                               *lcRow   // the note answered --not-a-secret (devco:D-1161)
 	toolFiles                              bool     // the toolfiles step ran (devco:D-1164)
+	ownProfile                             bool     // the ownprofile step ran (devco:D-1167)
 }
 
 // lcBranch is the code branch the branch step writes on (D-1098).
@@ -886,6 +900,38 @@ func (w *lcWorld) toolFiles() {
 	w.lore("render").OK(t).Says(t, "AGENTS.md is ignored by git, so it does not choose the targets")
 	w.app.CommitAll("tool files")
 	w.st.toolFiles = true
+}
+
+// ownProfile gives Alice's ~/.lore/config.yaml a tool profile mytool for a
+// tracked MYTOOL.md that carries lore's pointer (Bob's machine has no such
+// profile) next to a tracked GEMINI.md, with no context.targets row,
+// renders and commits (devco:D-1167).
+func (w *lcWorld) ownProfile() {
+	t := w.t()
+	cfg := filepath.Join(w.alice.Home, ".lore", "config.yaml")
+	b, err := os.ReadFile(cfg)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(string(b), "context:") || strings.Contains(string(b), "\ncontext:") {
+		t.Fatalf("%s already has a context key", cfg)
+	}
+	if len(b) > 0 && !strings.HasSuffix(string(b), "\n") {
+		b = append(b, '\n')
+	}
+	b = append(b, "context:\n  profiles:\n    - name: mytool\n      pointer_file: MYTOOL.md\n      import: read\n      budget: 8000\n"...)
+	if err = os.WriteFile(cfg, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.app.WriteFile("GEMINI.md", "# Agent notes\n\nBuild with make.\n")
+	w.app.WriteFile("MYTOOL.md", "# my tool notes\n")
+	// an earlier render on Alice's machine wired MYTOOL.md; the repo keeps
+	// no row (as one set up before the row existed)
+	w.lore("render", "--add-target", "mytool").OK(t)
+	w.lore("policy", "unset", "--key", "context.targets", "--yes").OK(t)
+	w.lore("render").OK(t).Says(t, "mytool (MYTOOL.md) is a tool profile of your own config.yaml", "lore render --add-target mytool")
+	w.app.CommitAll("tool files")
+	w.st.ownProfile = true
 }
 
 // link makes the org store and links the repo to its folder as its default.
@@ -1340,14 +1386,15 @@ func (w *lcWorld) check() {
 	// devco:D-1086 (H-349): with /.lore/ ignored and the repo linked, Bob's
 	// clone finds the link by its remote and reads the linked folder too
 	bob(tb)
-	if w.st.toolFiles {
+	if w.st.toolFiles || w.st.ownProfile {
 		w.sameRender(tb)
 	}
 }
 
-// sameRender is the toolfiles check (devco:D-1164): Bob's clone has no
-// AGENTS.md (Alice's is ignored), yet his render of the same state is byte
-// for byte Alice's and touches neither tracked tool file. (A render is
+// sameRender is the toolfiles and ownprofile check (devco:D-1164,
+// D-1167): Bob's clone has no AGENTS.md (Alice's is ignored) and his
+// machine no profile for MYTOOL.md, yet his render of the same state is
+// byte for byte Alice's and touches no tracked tool file. (A render is
 // compared with a fresh one, not with the committed file: the committed
 // file may lag the rows, which is not this check's question.)
 func (w *lcWorld) sameRender(tb testing.TB) {
@@ -1360,13 +1407,13 @@ func (w *lcWorld) sameRender(tb testing.TB) {
 	if br.Code != 0 {
 		w.fail(tb, "Bob's lore render failed", br)
 	}
-	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=no", "--", "GEMINI.md", "AGENTS.md"); strings.TrimSpace(st) != "" {
-		w.fail(tb, "Bob's render changed a tracked tool file (the targets depend on a file git ignores in Alice's clone):\n"+st+"\n"+w.st.bobApp.Git("diff", "--", "GEMINI.md", "AGENTS.md"), br)
+	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=no", "--", "GEMINI.md", "AGENTS.md", "MYTOOL.md"); strings.TrimSpace(st) != "" {
+		w.fail(tb, "Bob's render changed a tracked tool file (the targets depend on a file git ignores in Alice's clone or a profile of her machine):\n"+st+"\n"+w.st.bobApp.Git("diff", "--", "GEMINI.md", "AGENTS.md", "MYTOOL.md"), br)
 	}
 	a, _ := w.app.ReadFile(".lore/LORE.md")
 	b, _ := w.st.bobApp.ReadFile(".lore/LORE.md")
 	if a != b {
-		w.fail(tb, "Alice's and Bob's renders of the same state differ (the render depends on a file git ignores in Alice's clone):\nAlice: "+firstLines(a, 3)+"\nBob: "+firstLines(b, 3), br)
+		w.fail(tb, "Alice's and Bob's renders of the same state differ (the render depends on a file git ignores in Alice's clone or a profile of her machine):\nAlice: "+firstLines(a, 3)+"\nBob: "+firstLines(b, 3), br)
 	}
 	// Bob only reads: his refreshed render goes, so his next pull is clean
 	if changed := strings.Fields(w.st.bobApp.Git("diff", "--name-only")); len(changed) > 0 {

@@ -156,6 +156,9 @@ type Profile struct {
 	// Probe that is also a Finder; lore never writes these files. Built-in
 	// profiles only for now: it is not a config.yaml key.
 	Detect []string `yaml:"-" json:"-"`
+	// own is true for a profile from the user's config.yaml
+	// (context.profiles), which exists on this machine only (Own).
+	own bool
 }
 
 // EffectiveBudget returns Budget, or DefaultBudget when unset.
@@ -238,6 +241,7 @@ func New(user []Profile) (*Registry, error) {
 			p.PrivateFile = path.Clean(p.PrivateFile)
 		}
 		p.SkillDir = cleanSkillDir(p.SkillDir)
+		p.own = true
 		r.profiles = append(r.profiles, p)
 	}
 	if len(problems) > 0 {
@@ -522,6 +526,13 @@ type Selection struct {
 	// no other clone has the file (devco:D-1164); the caller names each and
 	// the command that lists it in the committed row.
 	Local []Profile
+	// Own are tools of the user's own config.yaml profiles that this repo
+	// shows (their pointer file is here, or the setup lists them) in a
+	// repo with no context.targets row: left out of a Shared choice, since
+	// another clone's machine may not define them, or define them with
+	// another budget (devco:D-1167); the caller names each and the command
+	// that lists it in the committed row.
+	Own []Profile
 }
 
 // ViaImport is a tool left out of the targets because its pointer file
@@ -779,6 +790,13 @@ type RepoTargetsIn struct {
 	// chooses the targets: it exists on this machine only, and the targets
 	// decide the committed render every clone shares (devco:D-1164).
 	Local func(rel string) bool
+	// Shared marks a choice every clone must make the same: the targets
+	// of the committed render (render, --add-target, directive install,
+	// the setup check). With no row, only the built-in profiles choose
+	// then: a profile from the user's config.yaml exists on this machine
+	// only (devco:D-1167). lore init leaves it false: it saves its pick as
+	// the committed row.
+	Shared bool
 }
 
 // RepoTargets is the one target choice of render, init, directive install
@@ -795,12 +813,19 @@ func (r *Registry) RepoTargets(in RepoTargetsIn) (Selection, error) {
 	if in.Local != nil {
 		probe = localProbe{base: in.Probe, local: in.Local}
 	}
-	sel := r.Resolve(probe)
+	chooser := r
+	if in.Shared {
+		chooser = r.builtinsOnly()
+	}
+	sel := chooser.Resolve(probe)
 	if len(in.Setup) > 0 {
-		sel = r.FromSetup(r.notLocal(in.Setup, in.Local), sel, probe)
+		sel = chooser.FromSetup(r.notLocal(in.Setup, in.Local), sel, probe)
 	}
 	if in.Local != nil {
 		sel.Local = r.localTools(in.Probe, in.Local)
+	}
+	if in.Shared {
+		sel.Own = r.ownTools(probe, r.notLocal(in.Setup, in.Local))
 	}
 	return sel, nil
 }

@@ -79,19 +79,29 @@ func (h *Host) policySet(ctx context.Context) (policy.Set, bool) {
 }
 
 // profileBudget is p's budget in bytes: its context.budget.<name> key when
-// the policy defines one (built-in profiles), else the profile's own
-// number, else context.budget.default (CQ1, TOOL NEUTRAL).
+// the policy defines one (built-in profiles), else a built-in's own number,
+// else context.budget.default (CQ1, TOOL NEUTRAL).
+//
+// devco:D-1167: the budget sizes the committed .lore/LORE.md, so it comes
+// from what every clone has: the repo's settings and the built-in numbers.
+// A profile of the user's own config.yaml (p.Own) takes its budget from
+// context.budget.default, never from its `budget:` there: a clone whose
+// machine states another number would render the same commit to another
+// size and rewrite the committed file.
 func profileBudget(set policy.Set, havePolicy bool, p toolprofile.Profile) int {
 	if havePolicy {
 		if n, ok := set.Limit(policy.Key("context.budget." + p.Name)); ok {
 			return int(n)
 		}
-		if p.Budget > 0 {
+		if p.Budget > 0 && !p.Own() {
 			return p.Budget
 		}
 		if n, ok := set.Limit(policy.KeyContextBudgetDefault); ok {
 			return int(n)
 		}
+	}
+	if p.Own() {
+		return toolprofile.DefaultBudget
 	}
 	return p.EffectiveBudget()
 }
