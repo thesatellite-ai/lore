@@ -20,10 +20,12 @@ package wire
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -46,7 +48,11 @@ func (a *App) DoctorSearchIndex(ctx context.Context, fix bool) ([]DoctorFinding,
 	order := append([]store.Source(nil), st.caches.order...)
 	st.caches.mu.Unlock()
 	var out []DoctorFinding
+	unbuilt := st.eng.UnbuiltCaches() // a plain doctor builds no cache (devco:D-1155)
 	for _, src := range order {
+		if slices.Contains(unbuilt, src) {
+			continue // a cache never built holds no row to be stale
+		}
 		stale, err := a.staleIndexRows(ctx, st, src)
 		if err != nil {
 			continue // a store that cannot be read is the store checks' to report
@@ -65,8 +71,9 @@ func (a *App) DoctorSearchIndex(ctx context.Context, fix bool) ([]DoctorFinding,
 		f := DoctorFinding{Check: DoctorCheckSearchIndex, Level: DoctorWarning, Store: src,
 			Message: msg, Fix: rebuildCommand(src) + " (or lore doctor --fix)"}
 		if fix {
-			if err := st.caches.Rebuild(ctx, src); err == nil {
-				if _, err := st.eng.Refresh(ctx, src); err == nil {
+			fctx := engine.WithCacheBuild(ctx) // the rebuild fills it from nothing (devco:D-1155)
+			if err := st.caches.Rebuild(fctx, src); err == nil {
+				if _, err := st.eng.Refresh(fctx, src); err == nil {
 					f.Fixed = true
 					f.Message = "rebuilt the search index of " + string(src) + " from its row files"
 				}
@@ -74,8 +81,37 @@ func (a *App) DoctorSearchIndex(ctx context.Context, fix bool) ([]DoctorFinding,
 		}
 		out = append(out, f)
 	}
+	if len(unbuilt) > 0 {
+		out = append(out, unbuiltCacheNote(unbuilt))
+	}
 	return out, nil
 }
+
+// unbuiltCacheNote is the note of the stores whose read cache a plain
+// doctor found never built and left so (devco:D-1155, bug hunt H-417):
+// the checks of what a cache holds (this one, the roster's and the team's
+// lore versions) had nothing to read there.
+func unbuiltCacheNote(unbuilt []store.Source) DoctorFinding {
+	names := make([]string, 0, unbuiltCacheNames)
+	for _, s := range unbuilt[:min(len(unbuilt), unbuiltCacheNames)] {
+		names = append(names, string(s))
+	}
+	list := strings.Join(names, ", ")
+	if more := len(unbuilt) - len(names); more > 0 {
+		list += fmt.Sprintf(" and %d more", more) // a store of many folders has one cache per folder
+	}
+	return DoctorFinding{Check: DoctorCheckSearchIndex, Level: DoctorNote,
+		Message: unbuiltCacheNotePrefix + list + unbuiltCacheNoteWhy}
+}
+
+// unbuiltCacheNames is how many unbuilt caches the note names.
+const unbuiltCacheNames = 3
+
+// The unbuilt-cache note's words around the store names.
+const (
+	unbuiltCacheNotePrefix = "read cache not built yet: "
+	unbuiltCacheNoteWhy    = " (a new machine, emptied caches or a sync since; doctor does not build it, so the search index, roster and writers' lore version checks skipped it; the next search, ask or sql command builds it)"
+)
 
 // staleIndexRows lists the ids of the live rows src's cache holds in
 // another version than its backend has now, table by table (devco:D-1016:

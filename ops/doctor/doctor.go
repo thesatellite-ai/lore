@@ -363,6 +363,11 @@ func Run(ctx context.Context, env Env, in RunIn) (Report, error) {
 		// nameless project row there. Marked a read, such a check finds no
 		// row and makes none (wire rosterProject, devco:T-11).
 		ctx = engine.WithAccess(ctx, op.AccessRead)
+		// devco:D-1155 (bug hunt H-417): a plain doctor builds no store's
+		// read cache from nothing (a new machine, emptied caches, the first
+		// command after a sync): it brings built ones up to date, and its
+		// checks of what a cache holds skip one never built
+		ctx = engine.WithoutCacheBuild(ctx)
 		r, err = runRepo(ctx, env, false)
 	}
 	if err != nil {

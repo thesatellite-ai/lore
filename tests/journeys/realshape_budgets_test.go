@@ -88,6 +88,17 @@ var (
 	// re-render after it read every row; 0.72-1.06 s since it keeps the
 	// private files).
 	jRSSyncEmptyBudget = jRSBudget{wall: 1500 * time.Millisecond, cpu: 2 * time.Second, gits: 60, gitGits: 100}
+	// jRSDoctorAfterSyncBudget: lore doctor right after a lore sync that
+	// merged a teammate's row, on caches no command built (the canary
+	// order: sync, then doctor in a repo whose stores' caches only a cache
+	// reader builds). devco:D-1155 (bug hunt H-417): the v0.1.100 and
+	// v0.1.101 Mac canaries took 7.79 and 7.49 s there against 4.27-4.57 s
+	// for a doctor on built caches, because doctor built every cache from
+	// nothing; it builds none now (3.2 s -> 1.7-2.0 s on A here, as a
+	// doctor on built caches), so it is held to the doctor's own budget;
+	// TestJourneyRealShapeDoctorAfterSync holds it to the doctor on built
+	// caches.
+	jRSDoctorAfterSyncBudget = jRSCommandBudget
 )
 
 // jRSPrivateTraceRe finds the private render's LORE_TRACE line after a
@@ -109,6 +120,15 @@ const jRSAfterChange = "after change"
 // devco:D-1131, so the caches are still empty).
 const jRSAfterCommitChecks = "after commit checks"
 
+// jRSAfterSync is the cache state of a lore doctor right after a lore
+// sync that merged a teammate's row, on caches no command built
+// (devco:D-1155, bug hunt H-417).
+const jRSAfterSync = "after sync"
+
+// jRSIsDoctor reports whether c is lore doctor, which is also measured
+// jRSAfterSync.
+func jRSIsDoctor(c jRSCmd) bool { return c.name == "lore doctor" }
+
 // jRSIsLeak reports whether c is a leak check (commit-msg, pre-commit,
 // pre-push), which is also measured jRSAfterChange.
 func jRSIsLeak(c jRSCmd) bool { return c.budget == jRSLeakBudget }
@@ -124,6 +144,8 @@ func jRSStatesOf(c jRSCmd) []string {
 		return append(append([]string(nil), jRSStates...), jRSAfterChange)
 	case jRSIsSync(c):
 		return append(append([]string(nil), jRSStates...), jRSAfterCommitChecks)
+	case jRSIsDoctor(c):
+		return append(append([]string(nil), jRSStates...), jRSAfterSync)
 	}
 	return jRSStates
 }
@@ -212,7 +234,12 @@ var jRSModes = []string{"in-process", "git"}
 //     reads row names and rows by id): with caches empty 5.8-6.1 s CPU on
 //     A in process and 6.4-7.0 s with git reading, 4.4 and 4.7 s on B
 //     (two rounds, dev 04428e781); left: the build of the caches of the
-//     stores the repo attaches, which doctor's own checks read;
+//     stores the repo attaches, which doctor's own checks read. Since
+//     devco:D-1155 (H-417) doctor builds no cache from nothing (it brings
+//     built ones up to date and notes the ones it left unbuilt): with
+//     caches empty 1.7-2.1 s wall and 3.9-4.3 s CPU on A under a load of
+//     10-12, as a doctor on built caches; left: the doctor's own CPU on A,
+//     over 80% of its 5 s bar with caches built or not;
 //   - F3 the post-checkout, post-merge and post-rewrite hooks with git
 //     reading: 204-231 git processes on A (78-87 on B), 3.9-4.2 s CPU on A
 //     with caches empty (in process: 0-4);
@@ -328,19 +355,19 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 			budget = jRSAfterChangeBudget
 			lap.LoreStdinIn(rs.shop, "", c.args(rs)...) // the index is kept before the change
 			mateRows++
-			f := rs.folders[0]
-			seed, err := os.ReadFile(rs.seeds[f])
-			if err != nil {
+			jRSMateRow(t, rs, mateRows)
+			rs.store.Git("fetch", "-q", "origin")
+			lap.LoreIn(rs.shop, "sync").OK(t)
+		case jRSAfterSync:
+			// devco:D-1155 (H-417): the canary order: caches no command
+			// built, a teammate's row, lore sync (row-only: it builds no
+			// cache, D-1145), then the person's lore doctor
+			budget = jRSDoctorAfterSyncBudget
+			if err := os.RemoveAll(lap.LorePath("cache")); err != nil {
 				t.Fatal(err)
 			}
-			id := fmt.Sprintf("mem_019a0000000070008000cc%010x", mateRows)
-			rs.mate.Git("pull", "-q", "--rebase", "origin", "main")
-			jWrite(t, filepath.Join(rs.mate.Dir, f, "memories", id+".json"), jShapeRow(string(seed), filepath.Base(rs.seeds[f]), id,
-				jRSSeedBody(f), fmt.Sprintf("teammate note %d: the dock schedule moves to the east gate", mateRows)))
-			rs.mate.Git("add", "-A")
-			rs.mate.Git("commit", "-q", "-m", "lore: memory add")
-			rs.mate.Git("push", "-q", "origin", "main")
-			rs.store.Git("fetch", "-q", "origin")
+			mateRows++
+			jRSMateRow(t, rs, mateRows)
 			lap.LoreIn(rs.shop, "sync").OK(t)
 		}
 		if jRSIsLeak(c) || jRSIsSync(c) {
@@ -363,6 +390,11 @@ func jRSBudgets(t *testing.T, s realshape.Shape) {
 			// doctor exits 1 when it has findings; a crash is still a failure
 			if r.Code > 1 {
 				t.Fatalf("lore doctor on shape %s (%s, %s): exit %d\n%s", s.Label, state, mode, r.Code, r.Out())
+			}
+			// devco:D-1155 (H-417): a doctor on caches no command built
+			// builds none and says so
+			if empty := state == "empty cache" || state == jRSAfterSync; empty && !strings.Contains(r.Out(), jRSUnbuiltNote) {
+				t.Errorf("lore doctor on shape %s (%s, %s git) did not say it left the read caches unbuilt (%q):\n%s", s.Label, state, mode, jRSUnbuiltNote, r.Out())
 			}
 		} else {
 			r.OK(t)
@@ -529,4 +561,26 @@ func TestJourneyRealShapePendingKeysAreReal(t *testing.T) {
 			t.Errorf("jRSPending[%q] = %q: name the bug hunt finding that tracks it", k, finding)
 		}
 	}
+}
+
+// jRSUnbuiltNote is the start of lore doctor's note on read caches it
+// found never built and left so (devco:D-1155, wire unbuiltCacheNote).
+const jRSUnbuiltNote = "read cache not built yet: "
+
+// jRSMateRow has the teammate add the n-th note to the shape's first
+// folder and push it: the change a laptop's next sync merges.
+func jRSMateRow(t *testing.T, rs *jRSWorld, n int) {
+	t.Helper()
+	f := rs.folders[0]
+	seed, err := os.ReadFile(rs.seeds[f])
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprintf("mem_019a0000000070008000cc%010x", n)
+	rs.mate.Git("pull", "-q", "--rebase", "origin", "main")
+	jWrite(t, filepath.Join(rs.mate.Dir, f, "memories", id+".json"), jShapeRow(string(seed), filepath.Base(rs.seeds[f]), id,
+		jRSSeedBody(f), fmt.Sprintf("teammate note %d: the dock schedule moves to the east gate", n)))
+	rs.mate.Git("add", "-A")
+	rs.mate.Git("commit", "-q", "-m", "lore: memory add")
+	rs.mate.Git("push", "-q", "origin", "main")
 }
