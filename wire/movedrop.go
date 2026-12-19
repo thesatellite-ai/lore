@@ -10,7 +10,9 @@ package wire
 // project row.
 //
 //	move ok ─▶ source is the repo and the repo is linked?
-//	  ─▶ comments on the moved rows: moved too (same ids)
+//	  ─▶ the rows that exist for a moved row (its comments, secret
+//	     allows, commit links, links) moved with it in the engine
+//	     (devco:D-1161) and are among the moved rows here
 //	  ─▶ each moved row (and comment) the target holds live, checked by
 //	     id after the store write: its repo file and live-ref entry go,
 //	     recorded as moved out (movedout.go, D-710) so the repo's
@@ -65,8 +67,6 @@ type movedDrop struct {
 	// Kept names each moved row whose store copy was not found by id, so
 	// its repo copy stays.
 	Kept []string
-	// Comments is how many comments on the moved rows moved with them.
-	Comments int
 	// LeftKept names each actor or project row that stays in the repo
 	// because a row the repo keeps (its repos row, _meta.json) still
 	// references it, and who references it.
@@ -88,8 +88,6 @@ const (
 	// WarnMovedKept: a moved row's store copy was not found by id, so its
 	// repo copy (the tombstone) stays.
 	WarnMovedKept engine.WarnCode = "W_MOVED_KEPT"
-	// WarnCommentsMoved: the comments on the moved rows moved with them.
-	WarnCommentsMoved engine.WarnCode = "W_COMMENTS_MOVED"
 	// WarnRepoRowKept: an actor or project row stays in the repo after the
 	// move because a row the repo keeps still references it.
 	WarnRepoRowKept engine.WarnCode = "W_REPO_ROW_KEPT"
@@ -108,9 +106,6 @@ const repoNoRowsLine = "this repo keeps no rows of its own now: they live in %[1
 // warnings are d's lines for the move's output.
 func (d movedDrop) warnings() []engine.Warning {
 	var out []engine.Warning
-	if d.Comments > 0 {
-		out = append(out, engine.Warning{Code: WarnCommentsMoved, Message: plural(d.Comments, "comment") + " moved with the rows"})
-	}
 	for _, k := range d.Kept {
 		out = append(out, engine.Warning{Code: WarnMovedKept, Message: k})
 	}
@@ -163,32 +158,9 @@ func (a *App) dropMovedRepoCopies(ctx context.Context, to store.Source, moved []
 	if len(moved) == 0 {
 		return out, nil
 	}
-	// comments travel with their row, keeping their ids
-	movedIDs := map[string]bool{}
-	for _, r := range moved {
-		movedIDs[r.ID.String()] = true
-	}
-	comments, err := st.eng.List(ctx, store.SourceRepo, schema.TableComments)
-	if err != nil {
-		return out, err
-	}
-	var crefs []engine.Ref
-	for _, c := range comments {
-		if !c.Deleted && movedIDs[fieldText(c, schema.FieldEntityID)] {
-			crefs = append(crefs, engine.Ref{Store: store.SourceRepo, Table: c.Table, ID: c.ID})
-		}
-	}
-	all := append([]row.Row(nil), moved...)
-	if len(crefs) > 0 {
-		got, merr := a.MoveMany(ctx, crefs, to, engine.MoveOptions{})
-		if merr != nil {
-			return out, merr
-		}
-		for _, w := range got.Rows {
-			all = append(all, w.Row)
-		}
-		out.Comments = len(got.Rows)
-	}
+	// the moved rows' comments are among them: the engine moved them with
+	// their rows (devco:D-1161)
+	all := moved
 	// verify by id that the store holds each row before its repo copy goes
 	keys := make([]store.Key, 0, len(all))
 	gone := map[string]bool{}

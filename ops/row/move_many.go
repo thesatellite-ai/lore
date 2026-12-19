@@ -386,11 +386,12 @@ func (o *MoveOut) addRowWarnings(rows []engine.Written) {
 }
 
 // noteCode reports whether a move's warning code is an expected line, not
-// a warning: the client-move lines of TQ3 and a tag copied into the
-// target place (devco D-891).
+// a warning: the client-move lines of TQ3, a tag copied into the
+// target place (devco D-891) and the rows that moved with a row
+// (devco:D-1161).
 func noteCode(c engine.WarnCode) bool {
 	switch c {
-	case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals, engine.WarnTagCopied, engine.WarnOverlapShared:
+	case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals, engine.WarnTagCopied, engine.WarnOverlapShared, engine.WarnFollowersMoved:
 		return true
 	}
 	return false

@@ -77,6 +77,16 @@ func (e *Engine) MoveMany(ctx context.Context, refs []Ref, to store.Source, opt 
 	closeTombs := func() { Discard(context.WithValue(ctx, stageKey{}, tombs)) }
 	defer closeTombs()
 	ordered := e.parentsFirst(ctx, refs)
+	// devco:D-1161: the rows that exist for a moved row (its secret allows,
+	// comments, commit links, links) join the batch after it
+	ordered, added, ownerOf, err := e.withFollowers(ctx, ordered, to, dst.Client)
+	if err != nil {
+		return MovedMany{}, err
+	}
+	kept, err := e.keptInBulk(ctx, ordered, to, dst.Client)
+	if err != nil {
+		return MovedMany{}, err
+	}
 	// D-717: every row is screened before the first is staged, so the
 	// refusal names every row holding a secret (not only the first), and
 	// several --secret-ref values are counted against the whole batch.
@@ -85,12 +95,30 @@ func (e *Engine) MoveMany(ctx context.Context, refs []Ref, to store.Source, opt 
 		return MovedMany{}, err
 	}
 	var out MovedMany
+	at := map[ids.AnyID]int{}             // each moved row's index in out.Rows
+	carried := map[ids.AnyID][]follower{} // owner id -> the followers that moved with it
 	for i, ref := range ordered {
 		w, merr := e.MoveWith(e.ForRow(tctx, plan, ref.ID), ref, to, opt)
 		if merr != nil {
-			return MovedMany{}, errs.Prefix("bulk move: "+ref.ID.String()+" ("+strconv.Itoa(i+1)+" of "+strconv.Itoa(len(refs))+") refused; nothing moved", merr)
+			what := ref.ID.String()
+			if f, ok := added[ref.ID]; ok {
+				what = f.rule.noun + " " + what + " of " + ownerOf[ref.ID].String()
+			}
+			return MovedMany{}, errs.Prefix("bulk move: "+what+" ("+strconv.Itoa(i+1)+" of "+strconv.Itoa(len(ordered))+") refused; nothing moved", merr)
 		}
+		at[ref.ID] = len(out.Rows)
 		out.Rows = append(out.Rows, w)
+		if f, ok := added[ref.ID]; ok {
+			carried[ownerOf[ref.ID]] = append(carried[ownerOf[ref.ID]], f)
+		}
+	}
+	for _, ref := range ordered {
+		if fs := carried[ref.ID]; len(fs) > 0 {
+			out.Rows[at[ref.ID]].Warnings = append(out.Rows[at[ref.ID]].Warnings, followersMovedLine(fs, to))
+		}
+		if k := kept[ref.ID]; k != "" {
+			out.Rows[at[ref.ID]].Warnings = append(out.Rows[at[ref.ID]].Warnings, Warning{Code: WarnFollowersKept, Message: k})
+		}
 	}
 	copies := absorbStaged(ctx, to)
 	tombs.mu.Lock()

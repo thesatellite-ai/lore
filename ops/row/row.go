@@ -993,7 +993,9 @@ func (o ops) move(ctx context.Context, in MoveIn) (MoveOut, error) {
 	}
 	out := MoveOut{ID: id.String(), Table: string(w.Row.Table), To: to, Duplicates: dups, place: place, setup: setupFlag(ctx)}
 	for _, c := range w.Also { // --with-children: the sub-tasks moved with it
-		out.Children = append(out.Children, c.Row.ID.String())
+		if c.Row.Table == schema.TableTasks { // not the rows that follow it (devco:D-1161, its own line)
+			out.Children = append(out.Children, c.Row.ID.String())
+		}
 	}
 	for _, wn := range w.Warnings {
 		if noteCode(wn.Code) { // TQ3 lines (design 8), D-891 tag copies

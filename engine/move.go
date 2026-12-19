@@ -335,6 +335,13 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 			return Written{Row: moved, Warnings: dropped}, ferr
 		}
 	}
+	// devco:D-1161: the rows that exist for this one (its secret allows,
+	// comments, commit links, links) follow it, before its old copy goes
+	var fol Written
+	if err = e.moveFollowers(ctx, src, to, dst.Client, cur, opt, &fol); err != nil {
+		return Written{Row: moved, Warnings: dropped}, err
+	}
+	dropped = append(dropped, fol.Warnings...)
 	h := e.clock.Now(cur.HLC)
 	tomb := row.Row{Table: cur.Table, ID: cur.ID, HLC: h, Deleted: true, UpdatedAt: h.Wall, UpdatedBy: actor}
 	// PROVENANCE 5.4: the source place's commit records where the row went
@@ -355,7 +362,7 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 			WithHint("run the same move again: it only removes the old copy")
 	}
 	ev := Event{Op: cl.op, Action: ActionDelete, Store: src, Table: cur.Table, ID: cur.ID, HLC: h, Actor: actor}
-	w := Written{Row: moved, Warnings: dropped}
+	w := Written{Row: moved, Warnings: dropped, Also: fol.Also}
 	aw, err := e.finishW(fctx, src, []store.Row{got.doc}, ev)
 	w.Warnings = append(w.Warnings, aw...)
 	if err != nil {
