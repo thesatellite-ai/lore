@@ -81,7 +81,7 @@ These numbers are a promise: they are never renumbered, only added to. Two comma
 | Code | Exit | What it means | What to do |
 |---|---|---|---|
 | `E_NOT_PROJECT_ROOT` | 23 | this folder has no lore project (no `.lore/data` and no `.lore/lore.yaml`) | `cd` into the repo, or run `lore init` |
-| `E_AMBIGUOUS_PROJECT` | 23 | `.lore/` holds both a database and a pointer file, so lore cannot tell which to use | delete the one you do not want |
+| `E_AMBIGUOUS_PROJECT` | 23 | the folder holds no lore project of its own and several below it (`notes`, `svc/api`), or `.lore/` holds both a database and a pointer file, so lore cannot tell which to use | `cd` into the project you mean (the hint names each); for the second, delete the one you do not want |
 | `E_PROJECT_NOT_FOUND` | 27 | no project with that id in this database | check `--project` / `LORE_PROJECT_ID`; `lore project list` shows them |
 | `E_PROJECT_NAME_COLLISION` | 23 | several projects share that name | give the project id instead of the name |
 | `E_REPO_NOT_FOUND` | 27 | no repo with that name or id in this project | `lore repo list` shows them |

@@ -63,8 +63,21 @@ func TestJourneySubfolderProjectWithPersonalStore(t *testing.T) {
 		lap.Lore(notes, "search", "--query", "qwertyuiop").OK(t).Says(t, "searched: repo, me")
 	})
 
-	w.Step("repo-top-with-no-project-reads-the-personal-store-alone", func() {
-		lap.Lore(mono.Dir, "search", "--query", "zebra").OK(t).
-			Says(t, "kept for myself").Never(t, "notes side", "api side")
+	// devco:D-1159 (#53, H-420): the repo top holds no project of its own
+	// and two below it: lore names both and never guesses.
+	w.Step("repo-top-above-two-projects-names-both", func() {
+		lap.Lore(mono.Dir, "search", "--query", "zebra").Fails(t, exitRefusedJ, "2 below it: notes, svc/api", "cd notes or cd svc/api").
+			Never(t, "notes side", "api side", "kept for myself")
+		lap.Lore(mono.Dir, "fix").Fails(t, exitRefusedJ, "2 below it", "cd notes").Never(t, "nothing to fix")
+		lap.Lore(mono.Dir, "doctor").Says(t, "2 below it: notes, svc/api").Never(t, "E_AMBIGUOUS_PROJECT")
+	})
+
+	w.Step("folder-with-no-project-up-or-down-reads-the-personal-store-alone", func() {
+		docs := filepath.Join(mono.Dir, "docs")
+		if err := os.MkdirAll(docs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lap.Lore(docs, "search", "--query", "zebra").OK(t).
+			Says(t, "kept for myself").Never(t, "notes side", "api side", "below it")
 	})
 }

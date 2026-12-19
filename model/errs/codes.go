@@ -338,7 +338,7 @@ var table = map[Code]entry{
 	DiskFull:              {class: ClassRefused, desc: "no space left on device for write or backup"},
 	ReadOnlyFS:            {class: ClassRefused, desc: "DB path is on a read-only filesystem"},
 	NotProjectRoot:        {class: ClassRefused, desc: "current directory is not a lore project"},
-	AmbiguousProject:      {class: ClassRefused, desc: "both .lore/lore.db and a .lore/lore.yaml pointer present"},
+	AmbiguousProject:      {class: ClassRefused, desc: "several lore projects below a folder with none of its own, or both .lore/lore.db and a .lore/lore.yaml pointer present"},
 	ProjectNameCollision:  {class: ClassRefused, desc: "multiple projects share that name; specify by opaque ID"},
 	MountNameTaken:        {class: ClassRefused, desc: "another repo in this project already uses that mount_name"},
 	IdentityFailed:        {class: ClassRefused, desc: "could not resolve actor identity"},

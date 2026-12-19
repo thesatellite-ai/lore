@@ -599,7 +599,7 @@ Every switch (a flag that takes no value, such as `--force`) also has an off for
 |---|---|---|---|---|
 | `E_ALREADY_INITIALIZED` | 23 | `refused` | 409 | this directory already contains a .lore/ |
 | `E_AMBIGUOUS_ID` | 16 | `coordination` | 409 | the id exists in two loaded sources; name one with --from |
-| `E_AMBIGUOUS_PROJECT` | 23 | `refused` | 409 | both .lore/lore.db and a .lore/lore.yaml pointer present |
+| `E_AMBIGUOUS_PROJECT` | 23 | `refused` | 409 | several lore projects below a folder with none of its own, or both .lore/lore.db and a .lore/lore.yaml pointer present |
 | `E_AUDIT_CHAIN_BROKEN` | 23 | `refused` | 409 | audit log hash chain integrity verification failed |
 | `E_BAD_PATH` | 20 | `bad_input` | 400 | path contains traversal sequence or control characters |
 | `E_BODY_TOO_LARGE` | 20 | `bad_input` | 400 | body exceeds maximum allowed size |

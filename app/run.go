@@ -201,6 +201,13 @@ func run(ctx context.Context, args []string) (code int) {
 		}
 		args = rest
 	}
+	// nestedproject.go (devco:D-1159): above the one lore project of the
+	// repo, the command runs in it; above several it names them.
+	if wd, home := dirs(); true {
+		if _, err := enterProjectBelow(ctx, args, wd, home, os.Stderr); err != nil {
+			return printHostError(err)
+		}
+	}
 	wd, home := dirs()
 	base, org := wire.StandaloneOptionsOrg(wd, home, wd, version)
 	base.HomeSource = homeSource()
