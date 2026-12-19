@@ -159,6 +159,15 @@ type Profile struct {
 	// own is true for a profile from the user's config.yaml
 	// (context.profiles), which exists on this machine only (Own).
 	own bool
+	// shared is true when the tracked-file fields come from the repo's
+	// committed context.profiles setting (WithShared, devco:D-1168).
+	shared bool
+	// localDiffers is true for a shared profile this machine's config.yaml
+	// defines with other tracked-file fields (LocalDiffers).
+	localDiffers bool
+	// repoOnly is true for a shared profile this machine's config.yaml
+	// does not define at all.
+	repoOnly bool
 }
 
 // EffectiveBudget returns Budget, or DefaultBudget when unset.

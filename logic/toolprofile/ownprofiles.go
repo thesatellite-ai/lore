@@ -23,10 +23,17 @@ import "slices"
 func (p Profile) Own() bool { return p.own }
 
 // builtinsOnly is r without the user's own profiles: the profiles every
-// clone of a repo has, whatever machine it is on.
+// clone of a repo has, whatever machine it is on. A profile the repo's
+// committed context.profiles setting defines is left out too
+// (devco:D-1168): that setting defines how a listed profile wires its
+// files; which profiles a repo uses is its context.targets row alone.
 func (r *Registry) builtinsOnly() *Registry {
 	return &Registry{profiles: slices.DeleteFunc(slices.Clone(r.profiles), Profile.Own)}
 }
+
+// MachineOnly reports whether p exists on this machine only: a profile of
+// the user's config.yaml that the repo's settings do not define.
+func (p Profile) MachineOnly() bool { return p.own && !p.shared }
 
 // ownTools are r's own profiles the repo shows under probe: their pointer
 // file exists, or setup lists them. They did not take part in a Shared
@@ -47,12 +54,17 @@ func (r *Registry) ownTools(probe Probe, setup []string) []Profile {
 // OwnNote is the line for a tool of the user's own config.yaml profiles in
 // a repo with no context.targets row (devco:D-1167): it does not choose the
 // committed render's targets, and addCmd lists it in the committed row so
-// every clone wires it (each clone's machine then needs the profile).
+// every clone wires it (and saves its definition with the repo,
+// devco:D-1168, so no clone's machine needs the profile).
 func (p Profile) OwnNote(addCmd string) string {
 	what := p.Name
 	if p.HasPointerFile() {
 		what += " (" + p.PointerFile + ")"
 	}
-	return what + " is a tool profile of your own config.yaml, so it does not choose the targets of the committed " + CanonicalOutput +
+	whose := "a tool profile of your own config.yaml"
+	if p.repoOnly {
+		whose = "a tool profile the repo's context.profiles setting defines, but context.targets does not list it"
+	}
+	return what + " is " + whose + ", so it does not choose the targets of the committed " + CanonicalOutput +
 		" (every clone of the repo must render it the same); wire it in every clone with: " + addCmd + " " + p.Name
 }

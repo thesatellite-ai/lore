@@ -35,9 +35,12 @@ const directiveDirMode fs.FileMode = 0o755
 var _ opsdirective.Manager = (*App)(nil)
 
 // toolRegistry is the built-in tool profiles plus the user's own from
-// config.yaml (context.profiles); TOOL NEUTRAL + no-hardwire.
+// config.yaml (context.profiles), with the repo's committed definitions
+// laid over them (devco:D-1168: every clone wires the same files); TOOL
+// NEUTRAL + no-hardwire. A repo store that cannot open adds none, as
+// contextTargetsSetting falls back; a broken setting fails closed.
 func (a *App) toolRegistry(ctx context.Context) (*toolprofile.Registry, error) {
-	user, err := a.ToolProfiles(ctx)
+	user, err := a.RepoToolProfiles(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +215,9 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) [
 	}
 	for _, p := range sel.Own { // devco:D-1167: nor does a profile of this machine's config.yaml
 		out = append(out, "· "+p.OwnNote("lore render --add-target"))
+	}
+	for _, n := range sel.DefinitionNotes("lore render --add-target") { // devco:D-1168
+		out = append(out, "· "+n)
 	}
 	key := string(policy.KeyContextTargets)
 	for _, p := range sel.Unwired {

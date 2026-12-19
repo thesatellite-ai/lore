@@ -573,11 +573,34 @@ func (h *Host) loadToolRegistry(ctx context.Context) (*toolprofile.Registry, err
 	if err != nil {
 		return nil, err
 	}
-	reg, err := toolprofile.New(profiles)
+	shared, err := h.sharedProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reg, err := toolprofile.New(toolprofile.WithShared(profiles, shared))
 	if err != nil {
 		return nil, errs.Wrap(errs.ConfigInvalid, "context.profiles in "+lorehome.Shown()+"/config.yaml", err).WithHint("run `lore config check` for every problem with its location")
 	}
 	return reg, nil
+}
+
+// sharedProfiles are the tool profiles the repo's committed
+// context.profiles setting defines (devco:D-1168): their tracked files are
+// the same in every clone, whatever each machine's config.yaml says. A
+// repo store that cannot open gives none, as contextTargetsOf falls back
+// (it says so); a broken setting fails closed.
+func (h *Host) sharedProfiles(ctx context.Context) ([]toolprofile.Profile, error) {
+	if h.app == nil {
+		return nil, nil
+	}
+	eng, err := h.app.RowsEngine(ctx)
+	if err != nil {
+		if errs.Has(err, errs.ConfigInvalid) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return wire.SharedToolProfiles(ctx, eng)
 }
 
 // rootProbe reads pointer files under a repo root for toolprofile.Resolve.
@@ -717,6 +740,11 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 	// choose them either; the committed row is how every clone wires it.
 	for _, p := range pick.sel.Own {
 		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.OwnNote("lore render --add-target"))
+	}
+	// devco:D-1168: a listed own profile's files come from the repo's
+	// committed definition; say when this machine's differs or is the only one.
+	for _, n := range pick.sel.DefinitionNotes("lore render --add-target") {
+		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), n)
 	}
 }
 

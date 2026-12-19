@@ -79,9 +79,11 @@ func (h *Host) WireToolFiles(ctx context.Context, w *strings.Builder, root strin
 		return nil // the row already says it (a re-init over shared data)
 	}
 	var names []string
+	var listed []toolprofile.Profile
 	for _, t := range pick.targets {
 		if t.known && !slices.Contains(names, t.profile.Name) {
 			names = append(names, t.profile.Name)
+			listed = append(listed, t.profile)
 		} else if !t.known {
 			fmt.Fprintf(w, "%s %s is not a tool profile, so it is wired but not saved in %s\n", h.decor.muted("·"), t.file, policy.KeyContextTargets)
 		}
@@ -89,7 +91,10 @@ func (h *Host) WireToolFiles(ctx context.Context, w *strings.Builder, root strin
 	if len(names) == 0 {
 		return nil
 	}
-	if err := h.writeContextTargets(ctx, names); err != nil {
+	if err := h.shareOwnProfiles(ctx, w, listed); err != nil { // devco:D-1168
+		return err
+	}
+	if err := h.writeRepoList(ctx, policy.KeyContextTargets, names); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "%s saved as %s; change with: lore policy set --key %s --value <profiles> --yes\n", h.decor.muted("·"), policy.KeyContextTargets, policy.KeyContextTargets)
@@ -160,14 +165,53 @@ func (h *Host) addContextTargets(ctx context.Context, w *strings.Builder, root s
 			added = append(added, p.Name)
 		}
 	}
+	var listed []toolprofile.Profile
+	for _, a := range add {
+		p, _ := reg.Lookup(a)
+		listed = append(listed, p)
+	}
+	if err := h.shareOwnProfiles(ctx, w, listed); err != nil {
+		return err
+	}
 	if len(added) == 0 {
 		fmt.Fprintf(w, "%s %s already in %s\n", h.decor.muted("·"), strings.Join(add, ", "), policy.KeyContextTargets)
 		return nil
 	}
-	if err := h.writeContextTargets(ctx, names); err != nil {
+	if err := h.writeRepoList(ctx, policy.KeyContextTargets, names); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "%s added %s to %s (now %s)\n", h.decor.muted("·"), strings.Join(added, ", "), policy.KeyContextTargets, strings.Join(names, ", "))
+	return nil
+}
+
+// shareOwnProfiles saves the definition of each profile of listed that only
+// this machine's config.yaml defines in the repo's context.profiles
+// setting (devco:D-1168), so every clone wires the same tracked files for
+// it; one the repo already defines is left as it is. Running --add-target
+// again for a profile a row listed before is how such a repo moves its
+// definition into the repo.
+func (h *Host) shareOwnProfiles(ctx context.Context, w *strings.Builder, listed []toolprofile.Profile) error {
+	var fresh []string
+	for _, p := range listed {
+		if p.MachineOnly() {
+			fresh = append(fresh, toolprofile.SharedItem(p))
+		}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	shared, err := h.sharedProfiles(ctx)
+	if err != nil {
+		return err
+	}
+	items := make([]string, 0, len(shared)+len(fresh))
+	for _, p := range shared {
+		items = append(items, toolprofile.SharedItem(p))
+	}
+	if err := h.writeRepoList(ctx, policy.KeyContextProfiles, append(items, fresh...)); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "%s saved %s in %s, so every clone wires the same files for it\n", h.decor.muted("·"), strings.Join(fresh, ", "), policy.KeyContextProfiles)
 	return nil
 }
 
@@ -179,36 +223,37 @@ func initTargetReason(fromFlag bool, r toolprofile.Reason) string {
 	return describeReason(r)
 }
 
-// writeContextTargets sets the repo's context.targets policy row to names
-// (updating the live row when there is one). In a repo linked to a store
+// writeRepoList sets the repo's policy row of the set-shaped key
+// (context.targets, context.profiles) to items (updating the live row when
+// there is one). In a repo linked to a store
 // folder the row goes to that folder (D-736: a linked repo's .lore/data
 // holds no rows); a copy the repo still holds from before is set to the
 // same value, so it never outvotes the folder's and `lore doctor --fix`
 // removes it as one the folder already holds.
-func (h *Host) writeContextTargets(ctx context.Context, names []string) error {
-	fields, err := settings.ContextTargetsFields(names)
+func (h *Host) writeRepoList(ctx context.Context, key policy.Key, items []string) error {
+	fields, err := settings.RepoListFields(key, items)
 	if err != nil {
 		return err
 	}
 	to, linked := h.app.LinkedFolderStore(ctx)
 	if !linked {
-		return h.setContextTargets(ctx, store.SourceRepo, fields, true)
+		return h.setRepoList(ctx, key, store.SourceRepo, fields, true)
 	}
-	if err := h.setContextTargets(ctx, to, fields, true); err != nil {
+	if err := h.setRepoList(ctx, key, to, fields, true); err != nil {
 		return err
 	}
-	return h.setContextTargets(ctx, store.SourceRepo, fields, false)
+	return h.setRepoList(ctx, key, store.SourceRepo, fields, false)
 }
 
-// setContextTargets updates the live context.targets row of in to fields'
-// value; with none there it creates one when create, else does nothing.
-func (h *Host) setContextTargets(ctx context.Context, in store.Source, fields map[string]value.Value, create bool) error {
+// setRepoList updates the live row of key in in to fields' value; with
+// none there it creates one when create, else does nothing.
+func (h *Host) setRepoList(ctx context.Context, key policy.Key, in store.Source, fields map[string]value.Value, create bool) error {
 	rows, err := h.app.List(ctx, in, schema.TablePolicies)
 	if err != nil {
 		return err
 	}
 	for _, r := range rows {
-		if k, ok := r.Fields[policyFieldKey].(value.Text); ok && !r.Deleted && k.String() == string(policy.KeyContextTargets) {
+		if k, ok := r.Fields[policyFieldKey].(value.Text); ok && !r.Deleted && k.String() == string(key) {
 			_, err = h.app.Update(ctx, engine.Ref{Store: in, Table: schema.TablePolicies, ID: r.ID}, map[string]value.Value{policyFieldValue: fields[policyFieldValue]})
 			return err
 		}

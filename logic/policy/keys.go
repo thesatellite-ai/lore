@@ -178,6 +178,13 @@ const (
 	// repo's context is wired into: `lore init` writes the chosen ones and
 	// `lore policy set context.targets codex,cursor` changes them (Q-R2-3).
 	KeyContextTargets Key = "context.targets"
+	// KeyContextProfiles is the committed definition of each tool profile
+	// of a user's own config.yaml that context.targets names, one item per
+	// profile ("mytool;pointer_file=MYTOOL.md;import=read", syntax in
+	// logic/toolprofile/shared.go): the tracked files it wires come from
+	// here, so every clone wires the same ones (devco:D-1168). `lore render
+	// --add-target <own profile>` writes it.
+	KeyContextProfiles Key = "context.profiles"
 	// Context budget keys (CONTEXT_BUDGET 6.1): limits in bytes, the smaller
 	// is stricter, so a lower level may only shrink a budget. One key per
 	// built-in tool profile (CQ1/CQ6); context.budget.default covers every
@@ -565,6 +572,12 @@ func Keys() []KeyDef {
 		// here: user profiles live in ~/.lore/config.yaml, outside L1.
 		{Key: KeyContextTargets, Shape: ShapeSet, Default: mustList(),
 			Doc: "the tool profiles lore render wires (claude_code, codex, cursor, gemini_cli, copilot, generic, or your own); unset = detect from the repo's tool files"},
+		// devco:D-1168: a set like context.targets; items are checked as
+		// profile definitions by policy set (ops/settings) and read by
+		// toolprofile.ParseShared, which refuses one name defined twice
+		// differently across levels.
+		{Key: KeyContextProfiles, Shape: ShapeSet, Default: mustList(),
+			Doc: "the committed definition of each of your own tool profiles context.targets names, <name>;pointer_file=<file>;import=<at|read|mdc|none> items (lore render --add-target <name> writes it)"},
 	}
 	for _, u := range UrgencyKeys() {
 		what := "the " + u.Term + " term"
