@@ -165,6 +165,7 @@ config.yaml
 config.yaml.lock
 identity.yaml.migrated
 machine.json
+run
 state
 identity:
   key: human:alice@example.com

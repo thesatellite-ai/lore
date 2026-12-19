@@ -190,6 +190,7 @@ func run(ctx context.Context, args []string) (code int) {
 	}
 	defer offlineFixDryRun(args)()   // fixoffline.go: lore fix --dry-run reaches no remote (owner bug 14) and writes nothing
 	defer keepDryRunInMemory(args)() // dryrunkeep.go: a --dry-run writes no kept answer under the lore home (H-407)
+	defer shareSSH(args)()           // sshshare.go: one ssh connection per git host for the whole command (H-412)
 	capDoctorProcs(args)             // doctorprocs.go: doctor runs on at most min(4, CPUs) cores
 	paceDoctorGC(args, os.Getenv)    // doctorprocs.go: doctor collects at the Go default pace under a soft memory limit (H-277, H-278)
 	cleanOldBinary()                 // winold.go: an upgrade's lore.exe.old, on Windows (8.3)
@@ -199,6 +200,13 @@ func run(ctx context.Context, args []string) (code int) {
 			return printHostError(err)
 		}
 		args = rest
+	}
+	// nestedproject.go (devco:D-1159): above the one lore project of the
+	// repo, the command runs in it; above several it names them.
+	if wd, home := dirs(); true {
+		if _, err := enterProjectBelow(ctx, args, wd, home, os.Stderr); err != nil {
+			return printHostError(err)
+		}
 	}
 	wd, home := dirs()
 	base, org := wire.StandaloneOptionsOrg(wd, home, wd, version)

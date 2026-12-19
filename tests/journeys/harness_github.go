@@ -142,6 +142,10 @@ exit 1
 // denied; a host whose HostName is not github.com does not resolve. Any
 // other use fails (git never calls it: its urls are rewritten to files).
 const fakeSSH = `#!/bin/sh
+# OpenSSH's -G (lore's ssh program asks it for the host's config): this
+# config sets ControlPath none, so lore shares no connection and every call
+# reaches the fake as it is
+case " $* " in *" -G "*) echo "controlpath none"; exit 0;; esac
 W="$FAKE_GH_DIR"
 key=""; host=""
 while [ $# -gt 0 ]; do

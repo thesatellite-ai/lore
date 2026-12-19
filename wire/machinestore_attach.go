@@ -6,6 +6,9 @@ package wire
 
 import (
 	"context"
+	"os"
+	"strconv"
+	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/engine"
@@ -54,8 +57,15 @@ func (st *state) refreshAll(ctx context.Context) error {
 	if st.eng.HasMachineStore() {
 		names = append(names, store.SourceMachine)
 	}
+	// devco:D-1154 (bug hunt H-416): the commit hooks and lore sync never
+	// refresh the caches (D-1131, D-1145), so the first command that
+	// queries one (lore render, list, search) brings them up to date with
+	// everything those brought; LORE_TRACE says how long that took, so a
+	// slow command on a laptop says whether it was this
+	trace, start := leakTrace(os.Stderr), time.Now()
 	if name, err := st.eng.RefreshAll(ctx, names); err != nil {
 		return errs.Prefix("wire: refresh the cache of store "+string(name), err)
 	}
+	trace("cache refresh: " + strconv.Itoa(len(names)) + " stores brought up to date, " + time.Since(start).Round(time.Millisecond).String())
 	return nil
 }

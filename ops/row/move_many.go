@@ -2,12 +2,14 @@ package row
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/ops/internal/wheredel"
@@ -35,6 +37,10 @@ type BulkFlags struct {
 	From   string   `json:"from,omitempty" flag:"from" desc:"bulk move: every row of this store or folder (<store>[/<folder>], repo or me), in one commit at --to and one at --from"`
 	Where  []string `json:"where,omitempty" flag:"where" desc:"with --from: only rows matching this filter (field=value, field~=text, created_at<2026-06-01, table=memories; repeatable, all must match)"`
 	DryRun bool     `json:"dry_run,omitempty" flag:"dry-run" desc:"with --from: list what would move, write nothing"`
+	// Copied is the bulk settle of lint's copied_id (devco:D-1162, bug
+	// hunt H-423): ~5,000 rows lore store adopt left live in the repo and
+	// a store folder took one `--where id=` move each.
+	Copied bool `json:"copied,omitempty" flag:"copied" desc:"with --from: only the rows --to holds a live copy of (lint's copied_id: same id, lore store adopt and copied row files keep ids); each keeps its newest text, in --to"`
 }
 
 // MovedRow is one row of a bulk move: its id, table and the store it left.
@@ -166,8 +172,8 @@ func (in MoveIn) bulk() (bool, error) {
 		return false, errs.New(errs.InvalidInput, "move --from: every row of the folder moves; --with-children is for one task (--id)")
 	case from != "":
 		return true, nil
-	case len(in.Where) > 0 || in.DryRun:
-		return false, errs.New(errs.InvalidInput, "move: --where and --dry-run go with --from").
+	case len(in.Where) > 0 || in.DryRun || in.Copied:
+		return false, errs.New(errs.InvalidInput, "move: --where, --copied and --dry-run go with --from").
 			WithHint("lore move --from <store>/<folder> --to <place> --dry-run lists what would move")
 	case id == "":
 		return false, errs.New(errs.InvalidInput, "move: give --id <id> or --from <store>/<folder>").
@@ -185,6 +191,9 @@ func (in MoveIn) line(ctx context.Context, yes bool) string {
 	parts := []string{"lore move --from " + strings.TrimSpace(in.From) + " --to " + strings.TrimSpace(in.To)}
 	for _, w := range in.Where {
 		parts = append(parts, "--where "+shellQuote(w))
+	}
+	if in.Copied {
+		parts = append(parts, "--copied")
 	}
 	if in.DropInternal {
 		parts = append(parts, "--drop-internal")
@@ -234,6 +243,54 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 type bulkPlan struct {
 	from, to store.Source
 	hits     []profilestore.Placed
+	// newer is how many hits of a --copied move are newer in --from than
+	// the copy --to holds (their text replaces it, engine KeepNewer).
+	newer int
+}
+
+// IDReader is the optional Env upgrade (wire.App) that reads rows of one
+// store by id without listing its table (engine ListIDs). Why
+// (devco:D-1162, bug hunt H-423): the per-row fix lint and doctor print,
+// `lore row move --from repo --where id=<id> --to <store> --yes`, listed
+// every movable table of --from to find one row, and every list read of a
+// table reads that table in every attached store (the moved-copy
+// leftovers): seconds per row once the stores hold thousands of rows.
+type IDReader interface {
+	ListIDs(ctx context.Context, source store.Source, table row.Table, want []ids.AnyID) ([]row.Row, error)
+}
+
+// whereID is the one row id where names when every term of it is
+// `id=<that id>` (the per-row form lint and doctor print), ok false for
+// any other filter.
+func whereID(where []string) (ids.AnyID, bool) {
+	var id ids.AnyID
+	for _, w := range where {
+		v, ok := strings.CutPrefix(strings.TrimSpace(w), "id=")
+		if !ok {
+			return ids.AnyID{}, false
+		}
+		got, err := ids.ParseAny(strings.Trim(strings.TrimSpace(v), `"'`))
+		if err != nil || (!id.IsZero() && got != id) {
+			return ids.AnyID{}, false
+		}
+		id = got
+	}
+	return id, !id.IsZero()
+}
+
+// rowsOf is the rows of table t in from the bulk move looks at: every
+// copy the store holds, a stale one too (devco:D-929: the copy lint's
+// copied_id fix moves out); only the row with id when one is named and
+// the Env reads by id (IDReader, devco:D-1162).
+func (o ops) rowsOf(ctx context.Context, mm ManyMover, from store.Source, t row.Table, id ids.AnyID) ([]row.Row, error) {
+	ctx = engine.WithEveryCopy(ctx)
+	if r, ok := o.env.(IDReader); ok && !id.IsZero() {
+		if !holdsPrefix(t, id.Prefix()) {
+			return nil, nil // the id is no row of this table
+		}
+		return r.ListIDs(ctx, from, t, []ids.AnyID{id})
+	}
+	return mm.List(ctx, from, t)
 }
 
 // planMany resolves --from and --to and lists the matching live rows of
@@ -262,32 +319,104 @@ func (o ops) planMany(ctx context.Context, in MoveIn) (ManyMover, bulkPlan, erro
 		return nil, bulkPlan{}, errs.New(errs.InvalidInput, "move --from: "+string(from)+" moves into "+to+" under its own name, which takes the whole folder (folder names are unique across an org's stores); --where would leave rows behind in it").
 			WithHint("move every row: drop --where (`lore move --from " + strings.TrimSpace(in.From) + " --to " + to + " --dry-run`), or move the matching rows into a folder of another name")
 	}
+	if carry && in.Copied {
+		return nil, bulkPlan{}, errs.New(errs.InvalidInput, "move --from: "+string(from)+" moves into "+to+" under its own name, which takes the whole folder; --copied would leave the rows "+to+" holds no copy of behind in it").
+			WithHint("move every row: drop --copied (`lore move --from " + strings.TrimSpace(in.From) + " --to " + to + " --dry-run`)")
+	}
 	tables := bulkTables(carry)
 	match, err := wheredel.Across(in.Where, tables, "move")
 	if err != nil {
 		return nil, bulkPlan{}, err
 	}
 	p := bulkPlan{from: from, to: store.Source(to)}
+	var dst store.Source // --copied: --to as attached
+	if in.Copied {
+		if dst, err = mm.AttachedStore(ctx, store.Source(to)); err != nil {
+			return nil, bulkPlan{}, err
+		}
+	}
+	id, _ := whereID(in.Where)
 	for _, t := range tables {
 		m, ok := match[t]
 		if !ok {
 			continue
 		}
-		// devco:D-929: every copy the store holds, a stale one too (the
-		// copy lint's copied_id fix moves out)
-		rows, lerr := mm.List(engine.WithEveryCopy(ctx), from, t)
+		rows, lerr := o.rowsOf(ctx, mm, from, t, id)
 		if lerr != nil {
 			return nil, bulkPlan{}, lerr
 		}
+		var there map[ids.AnyID]row.Row // --copied: --to's live rows of t
+		if in.Copied {
+			if there, lerr = o.liveByID(ctx, mm, dst, t, rows); lerr != nil {
+				return nil, bulkPlan{}, lerr
+			}
+		}
 		slices.SortFunc(rows, func(a, b row.Row) int { return strings.Compare(a.ID.String(), b.ID.String()) })
 		for _, r := range rows {
-			if !r.Deleted && m(r) {
-				p.hits = append(p.hits, profilestore.Placed{Source: from, Row: r})
+			if r.Deleted || !m(r) {
+				continue
 			}
+			if in.Copied {
+				c, held := there[r.ID]
+				if !held || !engine.SameRowCopies(r, c) {
+					continue // not a copy of a row --to holds (another created_at: two rows)
+				}
+				if r.HLC.Compare(c.HLC) > 0 {
+					p.newer++
+				}
+			}
+			p.hits = append(p.hits, profilestore.Placed{Source: from, Row: r})
 		}
 	}
 	return mm, p, nil
 }
+
+// holdsPrefix reports whether the built-in table t stores the ids that
+// carry p.
+func holdsPrefix(t row.Table, p ids.Prefix) bool {
+	for _, d := range schema.Builtin() {
+		if d.Name == t {
+			return d.Prefix == p
+		}
+	}
+	return false
+}
+
+// liveByID is the live rows of table t in the store to, by id, of the ids
+// among rows (a bulk move's --copied: the copies --to already holds). It
+// reads them by id when the Env can (IDReader), else lists the table.
+func (o ops) liveByID(ctx context.Context, mm ManyMover, to store.Source, t row.Table, rows []row.Row) (map[ids.AnyID]row.Row, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	ctx = engine.WithEveryCopy(ctx)
+	var got []row.Row
+	var err error
+	if r, ok := o.env.(IDReader); ok && len(rows) <= idReadMax {
+		want := make([]ids.AnyID, len(rows))
+		for i, x := range rows {
+			want[i] = x.ID
+		}
+		got, err = r.ListIDs(ctx, to, t, want)
+	} else {
+		got, err = mm.List(ctx, to, t)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[ids.AnyID]row.Row, len(got))
+	for _, r := range got {
+		if !r.Deleted {
+			out[r.ID] = r
+		}
+	}
+	return out, nil
+}
+
+// idReadMax is how many rows liveByID reads one by one before it lists
+// the table instead (one read of every row file beats thousands of
+// single reads).
+const idReadMax = 64
 
 // moveMany is the bulk form of row.move (see the file comment).
 func (o ops) moveMany(ctx context.Context, in MoveIn) (MoveOut, error) {
@@ -300,7 +429,7 @@ func (o ops) moveMany(ctx context.Context, in MoveIn) (MoveOut, error) {
 		return MoveOut{}, err
 	}
 	// the full places (a linked folder arrives as the bare org name, D-697)
-	out := MoveOut{From: profilestore.PlaceTo(ctx, o.env, p.from), To: profilestore.PlaceTo(ctx, o.env, p.to), DryRun: in.DryRun}
+	out := MoveOut{From: profilestore.PlaceTo(ctx, o.env, p.from), To: profilestore.PlaceTo(ctx, o.env, p.to), DryRun: in.DryRun, copiedOnly: in.Copied}
 	for _, h := range p.hits {
 		def, _ := o.env.TableSchema(ctx, h.Row.Table)
 		out.Rows = append(out.Rows, MovedRow{ID: h.Row.ID.String(), Table: string(h.Row.Table), From: string(h.Source), Title: opstrash.Title(h.Row, def, true)})
@@ -328,17 +457,21 @@ func (o ops) moveMany(ctx context.Context, in MoveIn) (MoveOut, error) {
 		refs[i] = engine.Ref{Store: h.Source, Table: h.Row.Table, ID: h.Row.ID}
 	}
 	// D-724: read before the move (after it the rows are in --to, one
-	// copy each), listed by the dry run and the run alike
-	if out.Duplicates, err = o.nearDuplicates(ctx, p); err != nil {
-		return MoveOut{}, err
+	// copy each), listed by the dry run and the run alike; --copied
+	// brings no row --to lacks (each is a copy of one there, D-1162)
+	if !in.Copied {
+		if out.Duplicates, err = o.nearDuplicates(ctx, p); err != nil {
+			return MoveOut{}, err
+		}
 	}
+	out.NewerKept = p.newer
 	out.setup = setupFlag(ctx)
 	does := "move " + strconv.Itoa(len(refs)) + " row(s) from " + profilestore.PlaceTo(ctx, o.env, p.from) + " to " + profilestore.PlaceTo(ctx, o.env, p.to)
 	if in.DryRun {
 		// the real run's refusals come first (D-717 secrets, D-761 every
 		// other check): a preview never prints a next step that would be
 		// refused
-		plan := engine.MoveOptions{DropInternal: in.DropInternal, WithTime: wt, SecretRerun: o.bulkLine(ctx, in, p)}
+		plan := engine.MoveOptions{DropInternal: in.DropInternal, WithTime: wt, SecretRerun: o.bulkLine(ctx, in, p), KeepNewer: in.Copied}
 		planned, perr := mm.PlanMove(moveAsk(ctx, does, o.bulkLine(ctx, in, p)), refs, p.to, plan)
 		if perr != nil {
 			return MoveOut{}, perr
@@ -347,7 +480,7 @@ func (o ops) moveMany(ctx context.Context, in MoveIn) (MoveOut, error) {
 		out.next = o.bulkLine(ctx, in, p)
 		return out, nil
 	}
-	mv, err := mm.MoveMany(moveAsk(ctx, does, o.bulkLine(ctx, in, p)), refs, p.to, engine.MoveOptions{DropInternal: in.DropInternal, WithTime: wt, SecretRerun: o.bulkLine(ctx, in, p)})
+	mv, err := mm.MoveMany(moveAsk(ctx, does, o.bulkLine(ctx, in, p)), refs, p.to, engine.MoveOptions{DropInternal: in.DropInternal, WithTime: wt, SecretRerun: o.bulkLine(ctx, in, p), KeepNewer: in.Copied})
 	if err != nil {
 		return MoveOut{}, err
 	}
@@ -386,11 +519,12 @@ func (o *MoveOut) addRowWarnings(rows []engine.Written) {
 }
 
 // noteCode reports whether a move's warning code is an expected line, not
-// a warning: the client-move lines of TQ3 and a tag copied into the
-// target place (devco D-891).
+// a warning: the client-move lines of TQ3, a tag copied into the
+// target place (devco D-891) and the rows that moved with a row
+// (devco:D-1161).
 func noteCode(c engine.WarnCode) bool {
 	switch c {
-	case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals, engine.WarnTagCopied, engine.WarnOverlapShared:
+	case engine.WarnTimeKeptBack, engine.WarnInternalKeptBack, engine.WarnTimeTotals, engine.WarnTagCopied, engine.WarnOverlapShared, engine.WarnFollowersMoved:
 		return true
 	}
 	return false
@@ -407,7 +541,46 @@ func (o ops) nearDuplicates(ctx context.Context, p bulkPlan) ([]opsstores.NearDu
 	for i, h := range p.hits {
 		moving[i] = h.Row
 	}
+	moving, err := o.notHeldIn(ctx, p.to, moving)
+	if err != nil || len(moving) == 0 {
+		return nil, err
+	}
 	return f.MoveNearDuplicates(ctx, moving, p.to)
+}
+
+// notHeldIn is moving without the rows the store to already holds a live
+// copy of (the same id: nothing new arrives, so no near-duplicate can).
+// It looks only when the Env reads by id (IDReader) and few rows move;
+// otherwise moving comes back whole. Why (devco:D-1162, bug hunt H-423):
+// the per-row fix of a copied_id, `lore row move --from repo --where
+// id=<id> --to <store> --yes`, spent most of its time listing every row
+// of --to to compare one row that --to already holds.
+func (o ops) notHeldIn(ctx context.Context, to store.Source, moving []row.Row) ([]row.Row, error) {
+	if _, ok := o.env.(IDReader); !ok || len(moving) > idReadMax {
+		return moving, nil
+	}
+	mm, ok := o.env.(ManyMover)
+	if !ok {
+		return moving, nil
+	}
+	dst, err := mm.AttachedStore(ctx, to)
+	if err != nil {
+		return moving, nil // an unknown --to: the move itself names it
+	}
+	byTable := map[row.Table][]row.Row{}
+	for _, r := range moving {
+		byTable[r.Table] = append(byTable[r.Table], r)
+	}
+	held := map[row.Table]map[ids.AnyID]row.Row{}
+	for _, t := range slices.Sorted(maps.Keys(byTable)) {
+		if held[t], err = o.liveByID(ctx, mm, dst, t, byTable[t]); err != nil {
+			return nil, err
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(moving), func(r row.Row) bool {
+		_, there := held[r.Table][r.ID]
+		return there
+	}), nil
 }
 
 // moveManyQuestion is the bulk move's question: where the rows go and who
@@ -428,13 +601,17 @@ func (o ops) moveManyQuestion(ctx context.Context, in MoveIn) (string, error) {
 		return "", err // refused before any question (D-659)
 	}
 	var b strings.Builder
-	b.WriteString("This moves " + strconv.Itoa(len(p.hits)) + " row(s) from " + string(p.from) + "; they become visible to everyone with access to " + string(p.to))
-	if c, ok := o.env.(Classer); ok {
-		if cl, cerr := c.StoreClass(ctx, p.to); cerr == nil && cl != "" {
-			b.WriteString(" (" + string(cl) + ")")
+	if in.Copied {
+		b.WriteString(copiedLine(len(p.hits), p.newer, string(p.from), string(p.to)) + ":\n")
+	} else {
+		b.WriteString("This moves " + strconv.Itoa(len(p.hits)) + " row(s) from " + string(p.from) + "; they become visible to everyone with access to " + string(p.to))
+		if c, ok := o.env.(Classer); ok {
+			if cl, cerr := c.StoreClass(ctx, p.to); cerr == nil && cl != "" {
+				b.WriteString(" (" + string(cl) + ")")
+			}
 		}
+		b.WriteString(":\n")
 	}
-	b.WriteString(":\n")
 	for i, h := range p.hits {
 		if i == bulkListed {
 			b.WriteString("  … and " + strconv.Itoa(len(p.hits)-bulkListed) + " more\n")
@@ -448,6 +625,16 @@ func (o ops) moveManyQuestion(ctx context.Context, in MoveIn) (string, error) {
 	}
 	b.WriteString("Every row keeps its id; one commit in " + string(p.to) + " and one in " + string(p.from) + ". Move them?")
 	return b.String(), nil
+}
+
+// copiedLine is the question's first line for a --copied move of n rows,
+// newer of them newer in from (devco:D-1162).
+func copiedLine(n, newer int, from, to string) string {
+	l := "This settles " + strconv.Itoa(n) + " row(s) live in both " + from + " and " + to + " (copies of one row: same id): each keeps one copy, its newest text, in " + to
+	if newer > 0 {
+		l += " (" + strconv.Itoa(newer) + " are newer in " + from + ": their text replaces the older copy in " + to + ")"
+	}
+	return l + "; the copies in " + from + " become tombstones"
 }
 
 // bulkListed is how many rows the question and the text name one by one.
@@ -464,9 +651,16 @@ func (o MoveOut) bulkText() string {
 			b.WriteString("next: " + o.next + "\n")
 		}
 		return b.String()
+	case len(o.Rows) == 0 && o.copiedOnly:
+		b.WriteString("no live row in " + o.From + " has a copy in " + o.To + "; nothing to settle\n")
+		return b.String()
 	case len(o.Rows) == 0:
 		b.WriteString("no live row in " + o.From + " matches; nothing to move\n")
 		return b.String()
+	case o.copiedOnly && o.DryRun:
+		b.WriteString("would settle " + n + " row(s) live in both " + o.From + " and " + o.To + " on one copy each, the newest text, in " + o.To + newerText(o.NewerKept, o.From, "would replace") + "; the copies in " + o.From + " would become tombstones (nothing written, --dry-run):\n")
+	case o.copiedOnly:
+		b.WriteString("✓ settled " + n + " row(s) live in both " + o.From + " and " + o.To + ": one copy each, the newest text, in " + o.To + newerText(o.NewerKept, o.From, "replaced") + "; the copies in " + o.From + " are tombstoned (one commit in each store)\n")
 	case o.DryRun:
 		b.WriteString("would move " + n + " row(s) from " + o.From + " to " + o.To + " (nothing written, --dry-run):\n")
 	default:
@@ -513,6 +707,14 @@ func (o MoveOut) bulkText() string {
 		b.WriteString("next: " + o.next + "\n")
 	}
 	return b.String()
+}
+
+// newerText is the bulk text's note on the rows newer in from ("" none).
+func newerText(n int, from, verb string) string {
+	if n == 0 {
+		return ""
+	}
+	return " (" + strconv.Itoa(n) + " newer in " + from + ": their text " + verb + " the older copy)"
 }
 
 // text is the carry's line: what moves with the folder and what happens to

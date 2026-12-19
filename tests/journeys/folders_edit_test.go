@@ -70,7 +70,7 @@ func TestJourneyFoldersEditRows(t *testing.T) {
 	}
 	good, bad := filepath.Join(bin, "edit.sh"), filepath.Join(bin, "bad.sh")
 	for p, body := range map[string]string{good: jEditScript, bad: jEditBadScript} {
-		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		if err := jWriteExec(p, []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

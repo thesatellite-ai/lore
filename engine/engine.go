@@ -183,8 +183,11 @@ type Engine struct {
 	// aliases are other names of attached stores (WithStoreAlias): an org
 	// store's short name from lore-org.yaml answers for the name it is
 	// attached under here (devco T-5).
-	aliases   map[store.Source]store.Source
-	cache     store.Cache
+	aliases map[store.Source]store.Source
+	cache   store.Cache
+	// unbuilt are the caches a refresh under WithoutCacheBuild left
+	// unbuilt (refresh_nobuild.go)
+	unbuilt   unbuiltCaches
 	reg       *schema.Registry
 	scanner   scan.Scanner
 	settings  Settings

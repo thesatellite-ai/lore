@@ -92,7 +92,7 @@ func (e *Engine) refreshAll(ctx context.Context, sources []store.Source, hold *b
 	fromNothing := false
 	for i, s := range sources {
 		cursors[i].cur, cursors[i].err = e.cache.Cursor(ctx, s)
-		fromNothing = fromNothing || (cursors[i].err == nil && cursors[i].cur == "")
+		fromNothing = fromNothing || (cursors[i].err == nil && cursors[i].cur == "" && !cacheBuildOff(ctx))
 	}
 	// a build from nothing begins its phase before the readers are
 	// counted: the phase gives the build its cores (lore doctor: up to
@@ -186,6 +186,9 @@ type refreshRead struct {
 	// endBuild ends the cache-build phase the read began (CacheBuildPace);
 	// nil when it began none
 	endBuild func()
+	// unbuilt: the cache held no cursor and the read ran under
+	// WithoutCacheBuild, so nothing was read and nothing is applied
+	unbuilt bool
 }
 
 // finish ends rr's cache-build phase, if it began one: once its rows are
@@ -258,6 +261,10 @@ func (e *Engine) readRefreshFrom(ctx context.Context, source store.Source, c cur
 		rr.err = err
 		return rr
 	}
+	if cur == "" && cacheBuildOff(ctx) {
+		rr.unbuilt = true // lore doctor builds no cache (refresh_nobuild.go, devco:D-1155)
+		return rr
+	}
 	rctx := ctx
 	if cur == "" {
 		// a cache built from nothing uses each row once: the read is not
@@ -288,6 +295,10 @@ func (e *Engine) applyRefresh(ctx context.Context, rr refreshRead) (int, error) 
 	if rr.err != nil {
 		return 0, rr.err
 	}
+	if rr.unbuilt {
+		e.unbuilt.mark(rr.source, true)
+		return 0, nil
+	}
 	if len(rr.rows) == 0 && rr.next == rr.cur && rr.cur != "" {
 		return 0, nil // nothing changed: the cache is current, not rewritten (B1-16)
 	}
@@ -299,6 +310,7 @@ func (e *Engine) applyRefresh(ctx context.Context, rr refreshRead) (int, error) 
 	if err := e.cache.Apply(ctx, rr.source, rr.rows, rr.next); err != nil {
 		return 0, err
 	}
+	e.unbuilt.mark(rr.source, false)
 	return len(rr.rows), nil
 }
 

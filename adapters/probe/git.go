@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
+	"github.com/thesatellite-ai/lore/logic/gitenv"
 )
 
 // Git program and constants of the remote probes.
@@ -64,13 +65,13 @@ func (p *Prober) remoteGitSpec(ctx context.Context, route Route, dir string, arg
 }
 
 // personHasSSHCommand reports whether the person's git already runs its
-// own ssh command: GIT_SSH_COMMAND or GIT_SSH in the probes' base
-// environment, else core.sshCommand in their git config (read once per
+// own ssh command: GIT_SSH_COMMAND or GIT_SSH (not lore's own shared
+// connection program, gitenv.LoreSSH) in the probes' base environment, else core.sshCommand in their git config (read once per
 // Prober; a failed read counts as none).
 func (p *Prober) personHasSSHCommand(ctx context.Context) bool {
 	for _, kv := range p.baseEnv() {
 		k, v, _ := strings.Cut(kv, "=")
-		if (k == envGitSSHCommand || k == envGitSSH) && strings.TrimSpace(v) != "" {
+		if (k == envGitSSHCommand || k == envGitSSH) && strings.TrimSpace(v) != "" && !(k == envGitSSH && gitenv.LoreSSH(v)) { // lore's own shared connection is nobody's ssh (devco:D-1151)
 			return true
 		}
 	}

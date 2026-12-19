@@ -413,7 +413,7 @@ func TestJourneyReadServerAnswersAReleasedLore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(cp, b, 0o755); err != nil {
+		if err := jWriteExec(cp, b, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		_ = os.Remove(log)

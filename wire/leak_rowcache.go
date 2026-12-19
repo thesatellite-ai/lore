@@ -196,9 +196,15 @@ const (
 	// the more precise reasons below do not name (the old tip gone, a
 	// file that cannot be read, many edited notes)
 	leakWhyStores = "a store change only a full build reads"
-	// leakWhyStoreFile: a store or folder file (not a row file) changed:
-	// which folders attach, or how, may have changed
-	leakWhyStoreFile = "a store change only a full build reads: a store or folder file"
+	// leakWhyStoreFile: a store file a full build reads changed (the
+	// marker, the org file, a file lore does not know: storeFileSetup):
+	// which folders attach, or how, may have changed. A purge record, a
+	// starter file or a folder the index does not read keeps the index
+	// (devco:D-1154).
+	leakWhyStoreFile = "a store change only a full build reads: a store file (the marker, the org file or one lore does not know)"
+	// leakWhyFolderFile: the _meta.json of a folder the index reads (its
+	// identity or format) changed
+	leakWhyFolderFile = "a store change only a full build reads: the _meta.json of a folder the index reads"
 	// leakWhyKeys: a metadata key, a policy (the branch layer mode) or a
 	// text allow changed: what every row of the store indexes, or how the
 	// store is read
@@ -468,6 +474,17 @@ func (a *App) leakRowsUpdate(ctx context.Context, f *leakRowsFile, d snapDelta, 
 	change := func(dir, p string, doc func() ([]byte, bool, error)) string {
 		folder, rel, isRow := rowfs.LayoutStore.SplitRowPath(p)
 		if !isRow {
+			// devco:D-1154 (bug hunt H-416): only a file a full build reads
+			// builds the index again (storefileuse.go)
+			switch use, f := storeFileUseOf(p); use {
+			case storeFileInert:
+				return ""
+			case storeFileFolder:
+				if len(byPlace[place{dir, f}]) == 0 {
+					return "" // a folder no indexed store reads: the scope says which do
+				}
+				return leakWhyFolderFile
+			}
 			return leakWhyStoreFile // what attaches or how may have changed
 		}
 		recs := byPlace[place{dir, folder}]

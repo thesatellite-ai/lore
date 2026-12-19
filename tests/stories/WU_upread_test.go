@@ -133,6 +133,29 @@ func TestStoryWUReadsFromAnywhere(t *testing.T) {
 		}
 		m.Lore(m.Home, "decision", "show", "--id", dec).OK(t).Says(t, dec+" ["+inSync+"]")
 	})
+
+	s.Step("D-1163/on-id-read-of-a-folder-without-the-row", func() {
+		// devco:D-1163: a read naming its row by --on-id in a folder that
+		// does not hold it said "no row  in <folder>" and hinted
+		// `--id  --store …` (an empty id under the wrong flag)
+		m.Lore(m.Home, "comment", "add", "--on-id", id, "--body", "checked with the release team", "--setup", wSetup, "--yes").OK(t)
+		m.Lore(m.Home, "comment", "list", "--on-id", id, "--store", wOrg+"/org").
+			Refused(t, "no row "+id+" in "+wOrg+"/org; it is in "+inSync, "lore comment list --on-id "+id+" --store "+inSync).
+			Never(t, "no row  in", "--id  ", "it moved to")
+		m.Lore(m.Home, "comment", "list", "--on-id", id, "--store", inSync).OK(t).Says(t, "checked with the release team")
+		// moved out of the folder named: the refusal says where it moved,
+		// and the command it prints runs where it is printed
+		ops := wOrg + "/ops"
+		m.Lore(m.Home, "store", "folder", "add", "--store", wOrg, "--folder", "ops", "--setup", wSetup).OK(t)
+		m.Lore(m.Home, "move", "--from", inSync, "--to", ops, "--setup", wSetup, "--yes").OK(t)
+		m.Lore(m.Home, "comment", "list", "--on-id", id, "--store", inSync).
+			Refused(t, "no row "+id+" in "+inSync+"; it moved to "+ops, "lore comment list --on-id "+id+" --store "+ops).
+			Never(t, "no row  in", "--id  ")
+		m.Lore(m.Home, "memory", "show", "--id", id, "--store", inSync).
+			Refused(t, "it moved to "+ops, "lore memory show --id "+id+" --store "+ops)
+		m.Lore(m.Home, "comment", "list", "--on-id", id, "--store", ops).OK(t).Says(t, "checked with the release team")
+		m.Lore(m.Home, "memory", "show", "--id", id, "--store", ops).OK(t).Says(t, id)
+	})
 }
 
 // wuRepoKind and wuRepoRes are the resource kind and resource naming the

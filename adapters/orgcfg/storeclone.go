@@ -98,15 +98,16 @@ func fetchLocked(ctx context.Context, r Router, dir string, now time.Time, branc
 		return err
 	}
 	defer unlock()
-	before := gitbackend.TrackingTips(lctx, dir) // a read's: the store's sync takes this fetch (D-1029)
-	if err := fetch(lctx, r, dir); err != nil {
+	before := gitbackend.TrackingTips(lctx, dir) // a read's or lore sync's: the store's sync takes this fetch (D-1029, D-1149)
+	head, err := fetchHead(lctx, r, dir)
+	if err != nil {
 		once.keep(dir, err)
 		return err
 	}
 	once.keep(dir, nil)
 	gitbackend.NoteFetched(ctx, dir, before)
 	clearNoAccess(dir) // D-726: the store answers this login again
-	want := recordFetch(lctx, r, dir, now)
+	want := recordFetch(lctx, r, dir, now, head)
 	if len(branch) > 0 && branch[0] != "" {
 		want = branch[0]
 	}
@@ -180,10 +181,55 @@ func sameStoreURL(a, b string) bool {
 // fetch updates the clone's tracking refs through r; an error means
 // unreachable. The caller holds the store lock.
 func fetch(ctx context.Context, r Router, dir string) error {
-	args := append([]string{"fetch", "--quiet", "--prune", remoteName}, fetchRefspecs...)
-	// a blobless clone (devco:D-1001): new history comes with every blob
-	_, err := netGit(ctx, r, dir, gitbackend.FetchArgsIn(dir, args)...)
+	_, err := fetchHead(ctx, r, dir)
 	return err
+}
+
+// remoteHeadRef is where git's followRemoteHEAD records the remote's HEAD
+// branch during a fetch (fetchHead removes it again).
+const remoteHeadRef = "refs/remotes/" + remoteName + "/HEAD"
+
+// fetchHead is fetch that also returns the store's HEAD branch as the
+// remote sent it in the same connection ("" when git did not record it:
+// a git older than followRemoteHEAD, an empty store, a HEAD naming no
+// branch). The refspecs come from config (-c) because git follows the
+// remote HEAD only on a configured-refspec fetch, as the backend's first
+// open does (gitbackend openFetch).
+//
+// Why (devco:D-1149, bug hunt H-410): lore sync asks every org store for
+// its HEAD branch (withHeadRefresh), and that was an ls-remote, a second
+// connection to the git host per store per sync after this fetch: on a
+// laptop reaching its stores over ssh each connection costs its round
+// trips and the ssh handshake again.
+func fetchHead(ctx context.Context, r Router, dir string) (string, error) {
+	remote := "remote." + remoteName + "."
+	args := []string{"-c", remote + "followRemoteHEAD=always"}
+	for _, spec := range fetchRefspecs {
+		args = append(args, "-c", remote+"fetch="+spec)
+	}
+	args = append(args, "fetch", "--quiet", "--prune", remoteName)
+	// a blobless clone (devco:D-1001): new history comes with every blob
+	if _, err := netGit(ctx, r, dir, gitbackend.FetchArgsIn(dir, args)...); err != nil {
+		return "", err
+	}
+	return followedHead(ctx, dir), nil
+}
+
+// followedHead reads the remote HEAD branch the fetch recorded and removes
+// the ref again: no other path makes it, the backend's first open removes
+// its own, and a clone opened by an older lore has none ("" when there is
+// none, or it names no branch of the store).
+func followedHead(ctx context.Context, dir string) string {
+	out, err := gitRunEnv(ctx, nil, "-C", dir, "symbolic-ref", "--quiet", remoteHeadRef)
+	if err != nil {
+		return ""
+	}
+	_, _ = gitRunEnv(ctx, nil, "-C", dir, "symbolic-ref", "--delete", remoteHeadRef) // best effort: a left ref only names the remote's HEAD
+	name, ok := strings.CutPrefix(strings.TrimSpace(out), "refs/remotes/"+remoteName+"/")
+	if !ok || name == "" || name == "HEAD" {
+		return ""
+	}
+	return name
 }
 
 // headRefreshKey is the context key of withHeadRefresh.
@@ -212,12 +258,24 @@ func recordedBranch(dir string) string {
 // (withHeadRefresh): owner item M-4, a read on a Mac paid one ls-remote
 // per org store per command (~3 s each over ssh), for a branch that
 // almost never changes.
-func recordFetch(ctx context.Context, r Router, dir string, at time.Time) string {
+//
+// followed is the HEAD branch the fetch itself brought (fetchHead): when
+// git recorded one it is the answer, with no connection at all
+// (devco:D-1149); the ls-remote is left for a git that follows no remote
+// HEAD, and never for a store with no branch (it would say the same).
+func recordFetch(ctx context.Context, r Router, dir string, at time.Time, followed string) string {
 	writeState(dir, fetchStampFile, at.UTC().Format(time.RFC3339Nano))
+	if followed != "" {
+		writeState(dir, defaultBranchFile, followed)
+		return followed
+	}
 	if refresh, _ := ctx.Value(headRefreshKey{}).(bool); !refresh {
 		if name := recordedBranch(dir); name != "" {
 			return name
 		}
+	}
+	if heads, err := gitRunEnv(ctx, nil, "-C", dir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"+remoteName+"/"); err == nil && strings.TrimSpace(heads) == "" {
+		return "" // an empty store: no HEAD branch to ask for
 	}
 	out, err := netGit(ctx, r, dir, "ls-remote", "--symref", "--", remoteName, "HEAD")
 	if err != nil {

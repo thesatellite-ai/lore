@@ -401,6 +401,11 @@ func putState(st *state, home, repoDir string) bool {
 	if st.poolKey == "" || !stateReuseOn() || len(st.wroteTo) > 0 || st.saidOnFinish {
 		return false
 	}
+	if st.eng != nil && len(st.eng.UnbuiltCaches()) > 0 {
+		// lore doctor left a cache unbuilt (devco:D-1155): the next call
+		// opens afresh, so its open builds it before a read of it
+		return false
+	}
 	for _, f := range st.storeFormat {
 		if f.written {
 			return false

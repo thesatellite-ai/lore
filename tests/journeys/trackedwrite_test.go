@@ -177,7 +177,7 @@ func TestJourneyTrackedHooksNoSyncLoop(t *testing.T) {
 			if rerr != nil {
 				t.Fatal(rerr)
 			}
-			if werr := os.WriteFile(p, []byte(strings.ReplaceAll(string(b), "lore sync hook", "lore  sync hook")), 0o755); werr != nil { // #nosec G306 -- a hook git runs
+			if werr := jWriteExec(p, []byte(strings.ReplaceAll(string(b), "lore sync hook", "lore  sync hook")), 0o755); werr != nil { // #nosec G306 -- a hook git runs
 				t.Fatal(werr)
 			}
 		}

@@ -26,6 +26,7 @@ package stores
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -60,10 +61,19 @@ type FolderContents struct {
 	Folder string `json:"folder"`
 	// ProjectID is the folder's prj_ id (its _meta.json).
 	ProjectID string `json:"id"`
-	// Rows counts the folder's live rows; the copies of the roster's
-	// actors every write leaves in a folder are not counted (actors are
-	// never deleted; they go with the folder).
+	// Rows counts the folder's live notes (the rows `lore move --from`
+	// takes); the copies of the roster's actors every write leaves in a
+	// folder are not counted (actors are never deleted; they go with the
+	// folder), nor is the folder's own bookkeeping (Leftover).
 	Rows int `json:"rows"`
+	// Leftover counts the folder's live bookkeeping rows (its project,
+	// machines, metadata keys, kinds, secret allows, tags: what a bulk move
+	// leaves behind), by table in LeftoverTables. Why (devco:D-1160, hunt
+	// H-421): a folder that `lore move --from` emptied still held them, so
+	// it was refused as "holds 2 rows" with no note left to move; they go
+	// with the folder, as its tombstones do.
+	Leftover       int          `json:"leftover,omitempty"`
+	LeftoverTables []TableCount `json:"leftover_tables,omitempty"`
 	// Trashed counts rows already in the folder's trash.
 	Trashed int `json:"trashed"`
 	// Links counts the repo links in the folder's _meta.json (`lore org
@@ -78,15 +88,35 @@ type FolderContents struct {
 // repo links: such a folder is removed without --purge.
 func (c FolderContents) Empty() bool { return c.Rows == 0 && c.Trashed == 0 && c.Links == 0 }
 
+// TableCount is how many rows of one table a folder holds.
+type TableCount struct {
+	Table string `json:"table"`
+	Rows  int    `json:"rows"`
+}
+
+// AddLeftover counts one live bookkeeping row of table (Leftover,
+// LeftoverTables in table order).
+func (c *FolderContents) AddLeftover(table string) {
+	c.Leftover++
+	i, found := slices.BinarySearchFunc(c.LeftoverTables, table, func(t TableCount, name string) int { return strings.Compare(t.Table, name) })
+	if !found {
+		c.LeftoverTables = slices.Insert(c.LeftoverTables, i, TableCount{Table: table})
+	}
+	c.LeftoverTables[i].Rows++
+}
+
 // FolderRemoveOut is the output of store.folder.remove.
 type FolderRemoveOut struct {
 	Store     string `json:"store"`
 	Folder    string `json:"folder"`
 	ProjectID string `json:"id"`
-	// Rows, Trashed and Links are what the folder held (FolderContents).
-	Rows    int `json:"rows"`
-	Trashed int `json:"trashed"`
-	Links   int `json:"links"`
+	// Rows, Trashed, Links and Leftover are what the folder held
+	// (FolderContents).
+	Rows           int          `json:"rows"`
+	Trashed        int          `json:"trashed"`
+	Links          int          `json:"links"`
+	Leftover       int          `json:"leftover,omitempty"`
+	LeftoverTables []TableCount `json:"leftover_tables,omitempty"`
 	// Push is the store's push mode ("" for a folder store).
 	Push string `json:"push,omitempty"`
 	// Purged is true when --purge removed a folder that held rows or links.
@@ -102,12 +132,12 @@ type FolderRemoveOut struct {
 
 // RemovedOut is the output of removing the folder c describes.
 func RemovedOut(c FolderContents) FolderRemoveOut {
-	return FolderRemoveOut{Store: c.Store, Folder: c.Folder, ProjectID: c.ProjectID, Rows: c.Rows, Trashed: c.Trashed, Links: c.Links, Push: c.Push, Purged: !c.Empty()}
+	return FolderRemoveOut{Store: c.Store, Folder: c.Folder, ProjectID: c.ProjectID, Rows: c.Rows, Trashed: c.Trashed, Links: c.Links, Leftover: c.Leftover, LeftoverTables: c.LeftoverTables, Push: c.Push, Purged: !c.Empty()}
 }
 
 // contents is the FolderContents the output reports.
 func (o FolderRemoveOut) contents() FolderContents {
-	return FolderContents{Store: o.Store, Folder: o.Folder, ProjectID: o.ProjectID, Rows: o.Rows, Trashed: o.Trashed, Links: o.Links, Push: o.Push}
+	return FolderContents{Store: o.Store, Folder: o.Folder, ProjectID: o.ProjectID, Rows: o.Rows, Trashed: o.Trashed, Links: o.Links, Leftover: o.Leftover, LeftoverTables: o.LeftoverTables, Push: o.Push}
 }
 
 // FolderRemover is the optional Manager upgrade behind store.folder.remove.
@@ -179,18 +209,22 @@ func notEmptyErr(c FolderContents) error {
 	what := contentsPhrase(c)
 	var next []string
 	if c.Rows > 0 || c.Trashed > 0 {
-		next = append(next, "move the rows you keep with `lore move --id <id> --to <store>/<folder>`")
+		next = append(next, "move the rows you keep with `lore move --from "+c.Store+"/"+c.Folder+" --to <store>`")
 	}
 	if c.Links > 0 {
 		next = append(next, "unlink each repo with `lore org unlink --org <org> --project "+c.Folder+"` run in that repo")
 	}
-	next = append(next, "or remove it with everything in it: `lore store folder remove --store "+c.Store+" --folder "+c.Folder+" --purge` (the rows go to the store's trash first)")
+	next = append(next, "or remove it with everything in it: `lore store folder remove --store "+c.Store+" --folder "+c.Folder+" --purge --confirm` (the rows go to the store's trash first)")
 	return errs.New(errs.Refused, "store folder remove: folder "+c.Folder+" of "+c.Store+" holds "+what+"; nothing was removed").
 		WithHint(strings.Join(next, "; "))
 }
 
 // removeQuestion is the confirmation: what goes and how it is saved.
 func removeQuestion(c FolderContents) string {
+	if c.Empty() && c.Leftover > 0 {
+		return "remove folder " + c.Folder + " (" + c.ProjectID + ") from " + c.Store + "? it holds no note, only " + leftoverPhrase(c) +
+			" and any tombstones a move left; they go with the folder (" + historyPhrase(c.Push) + "); one store commit, " + pushPhrase(c.Push)
+	}
 	if c.Empty() {
 		return "remove the empty folder " + c.Folder + " (" + c.ProjectID + ") from " + c.Store + "? one store commit, " + pushPhrase(c.Push)
 	}
@@ -198,7 +232,8 @@ func removeQuestion(c FolderContents) string {
 		"? the live rows go to the store's trash first (`lore trash restore` brings them back once the folder is made again), the links are dropped; " + pushPhrase(c.Push)
 }
 
-// contentsPhrase is "3 rows (1 in the trash) and 2 repo links".
+// contentsPhrase is "3 rows (1 in the trash), 2 repo links and 1
+// bookkeeping row (projects 1)".
 func contentsPhrase(c FolderContents) string {
 	var parts []string
 	if n := c.Rows + c.Trashed; n > 0 {
@@ -211,10 +246,38 @@ func contentsPhrase(c FolderContents) string {
 	if c.Links > 0 {
 		parts = append(parts, plural(c.Links, "repo link"))
 	}
-	if len(parts) == 0 {
-		return "nothing"
+	if c.Leftover > 0 {
+		parts = append(parts, leftoverPhrase(c))
 	}
-	return strings.Join(parts, " and ")
+	switch len(parts) {
+	case 0:
+		return "nothing"
+	case 1:
+		return parts[0]
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+}
+
+// leftoverPhrase is "2 bookkeeping rows (machines 1, projects 1)".
+func leftoverPhrase(c FolderContents) string {
+	parts := make([]string, 0, len(c.LeftoverTables))
+	for _, t := range c.LeftoverTables {
+		parts = append(parts, t.Table+" "+strconv.Itoa(t.Rows))
+	}
+	p := plural(c.Leftover, "bookkeeping row")
+	if len(parts) > 0 {
+		p += " (" + strings.Join(parts, ", ") + ")"
+	}
+	return p
+}
+
+// historyPhrase says where removed files can still be found: a git
+// store's history; a folder store (no push mode) keeps none.
+func historyPhrase(mode string) string {
+	if mode == "" {
+		return "a folder store keeps no history of them"
+	}
+	return "the store's git history keeps them"
 }
 
 // pushPhrase says when the removal reaches the remote.
@@ -243,6 +306,8 @@ func (o FolderRemoveOut) Text() string {
 	b.WriteString("✓ removed folder " + o.Folder + " (" + o.ProjectID + ") from " + o.Store)
 	if o.Purged {
 		b.WriteString(" with " + contentsPhrase(o.contents()))
+	} else if o.Leftover > 0 {
+		b.WriteString(" with its " + leftoverPhrase(o.contents()))
 	}
 	b.WriteString("\n")
 	if o.Purged && o.Batch != "" {

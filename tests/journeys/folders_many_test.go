@@ -288,20 +288,23 @@ func TestJourneyFoldersManyStores(t *testing.T) {
 	w.Step("day5/remove-a-folder-with-rows", func() {
 		w.AdvanceDays(1)
 		lee.Lore(parent, "store", "folder", "remove", two.SSHURL(), "client_a", "--yes").Refused(t).
-			Says(t, "3 rows", "1 repo link", "lore move", "lore org unlink", "--purge")
+			Says(t, "2 rows, 1 repo link and 1 bookkeeping row (projects 1)", "lore move --from", "lore org unlink", "--purge --confirm")
 		if len(two.FilesMatching(mainRef, "client_a/_meta.json")) != 1 {
 			t.Fatal("a refused remove changed the store")
 		}
 		// --purge never runs on --yes: it asks for the literal --confirm
-		lee.Lore(parent, "store", "folder", "remove", two.SSHURL(), "client_a", "--purge", "--yes").Refused(t).Says(t, "--confirm", "3 rows")
+		lee.Lore(parent, "store", "folder", "remove", two.SSHURL(), "client_a", "--purge", "--yes").Refused(t).Says(t, "--confirm", "2 rows")
+		// devco:D-1160: rows counts the notes (two); the folder's project
+		// row is bookkeeping (leftover) and goes to the trash with them
 		var out struct {
-			Batch  string `json:"batch"`
-			Purged bool   `json:"purged"`
-			Rows   int    `json:"rows"`
+			Batch    string `json:"batch"`
+			Purged   bool   `json:"purged"`
+			Rows     int    `json:"rows"`
+			Leftover int    `json:"leftover"`
 		}
 		tlJSON(t, lee.Lore(parent, "store", "folder", "remove", two.SSHURL(), "client_a", "--purge", "--confirm", "--json").OK(t), &out)
-		if !out.Purged || out.Rows != 3 || !strings.HasPrefix(out.Batch, "bat_") {
-			t.Fatalf("remove --purge = %+v, want purged, 3 rows and a bat_ id", out)
+		if !out.Purged || out.Rows != 2 || out.Leftover != 1 || !strings.HasPrefix(out.Batch, "bat_") {
+			t.Fatalf("remove --purge = %+v, want purged, 2 rows, 1 leftover and a bat_ id", out)
 		}
 		lee.Lore(parent, "sync").OK(t) // C5: the purge reaches the store with Lee's sync
 		if len(two.FilesMatching(mainRef, "client_a/_meta.json")) != 0 {

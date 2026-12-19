@@ -210,6 +210,10 @@ func writeExec(t testing.TB, p, body string) {
 // gets git-upload-pack / git-receive-pack run on the bare repo under
 // $OWNER_FAKE_HOSTS/github.com, as GitHub would serve it.
 const ownerSSH = `#!/bin/sh
+# OpenSSH's -G (lore's ssh program asks it for the host's config): this
+# config sets ControlPath none, so lore shares no connection and every call
+# reaches the fake as it is
+case " $* " in *" -G "*) echo "controlpath none"; exit 0;; esac
 W="$FAKE_GH_DIR"
 key=""; host=""
 while [ $# -gt 0 ]; do

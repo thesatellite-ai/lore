@@ -255,7 +255,13 @@ func (a *App) doctorCopiedIDs(ctx context.Context, warn func(string)) {
 	if len(found) == 0 {
 		return
 	}
-	warn(string(opslint.CopiedID) + ": " + strconv.Itoa(len(found)) + " row(s) live in two stores (lore store adopt and a copied row file keep ids), so an edit reaches one copy only; list, search and ask show the newest; each with the command that keeps one copy: lore lint --code " + string(opslint.CopiedID))
+	// devco:D-1162: the bulk move per pair of stores, not only the lint
+	// list of one move per row (~5,000 rows after a 0.1.17 adopt)
+	settle := ""
+	if cmds := opslint.CopiedSettles(found); len(cmds) > 0 {
+		settle = "; settle them, each on its newest text (add --dry-run to list them first): " + strings.Join(cmds, "; ")
+	}
+	warn(string(opslint.CopiedID) + ": " + strconv.Itoa(len(found)) + " row(s) live in two stores (lore store adopt and a copied row file keep ids), so an edit reaches one copy only; list, search and ask show the newest" + settle + "; each row with its own command: lore lint --code " + string(opslint.CopiedID))
 }
 
 // doctorStaleFacts counts the rows stating a fact about code whose

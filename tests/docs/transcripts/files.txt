@@ -106,6 +106,7 @@ alice$ ls ~/.lore
 README.md
 cache
 machine.json
+run
 state
 stores
 alice$ head -20 ~/.lore/README.md
@@ -169,6 +170,8 @@ lore's home: ~/.lore
       a repo's cache use record
   machine.json
       this machine's id, kept so it stays the same between runs
+  run
+      the local read server: read.sock, the socket only you can open, and its lock; a lore process that answers read commands (such as lore ask) with its caches already open, started by the first read and gone after 10 minutes without one. ssh-share/ holds lore's ssh program for git and the sockets of the ssh connections it shares, one per git host, each gone 60 s after its last use
   state
       machine-local state: never synced, and not rebuildable
   state/audit

@@ -89,12 +89,19 @@ type Finding struct {
 	// Rows is how many rows a finding without an id counts (unchecked_fact:
 	// the rows whose evidence this repo cannot check, bug hunt H-298).
 	Rows int `json:"rows,omitempty"`
+	// kept is a copied_id finding's store holding the copy lists show
+	// (CopiedSettles pairs it with Store).
+	kept string
 }
 
 // RunOut is the output of lint.run.
 type RunOut struct {
 	Findings []Finding `json:"findings"`
 	Count    int       `json:"count"`
+	// Settle is the bulk move that settles every copied_id finding
+	// between two stores in one run, one per pair (CopiedSettles,
+	// devco:D-1162): thousands of findings, one command.
+	Settle []string `json:"settle,omitempty"`
 }
 
 // Text is the human form.
@@ -115,6 +122,9 @@ func (o RunOut) Text() string {
 		if f.Fix != "" {
 			b.WriteString("  fix: " + f.Fix + "\n")
 		}
+	}
+	for _, c := range o.Settle {
+		b.WriteString("every copied_id between two stores at once (--dry-run lists them first): " + c + "\n")
 	}
 	b.WriteString(strconv.Itoa(o.Count) + " finding(s)\n")
 	return b.String()
@@ -169,7 +179,7 @@ func (o ops) run(ctx context.Context, in RunIn) (RunOut, error) {
 		if out == nil {
 			out = []Finding{}
 		}
-		return RunOut{Findings: out, Count: len(out)}, nil
+		return RunOut{Findings: out, Count: len(out), Settle: CopiedSettles(out)}, nil
 	}
 	var out []Finding
 	out = append(out, refFindings(all)...)
@@ -206,7 +216,7 @@ func (o ops) run(ctx context.Context, in RunIn) (RunOut, error) {
 	if out == nil {
 		out = []Finding{}
 	}
-	return RunOut{Findings: out, Count: len(out)}, nil
+	return RunOut{Findings: out, Count: len(out), Settle: CopiedSettles(out)}, nil
 }
 
 // rows lists every live row of every built-in table in every store.

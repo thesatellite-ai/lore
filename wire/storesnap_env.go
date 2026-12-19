@@ -71,6 +71,7 @@ var snapRunEnv = map[string]bool{
 	"LORE_READ_SERVER":        true, // the read server answers what the App would
 	"LORE_REVIEW_ANSWERS":     true,
 	"LORE_RIDE_ACTIVE":        true,
+	"LORE_SSH_SHARE":          true, // how git reaches a host, not what it fetches (devco:D-1151)
 	"LORE_STORE_MAINT_CHILD":  true,
 	"LORE_SYNC_ALLOW_SECRETS": true,
 	"LORE_SYNC_QUIET":         true,

@@ -59,8 +59,10 @@ const RefreshStampDir = "state/refresh"
 
 // PrivateKeptDir is where, under the lore home, a private render notes
 // what each repo's private store files were made from, so the re-render
-// after a sync that changed none of it reads no row (devco:D-1148,
-// renderhost render_private_kept.go). Slash-separated.
+// after a sync that changed none of it reads no row (devco:D-1148), and
+// what each store folder gave them, so one that changed only some folders
+// reads only those folders' rows (devco:D-1152; renderhost
+// render_private_kept.go). Slash-separated.
 const PrivateKeptDir = "state/private-render"
 
 // homeLayout is the lore home, specific entries first.
@@ -97,7 +99,7 @@ var homeLayout = []homeEntry{
 	{Pattern: RefreshStampDir, Dir: true, Collapse: true, What: "what lore last rendered each repo's .lore/LORE.md from (its .lore files, live refs and render files), so a checkout, pull or rebase that changed none of it renders nothing", ByHand: "safe to delete: the next checkout, pull or rebase renders once", Readme: true},
 	// devco:D-1148: what each repo's private render was made from, for
 	// the re-render after a sync (renderhost render_private_kept.go)
-	{Pattern: PrivateKeptDir, Dir: true, Collapse: true, What: "what lore last made each repo's private context files under render/ from (the stores' state, the settings and the files' hashes), so a sync that changed none of it reads no row to write them again", ByHand: "safe to delete: the next sync renders the private context from the rows once", Readme: true},
+	{Pattern: PrivateKeptDir, Dir: true, Collapse: true, What: "what lore last made each repo's private context files under render/ from (the stores' state, the settings, the files' hashes and each store folder's part), so a sync reads only the rows of the folders that changed to write them again", ByHand: "safe to delete: the next sync renders the private context from the rows once", Readme: true},
 	{Pattern: identity.BindingsDir, Dir: true, Collapse: true, What: "the coding-tool sessions `lore agent start` bound to an agent, one file per session (<tool>-<hash of its session id>.json), so each new shell of that session writes as the agent", ByHand: "deleting one makes that session's next commands yours, via the tool (`lore agent stop` does it cleanly); lore removes one a month old", Readme: true},
 	{Pattern: identity.BindingsDir + "/.bind-*", What: "a half-written agent binding", ByHand: byHandTemp},
 	{Pattern: "state/hook-seen", Dir: true, Collapse: true, What: "the rows already sent to an agent in its current session", ByHand: "safe to delete: the agent gets them again", Readme: true},
@@ -165,7 +167,7 @@ var homeLayout = []homeEntry{
 	{Pattern: "logs", Dir: true, What: "logs", ByHand: "safe to delete", Readme: true},
 	{Pattern: "logs/hooks.log*", What: "errors of agent hooks (`lore context --hook`), which must never print into the agent; capped, one older copy kept", ByHand: "safe to delete", Readme: true},
 	// devco:D-833: the local read server (app/readserver.go)
-	{Pattern: "run", Dir: true, Collapse: true, What: "the local read server: read.sock, the socket only you can open, and its lock; a lore process that answers read commands (such as lore ask) with its caches already open, started by the first read and gone after 10 minutes without one", ByHand: "safe to delete: the server stops and the next read starts it again", Readme: true},
+	{Pattern: "run", Dir: true, Collapse: true, What: "the local read server: read.sock, the socket only you can open, and its lock; a lore process that answers read commands (such as lore ask) with its caches already open, started by the first read and gone after 10 minutes without one. ssh-share/ holds lore's ssh program for git and the sockets of the ssh connections it shares, one per git host, each gone 60 s after its last use", ByHand: "safe to delete: the server stops and the next read starts it again; the next lore command writes ssh-share/ssh again and opens a new ssh connection", Readme: true},
 	{Pattern: "tmp", Dir: true, Collapse: true, What: "scratch space for setup probes; lore removes what it left there after a day, and the folder once it is empty", ByHand: "safe to delete while no lore command runs", Readme: true},
 	{Pattern: "clones", Dir: true, Collapse: true, What: "store clones of lore 0.1.17 (<host>/<owner>/<repo>.git, a bare clone) or of an earlier 0.1.18 build (now under stores/; lore moves them itself)", ByHand: "safe to delete once `lore doctor` reports no unpushed work in it (`lore fix` removes the ones doctor proved safe)"},
 	{Pattern: "clones-v017", Dir: true, Collapse: true, What: "second store clones of an earlier 0.1.18 build (no longer used)", ByHand: "safe to delete"},

@@ -91,7 +91,8 @@ func TestNetworkCallsUseTheStoreRoute(t *testing.T) {
 			if nerr != nil {
 				t.Fatal(nerr)
 			}
-			// fetch + ls-remote (Doctor: ensureClone, fetch, recordFetch)
+			// one fetch (Doctor: ensureClone, fetch, recordFetch): the fetch
+			// brings the HEAD branch, so no ls-remote (devco:D-1149)
 			info := cl.Doctor(ctx, norm, url, []string{"main"})
 			if len(info.Problems) != 0 {
 				t.Fatalf("doctor problems: %v", info.Problems)
@@ -104,7 +105,7 @@ func TestNetworkCallsUseTheStoreRoute(t *testing.T) {
 			if err != nil || !res.Pushed {
 				t.Fatalf("push: res=%+v err=%v", res, err)
 			}
-			want := []string{c.wantHost + " git-upload-pack", c.wantHost + " git-upload-pack", c.wantHost + " git-upload-pack", c.wantHost + " git-receive-pack"}
+			want := []string{c.wantHost + " git-upload-pack", c.wantHost + " git-upload-pack", c.wantHost + " git-receive-pack"}
 			got := readLog(t, log)
 			if strings.Join(got, "\n") != strings.Join(want, "\n") {
 				t.Errorf("ssh calls\n got %q\nwant %q", got, want)
@@ -115,13 +116,13 @@ func TestNetworkCallsUseTheStoreRoute(t *testing.T) {
 					t.Errorf("the router was asked for %q, want the clone's origin %q", u, url)
 				}
 			}
-			if len(asked) != 4 {
-				t.Errorf("router asked %d times, want once per network call (4)", len(asked))
+			if len(asked) != 3 {
+				t.Errorf("router asked %d times, want once per network call (3)", len(asked))
 			}
-			if len(traced) != 4 {
-				t.Fatalf("trace lines %q, want one per network call (4)", traced)
+			if len(traced) != 3 {
+				t.Fatalf("trace lines %q, want one per network call (3)", traced)
 			}
-			for i, sub := range []string{" fetch ", " ls-remote ", " ls-remote --heads ", " push "} {
+			for i, sub := range []string{" fetch ", " ls-remote --heads ", " push "} {
 				if !strings.Contains(traced[i], sub) || !strings.HasSuffix(traced[i], ", remote "+c.wantHost+")") {
 					t.Errorf("trace line %d = %q, want a%sline naming remote %s", i, traced[i], sub, c.wantHost)
 				}

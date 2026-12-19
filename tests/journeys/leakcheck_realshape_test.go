@@ -675,7 +675,7 @@ func jShapeUpgrade(t *testing.T, w *World) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(bin, raw, 0o755); err != nil {
+	if err := jWriteExec(bin, raw, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	w.Bin = bin

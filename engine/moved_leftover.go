@@ -24,6 +24,9 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/model/canon"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -117,15 +120,18 @@ func (e *Engine) hideMoveLeftovers(ctx context.Context, source store.Source, tab
 	}
 	drop := map[int]bool{}
 	loc := e.stores[source].Location
+	var others []store.Source
 	for _, name := range e.lookupStores(table) {
-		if name == source || (loc != "" && e.stores[name].Location == loc) {
+		if name != source && (loc == "" || e.stores[name].Location != loc) {
+			others = append(others, name)
+		}
+	}
+	for k, view := range e.readTableViews(ctx, others, table) {
+		name := others[k]
+		if view.err != nil {
 			continue
 		}
-		other, err := e.readTableView(ctx, name, table) // only looked at: no copy
-		if err != nil {
-			continue
-		}
-		for _, sr := range other {
+		for _, sr := range view.rows {
 			i, ok := byID[sr.ID]
 			if !ok || sr.Deleted || sr.Table != table || drop[i] {
 				continue
@@ -150,5 +156,53 @@ func (e *Engine) hideMoveLeftovers(ctx context.Context, source store.Source, tab
 			out = append(out, r)
 		}
 	}
+	return out
+}
+
+// tableView is one store's readTableView of a table.
+type tableView struct {
+	rows []store.Row
+	err  error
+}
+
+// readTableViewsMax caps the stores readTableViews reads at once.
+const readTableViewsMax = 8
+
+// readTableViews is readTableView of table in each of names, in names'
+// order. Under WithConcurrentReads the stores are read at once (at most
+// the CPUs Go may use, capped at readTableViewsMax), else one after
+// another; the rows are the same either way.
+//
+// Why (devco:D-1156, bug hunt H-415): hideMoveLeftovers reads every other
+// attached store's table on each List, one after another; with the row
+// caches empty (lore sync after an upgrade, emptied caches) each is a read
+// of row files from git, and a list of one folder of shape A's 21 read
+// the other 20 in turn (0.95 s of a lore sync bringing one row). The
+// first reads of a command stay in order (concurrent_reads.go).
+func (e *Engine) readTableViews(ctx context.Context, names []store.Source, table row.Table) []tableView {
+	out := make([]tableView, len(names))
+	workers := min(runtime.GOMAXPROCS(0), readTableViewsMax, len(names))
+	if workers <= 1 || !concurrentReads(ctx) {
+		for i, name := range names {
+			out[i].rows, out[i].err = e.readTableView(ctx, name, table) // only looked at: no copy
+		}
+		return out
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(names) {
+					return
+				}
+				out[i].rows, out[i].err = e.readTableView(ctx, names[i], table) // only looked at: no copy
+			}
+		}()
+	}
+	wg.Wait()
 	return out
 }

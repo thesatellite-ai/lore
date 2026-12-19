@@ -16,7 +16,8 @@ import (
 // at the same time and asks no store for its HEAD branch again once
 // recorded (three calls, all in flight together, not six in a row); a
 // second read within live.fetch_ttl makes no network call at all; lore sync
-// (Always) fetches every store and asks each for its HEAD branch.
+// (Always) fetches every store, and each fetch brings the store's HEAD
+// branch (no ls-remote, devco:D-1149).
 //
 // "At the same time" is proved by overlapRoute (the three fetches are held
 // until all three are in flight), never by how long the read took: a slow
@@ -85,12 +86,12 @@ func TestReadsFetchOnceInParallel(t *testing.T) {
 		t.Errorf("a read within live.fetch_ttl made %d network calls, want 0", n)
 	}
 
-	// lore sync: every store fetched and asked for its HEAD branch
+	// lore sync: every store fetched, its HEAD branch with the fetch
 	g.Always = true
 	if _, err := g.Links(ctx, "prj_01a1a5aca7f57659be7320c5f4b70099", []string{"github.com/agency/app"}); err != nil {
 		t.Fatal(err)
 	}
-	if n := calls.Swap(0); n != 6 {
-		t.Errorf("lore sync made %d network calls, want 6 (a fetch and an ls-remote per store)", n)
+	if n := calls.Swap(0); n != 3 {
+		t.Errorf("lore sync made %d network calls, want 3 (one fetch per store, the HEAD branch with it)", n)
 	}
 }

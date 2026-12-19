@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
+	"github.com/thesatellite-ai/lore/internal/testenv/hermetic"
 )
 
 // envGuardedHome marks a process whose HOME GuardHome already replaced: a
@@ -38,15 +39,6 @@ const envGuardedHome = "LORE_TEST_GUARDED_HOME"
 // loreHomeDir is the lore home's folder name under HOME.
 const loreHomeDir = ".lore"
 
-// xdgVars are the XDG base folders lore, git and the Go standard library
-// read below HOME when they are set (git's config, os.UserConfigDir,
-// os.UserCacheDir).
-var xdgVars = []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"}
-
-// goCacheVars are the Go tool's folders that default to places under HOME:
-// a TestMain that builds lore (go build) keeps using the person's caches.
-var goCacheVars = []string{"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"}
-
 // GuardHome points the whole test process at a canary home (see the file
 // comment) and returns finish, which removes it and turns code into 1
 // when a lore run made a lore home there. Call it first thing in a
@@ -55,7 +47,7 @@ func GuardHome(prefix string) (finish func(code int) int) {
 	if os.Getenv(envGuardedHome) != "" {
 		return func(code int) int { return code }
 	}
-	pinGoCaches()
+	hermetic.PinGoCaches()
 	gitconfig := canaryGitConfig()
 	canary, err := os.MkdirTemp("", prefix+"home-")
 	if err != nil {
@@ -68,7 +60,7 @@ func GuardHome(prefix string) (finish func(code int) int) {
 	for _, k := range HomeVars {
 		_ = os.Setenv(k, canary)
 	}
-	for _, k := range xdgVars {
+	for _, k := range hermetic.XDGBase {
 		_ = os.Setenv(k, filepath.Join(canary, ".xdg", strings.ToLower(strings.TrimPrefix(k, "XDG_"))))
 	}
 	_ = os.Unsetenv("LORE_HOME")
@@ -136,31 +128,4 @@ func canaryGitConfig() string {
 	}
 	b.WriteString(GitConfigQuiet)
 	return b.String()
-}
-
-// pinGoCaches sets each Go cache variable that is unset to the folder the
-// Go tool uses now, read before HOME moves.
-func pinGoCaches() {
-	home, _ := os.UserHomeDir()
-	cache, _ := os.UserCacheDir()
-	config, _ := os.UserConfigDir()
-	gopath := os.Getenv("GOPATH")
-	if gopath == "" && home != "" {
-		gopath = filepath.Join(home, "go")
-	}
-	defaults := map[string]string{"GOPATH": gopath}
-	if cache != "" {
-		defaults["GOCACHE"] = filepath.Join(cache, "go-build")
-	}
-	if config != "" {
-		defaults["GOENV"] = filepath.Join(config, "go", "env")
-	}
-	if gopath != "" {
-		defaults["GOMODCACHE"] = filepath.Join(strings.Split(gopath, string(os.PathListSeparator))[0], "pkg", "mod")
-	}
-	for _, k := range goCacheVars {
-		if os.Getenv(k) == "" && defaults[k] != "" {
-			_ = os.Setenv(k, defaults[k])
-		}
-	}
 }

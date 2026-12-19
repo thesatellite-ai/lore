@@ -32,6 +32,31 @@ func TestFolderRemoveWords(t *testing.T) {
 	if links := (FolderContents{Links: 1}); links.Empty() || !strings.Contains(notEmptyErr(links).Error(), "1 repo link") {
 		t.Errorf("a folder with only a link must be refused naming it: %v", notEmptyErr(links))
 	}
+	// devco:D-1160 (hunt H-421): a folder `lore move --from` emptied holds
+	// only bookkeeping rows; it is empty (no --purge), the question names
+	// them, and the refusal of a folder with notes prints a move that
+	// takes them all and a purge that runs as printed (with --confirm)
+	left := FolderContents{Store: "me", Folder: "feeds", ProjectID: "prj_3", Push: "manual"}
+	left.AddLeftover("secret_allows")
+	left.AddLeftover("projects")
+	left.AddLeftover("secret_allows")
+	if !left.Empty() {
+		t.Fatalf("bookkeeping rows alone must not need --purge: %+v", left)
+	}
+	if q := removeQuestion(left); !strings.Contains(q, "holds no note, only 3 bookkeeping rows (projects 1, secret_allows 2)") || !strings.Contains(q, "git history keeps them") {
+		t.Errorf("leftover question %q", q)
+	}
+	if text := RemovedOut(left).Text(); !strings.Contains(text, "with its 3 bookkeeping rows") || strings.Contains(text, "trash") {
+		t.Errorf("leftover result %q", text)
+	}
+	mixed := FolderContents{Store: "acme", Folder: "client_a", Rows: 2, Links: 1}
+	mixed.AddLeftover("projects")
+	if msg := notEmptyErr(mixed).Error(); !strings.Contains(msg, "holds 2 rows, 1 repo link and 1 bookkeeping row (projects 1);") {
+		t.Errorf("refusal of notes, a link and the project row: %q", msg)
+	}
+	if hint := notEmptyErr(c).(*errs.Error).Hint; !strings.Contains(hint, "lore move --from acme/client_a --to <store>") || !strings.Contains(hint, "--purge --confirm`") {
+		t.Errorf("hint %q: the move takes every note and the purge runs as printed", hint)
+	}
 	out := RemovedOut(c)
 	out.Batch, out.Note = "bat_1", "committed here"
 	text := out.Text()

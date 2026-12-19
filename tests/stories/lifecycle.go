@@ -139,7 +139,7 @@ var lcSteps = map[string]lcStep{
 		},
 	},
 	"rows": {
-		Name: "rows", Doc: "a tagged task, a tagged memory and a rule, written with no --to",
+		Name: "rows", Doc: "a tagged task, a tagged memory, a rule and a note answered --not-a-secret, written with no --to",
 		Ready: func(m lcModel) bool { return m.writable() && !m.done["rows"] },
 		Apply: func(m *lcModel) {
 			if !m.linked {
@@ -448,6 +448,7 @@ type lcState struct {
 	rows                                   []*lcRow
 	layerRow                               string   // the memory the branch step wrote on lcBranch (D-1098)
 	agentRows                              []string // the rows Bob's agent wrote (D-1114)
+	approved                               *lcRow   // the note answered --not-a-secret (devco:D-1161)
 }
 
 // lcBranch is the code branch the branch step writes on (D-1098).
@@ -580,6 +581,29 @@ func (w *lcWorld) rows(n int) {
 	w.lore("commit", "show", "--id", "HEAD").OK(t).Says(t, task.ID)
 	w.add([]string{"memory", "add", "--body", tp.fact, "--tag", tp.tag}, tp.fact, tp.query)
 	w.add([]string{"rule", "add", "--body", "every " + tp.tag + " change needs a test (batch " + fmt.Sprint(n) + ")"}, "", "")
+	if n == 1 {
+		// devco:D-1161 (H-422): a note whose key-shaped test value is answered
+		// --not-a-secret; its secret_allows rows must live where it lives
+		// after every later step (a move took the note and left them behind)
+		w.st.approved = w.add([]string{"memory", "add", "--body", "the staging webhook key is " + lcTestKey,
+			"--not-a-secret", "--reason", "a made-up fixture", "--yes"}, "", "")
+	}
+}
+
+// lcTestKey is a key-shaped test value, put together at run time so no
+// scanner flags this file.
+var lcTestKey = "sk_live_" + strings.ToUpper("4f9a2c7e1b8d3a6f"+"5c0e9b2d7a4f1c8e")
+
+// allowsFollow fails when the approved note lives in the linked folder but
+// its allow entries do not (devco:D-1161): a move left them in the repo.
+func (w *lcWorld) allowsFollow(tb testing.TB) {
+	a := w.st.approved
+	if a == nil || !a.InStore {
+		return
+	}
+	if r := w.lore("secrets", "allow", "list", "--store", lcFolder); !strings.Contains(r.Out(), a.ID) {
+		w.fail(tb, a.ID+" lives in "+lcFolder+" but its secret allows do not: they stayed where it was written", r)
+	}
 }
 
 // old lays down a lore 0.1.17 project with a tag on its first task (the
@@ -1249,6 +1273,7 @@ func (w *lcWorld) check() {
 		w.fail(tb, "lore doctor finds store rows in this linked repo's .lore/data: a step copied the store's rows into the repo (devco:D-1120)", d)
 	}
 	w.rowsReadable(tb, w.alice, w.app, false)
+	w.allowsFollow(tb)
 	if synced.Code == 0 && w.st.linked {
 		for _, r := range w.st.rows {
 			if r.InStore && len(w.store.FilesMatching("main", r.ID)) == 0 {

@@ -40,6 +40,7 @@ import (
 	"github.com/thesatellite-ai/lore/logic/trash"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
+	opsrow "github.com/thesatellite-ai/lore/ops/row"
 	opsstores "github.com/thesatellite-ai/lore/ops/stores"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
@@ -128,10 +129,14 @@ func (a *App) FolderContents(ctx context.Context, name, folderName string) (opss
 		if cerr != nil {
 			return opsstores.FolderContents{}, cerr
 		}
-		if live {
+		switch {
+		case live && !opsrow.MovesInBulk(r.Table):
+			// the folder's own bookkeeping: no note, goes with the folder
+			// (devco:D-1160); a purge still trashes it with the notes
+			c.AddLeftover(r.Table.String())
+		case live:
 			c.Rows++
-		}
-		if trashed {
+		case trashed:
 			c.Trashed++
 		}
 	}
@@ -218,7 +223,9 @@ func (a *App) RemoveFolder(ctx context.Context, in opsstores.FolderRemoveIn, c o
 		return opsstores.FolderRemoveOut{}, err
 	}
 	out := opsstores.RemovedOut(c)
-	if c.Rows > 0 {
+	// a purge trashes every live row, bookkeeping too (its row files stay
+	// for `lore trash restore`); an empty folder's bookkeeping goes with it
+	if c.Rows > 0 || (!c.Empty() && c.Leftover > 0) {
 		reason := strings.TrimSpace(in.Reason)
 		if reason == "" {
 			reason = folderRemoveReason

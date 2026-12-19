@@ -128,10 +128,10 @@ func TestFolderRemoveWithRows(t *testing.T) {
 
 	_, err = removeFolder(t, a, `{"store":"team","folder":"client_a"}`, true)
 	var e *errs.Error
-	if !errors.As(err, &e) || e.Code != errs.Refused || !strings.Contains(e.Message, "1 row and 1 repo link") {
-		t.Fatalf("remove a folder with rows: %v, want E_REFUSED naming 1 row and 1 repo link", err)
+	if !errors.As(err, &e) || e.Code != errs.Refused || !strings.Contains(e.Message, "1 repo link and 1 bookkeeping row (projects 1)") {
+		t.Fatalf("remove a folder with a link: %v, want E_REFUSED naming 1 repo link and its project row (devco:D-1160: bookkeeping, no note)", err)
 	}
-	for _, want := range []string{"lore move", "lore org unlink", "--purge"} {
+	for _, want := range []string{"lore org unlink", "--purge --confirm"} {
 		if !strings.Contains(e.Hint, want) {
 			t.Errorf("hint %q lacks %q", e.Hint, want)
 		}
@@ -149,7 +149,7 @@ func TestFolderRemoveWithRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !out.Purged || out.Rows != 1 || out.Links != 1 || !strings.HasPrefix(out.Batch, "bat_") {
+	if !out.Purged || out.Rows != 0 || out.Leftover != 1 || out.Links != 1 || !strings.HasPrefix(out.Batch, "bat_") {
 		t.Fatalf("remove --purge = %+v", out)
 	}
 	if _, serr := os.Stat(meta); !errors.Is(serr, os.ErrNotExist) {

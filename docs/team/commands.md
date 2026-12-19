@@ -708,6 +708,7 @@ Examples:
   lore move --from notes/old --to notes/new --dry-run
 
 Flags:
+      --copied                   with --from: only the rows --to holds a live copy of (lint's copied_id: same id, lore store adopt and copied row files keep ids); each keeps its newest text, in --to
       --drop-internal            into a client repo: remove the row's internal metadata values instead of refusing
       --dry-run                  with --from: list what would move, write nothing
       --from string              bulk move: every row of this store or folder (<store>[/<folder>], repo or me), in one commit at --to and one at --from

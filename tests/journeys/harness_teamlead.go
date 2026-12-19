@@ -73,7 +73,7 @@ func tlGitHub(t *testing.T, w *World, m *Machine, login string) {
 		t.Fatal(err)
 	}
 	for name, body := range map[string]string{"gh": tlGHScript, "ssh": tlSSHScript} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+		if err := jWriteExec(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
