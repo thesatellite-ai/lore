@@ -618,20 +618,51 @@ func (s *rosterState) hasAdmin() bool {
 	return s.periodIdx().anyAdmin
 }
 
-// actorOf is the actor id whose stable key or email contact is email.
+// actorOf is the actor id whose stable key, earlier key or email contact
+// is email. When several actors name the email (one person's duplicate
+// rows, devco:D-1165), it is the one with an open admin stint, else one
+// not marked as left, else the first: by key before by contact, then in
+// path order. Why (bug hunt H-426): the first row in path order won, so
+// an admin whose duplicate (marked left, still naming their email) sorted
+// first was judged as that duplicate: `lore actor merge` of the duplicate
+// into the admin, and every later roster change the admin made, was held
+// as "written … after they were marked as left" and the store could not
+// be pushed from their machine. Preferring the live admin grants no one
+// more: each candidate's claim to the email was accepted by the roster,
+// and a left actor has no open stint, so it is never an admin here.
 func (s *rosterState) actorOf(email string) string {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return ""
 	}
 	x := s.actorIdx()
-	if ids := x.byEmail[email]; len(ids) > 0 { // stable key or an earlier one (devco:D-1087)
-		return ids[0]
+	var cands []string // stable key or an earlier one (devco:D-1087), then contacts
+	for _, ids := range [][]string{x.byEmail[email], x.byContact[email]} {
+		for _, id := range ids {
+			if !slices.Contains(cands, id) {
+				cands = append(cands, id)
+			}
+		}
 	}
-	if ids := x.byContact[email]; len(ids) > 0 {
-		return ids[0]
+	if len(cands) < 2 { // one actor (its key and its own contact): nothing to choose, no table read (D-1116)
+		if len(cands) == 1 {
+			return cands[0]
+		}
+		return ""
 	}
-	return ""
+	live := ""
+	for _, id := range cands {
+		if s.isAdmin(id) && !s.left(id) {
+			return id
+		}
+		if live == "" && !s.left(id) {
+			live = id
+		}
+	}
+	if live != "" {
+		return live
+	}
+	return cands[0]
 }
 
 // isAdmin reports whether actor has an open admin stint.

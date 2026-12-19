@@ -45,20 +45,46 @@ func refPeriod(s *rosterState, ok func(rosterDoc) bool) bool {
 	return slices.ContainsFunc(refTable(s, schema.TableActorPeriods), ok)
 }
 
+// refActorOf is every actor the email names (keys in path order, then
+// contacts in path order), then the live admin among them, else one not
+// left, else the first (devco:D-1165).
 func refActorOf(s *rosterState, email string) string {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return ""
 	}
+	var cands []string
 	for _, d := range refTable(s, schema.TableActors) {
-		if slices.Contains(d.humanEmails(), email) {
-			return d.ID
+		if slices.Contains(d.humanEmails(), email) && !slices.Contains(cands, d.ID) {
+			cands = append(cands, d.ID)
 		}
 	}
 	for _, d := range refTable(s, schema.TableActorContacts) {
-		if strings.EqualFold(d.ValueNorm, email) && d.ActorID != "" {
-			return d.ActorID
+		if strings.EqualFold(d.ValueNorm, email) && d.ActorID != "" && !slices.Contains(cands, d.ActorID) {
+			cands = append(cands, d.ActorID)
 		}
+	}
+	left := func(a string) bool {
+		if slices.ContainsFunc(refTable(s, schema.TableActors), func(d rosterDoc) bool { return d.ID == a && d.Status == schema.ActorStatusLeft }) {
+			return true
+		}
+		return refPeriod(s, func(d rosterDoc) bool { return d.ActorID == a }) && !refPeriod(s, func(d rosterDoc) bool { return d.ActorID == a && d.EndedOn == "" })
+	}
+	admin := func(a string) bool {
+		return refPeriod(s, func(d rosterDoc) bool { return d.ActorID == a && d.EndedOn == "" && d.OrgRole == orgRoleAdmin })
+	}
+	for _, a := range cands {
+		if admin(a) && !left(a) {
+			return a
+		}
+	}
+	for _, a := range cands {
+		if !left(a) {
+			return a
+		}
+	}
+	if len(cands) > 0 {
+		return cands[0]
 	}
 	return ""
 }
