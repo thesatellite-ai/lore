@@ -64,9 +64,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
@@ -600,22 +603,38 @@ func (h *Host) planPrivate(ctx context.Context, root string) (*privatePlan, erro
 	}
 
 	var imports []string
-	var ex *privateExpander
 	p.parts = map[store.Source]privateSourceRows{}
+	// devco:D-1156: every source not kept is listed at once with the
+	// others (listPrivateSources), then the files are built in order
+	var unread []store.Source
+	for _, s := range internal {
+		for _, src := range s.sources {
+			if _, ok := reuse[src]; !ok && !slices.Contains(unread, src) {
+				unread = append(unread, src)
+			}
+		}
+	}
+	listed := map[store.Source]privateSourceRows{}
+	if len(unread) > 0 {
+		ex, err := h.newPrivateExpander(ctx)
+		if err != nil {
+			return nil, err
+		}
+		parts, err := h.listPrivateSources(ctx, ex, unread)
+		if err != nil {
+			return nil, err
+		}
+		for i, src := range unread {
+			listed[src] = parts[i]
+		}
+	}
 	bodies := make([]privateBody, 0, len(internal))
 	for _, s := range internal {
 		parts := make([]privateSourceRows, 0, len(s.sources))
 		for _, src := range s.sources {
 			part, ok := reuse[src]
 			if !ok {
-				if ex == nil {
-					if ex, err = h.newPrivateExpander(ctx); err != nil {
-						return nil, err
-					}
-				}
-				if part, err = h.listPrivateSource(ctx, ex, src); err != nil {
-					return nil, err
-				}
+				part = listed[src]
 				if rec := privateReuseOf(ctx); rec != nil {
 					rec.read++
 				}
@@ -1013,58 +1032,139 @@ func privatePinCandidate(t row.Table, r row.Row) bool {
 	return false
 }
 
-// listPrivateSource lists what source src gives a store file: every live
-// row of the private tables, expanded (ex), as privateSourceRows.
-func (h *Host) listPrivateSource(ctx context.Context, ex *privateExpander, src store.Source) (privateSourceRows, error) {
-	out := privateSourceRows{notes: map[row.Table][]privateNote{}, pins: map[row.Table][]row.Row{}}
-	mk := newRenderMetaKeys(h.app) // MQ13: internal values show here, sensitive never
-	refs := ex.refs
-	for _, t := range privateTables {
-		rows, err := h.app.List(ctx, src, t.table)
-		if err != nil {
-			return privateSourceRows{}, err
+// privateListWorkers bounds the (source, table) lists one private render
+// runs at once: the CPUs Go may use, at most privateListMax.
+func privateListWorkers() int { return max(1, min(runtime.GOMAXPROCS(0), privateListMax)) }
+
+// privateListMax caps privateListWorkers: past a few, the lists wait on
+// each other's reads of one store clone more than they gain.
+const privateListMax = 8
+
+// privateTableRows is what one private table of one source gives a store
+// file (a piece of privateSourceRows).
+type privateTableRows struct {
+	origins []string
+	notes   []privateNote
+	pins    []row.Row
+	refs    bool
+}
+
+// listPrivateSources lists what each source of srcs gives a store file
+// (every live row of the private tables, expanded by ex), in srcs' order:
+// each (source, table) list runs at once with the others, at
+// most privateListWorkers at a time, and is put back in source and table
+// order, so the parts (and every file made from them) are the ones a list
+// of one source and table after another gives. The first error in that
+// order is returned.
+//
+// Why (devco:D-1156, bug hunt H-415): a private render with nothing kept
+// (lore's first sync after an upgrade, a new checkout, emptied caches)
+// listed shape A's 21 sources × 6 tables one after another, each a read
+// and decode of row files from git: 1.3 s of a 2.1 s lore sync on the
+// build server and most of the 12.7 s the laptop canary of v0.1.101 took.
+func (h *Host) listPrivateSources(ctx context.Context, ex *privateExpander, srcs []store.Source) ([]privateSourceRows, error) {
+	type unit struct {
+		rows privateTableRows
+		err  error
+	}
+	nt := len(privateTables)
+	units := make([]unit, len(srcs)*nt)
+	if len(units) > 1 && privateListWorkers() > 1 {
+		// each store's first read (its fetch and merge, when due) in the
+		// stores' order, then the reads at once (engine concurrent_reads.go)
+		if err := h.app.PrepareReads(ctx); err != nil {
+			return nil, err
 		}
-		for _, r := range rows {
-			if r.Deleted || renderField(r, renderFieldArchivedAt) != "" {
-				continue
-			}
-			if t.table == schema.TableTasks {
-				if st := renderField(r, privateFieldStatus); st == privateTaskDone || st == privateTaskCancelled {
+		ctx = engine.WithConcurrentReads(ctx)
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(privateListWorkers(), len(units)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(units) {
+					return
+				}
+				if ctx.Err() != nil {
+					units[i].err = ctx.Err()
 					continue
 				}
+				units[i].rows, units[i].err = h.listPrivateTable(ctx, ex, srcs[i/nt], privateTables[i%nt].table)
 			}
-			er, err := ex.row(r)
-			if err != nil {
-				return privateSourceRows{}, err
-			}
-			out.origins = append(out.origins, renderRow{source: src, Row: r}.origin())
-			if privatePinCandidate(t.table, er) {
-				out.pins[t.table] = append(out.pins[t.table], er)
-			}
-			mark := ""
-			if sev := renderField(er, renderFieldSeverity); sev != "" {
-				mark = " [" + sev + "]"
-			}
-			if ml := mk.line(ctx, er, true); ml != "" {
-				mark += " (" + ml + ")"
-			}
-			out.notes[t.table] = append(out.notes[t.table], privateNote{id: er.ID.String(), line: fmt.Sprintf("- %s%s `%s`\n", oneLine(privateRowText(er)), mark, er.ID)})
-		}
+		}()
 	}
-	out.refs = ex.refs != refs
+	wg.Wait()
+	out := make([]privateSourceRows, len(srcs))
+	for si := range srcs {
+		part := privateSourceRows{notes: map[row.Table][]privateNote{}, pins: map[row.Table][]row.Row{}}
+		for ti, t := range privateTables {
+			u := units[si*nt+ti]
+			if u.err != nil {
+				return nil, u.err
+			}
+			part.origins = append(part.origins, u.rows.origins...)
+			if len(u.rows.notes) > 0 {
+				part.notes[t.table] = u.rows.notes
+			}
+			if len(u.rows.pins) > 0 {
+				part.pins[t.table] = u.rows.pins
+			}
+			part.refs = part.refs || u.rows.refs
+		}
+		out[si] = part
+	}
+	return out, nil
+}
+
+// listPrivateTable is what table of source src gives a store file: every
+// live row, expanded (ex). Lists of other sources and tables may run at
+// the same time (listPrivateSources).
+func (h *Host) listPrivateTable(ctx context.Context, ex *privateExpander, src store.Source, table row.Table) (privateTableRows, error) {
+	var out privateTableRows
+	mk := newRenderMetaKeys(h.app) // MQ13: internal values show here, sensitive never
+	rows, err := h.app.List(ctx, src, table)
+	if err != nil {
+		return privateTableRows{}, err
+	}
+	for _, r := range rows {
+		if r.Deleted || renderField(r, renderFieldArchivedAt) != "" {
+			continue
+		}
+		if table == schema.TableTasks {
+			if st := renderField(r, privateFieldStatus); st == privateTaskDone || st == privateTaskCancelled {
+				continue
+			}
+		}
+		er, expanded, err := ex.row(r)
+		if err != nil {
+			return privateTableRows{}, err
+		}
+		out.refs = out.refs || expanded
+		out.origins = append(out.origins, renderRow{source: src, Row: r}.origin())
+		if privatePinCandidate(table, er) {
+			out.pins = append(out.pins, er)
+		}
+		mark := ""
+		if sev := renderField(er, renderFieldSeverity); sev != "" {
+			mark = " [" + sev + "]"
+		}
+		if ml := mk.line(ctx, er, true); ml != "" {
+			mark += " (" + ml + ")"
+		}
+		out.notes = append(out.notes, privateNote{id: er.ID.String(), line: fmt.Sprintf("- %s%s `%s`\n", oneLine(privateRowText(er)), mark, er.ID)})
+	}
 	return out, nil
 }
 
 // buildPrivateStoreRows is buildPrivateStore over every source of s
 // listed from its rows now (a render that keeps nothing).
 func (h *Host) buildPrivateStoreRows(ctx context.Context, ex *privateExpander, head string, s privateStore) (privateBody, error) {
-	parts := make([]privateSourceRows, 0, len(s.sources))
-	for _, src := range s.sources {
-		part, err := h.listPrivateSource(ctx, ex, src)
-		if err != nil {
-			return privateBody{}, err
-		}
-		parts = append(parts, part)
+	parts, err := h.listPrivateSources(ctx, ex, s.sources)
+	if err != nil {
+		return privateBody{}, err
 	}
 	return h.buildPrivateStore(ctx, head, s, parts), nil
 }
@@ -1421,9 +1521,9 @@ var privateExpandFields = []string{renderFieldTitle, renderFieldBody, privateFie
 // Private point).
 type privateExpander struct {
 	opt refpoint.Options
-	// refs counts the row fields that held a reference: a store file
-	// built with one depends on rows of other stores (devco:D-1152).
-	refs int
+	// mu runs one expansion at a time: the lists of a render run at once
+	// (listPrivateSources), and few rows hold a reference.
+	mu sync.Mutex
 	// keys is the registry's sensitive flag by key id (METADATA 3.20: a
 	// ${meta:…} value is masked when its entry OR the registry says so)
 	keys refpoint.KeyFlags
@@ -1456,20 +1556,24 @@ func (h *Host) newPrivateExpander(ctx context.Context) (*privateExpander, error)
 }
 
 // row returns r with its printed text fields expanded (a copy; the row
-// file keeps its references, SQ3). A scanner hit refuses (13.2).
-func (e *privateExpander) row(r row.Row) (row.Row, error) {
+// file keeps its references, SQ3); expanded reports a field that held a
+// reference: a store file built with one depends on rows of other stores
+// (devco:D-1152). A scanner hit refuses (13.2). Safe to call at once.
+func (e *privateExpander) row(r row.Row) (_ row.Row, expanded bool, _ error) {
 	var out map[string]value.Value
 	for _, f := range privateExpandFields {
 		txt := renderField(r, f)
 		if txt == "" || len(refs.References(txt)) == 0 {
 			continue
 		}
-		e.refs++
+		expanded = true
 		opt := e.opt
 		opt.Meta = refpoint.MetaOfWith(r, e.keys) // ${meta:…}: the row's own metadata (OV13a), registry-masked (3.20)
+		e.mu.Lock()
 		res, err := refpoint.Expand(opt, r.ID.String()+" "+f, txt)
+		e.mu.Unlock()
 		if err != nil {
-			return r, err
+			return r, expanded, err
 		}
 		if out == nil {
 			out = make(map[string]value.Value, len(r.Fields))
@@ -1477,12 +1581,12 @@ func (e *privateExpander) row(r row.Row) (row.Row, error) {
 		}
 		tv, err := value.TextOf(res.Text)
 		if err != nil {
-			return r, err
+			return r, expanded, err
 		}
 		out[f] = tv
 	}
 	if out != nil {
 		r.Fields = out
 	}
-	return r, nil
+	return r, expanded, nil
 }

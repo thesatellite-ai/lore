@@ -269,6 +269,19 @@ func (a *App) List(ctx context.Context, source store.Source, table row.Table) ([
 	return eng.List(ctx, source, table)
 }
 
+// PrepareReads opens the stores as List does and prepares each one's
+// read in the stores' order (engine.PrepareReads: a store's fetch and
+// merge, when due), so the reads after it may run at once under
+// engine.WithConcurrentReads (devco:D-1156).
+func (a *App) PrepareReads(ctx context.Context) error {
+	eng, err := a.hookRowsEngine(ctx)
+	if err != nil {
+		return err
+	}
+	eng.PrepareReads(ctx)
+	return nil
+}
+
 // RowNames names the row files of the store source without reading a row
 // (engine RowNames); ok false when they cannot be named here, and the
 // caller lists the rows (lint's copied_id, devco:D-1014).

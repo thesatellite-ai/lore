@@ -158,10 +158,11 @@ type storePush struct {
 }
 
 var (
-	_ store.Backend      = (*storePush)(nil)
-	_ Unwrapper          = (*storePush)(nil)
-	_ store.AuditJournal = (*storePush)(nil)
-	_ engine.Purger      = (*storePush)(nil)
+	_ store.Backend       = (*storePush)(nil)
+	_ Unwrapper           = (*storePush)(nil)
+	_ store.AuditJournal  = (*storePush)(nil)
+	_ engine.Purger       = (*storePush)(nil)
+	_ engine.ReadPreparer = (*storePush)(nil)
 )
 
 // settings are the resolved org's live.autopush and live.fetch_ttl.
@@ -738,6 +739,12 @@ func (b *storePush) Write(ctx context.Context, changes []store.Change) error {
 	b.pushAfterWrite(ctx)
 	return nil
 }
+
+// PrepareRead implements engine.ReadPreparer: the refresh the store's
+// first read of the command makes (its fetch and merge, when due), now.
+// After it, a read of the command's request only reads the fields refresh
+// set, so reads of the store may run at once (devco:D-1156).
+func (b *storePush) PrepareRead(ctx context.Context) { b.refresh(ctx) }
 
 // Read implements store.Backend.
 func (b *storePush) Read(ctx context.Context, cursor store.Cursor) ([]store.Row, store.Cursor, error) {
