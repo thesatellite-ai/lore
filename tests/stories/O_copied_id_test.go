@@ -105,6 +105,18 @@ func TestStoryOCopiedIDShowsTheNewestCopy(t *testing.T) {
 		oCheck(t, "D-1141/doctor-after-sql", copied() == warm, "doctor after lore sql built the cache differs from\n%s", warm)
 	})
 
+	// devco:D-1162 (hunt H-423): doctor and lint name one bulk move per
+	// pair of stores, which settles every copy on its newest text (here
+	// the repo's edit), and its dry run says so; nothing is written
+	s.Step("D-1162/doctor-names-the-bulk-settle", func() {
+		settle := "lore row move --from repo --to notes/" + folder + " --copied --yes"
+		ada.Lore(bc.Dir, "doctor").Says(t, settle)
+		ada.Lore(bc.Dir, "lint", "--code", "copied_id").OK(t).Says(t, settle)
+		ada.Lore(bc.Dir, "row", "move", "--from", "repo", "--to", "notes/"+folder, "--copied", "--dry-run").OK(t).
+			Says(t, "would settle 1 row(s) live in both repo and notes/"+folder, "(1 newer in repo: their text would replace the older copy)", id)
+		ada.Lore(bc.Dir, "show", "--id", id, "--store", "notes/"+folder).OK(t).Says(t, "ten minutes")
+	})
+
 	s.Step("D-934/a-move-never-keeps-the-stale-copy", func() {
 		ada.Lore(bc.Dir, "row", "move", "--from", "repo", "--where", "id="+id, "--to", "notes/"+folder, "--yes").
 			Refused(t, "E_REFUSED", "the copy in repo is newer", "nothing moved",

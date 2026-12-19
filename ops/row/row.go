@@ -393,6 +393,10 @@ type MoveOut struct {
 	// Carried is the folder a bulk move carried into another store of its
 	// org under its own name (devco D-992; with DryRun, would carry).
 	Carried FolderCarry `json:"carried,omitzero"`
+	// NewerKept is how many rows of a --copied move (devco:D-1162) were
+	// newer in --from: their text replaced the older copy in --to (with
+	// DryRun, would replace).
+	NewerKept int `json:"newer_kept,omitempty"`
 	// next is the bulk move's printed next step (the run of a dry run).
 	next string
 	// place is the one-row move's full --to (a linked folder as
@@ -401,6 +405,9 @@ type MoveOut struct {
 	place string
 	// setup is the " --setup <name>" the printed commands carry ("" none).
 	setup string
+	// copiedOnly is a bulk move's --copied (devco:D-1162): the text says
+	// "settled", not "moved".
+	copiedOnly bool
 }
 
 // Text is the human form of a move.

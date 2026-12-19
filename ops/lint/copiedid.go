@@ -24,6 +24,7 @@ import (
 	"context"
 	"hash/maphash"
 	"slices"
+	"strings"
 
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -192,7 +193,7 @@ func copiedIDs(all map[row.Table][]sourced) []Finding {
 					continue
 				}
 				id := s.r.ID.String()
-				out = append(out, Finding{Code: CopiedID, ID: id, Store: string(s.src),
+				out = append(out, Finding{Code: CopiedID, ID: id, Store: string(s.src), kept: string(kept.src),
 					Message: id + " is live in " + string(kept.src) + " and " + string(s.src) + ": two copies of one row (lore store adopt and a copied row file keep ids); list, search and ask show the newest copy, in " + string(kept.src) + ", and an edit reaches one copy only; compare them with lore show --id " + id + " --store " + string(kept.src) + " and lore show --id " + id + " --store " + string(s.src),
 					Fix:     "keep the copy in " + string(kept.src) + ": lore row move --from " + string(s.src) + " --where id=" + id + " --to " + string(kept.src) + " --yes (a tombstone replaces the copy in " + string(s.src) + "; lore show --id " + id + " --store " + string(s.src) + " shows its text first)"})
 			}
@@ -269,4 +270,45 @@ func staleCopies(rows []sourced) map[store.Source]map[string]bool {
 		}
 	}
 	return stale
+}
+
+// CopiedSettles is, for each pair of stores the copied_id findings of
+// found name, the one bulk move that settles all of them: every copy of
+// one store that the other holds too keeps one copy, its newest text, in
+// the other (`lore row move --copied`, engine KeepNewer). The rows go
+// from the repo into a store (where lore store adopt meant them to be),
+// else from the store holding most of the stale copies into the other.
+// Why (devco:D-1162, bug hunt H-423): moving a repo's 0.1.17 notes into a
+// personal store left ~5,000 copies, and doctor and lint named one
+// `lore row move --where id=…` per row, seconds each.
+func CopiedSettles(found []Finding) []string {
+	type pair struct{ a, b string } // a < b
+	stale := map[pair]map[string]int{}
+	for _, f := range found {
+		if f.Code != CopiedID || f.kept == "" || f.Store == "" {
+			continue
+		}
+		p := pair{f.Store, f.kept}
+		if p.b < p.a {
+			p = pair{p.b, p.a}
+		}
+		if stale[p] == nil {
+			stale[p] = map[string]int{}
+		}
+		stale[p][f.Store]++
+	}
+	var out []string
+	for p, n := range stale {
+		from, to := p.a, p.b
+		switch {
+		case to == string(store.SourceRepo):
+			from, to = to, from
+		case from == string(store.SourceRepo):
+		case n[to] > n[from]:
+			from, to = to, from
+		}
+		out = append(out, "lore row move --from "+from+" --to "+to+" --copied --yes")
+	}
+	slices.SortFunc(out, strings.Compare)
+	return out
 }

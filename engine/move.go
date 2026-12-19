@@ -98,6 +98,13 @@ type MoveOptions struct {
 	// guard judges every batch, so the preview refuses whatever the real
 	// run refuses, then nothing is written. One-row moves ignore it.
 	Plan bool
+	// KeepNewer is a bulk move's --copied (devco:D-1162, bug hunt H-423):
+	// where to already holds a live copy of the row (same id, lore store
+	// adopt and copied row files keep ids) and the moving copy is newer,
+	// its text replaces the copy in to instead of the move being refused
+	// (refuseOlderTarget), so every pair settles on its newest text in to.
+	// An older or equal moving copy only leaves its tombstone, as without it.
+	KeepNewer bool
 }
 
 // WarnMetaDropped names a metadata value --drop-internal removed (MQ11).
@@ -181,12 +188,19 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 		return Written{}, errs.New(errs.Unsupported, ""+cur.ID.String()+" was in store "+string(to)+" before and left it; a row never returns to a place it left").
 			WithHint("keep it in " + string(src))
 	}
-	if err = refuseOlderTarget(src, to, cur, there); err != nil {
+	// devco:D-1162: with KeepNewer a newer moving copy is written over the
+	// older copy in to (expect: that copy's version) through the same
+	// checks as a fresh copy; without it the move is refused
+	over, err := outgrownTarget(cur, there)
+	if err != nil {
 		return Written{}, err
+	}
+	if !over.IsZero() && !opt.KeepNewer {
+		return Written{}, refuseOlderTarget(src, to, cur, there)
 	}
 	var moved row.Row
 	var dropped []Warning
-	fresh := there.ID.IsZero() // false on a rerun that only removes the old copy
+	fresh := there.ID.IsZero() || !over.IsZero() // false on a rerun that only removes the old copy
 	if fresh {
 		// A row read back from a backend carries inferred values (a ref is
 		// Text, a json array of objects a List of JSON items), and
@@ -301,10 +315,10 @@ func (e *Engine) MoveWith(ctx context.Context, ref Ref, to store.Source, opt Mov
 			return Written{}, err
 		}
 		var got stored
-		if got, err = e.put(ctx, dst, moved, hlc.HLC{}, allows...); err != nil {
+		if got, err = e.put(ctx, dst, moved, over, allows...); err != nil {
 			return Written{}, err
 		}
-		ev := Event{Op: cl.op, Action: ActionCreate, Store: to, Table: cur.Table, ID: cur.ID, HLC: moved.HLC, Actor: actor,
+		ev := Event{Op: cl.op, Action: putAction(over, moved), Store: to, Table: cur.Table, ID: cur.ID, HLC: moved.HLC, Actor: actor,
 			SecretsAccepted: sc.accepted, SecretsRedacted: sc.redacted}
 		var aw []Warning
 		if aw, err = e.finishW(ctx, to, got.docs(), append(got.allowEvents(cl.op, to), ev)...); err != nil {
@@ -427,9 +441,9 @@ func (e *Engine) internalMeta(ctx context.Context, r row.Row, drop bool) (map[id
 	return out, ws, nil
 }
 
-// refuseOlderTarget refuses a move whose target already holds a live copy
-// of the row that is OLDER than the source's copy (nil when there is no
-// live copy there, or it is as new or newer).
+// refuseOlderTarget is the refusal of a move whose target already holds a
+// live copy of the row that is OLDER than the source's copy (MoveWith
+// calls it when outgrownTarget says so and KeepNewer is off).
 //
 // Why (devco:D-934, bug hunt H-195): a move into a store that already
 // holds the row keeps that copy and only tombstones the source (the
@@ -442,20 +456,31 @@ func (e *Engine) internalMeta(ctx context.Context, r row.Row, drop bool) (map[id
 // only a target copy the source has outgrown is refused, naming the move
 // that keeps the newer copy (the one every list read shows).
 func refuseOlderTarget(src, to store.Source, cur row.Row, there store.Row) error {
-	if there.ID.IsZero() || there.Deleted {
-		return nil
-	}
 	old, err := there.Decode()
 	if err != nil {
 		return err
-	}
-	if cur.HLC.Compare(old.HLC) <= 0 {
-		return nil
 	}
 	id := cur.ID.String()
 	when := func(r row.Row) string { return r.HLC.Wall.UTC().Format(time.RFC3339) }
 	return errs.New(errs.Refused, id+" is in "+string(to)+" already, and the copy in "+string(src)+" is newer ("+when(cur)+", the one in "+string(to)+" "+when(old)+"): the move would keep the older copy in "+string(to)+" and lose the newer text; nothing moved").
 		WithHint("keep the newer copy: lore row move --from " + string(to) + " --where id=" + id + " --to " + string(src) + " --yes (a tombstone replaces the older copy in " + string(to) + "; list, search and ask already show the newer one; lore show --id " + id + " --store " + string(to) + " shows the older text first)")
+}
+
+// outgrownTarget is the version of the live copy of cur that to already
+// holds when cur is newer than it (refuseOlderTarget's case), else the
+// zero HLC: no copy there, a tombstone, or one at least as new as cur.
+func outgrownTarget(cur row.Row, there store.Row) (hlc.HLC, error) {
+	if there.ID.IsZero() || there.Deleted {
+		return hlc.HLC{}, nil
+	}
+	old, err := there.Decode()
+	if err != nil {
+		return hlc.HLC{}, err
+	}
+	if cur.HLC.Compare(old.HLC) <= 0 {
+		return hlc.HLC{}, nil
+	}
+	return old.HLC, nil
 }
 
 // locateExcept finds ref's row in ref.Store, or in every attached store

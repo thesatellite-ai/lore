@@ -32220,6 +32220,12 @@
                     "routed": {
                       "type": "string",
                       "description": "the \u003corg\u003e/\u003cfolder\u003e this read answered from when a resource of the org named this unlinked repo (absent otherwise)"
+                    },
+                    "settle": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
                     }
                   },
                   "required": [
@@ -73577,6 +73583,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "copied": {
+                    "type": "boolean",
+                    "description": "with --from: only the rows --to holds a live copy of (lint's copied_id: same id, lore store adopt and copied row files keep ids); each keeps its newest text, in --to"
+                  },
                   "drop_internal": {
                     "type": "boolean",
                     "description": "into a client repo: remove the row's internal metadata values instead of refusing"
@@ -73712,6 +73722,9 @@
                     },
                     "id": {
                       "type": "string"
+                    },
+                    "newer_kept": {
+                      "type": "integer"
                     },
                     "notes": {
                       "type": "array",
@@ -74760,6 +74773,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "copied": {
+                    "type": "boolean",
+                    "description": "with --from: only the rows --to holds a live copy of (lint's copied_id: same id, lore store adopt and copied row files keep ids); each keeps its newest text, in --to"
+                  },
                   "drop_internal": {
                     "type": "boolean",
                     "description": "into a client repo: remove the row's internal metadata values instead of refusing"
@@ -74891,6 +74908,9 @@
                     },
                     "id": {
                       "type": "string"
+                    },
+                    "newer_kept": {
+                      "type": "integer"
                     },
                     "notes": {
                       "type": "array",
