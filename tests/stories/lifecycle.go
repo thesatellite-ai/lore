@@ -281,6 +281,15 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.agentResign() },
 	},
+	// devco:D-1164 (H-425): a git-ignored tool file in one clone only, a
+	// tracked one, and no context.targets row: every clone must render the
+	// committed .lore/LORE.md the same (check: Bob's render changes nothing)
+	"toolfiles": {
+		Name: "toolfiles", Doc: "a tracked GEMINI.md, an AGENTS.md git ignores in Alice's clone only, and no context.targets row; lore render, committed",
+		Ready: func(m lcModel) bool { return m.writable() && !m.done["toolfiles"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.toolFiles() },
+	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
 		Ready: func(m lcModel) bool { return m.bobAdmin },
@@ -339,6 +348,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// acme/demo-app: every add with no --to must land in demo-app/, not
 	// the store root's _store/
 	{"h353-store-init-then-link-rows", "init,link,rows,rows2,sync"},
+	// devco:D-1164 (H-425): an ignored AGENTS.md on Alice's machine only, a
+	// tracked GEMINI.md, no context.targets row; Bob joins and renders
+	{"h425-ignored-tool-file", "init,toolfiles,rows,link,sync,join,rows2,sync"},
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
@@ -449,6 +461,7 @@ type lcState struct {
 	layerRow                               string   // the memory the branch step wrote on lcBranch (D-1098)
 	agentRows                              []string // the rows Bob's agent wrote (D-1114)
 	approved                               *lcRow   // the note answered --not-a-secret (devco:D-1161)
+	toolFiles                              bool     // the toolfiles step ran (devco:D-1164)
 }
 
 // lcBranch is the code branch the branch step writes on (D-1098).
@@ -852,6 +865,27 @@ func (w *lcWorld) ignore() {
 	w.app.WriteFile(".gitignore", gi+"/.lore/\n")
 	w.app.CommitAll("keep lore files out of the repo")
 	w.st.ignored = true
+}
+
+// toolFiles gives the repo a tracked GEMINI.md and Alice's clone an AGENTS.md
+// git ignores (taken out of the index when it was committed), with no context.targets row (as in a repo set up before the
+// row existed), renders and commits (devco:D-1164).
+func (w *lcWorld) toolFiles() {
+	t := w.t()
+	gi, _ := w.app.ReadFile(".gitignore")
+	if gi != "" && !strings.HasSuffix(gi, "\n") {
+		gi += "\n"
+	}
+	w.app.WriteFile(".gitignore", gi+"AGENTS.md\n")
+	if w.app.Git("ls-files", "AGENTS.md") != "" { // the init step's fallback AGENTS.md, committed by the check
+		w.app.Git("rm", "-q", "--cached", "AGENTS.md")
+	}
+	w.app.WriteFile("GEMINI.md", "# Agent notes\n\nBuild with make.\n")
+	w.app.WriteFile("AGENTS.md", "# my own agent notes\n")
+	w.lore("policy", "unset", "--key", "context.targets", "--yes").OK(t)
+	w.lore("render").OK(t).Says(t, "AGENTS.md is ignored by git, so it does not choose the targets")
+	w.app.CommitAll("tool files")
+	w.st.toolFiles = true
 }
 
 // link makes the org store and links the repo to its folder as its default.
@@ -1306,6 +1340,44 @@ func (w *lcWorld) check() {
 	// devco:D-1086 (H-349): with /.lore/ ignored and the repo linked, Bob's
 	// clone finds the link by its remote and reads the linked folder too
 	bob(tb)
+	if w.st.toolFiles {
+		w.sameRender(tb)
+	}
+}
+
+// sameRender is the toolfiles check (devco:D-1164): Bob's clone has no
+// AGENTS.md (Alice's is ignored), yet his render of the same state is byte
+// for byte Alice's and touches neither tracked tool file. (A render is
+// compared with a fresh one, not with the committed file: the committed
+// file may lag the rows, which is not this check's question.)
+func (w *lcWorld) sameRender(tb testing.TB) {
+	tb.Helper()
+	ar := w.lore("render")
+	if ar.Code != 0 {
+		w.fail(tb, "Alice's lore render failed", ar)
+	}
+	br := w.st.bob.LoreIn(w.st.bobApp, "render")
+	if br.Code != 0 {
+		w.fail(tb, "Bob's lore render failed", br)
+	}
+	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=no", "--", "GEMINI.md", "AGENTS.md"); strings.TrimSpace(st) != "" {
+		w.fail(tb, "Bob's render changed a tracked tool file (the targets depend on a file git ignores in Alice's clone):\n"+st+"\n"+w.st.bobApp.Git("diff", "--", "GEMINI.md", "AGENTS.md"), br)
+	}
+	a, _ := w.app.ReadFile(".lore/LORE.md")
+	b, _ := w.st.bobApp.ReadFile(".lore/LORE.md")
+	if a != b {
+		w.fail(tb, "Alice's and Bob's renders of the same state differ (the render depends on a file git ignores in Alice's clone):\nAlice: "+firstLines(a, 3)+"\nBob: "+firstLines(b, 3), br)
+	}
+	// Bob only reads: his refreshed render goes, so his next pull is clean
+	if changed := strings.Fields(w.st.bobApp.Git("diff", "--name-only")); len(changed) > 0 {
+		w.st.bobApp.Git(append([]string{"checkout", "--"}, changed...)...)
+	}
+}
+
+// firstLines is the first n lines of s (a render's stamp and budget).
+func firstLines(s string, n int) string {
+	lines := strings.SplitN(s, "\n", n+1)
+	return strings.Join(lines[:min(n, len(lines))], "\n")
 }
 
 // rowsReadable checks every row is shown, from the place lore says it

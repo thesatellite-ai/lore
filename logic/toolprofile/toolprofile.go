@@ -517,6 +517,11 @@ type Selection struct {
 	// ReasonDetected, or ReasonSetup over them): not written (D-711); the
 	// caller names each and the command that adds it.
 	Skipped []Profile
+	// Local are tools whose pointer file exists here but git ignores it,
+	// in a repo with no context.targets row: left out of the choice, since
+	// no other clone has the file (devco:D-1164); the caller names each and
+	// the command that lists it in the committed row.
+	Local []Profile
 }
 
 // ViaImport is a tool left out of the targets because its pointer file
@@ -769,6 +774,11 @@ type RepoTargetsIn struct {
 	RowSet bool
 	Setup  []string
 	Probe  Probe
+	// Local reports a file git ignores in this clone (a slash path from the
+	// repo root); nil when no file is local. With no row, such a file never
+	// chooses the targets: it exists on this machine only, and the targets
+	// decide the committed render every clone shares (devco:D-1164).
+	Local func(rel string) bool
 }
 
 // RepoTargets is the one target choice of render, init, directive install
@@ -781,11 +791,31 @@ func (r *Registry) RepoTargets(in RepoTargetsIn) (Selection, error) {
 	if in.RowSet {
 		return r.Select(in.Row, in.Probe)
 	}
-	sel := r.Resolve(in.Probe)
+	probe := in.Probe
+	if in.Local != nil {
+		probe = localProbe{base: in.Probe, local: in.Local}
+	}
+	sel := r.Resolve(probe)
 	if len(in.Setup) > 0 {
-		sel = r.FromSetup(in.Setup, sel, in.Probe)
+		sel = r.FromSetup(r.notLocal(in.Setup, in.Local), sel, probe)
+	}
+	if in.Local != nil {
+		sel.Local = r.localTools(in.Probe, in.Local)
 	}
 	return sel, nil
+}
+
+// notLocal is names without the tools whose pointer file local reports:
+// a setup tool whose file git ignores would give this machine's render
+// other targets than a clone without that setup (devco:D-1164).
+func (r *Registry) notLocal(names []string, local func(rel string) bool) []string {
+	if local == nil {
+		return names
+	}
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+		p, ok := r.Lookup(n)
+		return ok && p.HasPointerFile() && local(p.PointerFile)
+	})
 }
 
 // SkippedNote is the line for a setup tool the repo does not use (D-711):

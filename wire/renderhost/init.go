@@ -43,9 +43,13 @@ func (h *Host) WireToolFiles(ctx context.Context, w *strings.Builder, root strin
 		// does not use is named, not written.
 		values = nil
 	}
-	pick, err := h.resolveTargets(ctx, root, values, func(ctx context.Context) ([]string, bool, error) {
+	// devco:D-1164: init saves what it picks as the committed
+	// context.targets row, so every clone renders the same targets after
+	// it; a tool file git ignores may choose here (nil local), unlike a
+	// plain render's choice with no row.
+	pick, err := h.pickTargets(ctx, root, values, func(ctx context.Context) ([]string, bool, error) {
 		return h.contextTargetsOf(ctx, h.app)
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}

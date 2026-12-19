@@ -1803,7 +1803,7 @@ func (sp setupProber) pointerFile(ctx context.Context, r opssetup.ProbeRequest) 
 // tool files with setup applied. known is false when the rule cannot be
 // read (a broken row); the caller then checks every setup tool as before.
 func (sp setupProber) repoTargetNames(ctx context.Context, root string, reg *toolprofile.Registry, setup []string) (map[string]bool, bool) {
-	in := toolprofile.RepoTargetsIn{Setup: setup, Probe: repoProbe{root: root}}
+	in := toolprofile.RepoTargetsIn{Setup: setup, Probe: repoProbe{root: root}, Local: GitIgnoredIn(ctx, root)}
 	if top := sp.hereTop(ctx); top != "" && fspath.Canonical(top) == fspath.Canonical(root) {
 		names, ok, _, err := sp.a.contextTargetsSetting(ctx)
 		if err != nil {

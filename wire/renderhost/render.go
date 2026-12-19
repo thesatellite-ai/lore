@@ -708,6 +708,11 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 	for _, p := range pick.sel.Skipped {
 		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.SkippedNote("lore render --add-target"))
 	}
+	// devco:D-1164: a tool file git ignores did not choose the targets; the
+	// committed row is how every clone wires its tool.
+	for _, p := range pick.sel.Local {
+		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.LocalNote("lore render --add-target"))
+	}
 }
 
 // resolveTargets turns --target values into tool files, or, with none,
@@ -716,7 +721,19 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 // (toolprofile.Resolve). A value is a profile name, a known profile's
 // pointer file, or any other file, wired with an @import pointer as
 // v0.1.17's --target was. TOOL NEUTRAL: no tool file is assumed.
+//
+// devco:D-1164: with no row, a tool file git ignores in this clone does
+// not choose the targets (pickTargets with wire.GitIgnoredIn): the targets
+// set the committed render's budget and which tracked files get the
+// pointer, and no other clone has that file.
 func (h *Host) resolveTargets(ctx context.Context, root string, values []string, setting targetSetting) (targetPick, error) {
+	return h.pickTargets(ctx, root, values, setting, wire.GitIgnoredIn(ctx, root))
+}
+
+// pickTargets is resolveTargets with local (toolprofile.RepoTargetsIn.Local)
+// given by the caller: nil lets every file in the working tree choose (lore
+// init, which saves its choice as the committed row).
+func (h *Host) pickTargets(ctx context.Context, root string, values []string, setting targetSetting, local func(rel string) bool) (targetPick, error) {
 	reg, err := h.loadToolRegistry(ctx)
 	if err != nil {
 		return targetPick{}, err
@@ -727,7 +744,7 @@ func (h *Host) resolveTargets(ctx context.Context, root string, values []string,
 		if serr != nil {
 			return targetPick{}, serr
 		}
-		in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: rootProbe{root: root}}
+		in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: rootProbe{root: root}, Local: local}
 		if !ok {
 			// A-9 / D-711: no row, so the guided setup that applies here
 			// takes part (the same rule `lore init` and directive install use).
