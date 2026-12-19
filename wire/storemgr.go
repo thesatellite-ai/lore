@@ -18,6 +18,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/gitcommit"
+	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/fileuri"
@@ -407,14 +408,24 @@ func storeIdentityFunc(opts Options) storeSigner { return storeSigner{opts: opts
 // wins, and git config is never changed (it is passed as
 // GIT_AUTHOR_*/GIT_COMMITTER_* on that one call). It resolves lazily, so a
 // machine where git knows the person never pays for the resolution; an
-// identity with no address or a failed resolution leaves git.DefaultAuthor
-// rather than failing the write.
+// identity with no address, one read from the git config of the repo lore
+// runs in or a guessed one (the OS user at the host name, devco:D-1166),
+// or a failed resolution leaves git.DefaultAuthor rather than failing the
+// write.
 func (s storeSigner) fallback(ctx context.Context) git.Signature {
 	who, err := resolveIdentity(ctx, s.opts)
 	if err != nil {
 		return git.Signature{}
 	}
-	name, email := who.Person().CommitSignature()
+	p := who.Person()
+	if p.Step.Guessed() || p.Step == identity.StepGit {
+		// devco:D-1166: a store commit's author is never the git identity of
+		// the repo lore runs in (it changed with the folder) nor a made-up
+		// user@host: with neither git's identity in the clone nor one set
+		// in lore's config, git.DefaultAuthor signs and doctor says so
+		return git.Signature{}
+	}
+	name, email := p.CommitSignature()
 	if gitcommit.IsAgentSignature(name, email) {
 		return git.Signature{}
 	}

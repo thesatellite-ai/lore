@@ -23,10 +23,9 @@ everywhere/memories/mem_05e99e22e9e86e96fe4daa7777994603.json
 
 ### git personal store
 alice (work/scratch)$ lore store init --name me --url git@github.com:alice/lore-me --yes
-lore store init: store clone ~/.lore/stores/alice/lore-me: git user set to alice <alice@devbox> (your lore identity)
 ✓ created store me (sto_c0f3c11a5724b0cfd74b256190d9b5b8) on git@github.com:alice/lore-me: pushed its first commit (the store marker); recorded in ~/.lore/config.yaml (personal.store, the target of --to me)
 alice (work/website)$ lore memory add --body 'my invoice template lives in the shared drive' --to me
-lore memory add: store clone ~/.lore/stores/alice/lore-me: git user set to Alice Doe <alice@agency.example> (your lore identity, was alice@devbox)
+lore memory add: store clone ~/.lore/stores/alice/lore-me: git user set to Alice Doe <alice@agency.example> (your lore identity)
 lore: committed locally to store me; lore sync sends it
 lore: wrote ~/.lore/stores/alice/lore-me/_store/actors/act_7a670ae8548ed05bf57ad29ad0759504.json (store me)
 lore: wrote ~/.lore/stores/alice/lore-me/_store/memories/mem_76bd560aff0771fab8457dbfa9823f10.json (store me)

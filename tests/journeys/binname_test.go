@@ -72,6 +72,9 @@ func jbnSetup(t *testing.T, bin string) (string, *teamharness.World, string) {
 	m := w.Persona(jbnName, jbnEmail).Laptop()
 	app := m.Clone(w.Remote(jbnRepo), "site")
 	m.LoreIn(app, "init").OK(t)
+	// Nia's identity set in lore: a store clone's git user comes only from
+	// it (devco:D-1166), and the hand commit below runs as that clone's user
+	m.LoreIn(app, "identity", "set", "--identity", jbnName+" <"+jbnEmail+">", "--yes").OK(t)
 	m.LoreIn(app, "store", "init", "notes", w.Remote(jbnStore).SSHURL(), "--yes").OK(t)
 	m.LoreIn(app, "task", "add", "--title", jbnTitle, "--to", "notes", "--no-live").OK(t)
 

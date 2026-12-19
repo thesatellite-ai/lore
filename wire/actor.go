@@ -66,6 +66,29 @@ func resolveIdentity(ctx context.Context, opts Options) (identity.Resolved, erro
 	return r, err
 }
 
+// configuredIdentity is the identity the person set in lore's config for
+// this folder (identity.Configured: the org entry, the active solo setup's
+// identity, the top-level identity:), never git's user.email of the repo
+// lore runs in or the OS user at the host name. A store clone's git user
+// comes from it (storeSigner.cloneIdentity, devco:D-1166): the full chain
+// gave the clone whichever repo `lore fix` ran in. ok is false when none
+// is set or the org seam fails.
+func configuredIdentity(ctx context.Context, opts Options) (identity.Resolved, bool) {
+	mc, err := readMachineConfig(opts.Home)
+	if err != nil {
+		return identity.Resolved{}, false
+	}
+	in := identity.Inputs{Home: opts.Home, Config: mc.Config, Setup: setupIdentity(ctx, opts.Home, optsProjectDir(opts))}
+	if opts.Org != nil {
+		org, oerr := opts.Org(ctx)
+		if oerr != nil {
+			return identity.Resolved{}, false
+		}
+		in.Org = org
+	}
+	return identity.Configured(in)
+}
+
 // EnsureActor writes the caller's actor row into target unless it is
 // there (the old binary's lore.db actor writes use it: actors are
 // core-owned in the checkout, so a lore.db-only row would never reach a

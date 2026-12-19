@@ -71,12 +71,11 @@ To sync between machines, make a new, empty private repo of your own into your p
 ```console
 # alice, in scratch
 $ lore store init --name me --url git@github.com:alice/lore-me --yes
-lore store init: store clone ~/.lore/stores/alice/lore-me: git user set to alice <alice@devbox> (your lore identity)
 ✓ created store me (sto_c0f3…b5b8) on git@github.com:alice/lore-me: pushed its first commit (the store marker); recorded in ~/.lore/config.yaml (personal.store, the target of --to me)
 
 # alice, in website
 $ lore memory add --body 'my invoice template lives in the shared drive' --to me
-lore memory add: store clone ~/.lore/stores/alice/lore-me: git user set to Alice Doe <alice@agency.example> (your lore identity, was alice@devbox)
+lore memory add: store clone ~/.lore/stores/alice/lore-me: git user set to Alice Doe <alice@agency.example> (your lore identity)
 lore: committed locally to store me; lore sync sends it
 lore: wrote ~/.lore/stores/alice/lore-me/_store/actors/act_7a67…9504.json (store me)
 lore: wrote ~/.lore/stores/alice/lore-me/_store/memories/mem_76bd…3f10.json (store me)

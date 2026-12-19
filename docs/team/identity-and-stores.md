@@ -250,9 +250,11 @@ Every commit lore makes in a store clone (a note, a merge, a marker, an adopt, a
 | Store | Signed by |
 |---|---|
 | an org's store | your identity in that org (`orgs.<org>.identity` in `~/.lore/config.yaml`, what `lore whoami` shows there), as author and committer, whatever the clone's git `user.name` says. A personal git email (`@gmail.com` and so on) never signs an org store's commit. An org entry with no identity signs like any other store (next row), `org link` and org config commits included. |
-| any other store (`me`, a `.lore/stores.yaml` store) | your git identity for that clone when git has one (environment, the clone's config, then global and system config); otherwise your lore identity |
+| any other store (`me`, a `.lore/stores.yaml` store) | your git identity for that clone when git has one (environment, the clone's config, then global and system config); otherwise the identity set in lore's config (the setup's identity, or `identity:` in `~/.lore/config.yaml` that `lore identity set --identity <email>` writes), never the git email of the repo the command runs in nor an address made up from your user and host name; with none set, lore's own author `lore <lore@localhost>` |
 
 lore gives an org store's clone that same identity as its own `user.name` and `user.email` (in the clone's `.git/config`, never your global git config) when it clones the store, finds no `user.email` there or commits org settings there (a store added with `lore org store add` too), announces it in one line, and later changes only the value it wrote itself ([Plain git in the store](../sync/editing-by-hand.md#plain-git-in-the-store)), so a commit you make by hand in the clone carries it too. If you set another `user.name` in the clone (your git handle beside the org email), your hand commits carry that name while lore's own commits still carry your org identity, so `lore doctor` flags it (`store_identity` names both, the clone's and your org identity) and prints the `git -C <clone> config …` line that sets both; `lore doctor --fix` writes them.
+
+A store of no org (your personal store `me`, a `.lore/stores.yaml` store) gets the identity set in lore's config as its clone's `user.name` and `user.email` the same way, whatever repo the command runs in: a repo with its own `user.email` never changes it, so running `lore fix` in two repos with different emails leaves the clone as it was. With no identity set lore writes none into the clone (never one guessed from the repo you are in or your host name), and `lore doctor` says so when the clone would commit as no email or as an address an older lore took from a repo: `lore identity set --identity <email>` sets it, and the next write, `lore sync` or `lore fix` writes it into the clone once.
 
 When a coding agent writes for you, the commit is still signed as the table above says, never as the agent, and its message does not name the agent either; the agent is credited on the rows it writes.
 
@@ -333,7 +335,7 @@ me: push batch every 10m, compact off
   set in    ~/.lore/config.yaml (personal:)
   epoch     0
 $ lore memory add --body 'I always forget the staging VPN profile' --to me
-lore memory add: store clone ~/.lore/stores/alice/lore-me: git user set to Alice <alice@agency.example> (your lore identity, was alice@devbox)
+lore memory add: store clone ~/.lore/stores/alice/lore-me: git user set to Alice <alice@agency.example> (your lore identity)
 lore: committed locally to store me; lore sync sends it
 lore: wrote ~/.lore/stores/alice/lore-me/_store/actors/act_7a67…9504.json (store me)
 lore: wrote ~/.lore/stores/alice/lore-me/_store/memories/mem_2ad3…f891.json (store me)
