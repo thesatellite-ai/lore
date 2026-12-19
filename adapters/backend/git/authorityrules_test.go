@@ -22,7 +22,7 @@ var authorityRuleSources = []string{
 // authorityRules, or for an edit that judges no commit differently.
 // Renewed for devco:D-1144 (a dry run's ctx passed to saveAuthority, and
 // heldRecheck's mark not written on it): no verdict changed.
-const authorityRulesPin = "8f4d029c394b8070d6d6a31a8be4ceecf9f9c5c9eb58e7164923a1095e5008cc"
+const authorityRulesPin = "cec747cf55736a69076250102f58d9f91bbd34b86273fbdf7381ccaba4ca8673"
 
 // TestAuthorityRulesArePinned is devco:D-1118 (bug hunt H-274): a saved
 // replay is used by every lore of the same authorityRules, upgrades

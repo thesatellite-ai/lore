@@ -259,11 +259,17 @@ func TestRenderUserProfileFromConfig(t *testing.T) {
 		"    - name: mytool\n      pointer_file: docs/MYTOOL.md\n      import: read\n      budget: 20000\n"+
 			"    - name: attool\n      pointer_file: AT.md\n      import: at\n"))
 	c.MustLore("rule", "add", "--body", "the user profile rule", "--severity", "must")
-	c.MustLore("render", "--target", "mytool").Says(t, "budget 20000 mytool")
+	// devco:D-1167: the committed LORE.md is sized by the repo's settings,
+	// never by the `budget: 20000` of this machine's config.yaml (another
+	// clone's machine may state another number): context.budget.default.
+	c.MustLore("render", "--target", "mytool").Says(t, "budget 16000 mytool")
 	if got := renderRead(t, c, "docs/MYTOOL.md"); got != renderPtrRead {
 		t.Errorf("a read-style user profile writes the read sentence naming the root path: %q", got)
 	}
 	c.MustLore("render", "--target", "attool").Says(t, "budget 16000 attool") // no budget: the default
+	c.MustLore("policy", "set", "context.budget.default", "12000", "--yes")
+	c.MustLore("render", "--target", "mytool").Says(t, "budget 12000 mytool")
+	c.MustLore("policy", "unset", "--key", "context.budget.default", "--yes")
 	if got := renderRead(t, c, "AT.md"); got != renderPtrAt {
 		t.Errorf("an at-style user profile at the root imports .lore/LORE.md: %q", got)
 	}

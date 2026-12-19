@@ -110,12 +110,22 @@ func TestBuildBudgetedFileLinesWhenTight(t *testing.T) {
 	}
 }
 
-// TestProfileBudget (CQ1, CQ6): context.budget.<profile> beats the
-// profile's own budget, which beats context.budget.default; without a
-// policy the profile's effective budget applies.
+// TestProfileBudget (CQ1, CQ6): context.budget.<profile> beats a
+// built-in's own budget, which beats context.budget.default; without a
+// policy the built-in's effective budget applies. devco:D-1167 (bug hunt
+// H-428): a profile of the user's own config.yaml never sizes the committed
+// render with its `budget:` there (another clone's machine states another
+// number): it takes context.budget.default, else the default budget.
 func TestProfileBudget(t *testing.T) {
 	codex := toolprofile.Profile{Name: toolprofile.NameCodex}
-	own := toolprofile.Profile{Name: "windsurf", Budget: 7777}
+	reg, err := toolprofile.New([]toolprofile.Profile{{Name: "windsurf", PointerFile: ".windsurfrules", Import: toolprofile.ImportRead, Budget: 7777}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, _ := reg.Lookup("windsurf")
+	if !own.Own() {
+		t.Fatal("a config.yaml profile is not marked as the user's own")
+	}
 	set := func(t *testing.T, kv map[policy.Key]int64) policy.Set {
 		t.Helper()
 		var es []policy.Entry
@@ -131,15 +141,19 @@ func TestProfileBudget(t *testing.T) {
 	if got := profileBudget(policy.Set{}, false, codex); got != codex.EffectiveBudget() {
 		t.Fatalf("no policy: %d", got)
 	}
-	if got := profileBudget(policy.Set{}, false, own); got != 7777 {
-		t.Fatalf("no policy, own budget: %d", got)
+	if got := profileBudget(policy.Set{}, false, own); got != toolprofile.DefaultBudget {
+		t.Fatalf("no policy, own profile: %d, want the default budget %d (never the 7777 of this machine's config.yaml)", got, toolprofile.DefaultBudget)
 	}
 	s := set(t, map[policy.Key]int64{"context.budget.codex": 4000, policy.KeyContextBudgetDefault: 9000})
 	if got := profileBudget(s, true, codex); got != 4000 {
 		t.Fatalf("profile key: %d", got)
 	}
-	if got := profileBudget(s, true, own); got != 7777 {
-		t.Fatalf("own budget beats the default: %d", got)
+	if got := profileBudget(s, true, own); got != 9000 {
+		t.Fatalf("own profile: %d, want context.budget.default 9000 (never the 7777 of this machine's config.yaml)", got)
+	}
+	gem, _ := reg.Lookup(toolprofile.NameGeminiCLI)
+	if got := profileBudget(s, true, gem); got != gem.Budget {
+		t.Fatalf("a built-in's own budget: %d, want %d", got, gem.Budget)
 	}
 	if got := profileBudget(s, true, toolprofile.Profile{Name: "mine"}); got != 9000 {
 		t.Fatalf("default key: %d", got)

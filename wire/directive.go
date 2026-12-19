@@ -156,7 +156,7 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 	if note != "" {
 		pick.Notes = append(pick.Notes, note)
 	}
-	in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: repoProbe{root: root}}
+	in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: repoProbe{root: root}, Local: GitIgnoredIn(ctx, root), Shared: true}
 	if !ok {
 		// A-9 / D-711: no row, so the setup that applies here takes part,
 		// by the one rule render and init use.
@@ -206,6 +206,12 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) [
 	}
 	for _, p := range sel.Skipped { // D-711: never written unasked; say how to add it
 		out = append(out, "· "+p.SkippedNote("lore render --add-target"))
+	}
+	for _, p := range sel.Local { // devco:D-1164: an ignored file does not choose the targets
+		out = append(out, "· "+p.LocalNote("lore render --add-target"))
+	}
+	for _, p := range sel.Own { // devco:D-1167: nor does a profile of this machine's config.yaml
+		out = append(out, "· "+p.OwnNote("lore render --add-target"))
 	}
 	key := string(policy.KeyContextTargets)
 	for _, p := range sel.Unwired {

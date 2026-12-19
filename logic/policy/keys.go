@@ -180,8 +180,9 @@ const (
 	KeyContextTargets Key = "context.targets"
 	// Context budget keys (CONTEXT_BUDGET 6.1): limits in bytes, the smaller
 	// is stricter, so a lower level may only shrink a budget. One key per
-	// built-in tool profile (CQ1/CQ6); context.budget.default covers a user
-	// profile that states none.
+	// built-in tool profile (CQ1/CQ6); context.budget.default covers every
+	// profile of the user's own config.yaml (devco:D-1167: its `budget:`
+	// there is one machine's, so it sizes no committed file).
 	KeyContextBudgetClaudeCode Key = "context.budget.claude_code"
 	KeyContextBudgetCodex      Key = "context.budget.codex"
 	KeyContextBudgetCursor     Key = "context.budget.cursor"
@@ -504,7 +505,7 @@ func Keys() []KeyDef {
 		{Key: KeyContextBudgetGeminiCLI, Shape: ShapeLimit, Default: value.Int(defaultContextBudgetLarge), Doc: "bytes of .lore/LORE.md when the gemini_cli profile reads it"},
 		{Key: KeyContextBudgetCopilot, Shape: ShapeLimit, Default: value.Int(defaultContextBudget), Doc: "bytes of .lore/LORE.md when the copilot profile reads it"},
 		{Key: KeyContextBudgetGeneric, Shape: ShapeLimit, Default: value.Int(defaultContextBudget), Doc: "bytes of .lore/LORE.md for the generic profile"},
-		{Key: KeyContextBudgetDefault, Shape: ShapeLimit, Default: value.Int(defaultContextBudget), Doc: "bytes of .lore/LORE.md for a user profile that states no budget"},
+		{Key: KeyContextBudgetDefault, Shape: ShapeLimit, Default: value.Int(defaultContextBudget), Doc: "bytes of .lore/LORE.md for a tool profile of your own config.yaml (its budget there sizes no committed file)"},
 		{Key: KeyContextEntryMax, Shape: ShapeLimit, Default: value.Int(defaultContextEntryMax), Doc: "an entry longer than this many bytes uses its one-line form in LORE.md"},
 		{Key: KeyContextWarnAt, Shape: ShapeLimit, Ceiling: ceilingContextWarnAtPct, Default: value.Int(defaultContextWarnAtPct), Doc: "percent of a context budget above which doctor and lore render --check warn"},
 		{Key: KeyContextHookCap, Shape: ShapeLimit, Default: value.Int(defaultContextHookCap), Doc: "bytes of lore context output answered to a tool hook"},

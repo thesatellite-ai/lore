@@ -16,7 +16,11 @@ package wire
 //	                  email in that org), the one lore signs its commits with
 //	   personal store ─▶ the identity of the setup that owns it (item 39,
 //	                  storeowner.go), never the setup of the folder lore runs in
-//	   other store ─▶ your lore identity (`lore whoami`, the setup's identity)
+//	   other store ─▶ your lore identity as set in lore's config (the
+//	                  setup's or the top-level identity:, configuredIdentity);
+//	                  never git's user.email of the repo lore runs in nor the
+//	                  OS user at the host name (devco:D-1166): none set
+//	                  writes nothing and doctor says how to set one
 //	newOpeners ─▶ the clone got one ─▶ notice: clone, name <email>, why
 //
 // lore doctor's store_identity check compares each clone's effective
@@ -26,6 +30,7 @@ package wire
 import (
 	"context"
 	"os"
+	"strings"
 
 	"github.com/thesatellite-ai/lore/adapters/gitcommit"
 	"github.com/thesatellite-ai/lore/adapters/lorehome"
@@ -52,11 +57,29 @@ func (s storeSigner) cloneIdentity(ctx context.Context, remote string) git.Clone
 	if p, ok := s.personal(ctx, remote); ok {
 		return git.CloneIdentity{Signature: p.Sig, Why: p.Why + ", the one lore signs this store's commits with", Who: "personal store owner"}
 	}
-	sig := s.fallback(ctx)
-	if agentSignature(sig.Name, sig.Email) {
-		return git.CloneIdentity{} // no person address (a CI or bare agent key): git's own rules stay
+	sig, ok := s.configured(ctx)
+	if !ok {
+		// devco:D-1166: no identity set in lore's config writes nothing:
+		// never the repo lore runs in (it flipped the clone's email between
+		// repos) nor a host-made user@host; doctor names the missing step
+		return git.CloneIdentity{}
 	}
 	return git.CloneIdentity{Signature: sig, Why: "your lore identity (`lore whoami`), the one lore signs this store's commits with", Who: "your lore identity"}
+}
+
+// configured is the identity the person set in lore's config as a
+// signature (configuredIdentity); ok is false when none is set or it
+// names no person address (a CI or bare agent key).
+func (s storeSigner) configured(ctx context.Context) (git.Signature, bool) {
+	r, ok := configuredIdentity(ctx, s.opts)
+	if !ok {
+		return git.Signature{}, false
+	}
+	name, email := r.CommitSignature()
+	if !strings.Contains(email, "@") || agentSignature(name, email) {
+		return git.Signature{}, false
+	}
+	return git.Signature{Name: name, Email: email}, true
 }
 
 // personal is the identity of the setup that owns the personal store at

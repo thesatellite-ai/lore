@@ -313,14 +313,14 @@ In the [setups example](#setups-and-their-page-setups-setup-doctor) above, `meta
 
 ### Your own tool profiles (`context.profiles`)
 
-`lore render` writes `.lore/LORE.md` and points each coding tool's own file at it through a *tool profile*. lore ships profiles for the common tools; an entry here adds one for a tool it does not ship. Which profiles a repo uses is read from the pointer files committed in the repo.
+`lore render` writes `.lore/LORE.md` and points each coding tool's own file at it through a *tool profile*. lore ships profiles for the common tools; an entry here adds one for a tool it does not ship. Which profiles a repo uses is read from the pointer files committed in the repo; a profile of your own is used there once the repo lists it in its `context.targets` setting (`lore render --add-target <name>`), since this file is on your machine only and every clone must render the same committed file.
 
 | Key | Required | What it means |
 |---|---|---|
 | `name` | yes | the profile's name, as `lore render --target <name>` takes it; it may not reuse a built-in name |
 | `pointer_file` | yes | the file the tool reads, relative to the repo, such as `MYTOOL.md`; no two profiles may share one |
 | `import` | yes | how that file pulls in `.lore/LORE.md`: `at` (an `@.lore/LORE.md` line), `read` (an instruction to read it), `mdc` (a Cursor-style rule file) or `none` |
-| `budget` | no | how many bytes of notes the tool should get |
+| `budget` | no | kept for older configs; the committed `.lore/LORE.md` of a tool of your own is sized by the repo's `context.budget.default` setting (16000 when unset), the same on every clone |
 | `limit` | no | the tool's own size limit for one file, for the budget warning |
 | `private_file` | no | the tool's uncommitted local file that imports your private renders |
 | `path_rules` | no | `style` (`paths` or `mdc_globs`) and `dir` (a folder inside the repo, outside `.lore/`) for a tool that loads rule files per path |

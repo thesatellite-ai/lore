@@ -43,6 +43,9 @@ func TestReadsNeverWireGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.mustLore(t, team, "init")
+	// Pat's identity set in lore: a store clone's git user comes only from
+	// it (devco:D-1166), so the clone a read makes below gets one
+	w.mustLore(t, team, "identity", "set", "--identity", "Pat Example <pat@example.com>", "--yes")
 	w.mustLore(t, team, "store", "init", "notes", "https://github.com/acme/notes.git", "--yes")
 	w.mustLore(t, team, "memory", "add", "--body", "the widget cache warms at boot")
 	w.mustLore(t, team, "memory", "add", "--body", "the ledger keeps integer cents", "--to", "notes")

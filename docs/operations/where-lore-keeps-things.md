@@ -48,6 +48,10 @@ lore's home: ~/.lore
       one record per repo of the cache files it uses: uses/<hash of the repo path>.json (`lore cache prune` keeps what a repo still uses)
   cache/uses/dfd8dc87ab36569644249d3a03cd835408aea9b7d622772bf8470b374c57ed46.json
       a repo's cache use record
+  config.yaml
+      this machine's lore settings: setups, orgs, stores (YAML; `lore config check` validates it)
+  config.yaml.lock
+      the lock lore takes while it rewrites config.yaml
   machine.json
       this machine's id, kept so it stays the same between runs
   run
@@ -157,6 +161,8 @@ Anything in `~/.lore` that lore does not recognise (a file you put there, a left
 $ ls ~/.lore
 README.md
 cache
+config.yaml
+config.yaml.lock
 machine.json
 run
 state

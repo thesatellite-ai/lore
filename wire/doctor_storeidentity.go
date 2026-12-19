@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/store"
 )
 
 // DoctorCheckStoreIdentity is the check's JSON name.
@@ -48,11 +49,14 @@ func (a *App) DoctorStoreIdentities(ctx context.Context, fix bool) ([]DoctorFind
 		seen[dir] = true
 		origin := gitbackend.OriginAt(dir)
 		want, accept, org := who.expectedClone(ctx, origin, mine)
-		if strings.TrimSpace(want.Email) == "" || strings.TrimSpace(want.Name) == "" {
-			continue // no identity to compare with: git's own rules stay
-		}
 		got := effectiveGitConfig(ctx, dir, gitbackend.ConfigUserEmail)
 		gotName := effectiveGitConfig(ctx, dir, gitbackend.ConfigUserName)
+		if strings.TrimSpace(want.Email) == "" || strings.TrimSpace(want.Name) == "" {
+			if f, ok := noConfiguredIdentity(ctx, src, dir, got); ok {
+				out = append(out, f)
+			}
+			continue // no identity to compare with: git's own rules stay
+		}
 		agent := agentSignature(gotName, got)
 		if !agent && cloneIdentityMatches(gotName, got, want, accept, org) {
 			continue
@@ -154,4 +158,28 @@ func effectiveGitConfig(ctx context.Context, dir, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// noConfiguredIdentity is the finding for a store clone lore has no
+// identity for (none set in lore's config, devco:D-1166) while the clone
+// would commit as an address nobody chose: none at all (git then guesses
+// user@host), or the one an older lore wrote there from the repo it ran
+// in. A clone that commits as the person's own git identity says nothing.
+func noConfiguredIdentity(ctx context.Context, src store.Source, dir, got string) (DoctorFinding, bool) {
+	local, lerr := gitbackend.LocalConfig(ctx, dir, gitbackend.ConfigUserEmail)
+	rec, rerr := gitbackend.RecordedIdentity(dir)
+	if lerr != nil || rerr != nil {
+		return DoctorFinding{}, false
+	}
+	lore := local != "" && strings.EqualFold(local, rec)
+	if got != "" && !lore {
+		return DoctorFinding{}, false
+	}
+	shown := "no email (git would make one up from your user and host name)"
+	if lore {
+		shown = got + ", which an older lore took from the git identity of the repo it ran in"
+	}
+	return DoctorFinding{Check: DoctorCheckStoreIdentity, Level: DoctorWarning, Store: src,
+		Message: "the store clone " + dir + " commits as " + shown + ": no identity is set in lore's config, so lore gives the clone no git user of its own",
+		Fix:     "lore identity set --identity <email> (lore then writes it into the clone)"}, true
 }

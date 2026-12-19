@@ -11,6 +11,10 @@
 lore_repo alice acme/website
 remote acme/notes
 
+# alice set her identity in lore (lore identity set): a store clone's git user comes from it,
+# never from the repo she runs in (devco:D-1166)
+quiet alice work/website "lore identity set --identity 'alice <alice@agency.example>' --yes"
+
 note "a git store"
 on alice work/website "lore store init --name notes --url git@github.com:acme/notes"
 on alice work/website "lore task add --title 'Renew the TLS certificate' --to notes --no-live"
