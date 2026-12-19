@@ -189,7 +189,7 @@ func (a *App) runStoreOnly(ctx context.Context, e op.Entry, d op.Decoder, c op.C
 			// a read naming one folder that does not hold the row: say
 			// where it is instead of a branch hint that has no meaning
 			// outside a repo (devco D-552)
-			return op.Result{}, true, rowElsewhereErr(in, to, string(h.Name), spec.Name)
+			return op.Result{}, true, rowElsewhereErr(in, to, string(h.Name), spec.Name, look.tombstonedIn(to))
 		}
 	}
 	personalDefault := false
@@ -621,17 +621,22 @@ func (a *App) namesHeldRow(ctx context.Context, e op.Entry, d op.Decoder) bool {
 }
 
 // rowElsewhereErr is a read's refusal when the folder it names (to) does
-// not hold the row its --id names but the org folder held does: ids are
-// unique, so it says where the row is and the read that finds it.
-func rowElsewhereErr(in op.Input, to, held, opName string) error {
-	id := ""
-	for _, tv := range in.Texts() {
-		if tv.Field == idField {
-			id = strings.TrimSpace(tv.Text)
-		}
+// not hold the row its --id (or --on-id) names but the org folder held
+// does: ids are unique, so it says where the row is and the read that
+// finds it. moved says to holds the row's tombstone: the row was moved
+// out of it, so the refusal says where it moved to.
+//
+// devco:D-1163: the id and the flag come from rowRef, the same fields the
+// lookup reads; `comment list --on-id <id> --store <old folder>` said "no
+// row  in" and hinted `--id  --store`, an empty id under the wrong flag.
+func rowElsewhereErr(in op.Input, to, held, opName string, moved bool) error {
+	id, flag := rowRef(in)
+	where := "; it is in " + held
+	if moved {
+		where = "; it moved to " + held
 	}
-	return errs.New(errs.NotFound, "no row "+id+" in "+to+"; it is in "+held).
-		WithHint(OpCommandName(opName) + " --id " + id + " --store " + held)
+	return errs.New(errs.NotFound, "no row "+id+" in "+to+where).
+		WithHint(OpCommandName(opName) + " " + flag + " " + id + " --store " + held)
 }
 
 // idField is the input field naming one row (`--id`).
@@ -652,6 +657,10 @@ type rowLookup struct {
 	id     string
 	gone   *goneRow
 	looked []string
+	// tombs names each folder holding a tombstone of the row (a folder it
+	// was moved out of or deleted from), so a read naming one of them says
+	// the row moved (devco:D-1163)
+	tombs []string
 	// skipped names each store the scans could not look in (no access at
 	// its last fetch, or unreadable), so "in no store" never hides one
 	// (devco D-741: a refused fetch's record hid two reachable stores and
@@ -748,6 +757,9 @@ func (a *App) rowFolderIn(ctx context.Context, scan orgFolderScan, id string, lo
 			continue
 		}
 		live, gone := liveHit(hits, id, place)
+		if gone != nil && !slices.Contains(look.tombs, place) {
+			look.tombs = append(look.tombs, place)
+		}
 		if !live {
 			if look.gone == nil {
 				look.gone = gone
@@ -815,6 +827,12 @@ func (l *rowLookup) answer(to string) error {
 		return noStoreHoldsErr(l.id, l.looked, l.skipped)
 	}
 	return nil
+}
+
+// tombstonedIn reports whether place (<store>/<folder>) holds a tombstone
+// of the looked-up row: it was moved or deleted out of that folder.
+func (l *rowLookup) tombstonedIn(place string) bool {
+	return l != nil && slices.Contains(l.tombs, place)
 }
 
 // rowStoreUnreachedErr is the refusal when the row an id command names was
@@ -968,7 +986,16 @@ func (a *App) orgOfRow(ctx context.Context, id string) string {
 // inside a git work tree" while every --id command there found the row's
 // store; the comment belongs beside its row, so it finds it the same way.
 func rowIDOf(in op.Input) string {
-	id, on := "", ""
+	id, _ := rowRef(in)
+	return id
+}
+
+// rowRef is rowIDOf with the flag that names the row on the command line
+// ("--id" for id and trash's target, "--on-id" for on_id), so a refusal
+// that repeats the command repeats the flag the person typed (devco:
+// D-1163). ("", "") when the input names no single row.
+func rowRef(in op.Input) (id, flag string) {
+	on := ""
 	for _, tv := range in.Texts() {
 		switch tv.Field {
 		case idField, trashTargetField:
@@ -977,13 +1004,14 @@ func rowIDOf(in op.Input) string {
 			on = strings.TrimSpace(tv.Text)
 		}
 	}
+	flag = "--id"
 	if id == "" {
-		id = on
+		id, flag = on, "--on-id"
 	}
-	if strings.ContainsAny(id, `/\*?[`) {
-		return ""
+	if id == "" || strings.ContainsAny(id, `/\*?[`) {
+		return "", ""
 	}
-	return id
+	return id, flag
 }
 
 // routedWriteStore is the store a write names with op.StoreFlag's
