@@ -21,6 +21,10 @@ package wire
 //	                                no repos row back; the repos row's
 //	                                confirmed addresses go to _meta.json
 //	                                first
+//	     policies/<id> of a key     kept (D-1178): it shapes the repo's
+//	     that shapes the committed  committed files, which must render the
+//	     render (context.targets,   same on every clone; the folder is
+//	     the LORE.md budgets)       attached on some machines only
 //	     policies/<id>              the folder has no live policy of its
 //	                                key and scope: moved there (same id);
 //	                                the folder's has the same value: the
@@ -54,6 +58,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/engine/attach"
+	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/row"
@@ -126,6 +131,10 @@ func planLinkedRows(files []linkedRowFile, metaProject, metaRepo, target string,
 		switch {
 		case !rf.Deleted && (k.Table == schema.TableProjects && id == metaProject || k.Table == schema.TableRepos && id == metaRepo):
 			p.Remove = append(p.Remove, k) // the repo's identity lives in the link (file comment)
+		case k.Table == schema.TablePolicies && !rf.Deleted && policy.ShapesCommittedRender(policy.Key(rf.PolicyKey)):
+			// devco:D-1178: a setting that shapes the committed files stays
+			// in the repo, which every clone has (committedRenderPolicy)
+			continue
 		case k.Table == schema.TablePolicies && !rf.Deleted:
 			if f.Holds(k, false) {
 				p.Remove = append(p.Remove, k)

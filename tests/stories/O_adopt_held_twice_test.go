@@ -50,12 +50,15 @@ func TestStoryOAdoptSaysWhatItLeavesHeldTwice(t *testing.T) {
 		id = r.Stdout[i+len(`"id": "`) : i+len(`"id": "`)+36]
 		ada.Lore(bc.Dir, "decision", "add", "--title", "Queue in postgres", "--body", "One table, no broker.", "--to", "repo").OK(t)
 		bc.CommitAll("lore: invoice notes")
+		// 2 = the memory and the decision; init's context.targets row is
+		// never adopted: it shapes the repo's committed files, which every
+		// clone must render the same (devco:D-1178)
 		ada.Lore(bc.Dir, "store", "adopt", "--target", "notes/"+folder, "--dry-run").OK(t).
-			Says(t, "3 rows would stay live in", "held twice with notes/"+folder, "E_AMBIGUOUS_ID", settle)
+			Says(t, "2 rows would stay live in", "held twice with notes/"+folder, "E_AMBIGUOUS_ID", settle)
 		ada.Lore(bc.Dir, "store", "adopt", "--target", "notes/"+folder, "--yes").OK(t).
-			Says(t, "3 rows now held twice", "notes/"+folder, "copied_id", settle)
+			Says(t, "2 rows now held twice", "notes/"+folder, "copied_id", settle)
 		ada.Lore(bc.Dir, "show", "--id", id).Refused(t, "E_AMBIGUOUS_ID")
-		ada.Lore(bc.Dir, "doctor").Says(t, "copied_id: 3 row(s)")
+		ada.Lore(bc.Dir, "doctor").Says(t, "copied_id: 2 row(s)")
 	})
 
 	s.Step("D-939/the-printed-command-settles-them", func() {
@@ -65,7 +68,7 @@ func TestStoryOAdoptSaysWhatItLeavesHeldTwice(t *testing.T) {
 			t.Fatalf("adopt printed no settle command (want %q):\n%s", settle, r.Out())
 		}
 		ada.Lore(bc.Dir, strings.Fields(strings.TrimPrefix(m[1], "lore "))...).OK(t).
-			Says(t, "removed 3 row files").Never(t, "held twice")
+			Says(t, "removed 2 row files").Never(t, "held twice")
 		ada.Lore(bc.Dir, "show", "--id", id).OK(t).Says(t, "ten minutes")
 		ada.Lore(bc.Dir, "lint", "--code", "copied_id").OK(t).Never(t, "copied_id "+id)
 		ada.Lore(bc.Dir, "doctor").Never(t, "copied_id", "actor_roster")

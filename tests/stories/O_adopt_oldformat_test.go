@@ -72,7 +72,7 @@ func TestStoryOAdoptMoveOldFormat(t *testing.T) {
 		r := ada.Lore(lc.Dir, "store", "adopt", "--target", place, "--move", "--commit", "--yes")
 		t.Logf("adopt --move in a 0.1.17-format repo:\n%s\n%s", r.Stdout, r.Stderr)
 		r.OK(t).Says(t, "off the repo's live ref", "and committed it (", "link: ",
-			"removed .lore/LORE.md (lore renders no LORE.md", "removed .lore/data/_meta.json (the repo's lore 0.1.17 format marker",
+			"removed .lore/LORE.md (the stale one kept the moved notes in the repo", "removed .lore/data/_meta.json (the repo's lore 0.1.17 format marker",
 			"removed .lore/data/projects/"+prj.ID+".json").
 			Never(t, "E_FORMAT_OLD", "lore migrate run", "left in the repo: projects")
 		if got := lc.Git("log", "-1", "--format=%s"); got != "lore: move the notes to "+place {

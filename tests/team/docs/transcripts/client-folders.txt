@@ -71,21 +71,24 @@ README.md
 
 ### adopt a whole repo
 tomas (work/clients)$ lore store adopt --target team/client_east --from east-api --dry-run
-would adopt 5 rows of ~/work/clients/east-api into agency/client_east (prj_162df51b7f78b785c97c26b41ea89666), ids and HLCs kept
-  actors 1, memories 1, policies 1, task_lists 1, tasks 1
+would adopt 4 rows of ~/work/clients/east-api into agency/client_east (prj_162df51b7f78b785c97c26b41ea89666), ids and HLCs kept
+  actors 1, memories 1, task_lists 1, tasks 1
   from the repo's live ref (refs/lore/live): 2
+  left in the repo: policies: 1 row (the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same)
   left in the repo: projects: 1 row (the folder is its own project)
   left in the repo: repos: 1 row (the code repo's own row; a folder links repos with lore org link)
 tomas (work/clients)$ lore store adopt --target team/client_east --from east-api --yes
-✓ adopted 5 rows of ~/work/clients/east-api into agency/client_east (prj_162df51b7f78b785c97c26b41ea89666), ids and HLCs kept
-  actors 1, memories 1, policies 1, task_lists 1, tasks 1
+✓ adopted 4 rows of ~/work/clients/east-api into agency/client_east (prj_162df51b7f78b785c97c26b41ea89666), ids and HLCs kept
+  actors 1, memories 1, task_lists 1, tasks 1
   from the repo's live ref (refs/lore/live): 2
+  left in the repo: policies: 1 row (the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same)
   left in the repo: projects: 1 row (the folder is its own project)
   left in the repo: repos: 1 row (the code repo's own row; a folder links repos with lore org link)
   committed in this machine's copy of the store; push manual sends it with the store's next push (`lore sync` sends it now)
 tomas (work/clients)$ lore store adopt --target team/client_east --from east-api --yes
 ✓ nothing to adopt: agency/client_east already holds every row of ~/work/clients/east-api (no commit)
-  already there: 5 unchanged, 0 newer or deleted in the folder (kept)
+  already there: 4 unchanged, 0 newer or deleted in the folder (kept)
+  left in the repo: policies: 1 row (the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same)
   left in the repo: projects: 1 row (the folder is its own project)
   left in the repo: repos: 1 row (the code repo's own row; a folder links repos with lore org link)
 tomas (work/clients/east-api)$ git status --short
