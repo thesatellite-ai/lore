@@ -1821,6 +1821,9 @@ func (sp setupProber) repoTargetNames(ctx context.Context, root string, reg *too
 	for _, p := range sel.Profiles {
 		out[p.Name] = true
 	}
+	for _, p := range sel.Local { // devco:D-1169: render wires an ignored tool file on this machine
+		out[p.Name] = true
+	}
 	return out, true
 }
 

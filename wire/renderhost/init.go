@@ -153,6 +153,11 @@ func (h *Host) addContextTargets(ctx context.Context, w *strings.Builder, root s
 	}
 	var names []string
 	for _, t := range pick.targets {
+		// devco:D-1169: generic stood in for a list the repo did not have;
+		// the first listed tool replaces it.
+		if pick.sel.Reason == toolprofile.ReasonDefault && t.profile.Name == toolprofile.NameGeneric {
+			continue
+		}
 		if t.known && !slices.Contains(names, t.profile.Name) {
 			names = append(names, t.profile.Name)
 		}

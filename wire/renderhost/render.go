@@ -405,6 +405,12 @@ func (h *Host) runRender(ctx context.Context, f *renderFlags) (err error) {
 		if err = h.stitchRepoPointers(ctx, f.out(), root, pick.targets, resolvedOut); err != nil { // D-500
 			return err
 		}
+		// devco:D-1169: a tool file git ignores gets lore's pointer on this
+		// machine only; it is in no clone, so no tracked file changes, and it
+		// never sized the committed render.
+		if err = h.stitchRepoPointers(ctx, f.out(), root, localTargets(pick), resolvedOut); err != nil {
+			return err
+		}
 		if !f.quiet {
 			h.ignoredPointerLines(ctx, f.out(), root, pick.targets) // devco:S-2
 		}
@@ -695,7 +701,7 @@ func (h *Host) setupTools(ctx context.Context) ([]string, string) {
 // names each tool file found but not wired.
 func (h *Host) printTargetPick(w *strings.Builder, pick targetPick) {
 	switch pick.sel.Reason {
-	case toolprofile.ReasonDetected, toolprofile.ReasonFallback:
+	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonDefault:
 		fmt.Fprintf(w, "%s context targets: %s (%s)\n", h.decor.muted("·"), describeTargets(pick.targets), describeReason(pick.sel.Reason))
 	case toolprofile.ReasonSetup:
 		fmt.Fprintf(w, "%s context targets: %s (%s)\n", h.decor.muted("·"), describeTargets(pick.targets), setupReason(pick.setup))
@@ -839,6 +845,28 @@ func (h *Host) pickTargets(ctx context.Context, root string, values []string, se
 	return pick, nil
 }
 
+// localTargets are the tools of pick whose pointer file git ignores in a
+// repo with no context.targets row (Selection.Local): wired on this
+// machine only, never a target of the committed render (devco:D-1169).
+func localTargets(pick targetPick) []contextTarget {
+	out := make([]contextTarget, 0, len(pick.sel.Local))
+	for _, p := range pick.sel.Local {
+		out = append(out, contextTarget{profile: p, file: p.PointerFile, known: true})
+	}
+	return out
+}
+
+// machineTools are the tools whose files lore writes on this machine only
+// (the private import files, git-ignored): the targets and the ignored tool
+// files (Selection.Local), which are wired on this machine (devco:D-1169).
+func machineTools(pick targetPick) []toolprofile.Profile {
+	out := make([]toolprofile.Profile, 0, len(pick.targets)+len(pick.sel.Local))
+	for _, t := range pick.targets {
+		out = append(out, t.profile)
+	}
+	return append(out, pick.sel.Local...)
+}
+
 // describeTargets is "codex (AGENTS.md), generic" for one output line.
 func describeTargets(ts []contextTarget) string {
 	parts := make([]string, 0, len(ts))
@@ -862,6 +890,8 @@ func describeReason(r toolprofile.Reason) string {
 		return "detected in this repo; change with --target <profile>"
 	case toolprofile.ReasonFallback:
 		return "no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>"
+	case toolprofile.ReasonDefault:
+		return toolprofile.DefaultReason
 	case toolprofile.ReasonSetting:
 		return "the repo's " + string(policy.KeyContextTargets) + " setting"
 	case toolprofile.ReasonWired:

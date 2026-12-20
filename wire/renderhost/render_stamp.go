@@ -312,7 +312,7 @@ func (h *Host) privateCopies(ctx context.Context, root string) ([]opsrender.Copy
 // drop it by hand.
 func pointerCopies(ctx context.Context, root string, pick targetPick) []opsrender.CopyFinding {
 	if pick.sel.Reason != toolprofile.ReasonSetting {
-		return nil
+		return append(chosenPointerCopies(ctx, root, pick), localPointerCopies(root, pick)...)
 	}
 	names := make([]string, 0, len(pick.targets))
 	var found []opsrender.CopyFinding
@@ -367,6 +367,50 @@ func pointerCopies(ctx context.Context, root string, pick targetPick) []opsrende
 			Message: fmt.Sprintf("%s carries lore's pointer, but %s (%s) does not list %s, so render no longer keeps it up to date; keep it with the fix, or delete the lore:pointer block from %s by hand (lore never removes it for you)",
 				p.PointerFile, policy.KeyContextTargets, strings.Join(names, ","), p.Name, p.PointerFile),
 			Fix: "lore policy set --key " + string(policy.KeyContextTargets) + " --value " + keep + " --yes"})
+	}
+	return found
+}
+
+// chosenPointerCopies are the pointer files of a repo with no
+// context.targets row that render chose (its wired, found or setup tools)
+// and would wire, but that lack lore's pointer: lore fix renders exactly
+// when lore render would write them (devco:D-1169; before, fix said
+// "current" and the next render changed a tracked file). A private
+// project's tracked tool files and a file another tool generates are left
+// alone, as render leaves them.
+func chosenPointerCopies(ctx context.Context, root string, pick targetPick) []opsrender.CopyFinding {
+	if !wire.RepoMayHoldLoreFiles(ctx, root) {
+		return nil
+	}
+	var found []opsrender.CopyFinding
+	for _, t := range pick.targets {
+		p := t.profile
+		if !p.HasPointerFile() || (rootProbe{root: root}).State(p.PointerFile) == toolprofile.FileWired || generatedBannerOf(root, p.PointerFile) != "" {
+			continue
+		}
+		found = append(found, opsrender.CopyFinding{Kind: opsrender.PointerMissing, File: p.PointerFile,
+			Message: fmt.Sprintf("%s has no lore pointer, but render wires %s here, so %s does not load %s yet",
+				p.PointerFile, p.Name, p.Name, LoreMDRel),
+			Fix: renderFixCommand})
+	}
+	return found
+}
+
+// localPointerCopies are the ignored tool files of a repo with no
+// context.targets row (Selection.Local) that lack lore's pointer: render
+// wires them on this machine only (devco:D-1169), so lore fix runs the
+// render that does, as lore render would. A file another tool generates is
+// left alone, as render leaves it (D-2).
+func localPointerCopies(root string, pick targetPick) []opsrender.CopyFinding {
+	var found []opsrender.CopyFinding
+	for _, p := range pick.sel.Local {
+		if (rootProbe{root: root}).State(p.PointerFile) != toolprofile.FilePresent || generatedBannerOf(root, p.PointerFile) != "" {
+			continue
+		}
+		found = append(found, opsrender.CopyFinding{Kind: opsrender.PointerMissing, File: p.PointerFile, Local: true,
+			Message: fmt.Sprintf("%s has no lore pointer: git ignores it, so lore wires it on this machine only and %s does not load %s here yet",
+				p.PointerFile, p.Name, LoreMDRel),
+			Fix: renderFixCommand})
 	}
 	return found
 }

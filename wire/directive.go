@@ -174,7 +174,13 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 	for _, p := range sel.Profiles {
 		pick.Targets = append(pick.Targets, opsdirective.Target{File: p.PointerFile, Profile: p})
 	}
-	pick.Notes = append(pick.Notes, targetPickNotes(sel, pick.Targets)...)
+	notes := targetPickNotes(sel, pick.Targets)
+	// devco:D-1169: an ignored tool file is wired on this machine only, as
+	// render wires it; it never chose the targets (the note says so).
+	for _, p := range sel.Local {
+		pick.Targets = append(pick.Targets, opsdirective.Target{File: p.PointerFile, Profile: p})
+	}
+	pick.Notes = append(pick.Notes, notes...)
 	return pick, nil
 }
 
@@ -185,7 +191,7 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) []string {
 	var out []string
 	switch sel.Reason {
-	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonSetup:
+	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonSetup, toolprofile.ReasonDefault:
 		parts := make([]string, 0, len(targets))
 		for _, t := range targets {
 			if t.Profile.HasPointerFile() {
@@ -200,6 +206,8 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) [
 			why = "the tools of the setup that applies here; change with --target <profile>"
 		case toolprofile.ReasonFallback:
 			why = "no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>"
+		case toolprofile.ReasonDefault:
+			why = toolprofile.DefaultReason // devco:D-1169
 		}
 		out = append(out, "· context targets: "+strings.Join(parts, ", ")+" ("+why+")")
 	case toolprofile.ReasonWired, toolprofile.ReasonSetting:

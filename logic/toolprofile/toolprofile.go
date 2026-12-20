@@ -827,7 +827,12 @@ func (r *Registry) RepoTargets(in RepoTargetsIn) (Selection, error) {
 		chooser = r.builtinsOnly()
 	}
 	sel := chooser.Resolve(probe)
-	if len(in.Setup) > 0 {
+	switch {
+	case in.Shared:
+		// devco:D-1169: the committed render's targets come from committed
+		// files only, and no tracked tool file is written unasked.
+		sel = chooser.committedChoice(sel, probe, r.notLocal(in.Setup, in.Local))
+	case len(in.Setup) > 0:
 		sel = chooser.FromSetup(r.notLocal(in.Setup, in.Local), sel, probe)
 	}
 	if in.Local != nil {

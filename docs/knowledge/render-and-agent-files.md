@@ -1,6 +1,6 @@
 # Render and agent files
 
-**In short:** `lore render` writes your most important notes into one file, `.lore/LORE.md`, and adds a short pointer to it at the top of the file each of your coding tools reads when it starts (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, a Cursor rule, or any file you name). No tool is the default, and lore writes a pointer only for a tool the repo already uses or one you picked for it: `lore init`, `lore render` and the renders other commands run (`lore org link`, `lore sync`) wire the tools your repo already uses (their files are there), and in a repo that uses none yet the tools of the setup that applies to the folder, else `AGENTS.md`. A setup tool the repo does not use is not written; render names it and the command that adds it (`skipped cursor (.cursor/rules/lore.mdc): your setup lists it but this repo does not use it, …; add it with: lore render --add-target cursor`). `lore init` saves the choice as the repo's `context.targets` setting, which every later render follows. Without that setting, a tool file git ignores (a local `CLAUDE.md` or `AGENTS.md` in `.gitignore`) does not choose the targets: it exists in your clone only, and the targets decide the committed `.lore/LORE.md` (its budget) and which tracked tool files get the pointer, so every clone of the same commit must pick the same ones. Render names such a file and the command that lists its tool in the committed setting (`AGENTS.md is ignored by git, so it does not choose the targets of the committed .lore/LORE.md ...; wire codex in every clone with: lore render --add-target codex`). `lore init` may still pick it, since init saves its pick as the setting.
+**In short:** `lore render` writes your most important notes into one file, `.lore/LORE.md`, and adds a short pointer to it at the top of the file each of your coding tools reads when it starts (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, a Cursor rule, or any file you name). No tool is the default, and lore writes a pointer only for a tool the repo already uses or one you picked for it: `lore init` wires the tools your repo already uses (their files are there), and in a repo that uses none yet the tools of the setup that applies to the folder, else `AGENTS.md`, and saves that choice as the repo's `context.targets` setting, which every later render follows (`lore render`, `lore fix` and the renders other commands run, such as `lore org link` and `lore sync`). A repo without that setting (set up before it existed, or after `lore policy unset --key context.targets`) takes its targets from its own tool files: the ones that carry lore's pointer, else the ones it has; with no tool file at all, the tools of your setup, else the default `generic` (`.lore/LORE.md` only, 16000 bytes, no tool file written or created; before, render created `AGENTS.md`). `lore fix` renders exactly when `lore render` would write something, a missing pointer included. Render names each setup tool it did not wire and each tool file git ignores, with the command that lists the tool in the committed setting. A tool file git ignores (a local `CLAUDE.md` in `.gitignore`) exists in your clone only: it gets lore's pointer on your machine, but never chooses the targets or the budget (`CLAUDE.md is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets of the committed .lore/LORE.md ...; wire claude_code in every clone with: lore render --add-target claude_code`). `lore init` may still pick it, since init saves its pick as the setting.
 
 ## What it is and when you want it
 
@@ -36,15 +36,20 @@ context:
       budget: 16000       # optional; sizes no committed file (see below)
 ```
 
-Which tools a repo uses is read from the repo itself, so every clone agrees:
+Which tools a repo uses is read from the repo itself, so every clone agrees. `lore init` picks them and saves them as the repo's `context.targets` setting; after that the setting decides alone. The rules, by who decides:
 
-1. the tool files that already carry lore's pointer block;
-2. if none does yet, the tool files that exist in the repo;
-3. if there are none, `AGENTS.md`, the file several tools read.
+| Situation | `lore init` (saves the setting) | `lore render` and `lore fix` with no `context.targets` setting |
+|---|---|---|
+| tool files carry lore's pointer | those tools | those tools; other tool files are named with the command that adds them |
+| tool files without the pointer (`AGENTS.md`, `GEMINI.md`, or a tool's own files such as `.cursor/rules/*.mdc`) | those tools | those tools, wired; your setup's other tools are named |
+| no tool file, your setup lists tools | the setup's tools | the setup's tools (named with `lore render --add-target <profile>`, which saves them for every clone) |
+| no tool file, no setup tool | `AGENTS.md` (`codex`) | `generic`: `.lore/LORE.md` only, 16000 bytes, no file created |
+| a tool file git ignores (`CLAUDE.md` in `.gitignore`) | that tool | never chooses; gets lore's pointer on this machine only, and is named |
+| a profile from your own `~/.lore/config.yaml` | that profile | never chooses; named |
 
 A profile of your own counts in that choice only once the repo lists it (`lore render --add-target windsurf`, saved in the repo's `context.targets` setting): your `~/.lore/config.yaml` is on your machine only, so until then render names its file and that command instead of wiring it, and every clone renders the committed `.lore/LORE.md` the same. Its size in the committed file is the repo's `context.budget.default` setting (16000 when unset), never the profile's `budget:`, for the same reason; `lore init`, which saves what it picks as the setting, does see your profiles. Listing it also saves its definition (`pointer_file`, `import`, `path_rules`) in the repo's `context.profiles` setting, so every clone wires the same file for it, even one whose `config.yaml` defines `windsurf` otherwise or not at all.
 
-`lore init` wires those tools for you and says which ones and why. A tool file you add later is never wired behind your back: `lore render` names it and the command that adds it (`lore render --target <profile>`).
+`lore init` wires those tools for you and says which ones and why. A tool file you add later is never wired behind your back: `lore render` names it and the command that adds it (`lore render --add-target <profile>` in a repo with the setting or without it, `lore render --target <profile>` otherwise).
 
 ## Before you start
 
