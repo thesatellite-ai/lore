@@ -56,6 +56,59 @@ func GitIgnoredIn(ctx context.Context, root string) func(rel string) bool {
 	return func(rel string) bool { return toolFileIgnored(ctx, root, rel) }
 }
 
+// UncommittedIn returns a check that reports whether rel (a slash path
+// from root) is a file only this clone has: git does not track it (it is
+// ignored, or untracked). Outside a git clone nothing is.
+//
+// devco:D-1174 (bug hunt H-435, issue #72): the committed render's targets
+// come from committed files only. An untracked AGENTS.md or .cursorrules
+// that one machine's tools left in the working tree, not ignored by git,
+// chose the targets there: that clone re-rendered .lore/LORE.md for
+// another tool, wired AGENTS.md, created .cursor/rules/ and removed the
+// committed path-rule files, while a clone without the stray file changed
+// nothing. Shared target choices (render, directive install, the setup
+// check) ask this instead of GitIgnoredIn.
+//
+// A file that does not exist is not one (a setup tool whose file the
+// repo lacks is named as skipped, not as this clone's own).
+func UncommittedIn(ctx context.Context, root string) func(rel string) bool {
+	return func(rel string) bool {
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			return false
+		}
+		tracked, inClone := trackedIn(ctx, root, rel)
+		return inClone && !tracked
+	}
+}
+
+// TrackedIn returns a check that reports whether git tracks rel (a slash
+// path from root) in the clone at root: a committed file, which render
+// never deletes (devco:D-1174).
+func TrackedIn(ctx context.Context, root string) func(rel string) bool {
+	return func(rel string) bool {
+		tracked, _ := trackedIn(ctx, root, rel)
+		return tracked
+	}
+}
+
+// trackedIn reports whether the index of the clone at root holds rel, and
+// whether root is a git clone at all (the index read in process when it
+// can be, else one git ls-files).
+func trackedIn(ctx context.Context, root, rel string) (tracked, inClone bool) {
+	args := []string{"ls-files", "-z", "--", rel}
+	if rep, ok := gitfast.Try(ctx, root, args, nil, nil); ok {
+		if rep.Code != 0 {
+			return false, false
+		}
+		return len(rep.Out) > 0, true
+	}
+	out, err := gitRun{dir: root, args: []string{"ls-files", "-z", "--", filepath.FromSlash(rel)}}.output(ctx)
+	if err != nil {
+		return false, false
+	}
+	return len(out) > 0, true
+}
+
 // toolFileIgnored is GitIgnoredIn's answer for one path.
 func toolFileIgnored(ctx context.Context, root, rel string) bool {
 	if rep, ok := gitfast.Try(ctx, root, []string{"ls-files", "-z", "--", rel}, nil, nil); ok && rep.Code == 0 && len(rep.Out) > 0 {

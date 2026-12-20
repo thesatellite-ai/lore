@@ -159,7 +159,7 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 	if note != "" {
 		pick.Notes = append(pick.Notes, note)
 	}
-	in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: repoProbe{root: root}, Local: GitIgnoredIn(ctx, root), Shared: true}
+	in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: repoProbe{root: root}, Local: UncommittedIn(ctx, root), Shared: true} // devco:D-1174: committed files only
 	if !ok {
 		// A-9 / D-711: no row, so the setup that applies here takes part,
 		// by the one rule render and init use.
@@ -174,10 +174,15 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 	for _, p := range sel.Profiles {
 		pick.Targets = append(pick.Targets, opsdirective.Target{File: p.PointerFile, Profile: p})
 	}
-	notes := targetPickNotes(sel, pick.Targets)
+	ignored := GitIgnoredIn(ctx, root)
+	notes := targetPickNotes(sel, pick.Targets, ignored)
 	// devco:D-1169: an ignored tool file is wired on this machine only, as
-	// render wires it; it never chose the targets (the note says so).
+	// render wires it; it never chose the targets (the note says so). An
+	// untracked one is left as it is (devco:D-1174).
 	for _, p := range sel.Local {
+		if !ignored(p.PointerFile) {
+			continue
+		}
 		pick.Targets = append(pick.Targets, opsdirective.Target{File: p.PointerFile, Profile: p})
 	}
 	pick.Notes = append(pick.Notes, notes...)
@@ -188,7 +193,10 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 // were chosen (silent for an already-wired repo and for the settings row),
 // each tool file found but not wired, and each wired file the setting
 // does not name (DECISION P2-OLDCLI-2).
-func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) []string {
+//
+// ignored tells an ignored tool file of Selection.Local from an untracked
+// one (devco:D-1174), for the wording of its note.
+func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target, ignored func(rel string) bool) []string {
 	var out []string
 	switch sel.Reason {
 	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonSetup, toolprofile.ReasonDefault:
@@ -218,8 +226,8 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) [
 	for _, p := range sel.Skipped { // D-711: never written unasked; say how to add it
 		out = append(out, "· "+p.SkippedNote("lore render --add-target"))
 	}
-	for _, p := range sel.Local { // devco:D-1164: an ignored file does not choose the targets
-		out = append(out, "· "+p.LocalNote("lore render --add-target"))
+	for _, p := range sel.Local { // devco:D-1164, D-1174: a file only this clone has does not choose the targets
+		out = append(out, "· "+p.CloneOnlyNote("lore render --add-target", ignored(p.PointerFile)))
 	}
 	for _, p := range sel.Own { // devco:D-1167: nor does a profile of this machine's config.yaml
 		out = append(out, "· "+p.OwnNote("lore render --add-target"))

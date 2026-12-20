@@ -396,14 +396,15 @@ func chosenPointerCopies(ctx context.Context, root string, pick targetPick) []op
 	return found
 }
 
-// localPointerCopies are the ignored tool files of a repo with no
+// localPointerCopies are the ignored tool files (targetPick.ignoredLocal,
+// devco:D-1174) of a repo with no
 // context.targets row (Selection.Local) that lack lore's pointer: render
 // wires them on this machine only (devco:D-1169), so lore fix runs the
 // render that does, as lore render would. A file another tool generates is
 // left alone, as render leaves it (D-2).
 func localPointerCopies(root string, pick targetPick) []opsrender.CopyFinding {
 	var found []opsrender.CopyFinding
-	for _, p := range pick.sel.Local {
+	for _, p := range pick.ignoredLocal() {
 		if (rootProbe{root: root}).State(p.PointerFile) != toolprofile.FilePresent || generatedBannerOf(root, p.PointerFile) != "" {
 			continue
 		}

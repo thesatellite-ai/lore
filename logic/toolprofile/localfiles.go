@@ -17,7 +17,7 @@ package toolprofile
 import "slices"
 
 // localProbe is a Probe that does not see the files local reports (git
-// ignores them): their State is FileMissing, a Detect glob never matches
+// ignores them, or since devco:D-1174 does not track them): their State is FileMissing, a Detect glob never matches
 // them and their text is never read for imports.
 type localProbe struct {
 	base  Probe
@@ -72,4 +72,23 @@ func (r *Registry) localTools(probe Probe, local func(rel string) bool) []Profil
 func (p Profile) LocalNote(addCmd string) string {
 	return p.PointerFile + " is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets of the committed " + CanonicalOutput +
 		" (every clone of the repo must render it the same); wire " + p.Name + " in every clone with: " + addCmd + " " + p.Name
+}
+
+// UntrackedNote is the line for a tool file git does not ignore but that
+// is not committed either (devco:D-1174): it exists in this clone only, so
+// it does not choose the committed render's targets and lore leaves it as
+// it is (no pointer written: committed later, it would wire the tool in
+// every clone unasked); addCmd lists the tool, or the file is committed.
+func (p Profile) UntrackedNote(addCmd string) string {
+	return p.PointerFile + " is not committed (git does not track it), so it does not choose the targets of the committed " + CanonicalOutput +
+		" (every clone of the repo must render it the same) and lore leaves it as it is; wire " + p.Name + " in every clone with: " + addCmd + " " + p.Name + ", or commit " + p.PointerFile + " and run lore render"
+}
+
+// CloneOnlyNote is the line for a tool of Selection.Local: LocalNote when
+// git ignores its pointer file, else UntrackedNote.
+func (p Profile) CloneOnlyNote(addCmd string, ignored bool) string {
+	if ignored {
+		return p.LocalNote(addCmd)
+	}
+	return p.UntrackedNote(addCmd)
 }

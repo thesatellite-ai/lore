@@ -36,7 +36,7 @@ context:
       budget: 16000       # optional; sizes no committed file (see below)
 ```
 
-Which tools a repo uses is read from the repo itself, so every clone agrees. `lore init` picks them and saves them as the repo's `context.targets` setting; after that the setting decides alone. The rules, by who decides:
+Which tools a repo uses is read from the files the repo commits, so every clone agrees: a file git does not track (ignored, or just not committed yet) never chooses for `lore render` and `lore fix`. `lore init` picks them and saves them as the repo's `context.targets` setting; after that the setting decides alone. The rules, by who decides:
 
 | Situation | `lore init` (saves the setting) | `lore render` and `lore fix` with no `context.targets` setting |
 |---|---|---|
@@ -45,7 +45,10 @@ Which tools a repo uses is read from the repo itself, so every clone agrees. `lo
 | no tool file, your setup lists tools | the setup's tools | `generic`: `.lore/LORE.md` only, 16000 bytes, no file created; each setup tool is named with `lore render --add-target <profile>`, which saves it for every clone, and gets only its private file (`CLAUDE.local.md`) on this machine |
 | no tool file, no setup tool | `AGENTS.md` (`codex`) | `generic`: `.lore/LORE.md` only, 16000 bytes, no file created |
 | a tool file git ignores (`CLAUDE.md` in `.gitignore`) | that tool | never chooses; gets lore's pointer on this machine only, and is named |
+| a tool file nobody committed and git does not ignore (an `AGENTS.md` or `.cursorrules` a tool left in one clone) | that tool | never chooses; left as it is (no pointer written) and named, with `lore render --add-target <profile>` or "commit it" |
 | a profile from your own `~/.lore/config.yaml` | that profile | never chooses; named |
+
+Render never deletes a committed file and never creates a tool's folder for a tool the repo does not list: a committed path rule file (`.claude/rules/lore/lore-path-*.md`, `.cursor/rules/lore-path-*.mdc`) of a tool that is not one of the repo's targets is left as it is and named, with `lore render --add-target <profile>` to keep it current and `git rm -- <file>` to remove it; only the folders of the repo's own targets are lore's to tidy. A tool only your setup lists gets its private file (`.cursor/rules/lore-private.mdc`) only in a folder the repo already has.
 
 A profile of your own counts in that choice only once the repo lists it (`lore render --add-target windsurf`, saved in the repo's `context.targets` setting): your `~/.lore/config.yaml` is on your machine only, so until then render names its file and that command instead of wiring it, and every clone renders the committed `.lore/LORE.md` the same. Its size in the committed file is the repo's `context.budget.default` setting (16000 when unset), never the profile's `budget:`, for the same reason; `lore init`, which saves what it picks as the setting, does see your profiles. Listing it also saves its definition (`pointer_file`, `import`, `path_rules`) in the repo's `context.profiles` setting, so every clone wires the same file for it, even one whose `config.yaml` defines `windsurf` otherwise or not at all.
 
