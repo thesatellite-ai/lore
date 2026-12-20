@@ -51,14 +51,21 @@ func (c *caches) rosterCaches() []rosterCache {
 // act_ id. When the writer is the caller, `lore doctor --fix` writes the
 // caller's actor row there (the write path's own ensureActor); any other
 // writer's next write to the store registers it, so for them it is a
-// note that leaves the doctor status alone (D-17).
+// note that leaves the doctor status alone (D-17). In a repo linked to a
+// store folder the repo's rows are read against the folder's roster, so
+// --fix writes the caller's row there, never into the repo's .lore/data
+// (devco:D-1177).
 func (a *App) DoctorActorRoster(ctx context.Context, fix bool) ([]DoctorFinding, error) {
 	st, err := a.state(ctx)
 	if err != nil {
 		return nil, err
 	}
 	name := a.teamActorNamer(ctx)
-	linked := a.repoLinkedTop(ctx) != ""
+	top := a.repoLinkedTop(ctx)
+	linked := top != ""
+	// devco:D-1177: in a linked repo the caller's missing actor row goes
+	// to the linked folder's roster, never into the repo's .lore/data
+	home, homeOK := a.linkedRosterHome(ctx, st, top)
 	var out []DoctorFinding
 	for _, rc := range st.caches.rosterCaches() {
 		tvs, terr := cacheTeamVersions(ctx, rc.cache) // doctor_teamversions_memo.go (D-739)
@@ -81,6 +88,13 @@ func (a *App) DoctorActorRoster(ctx context.Context, fix bool) ([]DoctorFinding,
 			}
 			if !held && linked && rc.src == store.SourceRepo {
 				held = actorHeldOutsideRepo(ctx, st, id) // devco:D-736
+				if !held && homeOK {
+					// devco:D-1177: the linked folder's roster accounts for
+					// the caller's agent by its owner in a client folder
+					if held, herr = rosterHolds(ctx, st, home, id); herr != nil {
+						return nil, herr
+					}
+				}
 			}
 			if !held {
 				missing = append(missing, tv.Actor)
@@ -99,17 +113,29 @@ func (a *App) DoctorActorRoster(ctx context.Context, fix bool) ([]DoctorFinding,
 				Message: "store " + string(rc.src) + " holds rows saved by " + who + ", an actor its roster does not hold, so they show that id instead of a name",
 				Fix:     "nothing to run here: that actor's next write to " + string(rc.src) + " adds it to the roster"}
 			if actor == st.actor.String() {
+				target, ok := rosterRepairTarget(rc.src, linked, home, homeOK)
+				if !ok {
+					// devco:D-1177: a linked repo's roster is its folder's;
+					// writing the row into .lore/data would leave a file
+					// only this machine has, so nothing is written here
+					f.Fix = "nothing to run here: lore writes no actor row into a linked repo's .lore/data; your next write on a machine where the store folder this repo is linked to is open adds you to its roster"
+					out = append(out, f)
+					continue
+				}
 				f.Level = DoctorWarning
-				f.Fix = "lore doctor --fix (writes your actor row into " + string(rc.src) + ")"
+				f.Fix = "lore doctor --fix (writes your actor row into " + string(target) + ")"
 				if fix {
-					if ferr := a.EnsureActor(ctx, rc.src); ferr != nil {
+					if ferr := a.EnsureActor(ctx, target); ferr != nil {
 						f.Message += "; adding it failed: " + ferr.Error()
 					} else if id, perr := ids.Parse[ids.Actor](actor); perr == nil {
 						// E-15: fixed only when the check now passes; ensureActor
 						// writes the owner's row for an agent in a client store,
 						// so "fixed" was printed on every run before the same
 						// warning came back
-						held, herr := rosterHolds(ctx, st, rc.src, id)
+						held, herr := rosterHolds(ctx, st, target, id)
+						if herr == nil && !held && target != rc.src {
+							held = actorHeldOutsideRepo(ctx, st, id) // the folder's sibling (org/) took it (D-486)
+						}
 						switch {
 						case herr != nil:
 							f.Message += "; adding it failed: " + herr.Error()
@@ -117,7 +143,7 @@ func (a *App) DoctorActorRoster(ctx context.Context, fix bool) ([]DoctorFinding,
 							f.Fixed = true
 						default:
 							f.Message += "; --fix wrote your actor row, which is not this id (an earlier identity of yours), so it cannot add it"
-							f.Fix = "that actor's next write to " + string(rc.src) + " adds it to the roster; the rows read the same until then"
+							f.Fix = "that actor's next write to " + string(target) + " adds it to the roster; the rows read the same until then"
 						}
 					}
 				}
@@ -149,6 +175,36 @@ func rosterHolds(ctx context.Context, st *state, src store.Source, id ids.ID[ids
 	return false, err
 }
 
+// rosterRepairTarget is the store `lore doctor --fix` writes the caller's
+// missing actor row into for rows held by src (devco:D-1177): src itself,
+// except the repo store of a repo linked to a store folder, whose roster
+// is the linked folder's (D-736: a linked repo keeps no actor rows of its
+// own, refs resolve across the attached stores). There it is home, the
+// linked folder, when that is open and writable here (homeOK); else ok is
+// false and nothing is written, because a row file in the repo's
+// .lore/data would be a file only this machine adds.
+func rosterRepairTarget(src store.Source, linked bool, home store.Source, homeOK bool) (store.Source, bool) {
+	if !linked || src != store.SourceRepo {
+		return src, true
+	}
+	return home, homeOK && home != "" && home != store.SourceRepo
+}
+
+// linkedRosterHome is the attached store folder the org link of the repo
+// at top names, the roster a linked repo's rows are read against
+// (devco:D-1177); ok is false when top is "" (no link), the folder is not
+// open here or this command may not write it.
+func (a *App) linkedRosterHome(ctx context.Context, st *state, top string) (store.Source, bool) {
+	if top == "" {
+		return "", false
+	}
+	src, ok := a.linkedFolderSource(ctx, st.eng, a.linkedFolderTarget(ctx, top))
+	if !ok || src == store.SourceRepo || st.eng.ReadOnly(src) {
+		return "", false
+	}
+	return src, true
+}
+
 // actorHeldOutsideRepo reports whether a store other than the repo (and
 // the machine store) holds actor id (devco:D-736). A repo linked to a
 // store folder keeps no actor rows of its own: its rows' created_by and
@@ -178,7 +234,8 @@ var _ opsmigrate.ActorRecorder = (*App)(nil)
 // with the migrator while .lore/data/actors kept only the old actors).
 // It reads the row files, not the caches: a combined cache (CFG3) cannot
 // tell the stores apart. Other writers' rows are not this run's to
-// register.
+// register. In a repo linked to a store folder the row goes to that
+// folder (devco:D-1177), as doctor's actor_roster --fix does.
 func (a *App) RecordRunActor(ctx context.Context) error {
 	st, err := a.state(ctx)
 	if err != nil {
@@ -188,6 +245,8 @@ func (a *App) RecordRunActor(ctx context.Context) error {
 		return nil
 	}
 	me := st.actor.String()
+	top := a.repoLinkedTop(ctx)
+	home, homeOK := a.linkedRosterHome(ctx, st, top)
 	for i, src := range st.eng.Stores() {
 		if src == store.SourceMachine || i >= len(st.backends) {
 			continue // machine-local rows hold no actors table (P3-LOCAL-1)
@@ -205,8 +264,15 @@ func (a *App) RecordRunActor(ctx context.Context) error {
 			}
 			continue
 		}
-		if eerr := a.EnsureActor(ctx, src); eerr != nil {
-			return errs.Prefix("migrate: write your actor row into store "+string(src), eerr)
+		target, ok := rosterRepairTarget(src, top != "", home, homeOK)
+		if target != src && actorHeldOutsideRepo(ctx, st, st.actor) {
+			continue // devco:D-736: an org store holds it; a linked repo needs no copy
+		}
+		if !ok {
+			continue // devco:D-1177: never a row file only this machine adds to a linked repo
+		}
+		if eerr := a.EnsureActor(ctx, target); eerr != nil {
+			return errs.Prefix("migrate: write your actor row into store "+string(target), eerr)
 		}
 	}
 	return nil
