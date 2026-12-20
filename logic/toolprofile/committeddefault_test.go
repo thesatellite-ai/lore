@@ -27,8 +27,7 @@ func (g globProbe) Matches(pattern string) []string {
 // render) is the same in a clone with an ignored CLAUDE.md and in one
 // without it: with no tool file in the repo, the default generic (no tool
 // file written or created) instead of the codex fallback that created
-// AGENTS.md; the setup's tools only where the repo has no tool file (A-9),
-// named (Skipped) beside the repo's own; the repo's own tool files and a
+// AGENTS.md; the setup's tools named (Skipped), never chosen (D-1171); the repo's own tool files and a
 // tracked file carrying lore's pointer choose as before; the ignored file
 // is named (Local), never chosen.
 func TestCommittedChoiceD1169(t *testing.T) {
@@ -63,9 +62,11 @@ func TestCommittedChoiceD1169(t *testing.T) {
 			here:  mapProbe{"CLAUDE.md": FilePresent, "AGENTS.md": FilePresent, "GEMINI.md": FilePresent},
 			other: mapProbe{"AGENTS.md": FilePresent, "GEMINI.md": FilePresent}, setup: []string{"claude_code", "cursor"},
 			want: "codex,gemini_cli", reason: ReasonDetected, skipped: "cursor", loc: "claude_code"},
-		{name: "no tool file: the setup's tools (A-9)",
+		// devco:D-1171 (owner 2026-12-20): the setup's tools no longer
+		// choose (A-9 now holds for lore init only, which saves the row)
+		{name: "no tool file: generic, the setup's tools named",
 			here: mapProbe{"CLAUDE.md": FilePresent}, other: mapProbe{}, setup: []string{"claude_code", "cursor", "gemini_cli"},
-			want: "cursor,gemini_cli", reason: ReasonSetup, loc: "claude_code"},
+			want: NameGeneric, reason: ReasonDefault, skipped: "cursor,gemini_cli", loc: "claude_code"},
 		{name: "a tool seen by its folders",
 			here:  globProbe{mapProbe{"CLAUDE.md": FilePresent}, []string{".cursor/rules/style.mdc"}},
 			other: globProbe{mapProbe{}, []string{".cursor/rules/style.mdc"}},
@@ -107,5 +108,50 @@ func TestCommittedChoiceD1169(t *testing.T) {
 	}
 	if names(row.Profiles) != "claude_code" || row.Reason != ReasonSetting {
 		t.Errorf("row: %s (%s), want claude_code (setting)", names(row.Profiles), row.Reason)
+	}
+}
+
+// TestCommittedChoiceD1171: devco:D-1171 (bug hunt H-432, issue #72; owner
+// 2026-12-20: the committed render's targets come from committed inputs
+// only). With no context.targets row and no tool file in the repo, two
+// machines whose setups list different tools (or none) make the same
+// Shared choice: generic, with each machine's setup tools named (Skipped)
+// so render prints the --add-target command. lore init (not Shared) still
+// takes the setup's tools: it saves them as the committed row.
+func TestCommittedChoiceD1171(t *testing.T) {
+	reg, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignored := func(rel string) bool { return rel == "CLAUDE.md" }
+	setups := []struct {
+		name    string
+		probe   Probe
+		setup   []string
+		skipped string
+	}{
+		{"machine A: claude_code, ignored CLAUDE.md", mapProbe{"CLAUDE.md": FileWired}, []string{"claude_code"}, ""},
+		{"machine B: codex", mapProbe{}, []string{"codex"}, "codex"},
+		{"machine C: two tools", mapProbe{}, []string{"gemini_cli", "cursor"}, "cursor,gemini_cli"},
+		{"machine D: no setup", mapProbe{}, nil, ""},
+	}
+	for _, m := range setups {
+		sel, err := reg.RepoTargets(RepoTargetsIn{Probe: m.probe, Local: ignored, Setup: m.setup, Shared: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names(sel.Profiles) != NameGeneric || sel.Reason != ReasonDefault {
+			t.Errorf("%s: %s (%s), want %s (%s) on every machine", m.name, names(sel.Profiles), sel.Reason, NameGeneric, ReasonDefault)
+		}
+		if names(sel.Skipped) != m.skipped {
+			t.Errorf("%s: skipped %q, want %q (named with the --add-target command)", m.name, names(sel.Skipped), m.skipped)
+		}
+	}
+	init, err := reg.RepoTargets(RepoTargetsIn{Probe: mapProbe{}, Setup: []string{"codex"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names(init.Profiles) != "codex" || init.Reason != ReasonSetup {
+		t.Errorf("init: %s (%s), want codex (setup): init saves it as the row", names(init.Profiles), init.Reason)
 	}
 }

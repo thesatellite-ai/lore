@@ -18,9 +18,10 @@ package toolprofile
 //	tracked tool files carry lore's pointer ─▶ those tools (ReasonWired)
 //	tool files the repo has (tracked, or about to be) ─▶ those tools
 //	    (ReasonDetected; the setup's other tools are named, Skipped)
-//	no tool file ─▶ the setup's tools (ReasonSetup, A-9), else generic
-//	    (ReasonDefault): .lore/LORE.md only, its fixed budget, no tool
-//	    file written or created
+//	no tool file ─▶ generic (ReasonDefault): .lore/LORE.md only, its
+//	    fixed budget, no tool file written or created; the setup's tools
+//	    are named (Skipped), never chosen (devco:D-1171: a setup is one
+//	    machine's, so two differently set-up machines flipped the file)
 //	an ignored tool file (Local) ─▶ its pointer is written on this machine
 //	    only (the file is in no clone), never choosing or sizing the
 //	    committed render
@@ -35,18 +36,19 @@ const ReasonDefault Reason = "default"
 // committedChoice is the Shared choice of a repo with no context.targets
 // row (see the file comment): base is Resolve over the built-in profiles
 // and a probe that does not see ignored files; setup is the setup's tools
-// without the ignored ones.
-func (r *Registry) committedChoice(base Selection, probe Probe, setup []string) Selection {
+// without the ignored ones, which only ever go to Skipped.
+func (r *Registry) committedChoice(base Selection, setup []string) Selection {
+	sel := base
 	if base.Reason == ReasonFallback {
-		if sel := r.FromSetup(setup, base, probe); sel.Reason == ReasonSetup {
-			return sel
-		}
+		// devco:D-1171: the setup's tools are this machine's, so they never
+		// choose here either: two machines with other setups would render
+		// the committed file differently. Each is named with the command
+		// that lists it in the committed row.
 		gen, _ := r.Lookup(NameGeneric) // a built-in: always present
-		return Selection{Profiles: []Profile{gen}, Reason: ReasonDefault}
+		sel = Selection{Profiles: []Profile{gen}, Reason: ReasonDefault}
 	}
 	// the repo's own tool files decide; a setup tool beside them is named,
 	// never chosen: the setup is this machine's (D-711)
-	sel := base
 	named := func(p Profile) bool {
 		return slices.ContainsFunc(slices.Concat(sel.Profiles, sel.Unwired), func(q Profile) bool { return q.Name == p.Name }) ||
 			slices.ContainsFunc(sel.ViaImport, func(v ViaImport) bool { return v.Profile.Name == p.Name })

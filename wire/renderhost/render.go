@@ -858,11 +858,18 @@ func localTargets(pick targetPick) []contextTarget {
 
 // machineTools are the tools whose files lore writes on this machine only
 // (the private import files, git-ignored): the targets and the ignored tool
-// files (Selection.Local), which are wired on this machine (devco:D-1169).
+// files (Selection.Local), which are wired on this machine (devco:D-1169),
+// and, in a repo rendered with the default (no row, no tool file), the
+// setup's tools: they no longer choose the committed render
+// (devco:D-1171), but a setup is this machine's, so its private files
+// still carry the internal context here.
 func machineTools(pick targetPick) []toolprofile.Profile {
-	out := make([]toolprofile.Profile, 0, len(pick.targets)+len(pick.sel.Local))
+	out := make([]toolprofile.Profile, 0, len(pick.targets)+len(pick.sel.Local)+len(pick.sel.Skipped))
 	for _, t := range pick.targets {
 		out = append(out, t.profile)
+	}
+	if pick.sel.Reason == toolprofile.ReasonDefault {
+		out = append(out, pick.sel.Skipped...)
 	}
 	return append(out, pick.sel.Local...)
 }
