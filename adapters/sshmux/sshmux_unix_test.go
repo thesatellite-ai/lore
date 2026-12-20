@@ -146,22 +146,47 @@ func TestOneHandshakePerHost(t *testing.T) {
 	}
 }
 
+// looseMkdir is a mkdir that never refuses a name that is there: uutils
+// coreutils' mkdir (the default on newer Linux systems) answers two calls
+// racing for one name with success for both, this one does it every time.
+const looseMkdir = `#!/bin/sh
+for a do
+	case "$a" in -*) ;; *) [ -d "$a" ] || /bin/mkdir "$a" 2>/dev/null ;; esac
+done
+exit 0
+`
+
 // TestCallsStartedTogetherShareOne: lore fetches its stores at once, so
 // the first calls to a host start together; they wait for the first one's
-// connection instead of each opening one.
+// connection instead of each opening one. The lock is the shell's own
+// exclusive create, so a mkdir that does not refuse an existing folder
+// (devco:D-1176, bug hunt H-437: uutils' mkdir gave two of four racing
+// calls the lock, two handshakes) changes nothing.
 func TestCallsStartedTogetherShareOne(t *testing.T) {
-	r := newRig(t, nil)
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.connect("gh-acme", "FAKE_SSH_RTT=0.3")
-		}()
+	loose := filepath.Join(shortTemp(t), "bin")
+	if err := os.Mkdir(loose, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	if got := r.lines(); handshakes(got) != 1 || len(got) != 4 {
-		t.Fatalf("four calls at once: want 1 handshake of 4 connections, got\n%s", strings.Join(got, "\n"))
+	fakeexec.Write(t, filepath.Join(loose, "mkdir"), looseMkdir, 0o755)
+	for name, path := range map[string]string{
+		"system tools":               os.Getenv("PATH"),
+		"a mkdir that never refuses": loose + string(os.PathListSeparator) + os.Getenv("PATH"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					r.connect("gh-acme", "FAKE_SSH_RTT=0.3", "PATH="+path)
+				}()
+			}
+			wg.Wait()
+			if got := r.lines(); handshakes(got) != 1 || len(got) != 4 {
+				t.Fatalf("four calls at once: want 1 handshake of 4 connections, got\n%s", strings.Join(got, "\n"))
+			}
+		})
 	}
 }
 
@@ -178,35 +203,46 @@ func TestPersonsOwnControlMasterWins(t *testing.T) {
 
 // TestStaleLockFallsThrough: after the shared connection died, a lock
 // left by a killed connection more than a minute ago holds nobody: the
-// next call opens a new shared connection at once.
+// next call opens a new shared connection at once. The lock is a file; a
+// folder is the lock an older lore's program left.
 func TestStaleLockFallsThrough(t *testing.T) {
-	r := newRig(t, nil)
-	r.connect("gh-acme")
-	sockets, _ := filepath.Glob(filepath.Join(r.socket, "*-*"))
-	if len(sockets) != 1 {
-		t.Fatalf("want one socket, got %q", sockets)
-	}
-	if err := os.Remove(sockets[0]); err != nil { // the master is gone
-		t.Fatal(err)
-	}
-	lock := sockets[0] + ".lock"
-	if err := os.Mkdir(lock, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-2 * time.Minute)
-	if err := os.Chtimes(lock, old, old); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	r.connect("gh-acme")
-	if took := time.Since(start); took > testtime.SpeedBar(5*time.Second) {
-		t.Errorf("a stale lock held the call %s", took)
-	}
-	if got := r.lines(); handshakes(got) != 2 {
-		t.Fatalf("after the master died the next call must open a new one:\n%s", strings.Join(got, "\n"))
-	}
-	if _, err := os.Stat(lock); !os.IsNotExist(err) {
-		t.Errorf("the stale lock is still there: %v", err)
+	for _, kind := range []string{"file", "folder of an older lore"} {
+		t.Run(kind, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.connect("gh-acme")
+			sockets, _ := filepath.Glob(filepath.Join(r.socket, "*-*"))
+			if len(sockets) != 1 {
+				t.Fatalf("want one socket, got %q", sockets)
+			}
+			if err := os.Remove(sockets[0]); err != nil { // the master is gone
+				t.Fatal(err)
+			}
+			lock := sockets[0] + ".lock"
+			var err error
+			if kind == "file" {
+				err = os.WriteFile(lock, nil, 0o600)
+			} else {
+				err = os.Mkdir(lock, 0o700)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-2 * time.Minute)
+			if err := os.Chtimes(lock, old, old); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			r.connect("gh-acme")
+			if took := time.Since(start); took > testtime.SpeedBar(5*time.Second) {
+				t.Errorf("a stale lock held the call %s", took)
+			}
+			if got := r.lines(); handshakes(got) != 2 {
+				t.Fatalf("after the master died the next call must open a new one:\n%s", strings.Join(got, "\n"))
+			}
+			if _, err := os.Stat(lock); !os.IsNotExist(err) {
+				t.Errorf("the stale lock is still there: %v", err)
+			}
+		})
 	}
 }
 
