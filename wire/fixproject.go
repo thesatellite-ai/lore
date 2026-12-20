@@ -94,7 +94,7 @@ func (a *App) FixSteps(ctx context.Context, dry bool) []opsdoctor.FixStep {
 		// no link a read could open) has no rows, so nothing to migrate,
 		// scope, render or hook; its steps say so instead of a FAILED
 		// migrate and "rows still in the lore 0.1.17 format"
-		return a.withOutsideClones(ctx, dry, a.fixNoLoreSteps(ctx, top, dry, mig))
+		return a.withCloneIdentities(ctx, dry, a.withOutsideClones(ctx, dry, a.fixNoLoreSteps(ctx, top, dry, mig)))
 	}
 	if mig.Changed && !mig.Failed && !dry {
 		a.stampMigratedIdentity(ctx)
@@ -115,7 +115,7 @@ func (a *App) FixSteps(ctx context.Context, dry bool) []opsdoctor.FixStep {
 		// hook in every session)
 		rend := opsdoctor.FixStep{Step: opsdoctor.StepRender, Where: filepath.Join(top, filepath.FromSlash(opsrender.DefaultOut)), Result: skippedNoLoreProject}
 		hooks := opsdoctor.FixStep{Step: opsdoctor.StepAgentHooks, Where: top, Result: skippedNoLoreProject}
-		return a.withOutsideClones(ctx, dry, []opsdoctor.FixStep{mig, scopes, rend, hooks, a.fixOldClones(ctx, dry)})
+		return a.withCloneIdentities(ctx, dry, a.withOutsideClones(ctx, dry, []opsdoctor.FixStep{mig, scopes, rend, hooks, a.fixOldClones(ctx, dry)}))
 	}
 	// E-6: a failed migrate never reaches fixRender, which writes LORE.md,
 	// LORE.full.md and the pointer file; replacing its result afterwards
@@ -124,7 +124,7 @@ func (a *App) FixSteps(ctx context.Context, dry bool) []opsdoctor.FixStep {
 	if !mig.Failed {
 		rend = a.fixRender(ctx, top, dry, mig.Changed)
 	}
-	steps := a.withOutsideClones(ctx, dry, []opsdoctor.FixStep{mig, scopes, rend, a.fixAgentHooks(ctx, top, dry), a.fixOldClones(ctx, dry)})
+	steps := a.withCloneIdentities(ctx, dry, a.withOutsideClones(ctx, dry, []opsdoctor.FixStep{mig, scopes, rend, a.fixAgentHooks(ctx, top, dry), a.fixOldClones(ctx, dry)}))
 	if !mig.Failed && !(dry && mig.Changed) {
 		// B4-7: once migrate is current (a dry run that would migrate
 		// cannot tell yet), lore 0.1.17's database and backups go

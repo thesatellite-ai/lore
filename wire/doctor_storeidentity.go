@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
+	"github.com/thesatellite-ai/lore/adapters/gitcommit"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -65,7 +66,11 @@ func (a *App) DoctorStoreIdentities(ctx context.Context, fix bool) ([]DoctorFind
 		if shown == "" {
 			shown = "no email"
 		}
-		msg := "the store clone " + dir + " commits as " + shown + " (git config user.email there), not as " + want.Email + ", " + want.Why + "; a commit made by hand there would carry " + shown
+		madeUp := ""
+		if gitcommit.IsGuessedAddress(got) {
+			madeUp = ", an address made up from your user and host name,"
+		}
+		msg := "the store clone " + dir + " commits as " + shown + madeUp + " (git config user.email there), not as " + want.Email + ", " + want.Why + "; a commit made by hand there would carry " + shown
 		if org {
 			// both sides named: an org store's commits carry the identity's
 			// name and email, so either one differing is the finding
@@ -116,7 +121,10 @@ func cloneIdentityAccepted(got, want string, mine []string, org bool) bool {
 	if strings.EqualFold(got, strings.TrimSpace(want)) {
 		return true
 	}
-	return !org && slices.Contains(mine, got)
+	// devco:D-1170: an address made up from the OS user and the host name
+	// is no one's choice even when an earlier key of the person (an alias
+	// kept by `lore identity set`) was that guess: the clone gets want
+	return !org && slices.Contains(mine, got) && !gitcommit.IsGuessedAddress(got)
 }
 
 // cloneIdentityMatches reports whether a clone whose git identity is
@@ -167,16 +175,18 @@ func effectiveGitConfig(ctx context.Context, dir, key string) string {
 // in. A clone that commits as the person's own git identity says nothing.
 func noConfiguredIdentity(ctx context.Context, src store.Source, dir, got string) (DoctorFinding, bool) {
 	local, lerr := gitbackend.LocalConfig(ctx, dir, gitbackend.ConfigUserEmail)
-	rec, rerr := gitbackend.RecordedIdentity(dir)
+	lore, rerr := gitbackend.IdentityIsLores(dir, local)
 	if lerr != nil || rerr != nil {
 		return DoctorFinding{}, false
 	}
-	lore := local != "" && strings.EqualFold(local, rec)
 	if got != "" && !lore {
 		return DoctorFinding{}, false
 	}
 	shown := "no email (git would make one up from your user and host name)"
-	if lore {
+	switch {
+	case lore && gitcommit.IsGuessedAddress(local):
+		shown = local + ", an address made up from your user and host name"
+	case lore:
 		shown = got + ", which an older lore took from the git identity of the repo it ran in"
 	}
 	return DoctorFinding{Check: DoctorCheckStoreIdentity, Level: DoctorWarning, Store: src,

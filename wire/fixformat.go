@@ -91,12 +91,12 @@ func FormatOldAt(ctx context.Context, dir string) (line string, old bool) {
 func (a *App) fixFormatOldSteps(ctx context.Context, top string, dry bool) []opsdoctor.FixStep {
 	line := formatOldLine(ctx, top)
 	skipped := "skipped: " + line
-	return []opsdoctor.FixStep{
+	return a.withCloneIdentities(ctx, dry, []opsdoctor.FixStep{
 		{Step: opsdoctor.StepMigrate, Where: filepath.Join(top, ".lore", "data"), Result: "not migrated: " + line}, // fmt1: one next step, the line's lore migrate run
 		{Step: opsdoctor.StepRender, Where: top, Result: skipped},
 		{Step: opsdoctor.StepAgentHooks, Where: top, Result: skipped},
 		a.fixOldClones(ctx, dry),
-	}
+	})
 }
 
 // FixNoLoreData is opsfix.LoreDataGate (FP-7): the command runs in a git

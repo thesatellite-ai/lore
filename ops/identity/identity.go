@@ -130,6 +130,11 @@ type Manager interface {
 	UnsetIdentity(ctx context.Context, org string) (found bool, path, migrated string, err error)
 	// ShowIdentity runs the identity chain for this folder.
 	ShowIdentity(ctx context.Context) (Shown, error)
+	// RefreshCloneIdentities gives every store clone on the machine the
+	// identity now set (a clone whose user.email is the person's own
+	// choice stays) and returns one line per clone written (devco:D-1170:
+	// identity set left the personal store clone on a made-up user@host).
+	RefreshCloneIdentities(ctx context.Context) ([]string, error)
 }
 
 // SetIn is the input of identity.set.
@@ -155,6 +160,9 @@ type WriteOut struct {
 	Migrated    string `json:"migrated,omitempty"`
 	// Notes are one-line notes (a top-level identity: that still differs).
 	Notes []string `json:"notes,omitempty"`
+	// Clones are the store clones whose git user the set rewrote to the
+	// new identity, one line each ("store clone ~/…: git user set to …").
+	Clones []string `json:"clones,omitempty"`
 	// typed is what the person typed (the set line names it as typed).
 	typed string
 	unset bool
@@ -181,6 +189,9 @@ func (o WriteOut) Text() string {
 	}
 	if o.Migrated != "" {
 		b.WriteString("note: the v0.1.17 identity file is kept as " + o.Migrated + "\n")
+	}
+	for _, c := range o.Clones {
+		b.WriteString(c + "\n")
 	}
 	for _, n := range o.Notes {
 		b.WriteString("note: " + n + "\n")
@@ -329,7 +340,11 @@ func Ops(m Manager) []op.Entry {
 				if err != nil {
 					return WriteOut{}, err
 				}
-				return WriteOut{Org: in.Org, StableKey: e.Key, DisplayName: e.Name, Handle: e.Handle, Changed: true, File: path}, nil
+				clones, err := m.RefreshCloneIdentities(ctx)
+				if err != nil {
+					return WriteOut{}, err
+				}
+				return WriteOut{Org: in.Org, StableKey: e.Key, DisplayName: e.Name, Handle: e.Handle, Changed: true, File: path, Clones: clones}, nil
 			}
 			if in.Identity == "" {
 				return WriteOut{}, errs.New(errs.InvalidInput, "name the identity, or pass --org <entry> --key human:<email>").
@@ -343,8 +358,12 @@ func Ops(m Manager) []op.Entry {
 			if err != nil {
 				return WriteOut{}, err
 			}
+			clones, err := m.RefreshCloneIdentities(ctx)
+			if err != nil {
+				return WriteOut{}, err
+			}
 			return WriteOut{Org: res.Org, Setup: res.Setup, StableKey: key, DisplayName: display, Handle: in.Handle, Changed: true, File: res.Path,
-				Migrated: res.Migrated, Notes: res.Notes, typed: in.Identity}, nil
+				Migrated: res.Migrated, Notes: res.Notes, Clones: clones, typed: in.Identity}, nil
 		}),
 		op.Define(op.Spec{
 			Name: OpMigrate, Summary: "Move the old top-level identity: into the active setup (--keep setup|top when the two differ)",

@@ -178,6 +178,13 @@ func (a *App) UnsetIdentity(ctx context.Context, org string) (bool, string, stri
 	return found, configPath(a.opts.Home), migrated, nil
 }
 
+// RefreshCloneIdentities implements opsidentity.Manager: every store
+// clone on the machine follows the identity just set
+// (refreshCloneIdentities, devco:D-1170).
+func (a *App) RefreshCloneIdentities(ctx context.Context) ([]string, error) {
+	return a.refreshCloneIdentities(ctx, false)
+}
+
 // ShowIdentity implements opsidentity.Manager: the same chain every core
 // write stamps its actor with (resolveIdentity), without opening the repo.
 func (a *App) ShowIdentity(ctx context.Context) (opsidentity.Shown, error) {

@@ -403,8 +403,7 @@ func (a *App) carriedCloneIdentity(ctx context.Context, dir, raw string) string 
 		return ""
 	}
 	if cur != "" {
-		rec, _ := gitbackend.RecordedIdentity(dir) // unreadable: treated as the person's own
-		if !strings.EqualFold(rec, cur) {
+		if lores, _ := gitbackend.IdentityIsLores(dir, cur); !lores { // unreadable: treated as the person's own
 			return "" // the person's own identity for this clone stays
 		}
 		name, _ := gitbackend.LocalConfig(ctx, dir, gitbackend.ConfigUserName)
