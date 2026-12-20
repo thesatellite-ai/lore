@@ -161,6 +161,9 @@ type Engine struct {
 	// format (WithRepoFormatOld): it is read, never written, so an
 	// E_AMBIGUOUS_ID hint there names lore migrate run (devco:D-749).
 	repoFormatOld bool
+	// writesRefused, when set, is what every write of this engine answers
+	// (WithWritesRefused: a git hook's read-only open, devco:D-1173)
+	writesRefused error
 	// open is every stage (Staging) this engine writes into and that is
 	// not committed or discarded yet, so a lookup that has no context
 	// (ActorAs: agentOwner) still sees an actor row the running write
@@ -533,6 +536,9 @@ func (e *Engine) CheckWritable(ctx context.Context, name store.Source) error {
 // writable returns the named store when a write may go to it (spec 9.2
 // permission, 0.1.18: attached and not read_only).
 func (e *Engine) writable(ctx context.Context, name store.Source) (Attached, error) {
+	if err := e.refuseAllWrites(ctx); err != nil {
+		return Attached{}, err // a read-only open (WithWritesRefused)
+	}
 	a, err := e.attached(name)
 	if err != nil {
 		return Attached{}, err

@@ -81,10 +81,12 @@ func (l *standaloneLeaks) CheckText(ctx context.Context, in opscheck.TextIn) err
 	if err != nil {
 		return errs.Wrap(errs.Internal, "getwd", err)
 	}
-	if serr := a.HookSecrets(ctx, root, in.Where, docs); serr != nil {
-		return serr
-	}
-	return a.LeakCheckDocsExplain(ctx, l.res, in.Where, docs, in.Explain)
+	return a.withLeakExtras(ctx, l.res, func() error { // one open for both (hookreadonly.go)
+		if serr := a.HookSecrets(ctx, root, in.Where, docs); serr != nil {
+			return serr
+		}
+		return a.LeakCheckDocsExplain(ctx, l.res, in.Where, docs, in.Explain)
+	})
 }
 
 // CheckLeaks implements opscheck.Checker.
@@ -170,9 +172,16 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 	// refused (compiledstaged.go)
 	compiled := compiledProgramsLine(ctx, gitTop(ctx, root), docs)
 	// Secrets first, in every repo (hooksecrets.go), then F16 (client repos).
-	old, serr := a.hookSecrets(ctx, root, checkWhereCommit, docs)
+	var old []historyHit
 	var allowed []leakcheck.Finding // #129: text findings a text allow covered, named below
-	if serr == nil {
+	// hookreadonly.go (devco:D-1173): the secret rules and the leak index
+	// read one open, with the org folders the index reads attached first
+	serr := a.withLeakExtras(ctx, l.res, func() error {
+		var serr error
+		old, serr = a.hookSecrets(ctx, root, checkWhereCommit, docs)
+		if serr != nil {
+			return serr
+		}
 		// devco:D-720: F16 reads only the lines this commit adds, so an
 		// edit to an already-committed file is not refused for its old text.
 		leakDocs := docs
@@ -191,7 +200,8 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 			known := WithKnownText(WithReplacedLines(ctx, was), top, func() []string { return commitKnownCommits(ctx, top) })
 			allowed, serr = a.leakCheckDocsAllowed(known, l.res, checkWhereCommit, leakDocs, in.Explain)
 		}
-	}
+		return serr
+	})
 	if serr != nil {
 		// D3: a refused commit leaves the index as the person staged it,
 		// without the files the pre-commit hook added (hookindex.go).

@@ -133,6 +133,12 @@ func orgEntryAttach(s attach.Store) bool {
 // state there closed the repo's git backend under the write, so `lore
 // rule add --to repo` in such a repo failed E_INTERNAL "git: closed"
 // (H-176, devco:D-918).
+// withExtraClosing, when set (a test), sees fn's own state just before
+// withExtra closes it: a commit check's one open lives inside withExtra
+// since devco:D-1173 (withLeakExtras), so a test that asks how the check
+// opened the stores looks at it here.
+var withExtraClosing func(st *state)
+
 func (a *App) withExtra(extra []attach.Store, fn func() error) error {
 	if len(extra) == 0 {
 		return fn()
@@ -148,6 +154,9 @@ func (a *App) withExtra(extra []attach.Store, fn func() error) error {
 	defer a.mu.Unlock()
 	a.extra = before
 	if a.st != nil {
+		if withExtraClosing != nil {
+			withExtraClosing(a.st)
+		}
 		_ = a.st.close() // fn's own state: the held one comes back below
 	}
 	a.st, a.opened, a.err = held, heldOpened, heldErr

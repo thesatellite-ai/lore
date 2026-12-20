@@ -48,6 +48,9 @@ func levelOf(a Attached) policy.Level {
 // settingsRows reads the live rows of table in every attached store with
 // their levels, in precedence order.
 func (s storeSettings) settingsRows(ctx context.Context, table row.Table) ([]policy.Leveled[row.Row], error) {
+	if _, skip := ctx.Value(settingsSkipKey{}).(map[store.Source]bool); skip {
+		return s.readSettingsRows(ctx, table) // a narrowed read is never the staged memo (WithoutSettingsOf)
+	}
 	e := s.e
 	e.openMu.Lock()
 	staging := len(e.open) > 0
@@ -79,7 +82,11 @@ func (s storeSettings) settingsRows(ctx context.Context, table row.Table) ([]pol
 // the command's one fetch before the pick-up had committed.
 func (s storeSettings) readSettingsRows(ctx context.Context, table row.Table) ([]policy.Leveled[row.Row], error) {
 	var out []policy.Leveled[row.Row]
+	skip, _ := ctx.Value(settingsSkipKey{}).(map[store.Source]bool)
 	for _, name := range s.e.order {
+		if skip[name] {
+			continue // WithoutSettingsOf
+		}
 		a := s.e.stores[name]
 		rows, err := s.e.List(ctx, name, table)
 		if err != nil {
@@ -214,4 +221,21 @@ func (e *Engine) noteUnknownPolicy(unknown []policy.Entry) {
 // to get the build that knows it.
 func UnknownPolicyNote(u policy.Entry) string {
 	return "note: policy " + string(u.Key) + " (row " + u.Source.String() + ") was set by a newer lore and is ignored here; run `lore upgrade` to use it"
+}
+
+// settingsSkipKey is the ctx key of the stores a settings read leaves out
+// (WithoutSettingsOf).
+type settingsSkipKey struct{}
+
+// WithoutSettingsOf returns ctx whose settings reads (Policy, Allows and
+// the secret rules) leave out the stores in skip. Why (devco:D-1173, bug
+// hunt H-434): a git hook's check reads the commit's secret policy and
+// the leak index from one open that also attaches the org folders only the
+// leak index reads; their policies were never this repo's, and the check
+// must answer as it did when the secret rules had an open of their own.
+func WithoutSettingsOf(ctx context.Context, skip map[store.Source]bool) context.Context {
+	if len(skip) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, settingsSkipKey{}, skip)
 }

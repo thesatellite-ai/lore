@@ -245,10 +245,8 @@ func run(ctx context.Context, args []string) (code int) {
 	// F16 on live writes and landings runs over the app built below.
 	var app *wire.App
 	leak := func(ctx context.Context, where string, docs map[string][]byte) error {
-		if where == wire.LeakWherePush { // a pushed credential is refused in every repo (hooksecrets.go)
-			if err := app.HookSecrets(ctx, wd, where, docs); err != nil {
-				return err
-			}
+		if where == wire.LeakWherePush { // a pushed credential is refused in every repo (hooksecrets.go), on one open with the leak index
+			return app.HookSecretsThenLeaks(ctx, org, wd, where, docs)
 		}
 		return app.LeakCheckDocs(ctx, org, where, docs)
 	}

@@ -2,8 +2,11 @@ package wire
 
 import (
 	"context"
-	"github.com/thesatellite-ai/lore/model/errs"
 
+	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/store"
+
+	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/logic/refs"
 	"github.com/thesatellite-ai/lore/logic/scan"
 )
@@ -69,10 +72,16 @@ func (a *App) HookScanner(ctx context.Context) (scan.Scanner, error) {
 		}
 		return newScanner(ctx, nil, withRepoGitleaks(top))
 	}
-	s, err := newScanner(ctx, st.byName, withRepoGitleaks(st.repoTop), withFolders(st.folders))
+	// hookreadonly.go: the stores attached for this command only (the org
+	// folders the leak index reads in the same open) give no rules
+	backends, folders := hookSecretStores(st)
+	s, err := newScanner(ctx, backends, withRepoGitleaks(st.repoTop), withFolders(folders))
 	if err != nil {
 		return nil, err
 	}
-	s.bindEngine(st.eng)
+	eng := st.eng
+	s.usePolicy(func(ctx context.Context) (policy.Set, error) {
+		return eng.Policy(hookSecretPolicyCtx(ctx, st), store.SourceRepo)
+	})
 	return s, nil
 }

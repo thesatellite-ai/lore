@@ -63,8 +63,11 @@ var leakKeptSources = []string{
 // answers; devco:D-1142: a full build reads the clones at once, in chunks
 // decoded while git reads the next, the same rows and stats; devco:D-1154:
 // a purge record, a starter file or another folder's _meta.json updates a
-// kept index instead of building it, the same rows).
-const leakKeptPin = "728f95aa82b8396863e1d7aedc601212c6381c97d29d4bafbc174bceee606c4b"
+// kept index instead of building it, the same rows; devco:D-1173: the
+// check's one open attaches the leak index's extra folders before the
+// secret rules are read, and the kept rules leave them out
+// (hookSecretStores), the same rules as their own open read).
+const leakKeptPin = "2fc1ee4431b534d6edc54b022806c67e979e8e9736560261720d2f3504b9050e"
 
 // TestLeakKeptAnswersArePinned is devco:D-1126 (hunt H-388): a kept leak
 // index and kept secret rules outlive an upgrade (the config stamp no

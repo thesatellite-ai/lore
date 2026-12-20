@@ -479,6 +479,15 @@ type App struct {
 
 // state is everything Open built; nil until the first use.
 type state struct {
+	// readOnly marks a git hook's row-only open (hookreadonly.go,
+	// devco:D-1173): its engine refuses every write
+	// (engine.WithWritesRefused), so the open skipped the write gates; a
+	// full open (App.state) never uses it, and it is never kept
+	readOnly bool
+	// extraNames are the stores attached for one command beside the
+	// repo's own (App.withExtra: the org folders the leak index reads):
+	// the commit's secret rules are not theirs (hookSecretStores)
+	extraNames map[store.Source]bool
 	// poolKey is the read server's key of a store-only open it may keep
 	// across calls (statepool.go, devco:D-890); "" never kept.
 	poolKey  string
@@ -981,6 +990,13 @@ func (a *App) openState(ctx context.Context, rowsOnly bool) (st *state, finish b
 	if !a.opened && run != nil && run.stateErr != nil {
 		return nil, false, run.stateErr // refused earlier in this read run (doctor_nocreate.go)
 	}
+	if a.opened && !rowsOnly && a.err == nil && a.st != nil && a.st.readOnly {
+		// hookreadonly.go: a git hook's read-only open is never a full
+		// open's; set aside (closed with the App, as a retired state) and
+		// opened again with every write gate
+		a.retired = append(a.retired, a.st)
+		a.opened, a.st = false, nil
+	}
 	if !a.opened {
 		a.opened = true
 		a.stateOpens.Add(1)
@@ -996,7 +1012,11 @@ func (a *App) openState(ctx context.Context, rowsOnly bool) (st *state, finish b
 			if key != "" {
 				tree = repoTreePrint(a.opts.Home, gitTopOf(a.opts.RepoDir), since) // before the open reads the trees
 			}
-			a.st, a.err = open(ctx, a.opts, a.extra, false)
+			openCtx := ctx
+			if hookReadOnlyOpen(ctx, rowsOnly) {
+				openCtx = withReadOnlyOpen(ctx) // hookreadonly.go (devco:D-1173)
+			}
+			a.st, a.err = open(openCtx, a.opts, a.extra, false)
 			if a.err == nil {
 				a.st.unfinished = true
 				if tree != "" && a.st.here == "" && a.st.repoTop == gitTopOf(a.opts.RepoDir) {

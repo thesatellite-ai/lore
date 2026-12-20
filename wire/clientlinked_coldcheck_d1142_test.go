@@ -81,6 +81,7 @@ func coldCheckLinkedClient(t *testing.T, links []string) {
 	// as runLocal runs `lore check leaks`, a read: no repo is set up there
 	ctx := engine.WithAccess(WithNoCreate(context.Background()), op.AccessRead)
 	msg := filepath.Join(t.TempDir(), "COMMIT_EDITMSG")
+	var inspect func(what string, st *state)
 	check := func(what, text string) error {
 		t.Helper()
 		if err := os.RemoveAll(filepath.Join(mira, cacheDir)); err != nil { // cold: every cache gone
@@ -93,6 +94,11 @@ func coldCheckLinkedClient(t *testing.T, links []string) {
 		if !ok {
 			t.Fatal("no standalone leak checker")
 		}
+		// the check's open: inside withExtra when the leak index reads
+		// folders the repo does not attach (devco:D-1173), else the App's
+		var opened []*state
+		withExtraClosing = func(st *state) { inspect(what, st); opened = append(opened, st) }
+		defer func() { withExtraClosing = nil }()
 		_, cerr := l.CheckLeaks(ctx, opscheck.LeaksIn{CommitMsg: msg})
 		a, aerr := l.appOf()
 		if aerr != nil {
@@ -102,9 +108,17 @@ func coldCheckLinkedClient(t *testing.T, links []string) {
 		a.mu.Lock()
 		st := a.st
 		a.mu.Unlock()
-		if st == nil {
+		if st != nil {
+			inspect(what, st)
+			opened = append(opened, st)
+		}
+		if len(opened) == 0 {
 			t.Fatalf("%s: the check never opened the stores", what)
 		}
+		return cerr
+	}
+	inspect = func(what string, st *state) {
+		t.Helper()
 		if st.linkedByRemote == "" {
 			t.Fatalf("%s: the repo is not linked by its remote here; the test no longer covers a linked client repo", what)
 		}
@@ -116,7 +130,6 @@ func coldCheckLinkedClient(t *testing.T, links []string) {
 				t.Errorf("%s: store %s's cache was filled (cursor %q); want it left for a command that queries it", what, name, cur)
 			}
 		}
-		return cerr
 	}
 
 	if err := check("a clean message", "Fix the checkout page"); err != nil {

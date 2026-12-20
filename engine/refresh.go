@@ -386,6 +386,9 @@ func (e *Engine) dropLostCursor(ctx context.Context, source store.Source, b stor
 // refreshes the cache with whatever arrived. A read-only store still
 // syncs: it receives, it just never sends local writes (it has none).
 func (e *Engine) Sync(ctx context.Context, source store.Source) (store.SyncReport, error) {
+	if err := e.refuseAllWrites(ctx); err != nil {
+		return store.SyncReport{}, err // a read-only open merges and sends nothing (WithWritesRefused)
+	}
 	a, err := e.attached(source)
 	if err != nil {
 		return store.SyncReport{}, err
@@ -410,6 +413,9 @@ func (e *Engine) Sync(ctx context.Context, source store.Source) (store.SyncRepor
 // row-only; refreshing a cache that was never filled after the exchange
 // built it whole (seconds on a big store) for a command that reads none.
 func (e *Engine) SyncRows(ctx context.Context, source store.Source) (store.SyncReport, error) {
+	if err := e.refuseAllWrites(ctx); err != nil {
+		return store.SyncReport{}, err // a read-only open merges and sends nothing (WithWritesRefused)
+	}
 	a, err := e.attached(source)
 	if err != nil {
 		return store.SyncReport{}, err
