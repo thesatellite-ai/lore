@@ -10,6 +10,8 @@ package journeys
 // tracked file and Ida's next render does not change it back. Before the
 // fix Ida rendered for codex (16000 bytes) and Teo for gemini_cli (32000)
 // plus a pointer block in the tracked GEMINI.md, every render flipping it.
+// devco:D-1169: Ida's ignored AGENTS.md gets lore's pointer on her machine
+// only, and the render says so.
 
 import (
 	"strings"
@@ -68,7 +70,7 @@ func TestJourneyIgnoredToolFileKeepsCommittedRenderD1164(t *testing.T) {
 				}
 			})
 			w.Step("day2/ida-names-the-ignored-file-and-the-fix", func() {
-				ida.LoreIn(ic, "render").OK(t).Says(t, "AGENTS.md is ignored by git, so it does not choose the targets", "lore render --add-target codex")
+				ida.LoreIn(ic, "render").OK(t).Says(t, "AGENTS.md is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets", "lore render --add-target codex")
 				if st := ignTargetTracked(ic); st != "" {
 					t.Errorf("Ida's render changed tracked files:\n%s", st)
 				}

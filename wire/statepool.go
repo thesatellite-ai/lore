@@ -398,7 +398,7 @@ func takeState(key, home, repoDir string) *state {
 // must close: reuse off, not a kept open, or it wrote (a write's state
 // carries what it wrote; the next call opens afresh).
 func putState(st *state, home, repoDir string) bool {
-	if st.poolKey == "" || !stateReuseOn() || len(st.wroteTo) > 0 || st.saidOnFinish {
+	if st.poolKey == "" || st.readOnly || !stateReuseOn() || len(st.wroteTo) > 0 || st.saidOnFinish { // a hook's read-only open is never handed to another command
 		return false
 	}
 	if st.eng != nil && len(st.eng.UnbuiltCaches()) > 0 {

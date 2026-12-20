@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/policy"
+	"github.com/thesatellite-ai/lore/logic/toolprofile"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/op"
 	"github.com/thesatellite-ai/lore/ops/internal/upgrade"
@@ -20,6 +21,7 @@ import (
 //	routing.client_repos     <kind>=<target>, both sides non-empty
 //	meta.scope_aliases       <alias>=<scope label>, both sides non-empty
 //	context.targets          checked by checkContextTargets (tool profiles)
+//	context.profiles         <name>;pointer_file=<file>;import=<style> profile definitions (toolprofile.ParseShared)
 
 // registrar is the optional Env upgrade that exposes the operation
 // registry (wire.App); without it agents.person_only items are only
@@ -64,6 +66,13 @@ func (o ops) checkSetItems(d policy.KeyDef, items []string) error {
 				return errs.New(errs.InvalidInput, "policy set "+string(d.Key)+": item "+quote(it)+" is not <name>=<value>").
 					WithHint("for example " + map[policy.Key]string{policy.KeyClientRoutes: "rule=agency", policy.KeyMetaScopeAliases: "be=repo:acmehub_backend"}[d.Key])
 			}
+		}
+	case policy.KeyContextProfiles:
+		// devco:D-1168: each item is a whole profile definition, checked
+		// as config.yaml's are, so no clone fails to read it later
+		if _, err := toolprofile.ParseShared(items); err != nil {
+			return errs.Wrap(errs.InvalidInput, "policy set "+string(d.Key)+": "+strings.ReplaceAll(err.Error(), "\n", "; "), err).
+				WithHint("one item per profile, for example: lore policy set --key " + string(d.Key) + " --value 'mytool;pointer_file=MYTOOL.md;import=read' --yes (lore render --add-target <name> writes it from your config.yaml)")
 		}
 	default:
 		// every other key's value is checked by its KeyDef shape alone

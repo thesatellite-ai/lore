@@ -16,6 +16,9 @@ package git
 //	   user.email = the one lore wrote, and the identity changed since
 //	        (the org entry was written after the clone, the setup's email
 //	        changed) ─▶ write the new one
+//	   user.email = an address made up from the OS user and the host
+//	        name (alice@laptop.local: git's guess, or an older lore's;
+//	        gitcommit.IsGuessedAddress, devco:D-1170) ─▶ write the new one
 //	   any other repo-local user.email ─▶ the person's choice: kept (lore
 //	        doctor's store_identity check flags it when it differs)
 //	   ─▶ IdentitySetUp names what was written; wire prints one line
@@ -33,6 +36,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/thesatellite-ai/lore/adapters/gitcommit"
 	"github.com/thesatellite-ai/lore/model/errs"
 )
 
@@ -137,6 +141,29 @@ func setLocalIdentity(ctx context.Context, r runner, dir string, s Signature) er
 // lore's to update, any other is the person's (wire's set-url carry asks).
 func RecordedIdentity(dir string) (string, error) { return recordedIdentity(dir) }
 
+// IdentityIsLores reports whether cur, the clone at dir's repo-local
+// user.email, is lore's to replace when the identity lore gives the clone
+// changes: the one lore recorded writing there, or an address made up
+// from the OS user and the host name (git's guess or an older lore's,
+// gitcommit.IsGuessedAddress; devco:D-1170: a stale alice@laptop.local
+// stayed after `lore identity set`). Any other user.email is the person's
+// own choice for this clone and stays. "" is never lore's (nothing to
+// replace: the caller writes when it has an identity).
+func IdentityIsLores(dir, cur string) (bool, error) {
+	cur = strings.TrimSpace(cur)
+	if cur == "" {
+		return false, nil
+	}
+	if gitcommit.IsGuessedAddress(cur) {
+		return true, nil
+	}
+	rec, err := recordedIdentity(dir)
+	if err != nil {
+		return false, err
+	}
+	return rec != "" && strings.EqualFold(rec, cur), nil
+}
+
 // recordedIdentity is the user.email lore last wrote into the clone at
 // dir ("" when none is recorded).
 func recordedIdentity(dir string) (string, error) {
@@ -180,17 +207,41 @@ func EnsureCloneIdentity(ctx context.Context, dir string, id CloneIdentity) (Clo
 	return ensureIdentityAt(ctx, runner{bin: bin}, dir, func() CloneIdentity { return id })
 }
 
+// CloneIdentityDue is what EnsureCloneIdentity would write into the clone
+// at dir, without writing: due is false when the clone keeps what it has
+// (a dry run of `lore fix`, devco:D-1170).
+func CloneIdentityDue(ctx context.Context, dir string, id CloneIdentity) (CloneIdentity, bool, error) {
+	bin, err := lookGit(DefaultBinary)
+	if err != nil {
+		return CloneIdentity{}, false, err
+	}
+	return planIdentityAt(ctx, runner{bin: bin}, dir, func() CloneIdentity { return id })
+}
+
 // ensureIdentityAt is the one clone identity rule over r: want is asked
 // only when the clone's identity is lore's to write.
 func ensureIdentityAt(ctx context.Context, r runner, dir string, want func() CloneIdentity) (CloneIdentity, bool, error) {
+	id, due, err := planIdentityAt(ctx, r, dir, want)
+	if err != nil || !due {
+		return CloneIdentity{}, false, err
+	}
+	if err := setLocalIdentity(ctx, r, dir, id.Signature); err != nil {
+		return CloneIdentity{}, false, err
+	}
+	return id, true, nil
+}
+
+// planIdentityAt is the decision of ensureIdentityAt: the identity to
+// write (Was set to the email it replaces) and whether one is due.
+func planIdentityAt(ctx context.Context, r runner, dir string, want func() CloneIdentity) (CloneIdentity, bool, error) {
 	cur, err := localConfig(ctx, r, dir, ConfigUserEmail)
 	if err != nil {
 		return CloneIdentity{}, false, err
 	}
 	was := ""
 	if cur != "" {
-		rec, rerr := recordedIdentity(dir)
-		if rerr != nil || rec == "" || !strings.EqualFold(rec, cur) {
+		lores, rerr := IdentityIsLores(dir, cur)
+		if rerr != nil || !lores {
 			return CloneIdentity{}, false, rerr // the person's own identity for this clone stays
 		}
 		was = cur
@@ -205,9 +256,6 @@ func ensureIdentityAt(ctx context.Context, r runner, dir string, want func() Clo
 		if nerr != nil || (strings.EqualFold(was, id.Email) && name == id.Name) {
 			return CloneIdentity{}, false, nerr // what lore wrote is still right
 		}
-	}
-	if err := setLocalIdentity(ctx, r, dir, id.Signature); err != nil {
-		return CloneIdentity{}, false, err
 	}
 	id.Was = was
 	return id, true, nil

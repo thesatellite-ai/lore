@@ -296,9 +296,32 @@ var lcSteps = map[string]lcStep{
 	// render changes nothing)
 	"ownprofile": {
 		Name: "ownprofile", Doc: "a tracked GEMINI.md and MYTOOL.md, a profile for MYTOOL.md in Alice's config.yaml only, and no context.targets row; lore render, committed",
-		Ready: func(m lcModel) bool { return m.writable() && !m.done["ownprofile"] },
+		Ready: func(m lcModel) bool { return m.writable() && !m.done["ownprofile"] && !m.done["sharedprofile"] },
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.ownProfile() },
+	},
+	// devco:D-1168 (H-429): the context.targets row names mytool, which
+	// Alice's config.yaml defines as MYTOOL.md and Bob's (when he joins) as
+	// TOOLS/AGENT.md: every clone must wire the same tracked files (check:
+	// Bob's render changes or adds none)
+	"sharedprofile": {
+		Name: "sharedprofile", Doc: "a profile mytool in Alice's config.yaml (MYTOOL.md), listed with lore render --add-target mytool, committed; Bob's config.yaml defines mytool as TOOLS/AGENT.md",
+		Ready: func(m lcModel) bool { return m.writable() && !m.done["sharedprofile"] && !m.done["ownprofile"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.sharedProfile() },
+	},
+	// devco:D-1169 (H-430, the reopen of D-1164): the repo's only tool file
+	// is a CLAUDE.md git ignores in Alice's clone, with no tracked tool file
+	// and no context.targets row: every clone renders the same default,
+	// and no render or fix writes or adds a tracked tool file (check: Bob's
+	// render and fix change nothing, Alice's add no tool file)
+	"claudeonly": {
+		Name: "claudeonly", Doc: "only a CLAUDE.md git ignores in Alice's clone, no tracked tool file, no context.targets row; lore render and lore fix, committed",
+		Ready: func(m lcModel) bool {
+			return m.writable() && !m.done["claudeonly"] && !m.done["toolfiles"] && !m.done["ownprofile"] && !m.done["sharedprofile"]
+		},
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.claudeOnly() },
 	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
@@ -364,6 +387,12 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1167 (H-428): a profile of Alice's config.yaml only for a
 	// tracked MYTOOL.md, no context.targets row; Bob joins and renders
 	{"h428-own-profile", "init,ownprofile,rows,link,sync,join,rows2,sync"},
+	// devco:D-1168 (H-429): the row names mytool, defined differently on
+	// Alice's and Bob's machines; Bob joins and renders
+	{"h429-shared-profile", "init,sharedprofile,rows,link,sync,join,rows2,sync"},
+	// devco:D-1169 (H-430): only a CLAUDE.md git ignores on Alice's machine,
+	// no tracked tool file, no row; Bob joins, renders and runs lore fix
+	{"h430-ignored-claude-only", "init,claudeonly,rows,link,sync,join,rows2,sync"},
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
@@ -476,6 +505,8 @@ type lcState struct {
 	approved                               *lcRow   // the note answered --not-a-secret (devco:D-1161)
 	toolFiles                              bool     // the toolfiles step ran (devco:D-1164)
 	ownProfile                             bool     // the ownprofile step ran (devco:D-1167)
+	sharedProfile                          bool     // the sharedprofile step ran (devco:D-1168)
+	claudeOnly                             bool     // the claudeonly step ran (devco:D-1169)
 }
 
 // lcBranch is the code branch the branch step writes on (D-1098).
@@ -897,9 +928,42 @@ func (w *lcWorld) toolFiles() {
 	w.app.WriteFile("GEMINI.md", "# Agent notes\n\nBuild with make.\n")
 	w.app.WriteFile("AGENTS.md", "# my own agent notes\n")
 	w.lore("policy", "unset", "--key", "context.targets", "--yes").OK(t)
-	w.lore("render").OK(t).Says(t, "AGENTS.md is ignored by git, so it does not choose the targets")
+	w.lore("render").OK(t).Says(t, "AGENTS.md is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets")
 	w.app.CommitAll("tool files")
 	w.st.toolFiles = true
+}
+
+// claudeOnly leaves the repo with one tool file, a CLAUDE.md git ignores in
+// Alice's clone (the init step's tracked AGENTS.md removed), and no
+// context.targets row, then renders and runs lore fix and commits
+// (devco:D-1169): the render is the default (generic) and neither command
+// adds or changes a tracked tool file, while Alice's ignored CLAUDE.md gets
+// lore's pointer on her machine.
+func (w *lcWorld) claudeOnly() {
+	t := w.t()
+	gi, _ := w.app.ReadFile(".gitignore")
+	if gi != "" && !strings.HasSuffix(gi, "\n") {
+		gi += "\n"
+	}
+	w.app.WriteFile(".gitignore", gi+"CLAUDE.md\n")
+	for _, f := range []string{"AGENTS.md", "GEMINI.md"} {
+		if w.app.Git("ls-files", f) != "" { // the init step's fallback AGENTS.md
+			w.app.Git("rm", "-q", f)
+		}
+	}
+	w.app.WriteFile("CLAUDE.md", "# my own agent notes\n")
+	w.app.CommitAll("only an ignored CLAUDE.md")
+	w.lore("policy", "unset", "--key", "context.targets", "--yes").OK(t)
+	w.lore("render").OK(t).Says(t, "CLAUDE.md is ignored by git, so lore's pointer in it is for this machine only", "lore render --add-target claude_code")
+	w.lore("fix").OK(t)
+	if body, _ := w.app.ReadFile("CLAUDE.md"); !strings.Contains(body, "lore:pointer:start") {
+		t.Errorf("Alice's ignored CLAUDE.md has no lore pointer after render and fix:\n%s", body)
+	}
+	if st := w.app.Git("status", "--porcelain", "--untracked-files=all", "--", "AGENTS.md", "GEMINI.md", ".claude"); strings.TrimSpace(st) != "" {
+		t.Errorf("Alice's render or fix wrote a tool file the repo did not ask for:\n%s", st)
+	}
+	w.app.CommitAll("render")
+	w.st.claudeOnly = true
 }
 
 // ownProfile gives Alice's ~/.lore/config.yaml a tool profile mytool for a
@@ -908,21 +972,7 @@ func (w *lcWorld) toolFiles() {
 // renders and commits (devco:D-1167).
 func (w *lcWorld) ownProfile() {
 	t := w.t()
-	cfg := filepath.Join(w.alice.Home, ".lore", "config.yaml")
-	b, err := os.ReadFile(cfg)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	if strings.HasPrefix(string(b), "context:") || strings.Contains(string(b), "\ncontext:") {
-		t.Fatalf("%s already has a context key", cfg)
-	}
-	if len(b) > 0 && !strings.HasSuffix(string(b), "\n") {
-		b = append(b, '\n')
-	}
-	b = append(b, "context:\n  profiles:\n    - name: mytool\n      pointer_file: MYTOOL.md\n      import: read\n      budget: 8000\n"...)
-	if err = os.WriteFile(cfg, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	lcProfileConfig(t, w.alice, "context:\n  profiles:\n    - name: mytool\n      pointer_file: MYTOOL.md\n      import: read\n      budget: 8000\n")
 	w.app.WriteFile("GEMINI.md", "# Agent notes\n\nBuild with make.\n")
 	w.app.WriteFile("MYTOOL.md", "# my tool notes\n")
 	// an earlier render on Alice's machine wired MYTOOL.md; the repo keeps
@@ -932,6 +982,51 @@ func (w *lcWorld) ownProfile() {
 	w.lore("render").OK(t).Says(t, "mytool (MYTOOL.md) is a tool profile of your own config.yaml", "lore render --add-target mytool")
 	w.app.CommitAll("tool files")
 	w.st.ownProfile = true
+}
+
+// sharedProfile gives Alice's ~/.lore/config.yaml a tool profile mytool for
+// MYTOOL.md, lists it with `lore render --add-target mytool` (which saves
+// its definition in the repo's context.profiles setting) and commits
+// (devco:D-1168); Bob's machine defines mytool differently when he joins
+// (bobSharedProfile).
+func (w *lcWorld) sharedProfile() {
+	t := w.t()
+	lcProfileConfig(t, w.alice, lcMyToolAlice)
+	w.lore("render", "--add-target", "mytool").OK(t).Says(t, "saved mytool;pointer_file=MYTOOL.md;import=read in context.profiles")
+	w.app.CommitAll("tool files")
+	w.st.sharedProfile = true
+}
+
+// The two machines' definitions of mytool in the sharedprofile step.
+const (
+	lcMyToolAlice = "context:\n  profiles:\n    - name: mytool\n      pointer_file: MYTOOL.md\n      import: read\n"
+	lcMyToolBob   = "context:\n  profiles:\n    - name: mytool\n      pointer_file: TOOLS/AGENT.md\n      import: at\n"
+)
+
+// lcProfileConfig adds add (a context: key) to m's ~/.lore/config.yaml,
+// once: a config that has add already is left as it is.
+func lcProfileConfig(t testing.TB, m *journeys.Machine, add string) {
+	t.Helper()
+	cfg := filepath.Join(m.Home, ".lore", "config.yaml")
+	b, err := os.ReadFile(cfg)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), add) {
+		return
+	}
+	if strings.HasPrefix(string(b), "context:") || strings.Contains(string(b), "\ncontext:") {
+		t.Fatalf("%s already has a context key", cfg)
+	}
+	if len(b) > 0 && !strings.HasSuffix(string(b), "\n") {
+		b = append(b, '\n')
+	}
+	if err = os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(cfg, append(b, add...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // link makes the org store and links the repo to its folder as its default.
@@ -1386,15 +1481,19 @@ func (w *lcWorld) check() {
 	// devco:D-1086 (H-349): with /.lore/ ignored and the repo linked, Bob's
 	// clone finds the link by its remote and reads the linked folder too
 	bob(tb)
-	if w.st.toolFiles || w.st.ownProfile {
+	if w.st.sharedProfile { // devco:D-1168: Bob's machine defines mytool otherwise
+		lcProfileConfig(tb, w.st.bob, lcMyToolBob)
+	}
+	if w.st.toolFiles || w.st.ownProfile || w.st.sharedProfile || w.st.claudeOnly {
 		w.sameRender(tb)
 	}
 }
 
-// sameRender is the toolfiles and ownprofile check (devco:D-1164,
-// D-1167): Bob's clone has no AGENTS.md (Alice's is ignored) and his
-// machine no profile for MYTOOL.md, yet his render of the same state is
-// byte for byte Alice's and touches no tracked tool file. (A render is
+// sameRender is the toolfiles, ownprofile and sharedprofile check
+// (devco:D-1164, D-1167, D-1168): Bob's clone has no AGENTS.md (Alice's is
+// ignored) and his machine no profile for MYTOOL.md, or one for another
+// file, yet his render of the same state is byte for byte Alice's and
+// touches or adds no tool file. (A render is
 // compared with a fresh one, not with the committed file: the committed
 // file may lag the rows, which is not this check's question.)
 func (w *lcWorld) sameRender(tb testing.TB) {
@@ -1407,7 +1506,13 @@ func (w *lcWorld) sameRender(tb testing.TB) {
 	if br.Code != 0 {
 		w.fail(tb, "Bob's lore render failed", br)
 	}
-	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=no", "--", "GEMINI.md", "AGENTS.md", "MYTOOL.md"); strings.TrimSpace(st) != "" {
+	// devco:D-1169: Bob's lore fix decides as his render does
+	if w.st.claudeOnly {
+		if fr := w.st.bob.LoreIn(w.st.bobApp, "fix"); fr.Code != 0 {
+			w.fail(tb, "Bob's lore fix failed", fr)
+		}
+	}
+	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=all", "--", "GEMINI.md", "AGENTS.md", "CLAUDE.md", "MYTOOL.md", "TOOLS"); strings.TrimSpace(st) != "" {
 		w.fail(tb, "Bob's render changed a tracked tool file (the targets depend on a file git ignores in Alice's clone or a profile of her machine):\n"+st+"\n"+w.st.bobApp.Git("diff", "--", "GEMINI.md", "AGENTS.md", "MYTOOL.md"), br)
 	}
 	a, _ := w.app.ReadFile(".lore/LORE.md")

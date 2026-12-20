@@ -159,6 +159,15 @@ type Profile struct {
 	// own is true for a profile from the user's config.yaml
 	// (context.profiles), which exists on this machine only (Own).
 	own bool
+	// shared is true when the tracked-file fields come from the repo's
+	// committed context.profiles setting (WithShared, devco:D-1168).
+	shared bool
+	// localDiffers is true for a shared profile this machine's config.yaml
+	// defines with other tracked-file fields (LocalDiffers).
+	localDiffers bool
+	// repoOnly is true for a shared profile this machine's config.yaml
+	// does not define at all.
+	repoOnly bool
 }
 
 // EffectiveBudget returns Budget, or DefaultBudget when unset.
@@ -491,7 +500,8 @@ const (
 	ReasonFallback Reason = "fallback"
 	// ReasonSetting: the repo's context.targets settings row (Select).
 	ReasonSetting Reason = "setting"
-	// ReasonSetup: no context.targets row; the tools the guided setup that
+	// ReasonSetup: no context.targets row, lore init only (a Shared choice
+	// never takes it, devco:D-1171); the tools the guided setup that
 	// applies here chose, in a repo that used none (A-9), or a setup tool
 	// whose unwired file the repo has, next to the tools it uses (FromSetup).
 	ReasonSetup Reason = "setup"
@@ -697,7 +707,7 @@ func (r *Registry) Select(names []string, probe Probe) (Selection, error) {
 // The setup's tool list is the person's tools across every repo, so it
 // picks the targets only of a repo that uses no tool yet (base is
 // ReasonFallback: nothing wired, no tool file found), where it replaces
-// the AGENTS.md fallback (A-9: init and render wire the setup's tools in
+// the AGENTS.md fallback (A-9: lore init wires the setup's tools in
 // such a repo). In a repo that already uses tools (wired or found), the
 // targets are those tools, plus a setup tool whose file is in the repo but
 // not wired yet (it is used and picked); every other setup tool goes to
@@ -818,7 +828,12 @@ func (r *Registry) RepoTargets(in RepoTargetsIn) (Selection, error) {
 		chooser = r.builtinsOnly()
 	}
 	sel := chooser.Resolve(probe)
-	if len(in.Setup) > 0 {
+	switch {
+	case in.Shared:
+		// devco:D-1169: the committed render's targets come from committed
+		// files only, and no tracked tool file is written unasked.
+		sel = chooser.committedChoice(sel, r.notLocal(in.Setup, in.Local))
+	case len(in.Setup) > 0:
 		sel = chooser.FromSetup(r.notLocal(in.Setup, in.Local), sel, probe)
 	}
 	if in.Local != nil {

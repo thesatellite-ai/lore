@@ -75,7 +75,7 @@ var whereGitLore = []struct{ pattern, what string }{
 	{"fetch-failed", "when a fetch last could not reach the remote; until live.fetch_ttl has passed, lore does not try again on its own (lore sync always does)"},
 	{"remote-tip", "the store branch's tip on the remote when lore last saw it, so a store repo deleted and made again is noticed, never refilled"},
 	{"remote-reset", "set when lore found the store's repo deleted and made again; nothing is pushed until lore store push --restore or lore store forget"},
-	{gitbackend.IdentityRecordFile, "the user.email lore wrote into this clone's .git/config, so lore keeps only its own value current and never changes one you set"},
+	{gitbackend.IdentityRecordFile, "the user.email lore wrote into this clone's .git/config, so lore keeps only its own value current (and replaces a made-up user@host) and never changes one you set"},
 	{"push_stamp", "when lore last pushed"},
 	{"push_fail_stamp", "when lore's last batch push failed"},
 	{waitSaidFile, "how many unpushed commits lore last told you about, so a read says it once, not every time"},

@@ -144,13 +144,14 @@ func TestRepoTargetsOwnProfilesD1167(t *testing.T) {
 			t.Errorf("%v: Own = %q / %q, want mytool / none", probe, got, names(b.Own))
 		}
 	}
-	// a setup listing the own tool in a repo with no tool file: the fallback
+	// a setup listing the own tool in a repo with no tool file: the
+	// committed default (devco:D-1169: generic, no tool file written)
 	sel, err := mine.RepoTargets(RepoTargetsIn{Probe: mapProbe{}, Setup: []string{"mytool"}, Shared: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if names(sel.Profiles) != FallbackName || names(sel.Own) != "mytool" {
-		t.Errorf("setup of an own tool: %s own %s; want the fallback and mytool named", names(sel.Profiles), names(sel.Own))
+	if names(sel.Profiles) != NameGeneric || names(sel.Own) != "mytool" {
+		t.Errorf("setup of an own tool: %s own %s; want the default (generic) and mytool named", names(sel.Profiles), names(sel.Own))
 	}
 	if note := sel.Own[0].OwnNote("lore render --add-target"); !strings.Contains(note, "tool profile of your own config.yaml") || !strings.HasSuffix(note, "lore render --add-target mytool") {
 		t.Errorf("OwnNote = %q", note)

@@ -705,8 +705,8 @@ func (h *Host) planPrivateLocals(ctx context.Context, root string, imports []str
 		return nil, err
 	}
 	target := map[string]bool{}
-	for _, t := range pick.targets {
-		target[t.profile.Name] = true
+	for _, p := range machineTools(pick) {
+		target[p.Name] = true
 	}
 	var out []privateLocal
 	seen := map[string]bool{}

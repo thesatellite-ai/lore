@@ -51,7 +51,29 @@ var (
 	// 0.80-1.16 s CPU on A and B since the row decode parses each file
 	// once and the clones are read and decoded at once (1.75-1.9 s CPU on
 	// A before, most of it parsing each field of each row file again)
-	jLICold = jLIBudget{wall: time.Second, cpu: 1500 * time.Millisecond, gits: 12, gitGits: 90}
+	//
+	// devco:D-1172 (bug hunt H-433): the v0.1.105 laptop canary's cold
+	// check took 3.02-3.55 s against v0.1.103's 2.70 s. Here v0.1.103 and
+	// v0.1.105 measured the same on A (0.46-0.50 s, 0.95-0.98 s CPU, 3 git
+	// processes in process and 33 with git reading), so the bars are
+	// tightened to 0.8 s and 1.3 s of CPU, and the git processes held to
+	// v0.1.103's count: a check that starts one more git process, or a
+	// tenth more work, fails here before a canary
+	//
+	// devco:D-1173 (bug hunt H-434): the check opens the stores once (the
+	// secret rules and the leak index on one open, a git hook's open
+	// read-only, without the write gates) and gitfast reads the clone's
+	// row files on a few goroutines instead of a cat-file process: A cold
+	// 0.31 s, 0.78 s CPU and 2 git processes in process (0.37 s, 3 before),
+	// 0.41 s with git reading; B 0.25 s. The CPU bar is 1.1 s and the git
+	// processes in process 2: the cat-file process coming back fails here
+	jLICold = jLIBudget{wall: 800 * time.Millisecond, cpu: 1100 * time.Millisecond, gits: 2, gitGits: 33}
+	// jLIBranchFirst: a code branch's first note also builds the index in
+	// full (the code branch reads other branch layers), with its own git
+	// processes on v0.1.103 (2 in process, 36 with git reading); shape B
+	// with git reading takes 0.72 s for it here, so its wall bar is 1 s;
+	// devco:D-1173: 1 git process in process (the bulk read in gitfast)
+	jLIBranchFirst = jLIBudget{wall: time.Second, cpu: 1300 * time.Millisecond, gits: 1, gitGits: 36}
 	// jLIUpgrade: the first check after an upgrade keeps the index
 	jLIUpgrade = jLIBudget{wall: 3 * time.Second, cpu: 3 * time.Second, gits: 12, gitGits: 90}
 	// jLIChange: a check after a sync brought changes: the index brought
@@ -200,7 +222,7 @@ func jLeakIndexShape(t *testing.T, s realshape.Shape) {
 			branch := "feature-h388-" + mode
 			jQuiet(shop, "checkout", "-q", "-b", branch)
 			lap.LoreIn(shop, "memory", "add", "--to", jRSOrg+"/"+first, "--body", "the night shift swaps keys at the north gate", "--yes").OK(t)
-			check(mode, "a branch's first note", jLICold, "full build (the code branch reads other branch layers)", "updated")
+			check(mode, "a branch's first note", jLIBranchFirst, "full build (the code branch reads other branch layers)", "updated")
 			other := strings.Fields(rs.store.Git("for-each-ref", "--count=1", "--format=%(refname)", "refs/lore/layer/"))
 			if len(other) == 0 {
 				t.Fatal("no layer ref in the store clone")

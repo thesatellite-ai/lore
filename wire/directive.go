@@ -35,9 +35,12 @@ const directiveDirMode fs.FileMode = 0o755
 var _ opsdirective.Manager = (*App)(nil)
 
 // toolRegistry is the built-in tool profiles plus the user's own from
-// config.yaml (context.profiles); TOOL NEUTRAL + no-hardwire.
+// config.yaml (context.profiles), with the repo's committed definitions
+// laid over them (devco:D-1168: every clone wires the same files); TOOL
+// NEUTRAL + no-hardwire. A repo store that cannot open adds none, as
+// contextTargetsSetting falls back; a broken setting fails closed.
 func (a *App) toolRegistry(ctx context.Context) (*toolprofile.Registry, error) {
-	user, err := a.ToolProfiles(ctx)
+	user, err := a.RepoToolProfiles(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +174,13 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 	for _, p := range sel.Profiles {
 		pick.Targets = append(pick.Targets, opsdirective.Target{File: p.PointerFile, Profile: p})
 	}
-	pick.Notes = append(pick.Notes, targetPickNotes(sel, pick.Targets)...)
+	notes := targetPickNotes(sel, pick.Targets)
+	// devco:D-1169: an ignored tool file is wired on this machine only, as
+	// render wires it; it never chose the targets (the note says so).
+	for _, p := range sel.Local {
+		pick.Targets = append(pick.Targets, opsdirective.Target{File: p.PointerFile, Profile: p})
+	}
+	pick.Notes = append(pick.Notes, notes...)
 	return pick, nil
 }
 
@@ -182,7 +191,7 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) []string {
 	var out []string
 	switch sel.Reason {
-	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonSetup:
+	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonSetup, toolprofile.ReasonDefault:
 		parts := make([]string, 0, len(targets))
 		for _, t := range targets {
 			if t.Profile.HasPointerFile() {
@@ -197,6 +206,8 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) [
 			why = "the tools of the setup that applies here; change with --target <profile>"
 		case toolprofile.ReasonFallback:
 			why = "no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>"
+		case toolprofile.ReasonDefault:
+			why = toolprofile.DefaultReason // devco:D-1169
 		}
 		out = append(out, "· context targets: "+strings.Join(parts, ", ")+" ("+why+")")
 	case toolprofile.ReasonWired, toolprofile.ReasonSetting:
@@ -212,6 +223,9 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target) [
 	}
 	for _, p := range sel.Own { // devco:D-1167: nor does a profile of this machine's config.yaml
 		out = append(out, "· "+p.OwnNote("lore render --add-target"))
+	}
+	for _, n := range sel.DefinitionNotes("lore render --add-target") { // devco:D-1168
+		out = append(out, "· "+n)
 	}
 	key := string(policy.KeyContextTargets)
 	for _, p := range sel.Unwired {

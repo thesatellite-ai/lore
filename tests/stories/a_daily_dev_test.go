@@ -374,7 +374,15 @@ func TestStoryAWork(t *testing.T) {
 		if !ok || !strings.Contains(lore, "every handler takes a context first") {
 			t.Errorf("LORE.md lacks the new rule:\n%s", lore)
 		}
-		// D-20 (A-9): render wires the tools chosen in the setup (Claude Code here).
+		// D-20 (A-9), updated by devco:D-1171 (owner 2026-12-20: the
+		// committed render's targets come from committed inputs only): with
+		// no context.targets row and no tool file, the setup's Claude Code
+		// does not choose (another machine's setup would flip the committed
+		// file); render names it with the one command that commits it, and
+		// that command wires it.
+		r.Says(t, "skipped claude_code (CLAUDE.md)", "lore render --add-target claude_code")
+		r = at.lore(aCTO, at.svc, "render", "--add-target", "claude_code").OK(t)
+		s.NamedFlags(t, r)
 		ptr, ok := svc.ReadFile("CLAUDE.md")
 		if !ok || !strings.Contains(ptr, ".lore/LORE.md") {
 			t.Fatalf("render left no CLAUDE.md pointer for the setup's Claude Code: %s", r)

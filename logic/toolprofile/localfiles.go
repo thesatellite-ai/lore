@@ -66,9 +66,10 @@ func (r *Registry) localTools(probe Probe, local func(rel string) bool) []Profil
 
 // LocalNote is the line for a tool whose pointer file git ignores in a
 // repo with no context.targets row (devco:D-1164): the file does not
-// choose the committed render's targets, and addCmd lists the tool in the
-// committed row so every clone wires it.
+// choose the committed render's targets, render wires it on this machine
+// only (devco:D-1169: it is in no clone, so no tracked file changes), and
+// addCmd lists the tool in the committed row so every clone wires it.
 func (p Profile) LocalNote(addCmd string) string {
-	return p.PointerFile + " is ignored by git, so it does not choose the targets of the committed " + CanonicalOutput +
+	return p.PointerFile + " is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets of the committed " + CanonicalOutput +
 		" (every clone of the repo must render it the same); wire " + p.Name + " in every clone with: " + addCmd + " " + p.Name
 }

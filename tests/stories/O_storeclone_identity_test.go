@@ -13,6 +13,7 @@ package stories
 // whatever repo lore runs in, and once set it is written once.
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,9 +56,18 @@ func TestStoryOStoreCloneIdentityFromConfig(t *testing.T) {
 		ada.LoreIn(homeRepo, "doctor").Never(t, "no identity is set in lore's config")
 	})
 	s.Step("D-1166/an-identity-set-in-lore-is-written-once", func() {
-		ada.LoreIn(homeRepo, "identity", "set", "--identity", oAdminPersonal.Name+" <"+oAdminPersonal.Email+">", "--yes").OK(t)
-		ada.LoreIn(orgRepo, "fix").Says(t, "git user set to "+oAdminPersonal.Name+" <"+oAdminPersonal.Email+">")
-		for _, c := range []*teamharness.Clone{homeRepo, sideRepo, orgRepo} {
+		// devco:D-1170: an older lore had left an address made up from the
+		// OS user and the host name in the clone; identity set itself
+		// rewrites it
+		host, herr := os.Hostname()
+		if herr != nil || host == "" {
+			host = "laptop.local"
+		}
+		madeUp := "ada@" + host
+		s.Git(clone, "config", "user.email", madeUp)
+		ada.LoreIn(homeRepo, "identity", "set", "--identity", oAdminPersonal.Name+" <"+oAdminPersonal.Email+">", "--yes").OK(t).
+			Says(t, "git user set to "+oAdminPersonal.Name+" <"+oAdminPersonal.Email+">").Says(t, "was "+madeUp)
+		for _, c := range []*teamharness.Clone{orgRepo, homeRepo, sideRepo, orgRepo} {
 			ada.LoreIn(c, "fix").Never(t, "git user set to")
 		}
 		if got := email(); got != oAdminPersonal.Email {

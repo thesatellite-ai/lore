@@ -117,10 +117,10 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 		if err != nil {
 			return nil, err
 		}
-		st.here = one.Name
+		st.here, st.extraNames = one.Name, extraNamesOf(extra)
 		return st, nil
 	}
-	st := &state{actorDone: map[store.Source]bool{}}
+	st := &state{actorDone: map[store.Source]bool{}, readOnly: readOnlyOpen(ctx), extraNames: extraNamesOf(extra)}
 	if err := st.resolveActor(ctx, opts, !repoOnly); err != nil {
 		return nil, err
 	}
@@ -409,6 +409,9 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 	if ProjectFormatOld(st.repoTop) {
 		engOpts = append(engOpts, engine.WithRepoFormatOld()) // devco:D-749: its E_AMBIGUOUS_ID hint names what runs there
 	}
+	if st.readOnly {
+		engOpts = append(engOpts, engine.WithWritesRefused(hookReadOnlyRefusal())) // hookreadonly.go: the gates below are skipped
+	}
 	if st.eng, err = engine.New(engOpts...); err != nil {
 		return fail(err)
 	}
@@ -422,6 +425,13 @@ func open(ctx context.Context, opts Options, extra []attach.Store, repoOnly bool
 	// TEAM_PROFILES 6.3 (TP-4): a second email or login of a person writes
 	// as their one actor; the contacts are read from the row files (the
 	// engine is built now), and nothing has been written yet.
+	if st.readOnly {
+		// hookreadonly.go (devco:D-1173): a git hook's open refuses every
+		// write, so the gates that pick the writing actor and refuse or
+		// hold writes have nothing to decide
+		st.formatRepo = repo
+		return st, nil
+	}
 	if err = st.canonicalActor(ctx, opts.Notice); err != nil {
 		return fail(err)
 	}
@@ -1377,7 +1387,7 @@ func openDetached(ctx context.Context, opts Options, one *attach.Store) (*state,
 // folder a store-only open on a project folder reads kinds and policy from.
 func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here store.Source, also ...attach.Store) (*state, error) {
 	ctx = engine.WithTableSnapshot(ctx) // as open (bug hunt H-214)
-	st := &state{actorDone: map[store.Source]bool{}}
+	st := &state{actorDone: map[store.Source]bool{}, readOnly: readOnlyOpen(ctx)}
 	if err := st.resolveActor(ctx, opts, true); err != nil {
 		return nil, err
 	}
@@ -1503,6 +1513,9 @@ func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here
 	if ProjectFormatOld(st.repoTop) {
 		engOpts = append(engOpts, engine.WithRepoFormatOld()) // devco:D-749: its E_AMBIGUOUS_ID hint names what runs there
 	}
+	if st.readOnly {
+		engOpts = append(engOpts, engine.WithWritesRefused(hookReadOnlyRefusal())) // hookreadonly.go, as in open
+	}
 	if st.eng, err = engine.New(engOpts...); err != nil {
 		return fail(err)
 	}
@@ -1512,6 +1525,9 @@ func openDetachedHere(ctx context.Context, opts Options, one *attach.Store, here
 	}
 	if err = st.caches.refreshRefs(ctx); err != nil { // refsversion.go: an older binary's references (devco D-793)
 		return fail(err)
+	}
+	if st.readOnly {
+		return st, nil // hookreadonly.go: no write goes through, so no write gate runs (as in open)
 	}
 	if err = st.canonicalActor(ctx, opts.Notice); err != nil { // TEAM_PROFILES 6.3, as in open
 		return fail(err)

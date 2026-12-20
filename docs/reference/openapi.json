@@ -28205,6 +28205,12 @@
                     "changed": {
                       "type": "boolean"
                     },
+                    "clones": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "display_name": {
                       "type": "string"
                     },
@@ -28458,6 +28464,12 @@
                   "properties": {
                     "changed": {
                       "type": "boolean"
+                    },
+                    "clones": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
                     },
                     "display_name": {
                       "type": "string"

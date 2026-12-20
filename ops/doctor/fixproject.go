@@ -83,8 +83,12 @@ const (
 	StepOldFiles = "0.1.17 files"
 	// StepScopes relabels folder scopes whose folder git saw renamed
 	// (B3-5), before render so the rules land in the new folder's file.
-	StepScopes    = "folder scopes"
-	StepDoctorFix = "doctor fixes"
+	StepScopes = "folder scopes"
+	// StepCloneIdentities gives every store clone of the machine the git
+	// user set in lore's config when the clone's own is lore's to replace
+	// (none, the one lore recorded, or a made-up user@host; devco:D-1170).
+	StepCloneIdentities = "store clone identities"
+	StepDoctorFix       = "doctor fixes"
 	// StepGitWiring is lore fix's step naming the tracked git wiring files
 	// (.gitignore, .gitattributes) the run wrote (devco N-5).
 	StepGitWiring = "git wiring"

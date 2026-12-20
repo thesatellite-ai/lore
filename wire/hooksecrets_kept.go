@@ -137,7 +137,8 @@ func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked lin
 	if err != nil {
 		return sc, linked, false, nil // HookScanner's fallback for a repo lore is not set up in: nothing to keep
 	}
-	entries, _, err := ruleRows(ctx, st.byName, st.folders)
+	backends, folders := hookSecretStores(st) // the rules HookScanner read (hookreadonly.go)
+	entries, _, err := ruleRows(ctx, backends, folders)
 	if err != nil {
 		return sc, linked, true, nil
 	}

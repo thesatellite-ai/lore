@@ -37,6 +37,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/live"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine"
+	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/direction"
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
 	"github.com/thesatellite-ai/lore/logic/meta"
@@ -243,6 +244,27 @@ func (a *App) leakDocsSetupOf(ctx context.Context, res *OrgResolution) (*leakDoc
 	}
 	return &leakDocsSetup{situation: s, rows: rows, idx: leakcheck.NewIndex(rows, nil),
 		opts: leakcheck.Options{RepoProjectID: s.ProjectID, ClientRepo: client, TextAllows: allows}}, nil
+}
+
+// leakDocsExtra is the org folders leakDocsSetupOf attaches for the leak
+// index of the repo res resolves (its leakScope.Extra), nil when it
+// attaches none or checks nothing. The commit and push checks attach them
+// before the secret rules open the stores (withLeakExtras), so both read
+// one open; a resolution that fails here fails again, with its refusal,
+// in leakDocsSetupOf.
+func (a *App) leakDocsExtra(ctx context.Context, res *OrgResolution) []attach.Store {
+	if res == nil {
+		return nil
+	}
+	s, err := res.Situation(ctx)
+	if err != nil || s.ResolveErr != nil || s.Result.Role != orgresolve.RoleClient || s.ProjectID == "" {
+		return nil // only a client repo's index reads extra folders (leakScopeOf)
+	}
+	expected, err := res.OrgStores(ctx)
+	if err != nil {
+		return nil
+	}
+	return a.leakScopeOf(s, true, a.leakAttached(ctx, expected)).Extra
 }
 
 // textAllowed are the findings of fs a text allow covered (#129).
