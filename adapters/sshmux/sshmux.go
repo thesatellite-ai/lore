@@ -251,18 +251,22 @@ esac
 # another alias's connection
 sock="$dir/$(printf '%s\n' "$cfg" | cksum | tr ' ' '-')"
 if [ ! -e "$sock" ]; then
-	# a lock left by a connection that died more than a minute ago
-	find "$sock.lock" -prune -mmin +1 -exec rmdir {} \; 2>/dev/null
-	if mkdir "$sock.lock" 2>/dev/null; then
+	# a lock left by a connection that died more than a minute ago (a
+	# folder: the lock of a program written by an older lore)
+	find "$sock.lock" -prune -mmin +1 \( -type d -exec rmdir {} \; -o -exec rm -f {} \; \) 2>/dev/null
+	# the lock is a file the shell itself creates with noclobber (one
+	# exclusive open): mkdir is no lock, uutils' mkdir tells two callers
+	# racing for one name that both made it (bug hunt H-437)
+	if (set -C && : >"$sock.lock") 2>/dev/null; then
 		"$ssh" -o ControlMaster=auto -o "ControlPath=$sock" -o ControlPersist=` + Persist + ` "$@"
 		rc=$?
-		rmdir "$sock.lock" 2>/dev/null
+		rm -f "$sock.lock"
 		exit $rc
 	fi
 	# another connection to this host is opening the shared one: wait for
 	# it (at most 15 s), then go on either way
 	n=0
-	while [ ! -e "$sock" ] && [ -d "$sock.lock" ] && [ "$n" -lt 300 ]; do
+	while [ ! -e "$sock" ] && [ -e "$sock.lock" ] && [ "$n" -lt 300 ]; do
 		sleep 0.05
 		n=$((n + 1))
 	done
