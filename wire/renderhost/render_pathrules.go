@@ -133,8 +133,17 @@ func pathGroupBody(g pathGroup, budget int) string {
 
 // writePathRules writes each group's file for every profile with a path
 // loader in the registry that is a target, and removes lore's stale
-// lore-path-* files (also those of profiles no longer targeted).
-func (h *Host) writePathRules(w *strings.Builder, root string, groups []pathGroup, targets []contextTarget, reg []toolprofile.Profile, budget int, quiet bool) error {
+// lore-path-* files (also those of profiles no longer targeted) that are
+// not committed.
+//
+// devco:D-1174 (bug hunt H-435): the folder of a tool that is a target is
+// lore's (the committed targets say lore writes it), so its stale files go
+// as before (a glob rule edited, a target added that has no path loader).
+// A stale lore-path-* file of a tool that is NOT a target and that git
+// tracks (committed reports it) is the repo's: render never deletes it,
+// it is left as it is and named, with the command that removes it.
+// committed nil sees none as committed.
+func (h *Host) writePathRules(w *strings.Builder, root string, groups []pathGroup, targets []contextTarget, reg []toolprofile.Profile, budget int, quiet bool, committed func(rel string) bool) error {
 	live := map[string]bool{}
 	for _, t := range targets {
 		if !t.profile.HasPathRules() {
@@ -152,6 +161,12 @@ func (h *Host) writePathRules(w *strings.Builder, root string, groups []pathGrou
 			if wrote && !quiet {
 				fmt.Fprintf(w, "%s %s (%d bytes, paths: %s)\n", h.decor.check(), abs, len(body), strings.Join(g.Globs, ", "))
 			}
+		}
+	}
+	owned := map[string]bool{} // the path-rule folders of the targets
+	for _, t := range targets {
+		if t.profile.HasPathRules() {
+			owned[t.profile.PathRules.Dir+t.profile.PathRuleExt()] = true
 		}
 	}
 	seenDir := map[string]bool{}
@@ -174,6 +189,12 @@ func (h *Host) writePathRules(w *strings.Builder, root string, groups []pathGrou
 			if live[rel] {
 				continue
 			}
+			if !owned[p.PathRules.Dir+p.PathRuleExt()] && committed != nil && committed(rel) {
+				if !quiet {
+					fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), keptPathRuleNote(rel, p.Name))
+				}
+				continue
+			}
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
 				return err
 			}
@@ -183,4 +204,11 @@ func (h *Host) writePathRules(w *strings.Builder, root string, groups []pathGrou
 		}
 	}
 	return nil
+}
+
+// keptPathRuleNote is the line for a committed lore-path-* file that no
+// glob rule goes to now (devco:D-1174): render leaves it, and the line
+// names the one command that removes it from every clone.
+func keptPathRuleNote(rel, tool string) string {
+	return rel + " is committed, so render leaves it as it is although no glob rule goes to it now (" + tool + " is not one of the repo's context targets); keep it current with: lore render --add-target " + tool + ", or remove it with: git rm -- " + rel
 }

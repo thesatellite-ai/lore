@@ -62,6 +62,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -708,6 +709,10 @@ func (h *Host) planPrivateLocals(ctx context.Context, root string, imports []str
 	for _, p := range machineTools(pick) {
 		target[p.Name] = true
 	}
+	committedTarget := map[string]bool{}
+	for _, t := range pick.targets {
+		committedTarget[t.profile.Name] = true
+	}
 	var out []privateLocal
 	seen := map[string]bool{}
 	for _, prof := range reg.Profiles() {
@@ -720,7 +725,7 @@ func (h *Host) planPrivateLocals(ctx context.Context, root string, imports []str
 			l.in = string(cur)
 		}
 		var lines []string
-		if target[prof.Name] {
+		if privateFileWanted(root, l.rel, l.in, target[prof.Name], committedTarget[prof.Name]) {
 			lines = imports
 		}
 		if l.in == "" && len(lines) == 0 {
@@ -1589,4 +1594,25 @@ func (e *privateExpander) row(r row.Row) (_ row.Row, expanded bool, _ error) {
 		r.Fields = out
 	}
 	return r, expanded, nil
+}
+
+// privateFileWanted reports whether a tool's private file at rel (current
+// text in, "" when missing) gets the import lines: the tool is one of
+// this machine's (machine), and either a committed target, or the file or
+// its folder is already there. devco:D-1174: a tool only this machine's
+// setup lists never makes render create the tool's folder (.cursor/rules/)
+// in a repo that has none.
+func privateFileWanted(root, rel, in string, machine, committed bool) bool {
+	return machine && (committed || in != "" || privateDirExists(root, rel))
+}
+
+// privateDirExists reports whether the folder of rel (a slash path from
+// root) exists: always for a file at the root.
+func privateDirExists(root, rel string) bool {
+	dir := path.Dir(rel)
+	if dir == "." {
+		return true
+	}
+	st, err := os.Stat(filepath.Join(root, filepath.FromSlash(dir)))
+	return err == nil && st.IsDir()
 }

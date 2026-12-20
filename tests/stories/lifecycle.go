@@ -927,6 +927,9 @@ func (w *lcWorld) toolFiles() {
 	}
 	w.app.WriteFile("GEMINI.md", "# Agent notes\n\nBuild with make.\n")
 	w.app.WriteFile("AGENTS.md", "# my own agent notes\n")
+	// devco:D-1174 (owner 2026-12-20): only committed files choose the
+	// targets, so the repo's GEMINI.md is staged before the render
+	w.app.Git("add", "--", ".gitignore", "GEMINI.md")
 	w.lore("policy", "unset", "--key", "context.targets", "--yes").OK(t)
 	w.lore("render").OK(t).Says(t, "AGENTS.md is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets")
 	w.app.CommitAll("tool files")
@@ -975,6 +978,9 @@ func (w *lcWorld) ownProfile() {
 	lcProfileConfig(t, w.alice, "context:\n  profiles:\n    - name: mytool\n      pointer_file: MYTOOL.md\n      import: read\n      budget: 8000\n")
 	w.app.WriteFile("GEMINI.md", "# Agent notes\n\nBuild with make.\n")
 	w.app.WriteFile("MYTOOL.md", "# my tool notes\n")
+	// devco:D-1174 (owner 2026-12-20): only committed files choose the
+	// targets, so the repo's tool files are staged before the renders
+	w.app.Git("add", "--", "GEMINI.md", "MYTOOL.md")
 	// an earlier render on Alice's machine wired MYTOOL.md; the repo keeps
 	// no row (as one set up before the row existed)
 	w.lore("render", "--add-target", "mytool").OK(t)

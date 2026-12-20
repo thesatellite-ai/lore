@@ -415,12 +415,13 @@ func (h *Host) runRender(ctx context.Context, f *renderFlags) (err error) {
 			h.ignoredPointerLines(ctx, f.out(), root, pick.targets) // devco:S-2
 		}
 	}
-	// 6.7: path-scoped rule files per target; stale lore-path-* files go.
+	// 6.7: path-scoped rule files per target; stale lore-path-* files go,
+	// unless committed (devco:D-1174).
 	reg, err := h.loadToolRegistry(ctx)
 	if err != nil {
 		return err
 	}
-	if err := h.writePathRules(f.out(), root, pathGroups, pick.targets, reg.Profiles(), h.loadPathFileBudget(ctx), f.quiet); err != nil {
+	if err := h.writePathRules(f.out(), root, pathGroups, pick.targets, reg.Profiles(), h.loadPathFileBudget(ctx), f.quiet, wire.TrackedIn(ctx, root)); err != nil {
 		return errs.Wrap(errs.Internal, "path rule files", err)
 	}
 	// 6.2.5: folder files and each target's folder file; stale ones go.
@@ -683,6 +684,10 @@ type targetPick struct {
 	sel     toolprofile.Selection
 	// setup names the setup whose tools chose the targets (ReasonSetup).
 	setup string
+	// ignored reports a file git ignores (wire.GitIgnoredIn), to word the
+	// note of each Selection.Local tool: ignored or only untracked
+	// (devco:D-1174); nil words them all as ignored.
+	ignored func(rel string) bool
 }
 
 // setupTools is the tools of the guided setup that applies in this repo
@@ -740,7 +745,7 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 	// devco:D-1164: a tool file git ignores did not choose the targets; the
 	// committed row is how every clone wires its tool.
 	for _, p := range pick.sel.Local {
-		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.LocalNote("lore render --add-target"))
+		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.CloneOnlyNote("lore render --add-target", pick.ignored == nil || pick.ignored(p.PointerFile)))
 	}
 	// devco:D-1167: a tool of the user's own config.yaml profiles did not
 	// choose them either; the committed row is how every clone wires it.
@@ -765,8 +770,14 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 // not choose the targets (pickTargets with wire.GitIgnoredIn): the targets
 // set the committed render's budget and which tracked files get the
 // pointer, and no other clone has that file.
+//
+// devco:D-1174: not only an ignored file: any file git does not track
+// (wire.UncommittedIn), since an untracked AGENTS.md or .cursorrules one
+// machine's tools left behind is in no other clone either.
 func (h *Host) resolveTargets(ctx context.Context, root string, values []string, setting targetSetting) (targetPick, error) {
-	return h.pickTargets(ctx, root, values, setting, wire.GitIgnoredIn(ctx, root))
+	pick, err := h.pickTargets(ctx, root, values, setting, wire.UncommittedIn(ctx, root))
+	pick.ignored = wire.GitIgnoredIn(ctx, root)
+	return pick, err
 }
 
 // pickTargets is resolveTargets with local (toolprofile.RepoTargetsIn.Local)
@@ -850,7 +861,7 @@ func (h *Host) pickTargets(ctx context.Context, root string, values []string, se
 // machine only, never a target of the committed render (devco:D-1169).
 func localTargets(pick targetPick) []contextTarget {
 	out := make([]contextTarget, 0, len(pick.sel.Local))
-	for _, p := range pick.sel.Local {
+	for _, p := range pick.ignoredLocal() {
 		out = append(out, contextTarget{profile: p, file: p.PointerFile, known: true})
 	}
 	return out
@@ -871,7 +882,25 @@ func machineTools(pick targetPick) []toolprofile.Profile {
 	if pick.sel.Reason == toolprofile.ReasonDefault {
 		out = append(out, pick.sel.Skipped...)
 	}
-	return append(out, pick.sel.Local...)
+	return append(out, pick.ignoredLocal()...)
+}
+
+// ignoredLocal are the tools of Selection.Local whose pointer file git
+// ignores: wired on this machine only (devco:D-1169). One that git merely
+// does not track yet is left as it is (devco:D-1174): it may be committed
+// later, and lore's pointer would then reach every clone through a file
+// nobody chose to wire; its note says how to list or commit it.
+func (p targetPick) ignoredLocal() []toolprofile.Profile {
+	if p.ignored == nil {
+		return p.sel.Local
+	}
+	out := make([]toolprofile.Profile, 0, len(p.sel.Local))
+	for _, t := range p.sel.Local {
+		if p.ignored(t.PointerFile) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // describeTargets is "codex (AGENTS.md), generic" for one output line.

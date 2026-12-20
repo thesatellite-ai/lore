@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,6 +86,11 @@ func privWorld(t *testing.T, srcs []privSrc, files map[string]string) (*wire.App
 		}
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
+		}
+		// devco:D-1174: a tool's file "in the repo" is a committed one: only
+		// a file git tracks chooses the targets of a repo with no row.
+		if slices.ContainsFunc(toolprofile.Builtins(), func(p toolprofile.Profile) bool { return p.PointerFile == rel }) {
+			gitIn(t, repo, "add", "--", rel)
 		}
 	}
 	var yaml strings.Builder

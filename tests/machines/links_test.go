@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -568,6 +569,10 @@ func TestLinksReadonly(t *testing.T) {
 	// A read-only CLAUDE.md: init and render name it; it keeps its text.
 	claude := filepath.Join(c.m.Repos[RepoClaude], "CLAUDE.md")
 	dir := filepath.Join("code", RepoClaude)
+	// devco:D-1174 (owner 2026-12-20): only a committed CLAUDE.md chooses
+	// the targets of a repo with no context.targets row (init here stops at
+	// the read-only file before saving one), so the repo's file is staged
+	gitAdd(t, c.m.Repos[RepoClaude], "CLAUDE.md")
 	r := c.run("init has-claude", dir, nil, "init")
 	if r.Code != 0 && !alreadyInit(r) {
 		t.Errorf("[init has-claude] %s", r)
@@ -591,4 +596,14 @@ func TestLinksReadonly(t *testing.T) {
 	c.repoSession("has-claude", RepoClaude)
 	c.repoSession("locked", RepoReadonly)
 	c.doctor("after the session")
+}
+
+// gitAdd stages rel in the repo at dir (the fixture's own git, no shell).
+func gitAdd(t *testing.T, dir, rel string) {
+	t.Helper()
+	cmd := exec.Command("/usr/bin/git", "add", "--", rel)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git add %s: %v %s", rel, err, out)
+	}
 }

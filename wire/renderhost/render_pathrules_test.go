@@ -105,7 +105,7 @@ func TestPathRulesMatrix(t *testing.T) {
 	_, groups := planPathRules(rules, []toolprofile.Profile{claude, cursor})
 	var w strings.Builder
 	both := []contextTarget{{profile: claude}, {profile: cursor}}
-	if err := h.writePathRules(&w, root, groups, both, reg, fallbackPathFileBudget, true); err != nil {
+	if err := h.writePathRules(&w, root, groups, both, reg, fallbackPathFileBudget, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	files := func(p toolprofile.Profile) []string {
@@ -134,7 +134,7 @@ func TestPathRulesMatrix(t *testing.T) {
 		t.Fatalf("codex has no path loader, got %q", txt)
 	}
 
-	if err := h.writePathRules(&w, root, groups[:1], []contextTarget{{profile: claude}}, reg, fallbackPathFileBudget, true); err != nil {
+	if err := h.writePathRules(&w, root, groups[:1], []contextTarget{{profile: claude}}, reg, fallbackPathFileBudget, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := files(claude); !slices.Equal(got, []string{"lore-path-lib.md"}) {
@@ -148,7 +148,7 @@ func TestPathRulesMatrix(t *testing.T) {
 	if err := os.WriteFile(own, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.writePathRules(&w, root, nil, []contextTarget{{profile: claude}}, reg, fallbackPathFileBudget, true); err != nil {
+	if err := h.writePathRules(&w, root, nil, []contextTarget{{profile: claude}}, reg, fallbackPathFileBudget, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(own); err != nil || len(files(claude)) != 0 {
