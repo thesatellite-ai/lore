@@ -335,7 +335,7 @@ func (o ops) policySet(ctx context.Context, in PolicySetIn) (RowOut, error) {
 	if !ok {
 		return RowOut{}, errs.New(errs.InvalidInput, "unknown policy key "+quote(in.Key)).WithHint("lore policy show lists the keys")
 	}
-	target, herr := o.home(ctx, in.To, schema.TablePolicies)
+	target, herr := o.policyHome(ctx, in.To, d.Key)
 	if herr != nil {
 		return RowOut{}, herr
 	}
@@ -503,7 +503,7 @@ func (o ops) policyUnset(ctx context.Context, in PolicyUnsetIn) (RowOut, error) 
 	if _, ok := policy.Lookup(policy.Key(in.Key)); !ok {
 		return RowOut{}, errs.New(errs.InvalidInput, "unknown policy key "+quote(in.Key)).WithHint("lore policy show lists the keys")
 	}
-	target, herr := o.home(ctx, in.To, schema.TablePolicies)
+	target, herr := o.policyHome(ctx, in.To, policy.Key(in.Key))
 	if herr != nil {
 		return RowOut{}, herr
 	}

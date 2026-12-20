@@ -18,7 +18,6 @@ import (
 	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/ops/internal/upgrade"
 	"github.com/thesatellite-ai/lore/ops/profilestore"
-	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
 
@@ -66,7 +65,7 @@ func (o ops) policySetQuestion(ctx context.Context, in PolicySetIn) (string, err
 	if !ok {
 		return "", nil
 	}
-	target, herr := o.home(ctx, in.To, schema.TablePolicies)
+	target, herr := o.policyHome(ctx, in.To, d.Key)
 	if herr != nil {
 		return "", herr
 	}
@@ -87,7 +86,7 @@ func (o ops) policyUnsetQuestion(ctx context.Context, in PolicyUnsetIn) (string,
 	if !ok {
 		return "", nil
 	}
-	target, herr := o.home(ctx, in.To, schema.TablePolicies)
+	target, herr := o.policyHome(ctx, in.To, d.Key)
 	if herr != nil {
 		return "", herr
 	}

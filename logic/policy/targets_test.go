@@ -46,3 +46,26 @@ func TestContextTargets(t *testing.T) {
 		t.Error("a non-list context.targets row resolved; want E_CONFIG_INVALID")
 	}
 }
+
+// TestShapesCommittedRenderD1175 (devco:D-1175): the keys render reads
+// from the repo's own rows in a repo with committed rendered files are
+// the ones that choose or cut those files; the private render's budget,
+// the hook keys and context.dir_files (per client org, CQ10) are not.
+func TestShapesCommittedRenderD1175(t *testing.T) {
+	t.Parallel()
+	for _, k := range []Key{KeyContextTargets, KeyContextProfiles, KeyContextBudgetCodex, KeyContextBudgetDefault, KeyContextBudgetPathFile, KeyContextFullFile, KeyContextBudgetDir} {
+		if !ShapesCommittedRender(k) {
+			t.Errorf("%s shapes the committed render", k)
+		}
+	}
+	for _, k := range []Key{KeyContextBudgetInternal, KeyContextAgentHooks, KeyContextPromptSearch, KeyContextHookCap, KeyContextDirFiles, KeyOnDetect} {
+		if ShapesCommittedRender(k) {
+			t.Errorf("%s does not shape the committed render", k)
+		}
+	}
+	for k := range committedRenderKeys {
+		if _, ok := Lookup(k); !ok {
+			t.Errorf("%s is not a policy key", k)
+		}
+	}
+}

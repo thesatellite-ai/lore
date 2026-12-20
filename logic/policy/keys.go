@@ -704,3 +704,27 @@ func (s Set) ContextTargets() (names []string, ok bool) {
 	names = s.Strings(KeyContextTargets)
 	return names, len(names) > 0
 }
+
+// committedRenderKeys are the keys that shape a repo's committed files:
+// which tool files lore wires and how .lore/LORE.md, the folder files and
+// the path rule files are cut.
+var committedRenderKeys = map[Key]bool{
+	KeyContextTargets: true, KeyContextProfiles: true,
+	KeyContextBudgetClaudeCode: true, KeyContextBudgetCodex: true, KeyContextBudgetCursor: true,
+	KeyContextBudgetGeminiCLI: true, KeyContextBudgetCopilot: true, KeyContextBudgetGeneric: true,
+	KeyContextBudgetDefault: true, KeyContextEntryMax: true, KeyContextWarnAt: true,
+	KeyContextFullFile: true, KeyContextBudgetDir: true,
+	KeyContextBudgetDirCodex: true, KeyContextBudgetPathFile: true, KeyContextDirMinEntries: true,
+	KeyContextChainMaxCodex: true,
+}
+
+// ShapesCommittedRender reports whether k shapes a repo's committed
+// rendered files (context.targets, context.profiles, the budgets of
+// .lore/LORE.md and its folder and path files). Why (devco:D-1175, bug
+// hunt H-436): in a repo with a committed render such a key is read from
+// the repo's own rows only and written there by default, because a linked
+// store folder, an org folder or config.yaml exists on some machines only
+// and every clone must render the same files. context.budget.internal
+// (the private files outside the checkout), the hook keys and
+// context.dir_files (decided per client org, CQ10) are not.
+func ShapesCommittedRender(k Key) bool { return committedRenderKeys[k] }

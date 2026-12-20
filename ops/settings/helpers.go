@@ -442,6 +442,29 @@ type settingsHomer interface {
 	SettingsHomeStore(ctx context.Context, table row.Table) (store.Source, error)
 }
 
+// committedRenderer is the optional Env upgrade (wire.App) telling a repo
+// whose rendered files are committed (a .lore folder) from a linked repo
+// that gets the private render only.
+type committedRenderer interface {
+	HasCommittedRender(ctx context.Context) bool
+}
+
+// policyHome is the store a policy write of key with --to to goes to:
+// home, except that a key that shapes the committed render
+// (policy.ShapesCommittedRender) goes to the repo itself in a repo with a
+// committed render. Why (devco:D-1175, bug hunt H-436): render reads such
+// a key from the repo's own rows only, so the default write lands where
+// every clone reads it; the linked store folder is attached on some
+// machines only.
+func (o ops) policyHome(ctx context.Context, to string, key policy.Key) (store.Source, error) {
+	if to == "" && policy.ShapesCommittedRender(key) {
+		if c, ok := upgrade.As[committedRenderer](o.env); ok && c.HasCommittedRender(ctx) {
+			return store.SourceRepo, nil
+		}
+	}
+	return o.home(ctx, to, schema.TablePolicies)
+}
+
 // home is the store a settings write of table goes to: --to as given,
 // else settingsHomer, else the repo's home (repoHomer; the repo store
 // without either). Every settings writer whose default is "this repo"

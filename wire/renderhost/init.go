@@ -241,7 +241,11 @@ func (h *Host) writeRepoList(ctx context.Context, key policy.Key, items []string
 		return err
 	}
 	to, linked := h.app.LinkedFolderStore(ctx)
-	if !linked {
+	// devco:D-1175: context.targets and context.profiles choose the
+	// repo's committed files, so a repo with a committed render keeps them
+	// in its own rows, which every clone has; the linked folder is
+	// attached on some machines only.
+	if !linked || h.app.HasCommittedRender(ctx) {
 		return h.setRepoList(ctx, key, store.SourceRepo, fields, true)
 	}
 	if err := h.setRepoList(ctx, key, to, fields, true); err != nil {

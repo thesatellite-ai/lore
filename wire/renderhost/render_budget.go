@@ -78,6 +78,28 @@ func (h *Host) policySet(ctx context.Context) (policy.Set, bool) {
 	return set, true
 }
 
+// committedPolicySet is policySet for the settings that cut the committed
+// files (the LORE.md, folder and path file budgets): in a repo with a
+// committed render, the repo's own rows only (wire.App.CommittedPolicy,
+// devco:D-1175), so a budget set in a linked store folder, an org folder
+// or config.yaml never sizes the committed .lore/LORE.md on one machine
+// only. The private render's budget (context.budget.internal) keeps
+// policySet.
+func (h *Host) committedPolicySet(ctx context.Context) (policy.Set, bool) {
+	if h.app == nil {
+		return policy.Set{}, false
+	}
+	eng, err := h.app.RowsEngine(ctx)
+	if err != nil {
+		return policy.Set{}, false
+	}
+	set, err := h.app.CommittedPolicy(ctx, eng)
+	if err != nil {
+		return policy.Set{}, false
+	}
+	return set, true
+}
+
 // profileBudget is p's budget in bytes: its context.budget.<name> key when
 // the policy defines one (built-in profiles), else a built-in's own number,
 // else context.budget.default (CQ1, TOOL NEUTRAL).
@@ -108,7 +130,7 @@ func profileBudget(set policy.Set, havePolicy bool, p toolprofile.Profile) int {
 
 // loadContextSettings reads the render settings for the given profiles.
 func (h *Host) loadContextSettings(ctx context.Context, profiles []toolprofile.Profile) contextSettings {
-	set, ok := h.policySet(ctx)
+	set, ok := h.committedPolicySet(ctx)
 	cs := contextSettings{Budget: toolprofile.DefaultBudget, Profile: toolprofile.NameGeneric,
 		EntryMax: fallbackEntryMax, WarnPct: fallbackWarnPct, FullFile: true}
 	for i, p := range profiles {

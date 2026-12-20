@@ -83,7 +83,7 @@ func scopeStatus(bytes, budget, warnPct int) string {
 // report, the folder plan with its bodies and reports, and the targets.
 func (h *Host) buildScopeReport(ctx context.Context, root renderReport, plan dirPlan, bodies dirBodies,
 	reps []dirReport, targets []contextTarget) scopeReport {
-	set, ok := h.policySet(ctx)
+	set, ok := h.committedPolicySet(ctx)
 	out := scopeReport{DirsOff: root.DirsOff}
 	repOf := map[string]dirReport{}
 	for _, r := range reps {

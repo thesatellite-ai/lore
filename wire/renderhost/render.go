@@ -44,7 +44,6 @@ import (
 	"github.com/thesatellite-ai/lore/logic/plural"
 	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/logic/toolprofile"
-	"github.com/thesatellite-ai/lore/store"
 	"github.com/thesatellite-ai/lore/wire"
 )
 
@@ -607,7 +606,7 @@ func (h *Host) sharedProfiles(ctx context.Context) ([]toolprofile.Profile, error
 		}
 		return nil, nil
 	}
-	return wire.SharedToolProfiles(ctx, eng)
+	return h.app.CommittedToolProfiles(ctx, eng) // devco:D-1175
 }
 
 // rootProbe reads pointer files under a repo root for toolprofile.Resolve.
@@ -669,12 +668,27 @@ func (h *Host) contextTargetsOf(ctx context.Context, app *wire.App) ([]string, b
 		fmt.Fprintln(os.Stderr, h.decor.warn("WARN: could not read the context.targets setting ("+err.Error()+"); using the repo's tool files"))
 		return nil, false, nil
 	}
-	set, err := eng.Policy(ctx, store.SourceRepo)
+	// devco:D-1175: the committed render's targets come from the repo's
+	// own committed rows; a row in a linked store folder, an org folder
+	// or config.yaml exists on some machines only.
+	set, err := app.CommittedPolicy(ctx, eng)
 	if err != nil {
 		return nil, false, err
 	}
 	names, ok := set.ContextTargets()
 	return names, ok, nil
+}
+
+// storeOnlyTargetsNote is wire.App.StoreOnlyTargetsNote of the core App.
+func (h *Host) storeOnlyTargetsNote(ctx context.Context) string {
+	if h.app == nil {
+		return ""
+	}
+	eng, err := h.app.RowsEngine(ctx)
+	if err != nil {
+		return ""
+	}
+	return h.app.StoreOnlyTargetsNote(ctx, eng)
 }
 
 // targetPick is what resolveTargets chose: the files, and how (Selection;
@@ -687,7 +701,10 @@ type targetPick struct {
 	// ignored reports a file git ignores (wire.GitIgnoredIn), to word the
 	// note of each Selection.Local tool: ignored or only untracked
 	// (devco:D-1174); nil words them all as ignored.
-	ignored func(rel string) bool
+	ignored func(rel string) bool // storeOnly is wire.App.StoreOnlyTargetsNote: a context.targets value
+	// only a store this machine attaches sets, which no longer chooses
+	// the committed targets (devco:D-1175); "" when none.
+	storeOnly string
 }
 
 // setupTools is the tools of the guided setup that applies in this repo
@@ -711,6 +728,9 @@ func (h *Host) printTargetPick(w *strings.Builder, pick targetPick) {
 	case toolprofile.ReasonSetup:
 		fmt.Fprintf(w, "%s context targets: %s (%s)\n", h.decor.muted("·"), describeTargets(pick.targets), setupReason(pick.setup))
 	case toolprofile.ReasonWired, toolprofile.ReasonSetting:
+	}
+	if pick.storeOnly != "" { // devco:D-1175
+		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), pick.storeOnly)
 	}
 	for _, v := range pick.sel.ViaImport { // I-14
 		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), v.Note())
@@ -802,6 +822,9 @@ func (h *Host) pickTargets(ctx context.Context, root string, values []string, se
 			// A-9 / D-711: no row, so the guided setup that applies here
 			// takes part (the same rule `lore init` and directive install use).
 			in.Setup, pick.setup = h.setupTools(ctx)
+			if in.Shared {
+				pick.storeOnly = h.storeOnlyTargetsNote(ctx)
+			}
 		}
 		sel, selErr := reg.RepoTargets(in)
 		if selErr != nil {
