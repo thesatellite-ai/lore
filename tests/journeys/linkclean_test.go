@@ -73,12 +73,14 @@ func TestJourneyLinkedRepoDoctorCleansRows(t *testing.T) {
 	w.Step("day2/doctor-warns-fix-cleans-commit-passes", func() {
 		w.AdvanceDays(1)
 		// owner item 29: the identity lives in the link, so the project and
-		// repos rows go too (4 = policy, actor, project, repos)
+		// repos rows go too (3 = actor, project, repos); the repo's
+		// context.targets row stays: it shapes the committed files, which
+		// every clone must render the same (devco:D-1178; D-736 moved it)
 		lee.LoreIn(repo, "doctor").Says(t,
-			"still holds 4 rows the folder already holds", "lore doctor --fix",
+			"still holds 3 rows the folder already holds", "lore doctor --fix",
 			"memories/"+gone+" stays: a deletion record "+place+" has no copy of")
-		fix := lee.LoreIn(repo, "doctor", "--fix", "--yes").Says(t, "moved 1 policy row to "+place, "removed 3 rows "+place+" holds")
-		fix.Never(t, "could not clean")
+		fix := lee.LoreIn(repo, "doctor", "--fix", "--yes").Says(t, "removed 3 rows "+place+" holds")
+		fix.Never(t, "could not clean", "policy row")
 		repo.Git("add", "-A", ".lore/data")
 		c := repo.TryGit("commit", "-m", "lore: clean the linked repo")
 		if c.Code != 0 || strings.Contains(c.Out(), "by removing the file") {
@@ -90,7 +92,8 @@ func TestJourneyLinkedRepoDoctorCleansRows(t *testing.T) {
 		}
 		files := repo.Git("ls-files", ".lore/data")
 		for _, f := range strings.Split(strings.TrimSpace(files), "\n") {
-			ok := f == ".lore/data/_meta.json" || f == ".lore/data/_purged.json" || strings.HasSuffix(f, "/memories/"+gone+".json")
+			ok := f == ".lore/data/_meta.json" || f == ".lore/data/_purged.json" || strings.HasSuffix(f, "/memories/"+gone+".json") ||
+				strings.HasPrefix(f, ".lore/data/policies/") // context.targets stays (D-1178)
 			if !ok {
 				t.Errorf("doctor --fix left %s in the linked repo:\n%s", f, files)
 			}
@@ -156,7 +159,9 @@ func TestJourneyLinkedRepoDoctorCleansRows(t *testing.T) {
 		}
 		lee.LoreIn(repo, "memory", "list", "--store", place, "--json").OK(t).Says(t, note)
 		lee.LoreIn(repo, "memory", "list").OK(t).Says(t, note)
-		// a render target added here is saved in the folder (D-736)
+		// a render target added here is saved in the repo: it shapes the
+		// committed files, which every clone renders the same (D-1178;
+		// D-736 saved it in the folder)
 		lee.LoreIn(repo, "render", "--add-target", "cursor", "--yes").OK(t)
 		lee.LoreIn(repo, "policy", "show").OK(t).Says(t, "cursor")
 		repo.Git("push", "-q", "origin", "HEAD:main")
@@ -168,7 +173,9 @@ func TestJourneyLinkedRepoDoctorCleansRows(t *testing.T) {
 		// sync writes no repos row back: the identity is _meta.json + the link
 		st := repo.Status()
 		for _, l := range strings.Split(st, "\n") {
-			if strings.Contains(l, ".lore/data/") && !strings.HasSuffix(l, "/_meta.json") {
+			// render --add-target saves context.targets in the repo, with
+			// its writer's actor row (D-1178: it shapes the committed files)
+			if strings.Contains(l, ".lore/data/") && !strings.HasSuffix(l, "/_meta.json") && !strings.Contains(l, ".lore/data/policies/") && !strings.Contains(l, ".lore/data/actors/") {
 				t.Errorf("render --add-target or sync wrote rows into the cleaned linked repo:\n%s", st)
 				break
 			}

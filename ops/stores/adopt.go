@@ -310,7 +310,9 @@ func AdoptTidyOutside() []string { return []string{AdoptLoreMD} }
 func AdoptTidyWhy(p string) string {
 	switch {
 	case p == AdoptLoreMD:
-		return "lore renders no LORE.md in a repo linked to a store folder, and the stale one kept old notes in the repo"
+		// devco:D-1178: the repo keeps its .lore folder (and the settings
+		// that shape its committed files), so render writes a new one
+		return "the stale one kept the moved notes in the repo; lore render writes a new one while the repo keeps its .lore folder"
 	case strings.HasSuffix(p, "/_meta.json"):
 		return "the repo's lore 0.1.17 format marker: no notes are left in the repo, so nothing needs migrating"
 	default:

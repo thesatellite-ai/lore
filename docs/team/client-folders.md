@@ -159,21 +159,24 @@ A repo that kept its notes in its own `.lore/data` (or a lore 0.1.17 repo, with 
 ```console
 # tomas, in clients
 $ lore store adopt --target team/client_east --from east-api --dry-run
-would adopt 5 rows of ~/work/clients/east-api into agency/client_east (prj_162d…9666), ids and HLCs kept
-  actors 1, memories 1, policies 1, task_lists 1, tasks 1
+would adopt 4 rows of ~/work/clients/east-api into agency/client_east (prj_162d…9666), ids and HLCs kept
+  actors 1, memories 1, task_lists 1, tasks 1
   from the repo's live ref (refs/lore/live): 2
+  left in the repo: policies: 1 row (the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same)
   left in the repo: projects: 1 row (the folder is its own project)
   left in the repo: repos: 1 row (the code repo's own row; a folder links repos with lore org link)
 $ lore store adopt --target team/client_east --from east-api --yes
-✓ adopted 5 rows of ~/work/clients/east-api into agency/client_east (prj_162d…9666), ids and HLCs kept
-  actors 1, memories 1, policies 1, task_lists 1, tasks 1
+✓ adopted 4 rows of ~/work/clients/east-api into agency/client_east (prj_162d…9666), ids and HLCs kept
+  actors 1, memories 1, task_lists 1, tasks 1
   from the repo's live ref (refs/lore/live): 2
+  left in the repo: policies: 1 row (the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same)
   left in the repo: projects: 1 row (the folder is its own project)
   left in the repo: repos: 1 row (the code repo's own row; a folder links repos with lore org link)
   committed in this machine's copy of the store; push manual sends it with the store's next push (`lore sync` sends it now)
 $ lore store adopt --target team/client_east --from east-api --yes
 ✓ nothing to adopt: agency/client_east already holds every row of ~/work/clients/east-api (no commit)
-  already there: 5 unchanged, 0 newer or deleted in the folder (kept)
+  already there: 4 unchanged, 0 newer or deleted in the folder (kept)
+  left in the repo: policies: 1 row (the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same)
   left in the repo: projects: 1 row (the folder is its own project)
   left in the repo: repos: 1 row (the code repo's own row; a folder links repos with lore org link)
 
@@ -184,10 +187,11 @@ $ git status --short
 
 - The repo is not changed: run it again and it writes nothing (no commit), so it is safe to rerun after a failed push or once the repo got new notes (only rows newer than the folder's copy are written; a row edited or deleted in the folder since is kept).
 - `--dry-run` counts what would move, per table, and what stays in the repo and why.
+- The settings that shape the repo's committed files (`context.targets`, `context.profiles` and the budgets of `.lore/LORE.md`) are never adopted: they stay in the repo (`left in the repo: policies: 1 row (the settings that shape the repo's committed files, ...)`), since the committed render reads the repo's own settings only and every clone must render the same files, also after `--move`.
 - A note the repo deleted, keeps in its trash or purged (`lore task delete --id <id>`, `lore trash purge --id <id> --confirm`, `lore live purge --ids <id> --confirm`) is never adopted: not counted, not copied, never listed as a near-duplicate, also while the purge is not pushed yet and with no `lore live compact` first. adopt names them as `left in the repo: tasks: 2 rows (deleted, in the trash or purged: never adopted)` and leaves their deletion on the repo's live ref; only a row the folder already holds takes the deletion.
 - Without `--remove-source` the repo keeps its own copy of every adopted row. When the repo also reads that folder (a folder of a store its `.lore/stores.yaml` attaches whole), each such row is then held twice: a command by id on it asks which copy to keep (`E_AMBIGUOUS_ID`) and `lore doctor` is DEGRADED (`copied_id`). adopt and its `--dry-run` say so, with the count and the one command that settles them all, the same adopt with `--remove-source` (for example `3 rows now held twice, … settle them all at once (the newest copy stays, in notes/billing; the repo's copies go): lore store adopt --target notes/billing --remove-source --yes`); when nothing is held twice they say nothing extra. Rows held twice another way (an older adopt, old notes copied into a store by hand) settle the same way with `lore row move --from repo --to notes/billing --copied --yes`, the command `lore doctor` names: it takes only the rows both places hold and keeps each one's newest text in `notes/billing`.
 - `--remove-source` then deletes the adopted row files from the repo's `.lore/data` as an ordinary diff you review and commit (the project's `_meta.json` and project row stay, and so does the actor row they were saved by). adopt prints the two git commands that commit it; lore's pre-commit hook knows those rows now live in the store folder, so it commits the removal (saying where the rows went) instead of refusing it as rows deleted by hand, and `lore doctor` shows it as a note until it is committed, with the same git command adopt printed (naming `.lore/LORE.md` too when `--move` removed it and it is not staged yet). The adopted rows also leave the repo's live ref (`refs/lore/live`, where open work waits), in one live commit the repo's next push carries to every clone, so the repo never reads one id twice once it reads the folder; a row edited on the ref while adopt ran stays there and is named (run the same command again to take it). `--commit` makes that repo commit itself, through the repo's hooks (it refuses while other files are staged).
-- `--move` is the whole move of the repo you run it in, in one command: the adoption, `--remove-source` and `lore org link` of the repo to the folder (`--own` for one of the org's own repos, as org link takes it), then the one git command left, or the commit itself with `--commit`. It also removes the repo's stale `.lore/LORE.md` when lore generated it (a linked repo renders none, and a client repo's leak guard refused each commit touching it), and in a repo still on the lore 0.1.17 format its project row and `_meta.json` once every note has left, so nothing of the old format stays and nothing is migrated; it names each file it removes and why, and the commit stages them with the row files (`git -C <repo> add -A .lore/data .lore/LORE.md && …`). Everything it needs is checked before anything is written (the link's plan, other staged files), and `--dry-run` lists every step and writes nothing:
+- `--move` is the whole move of the repo you run it in, in one command: the adoption, `--remove-source` and `lore org link` of the repo to the folder (`--own` for one of the org's own repos, as org link takes it), then the one git command left, or the commit itself with `--commit`. It also removes the repo's stale `.lore/LORE.md` when lore generated it (it kept the moved notes in the repo, and a client repo's leak guard refused each commit touching it; `lore render` writes a new one while the repo keeps its `.lore` folder), and in a repo still on the lore 0.1.17 format its project row and `_meta.json` once every note has left, so nothing of the old format stays and nothing is migrated; it names each file it removes and why, and the commit stages them with the row files (`git -C <repo> add -A .lore/data .lore/LORE.md && …`). Everything it needs is checked before anything is written (the link's plan, other staged files), and `--dry-run` lists every step and writes nothing:
 
 ```console
 $ lore store adopt --target team/client_east --move --commit --yes
