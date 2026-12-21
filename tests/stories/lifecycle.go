@@ -318,10 +318,23 @@ var lcSteps = map[string]lcStep{
 	"claudeonly": {
 		Name: "claudeonly", Doc: "only a CLAUDE.md git ignores in Alice's clone, no tracked tool file, no context.targets row; lore render and lore fix, committed",
 		Ready: func(m lcModel) bool {
-			return m.writable() && !m.done["claudeonly"] && !m.done["toolfiles"] && !m.done["ownprofile"] && !m.done["sharedprofile"]
+			return m.writable() && !m.done["claudeonly"] && !m.done["foundfiles"] && !m.done["toolfiles"] && !m.done["ownprofile"] && !m.done["sharedprofile"]
 		},
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.claudeOnly() },
+	},
+	// devco:D-1179 (H-440): a set-up repo whose only pointer is in a
+	// CLAUDE.md git ignores, with a hand-written tracked AGENTS.md and
+	// .cursorrules and no context.targets row: no render or fix wires them,
+	// creates .cursor/ or deletes a committed file (check: Bob's render and
+	// fix change nothing, Alice's wire nothing)
+	"foundfiles": {
+		Name: "foundfiles", Doc: "a CLAUDE.md git ignores in Alice's clone, a hand-written tracked AGENTS.md and .cursorrules, no context.targets row; lore render and lore fix, committed",
+		Ready: func(m lcModel) bool {
+			return m.writable() && !m.done["foundfiles"] && !m.done["claudeonly"] && !m.done["toolfiles"] && !m.done["ownprofile"] && !m.done["sharedprofile"]
+		},
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.foundFiles() },
 	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
@@ -393,6 +406,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1169 (H-430): only a CLAUDE.md git ignores on Alice's machine,
 	// no tracked tool file, no row; Bob joins, renders and runs lore fix
 	{"h430-ignored-claude-only", "init,claudeonly,rows,link,sync,join,rows2,sync"},
+	// devco:D-1179 (H-440): an ignored CLAUDE.md, a hand-written tracked
+	// AGENTS.md and .cursorrules, no row; Bob joins, renders and runs lore fix
+	{"h440-found-tool-files", "init,foundfiles,rows,link,sync,join,rows2,sync"},
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
@@ -507,6 +523,7 @@ type lcState struct {
 	ownProfile                             bool     // the ownprofile step ran (devco:D-1167)
 	sharedProfile                          bool     // the sharedprofile step ran (devco:D-1168)
 	claudeOnly                             bool     // the claudeonly step ran (devco:D-1169)
+	foundFiles                             bool     // the foundfiles step ran (devco:D-1179)
 }
 
 // lcBranch is the code branch the branch step writes on (D-1098).
@@ -968,6 +985,43 @@ func (w *lcWorld) claudeOnly() {
 	w.app.CommitAll("render")
 	w.st.claudeOnly = true
 }
+
+// foundFiles leaves the repo with lore's pointer in a CLAUDE.md git ignores
+// in Alice's clone only, a hand-written tracked AGENTS.md and .cursorrules
+// and no context.targets row, then renders and runs lore fix and commits
+// (devco:D-1179): neither wires AGENTS.md or creates .cursor/, and each
+// found tool is named with lore render --add-target.
+func (w *lcWorld) foundFiles() {
+	t := w.t()
+	gi, _ := w.app.ReadFile(".gitignore")
+	if gi != "" && !strings.HasSuffix(gi, "\n") {
+		gi += "\n"
+	}
+	w.app.WriteFile(".gitignore", gi+"CLAUDE.md\n")
+	for _, f := range []string{"CLAUDE.md", "GEMINI.md"} {
+		if w.app.Git("ls-files", f) != "" {
+			w.app.Git("rm", "-q", "--cached", f)
+		}
+	}
+	w.app.WriteFile("CLAUDE.md", "<!-- lore:pointer:start -->\n@.lore/LORE.md\n<!-- lore:pointer:end -->\n")
+	w.app.WriteFile("AGENTS.md", lcHandAgents)
+	w.app.WriteFile(".cursorrules", "Prefer small functions.\n")
+	w.lore("policy", "unset", "--key", "context.targets", "--yes").OK(t)
+	w.app.CommitAll("own tool files; CLAUDE.md is per person")
+	w.lore("render").OK(t).Says(t, "found codex files in this repo", "lore render --add-target codex", "found cursor files in this repo")
+	w.lore("fix").OK(t)
+	if body, _ := w.app.ReadFile("AGENTS.md"); body != lcHandAgents {
+		t.Errorf("Alice's render or fix wired the hand-written AGENTS.md:\n%s", body)
+	}
+	if st := w.app.Git("status", "--porcelain", "--untracked-files=all", "--", ".cursor"); strings.TrimSpace(st) != "" {
+		t.Errorf("Alice's render or fix created .cursor/:\n%s", st)
+	}
+	w.app.CommitAll("render")
+	w.st.foundFiles = true
+}
+
+// lcHandAgents is the hand-written AGENTS.md of the foundfiles step.
+const lcHandAgents = "# How we work\n\nRun make test before every push.\n"
 
 // ownProfile gives Alice's ~/.lore/config.yaml a tool profile mytool for a
 // tracked MYTOOL.md that carries lore's pointer (Bob's machine has no such
@@ -1490,7 +1544,7 @@ func (w *lcWorld) check() {
 	if w.st.sharedProfile { // devco:D-1168: Bob's machine defines mytool otherwise
 		lcProfileConfig(tb, w.st.bob, lcMyToolBob)
 	}
-	if w.st.toolFiles || w.st.ownProfile || w.st.sharedProfile || w.st.claudeOnly {
+	if w.st.toolFiles || w.st.ownProfile || w.st.sharedProfile || w.st.claudeOnly || w.st.foundFiles {
 		w.sameRender(tb)
 	}
 }
@@ -1513,12 +1567,12 @@ func (w *lcWorld) sameRender(tb testing.TB) {
 		w.fail(tb, "Bob's lore render failed", br)
 	}
 	// devco:D-1169: Bob's lore fix decides as his render does
-	if w.st.claudeOnly {
+	if w.st.claudeOnly || w.st.foundFiles { // devco:D-1179 too
 		if fr := w.st.bob.LoreIn(w.st.bobApp, "fix"); fr.Code != 0 {
 			w.fail(tb, "Bob's lore fix failed", fr)
 		}
 	}
-	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=all", "--", "GEMINI.md", "AGENTS.md", "CLAUDE.md", "MYTOOL.md", "TOOLS"); strings.TrimSpace(st) != "" {
+	if st := w.st.bobApp.Git("status", "--porcelain", "--untracked-files=all", "--", "GEMINI.md", "AGENTS.md", "CLAUDE.md", "MYTOOL.md", "TOOLS", ".cursor"); strings.TrimSpace(st) != "" {
 		w.fail(tb, "Bob's render changed a tracked tool file (the targets depend on a file git ignores in Alice's clone or a profile of her machine):\n"+st+"\n"+w.st.bobApp.Git("diff", "--", "GEMINI.md", "AGENTS.md", "MYTOOL.md"), br)
 	}
 	a, _ := w.app.ReadFile(".lore/LORE.md")

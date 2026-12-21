@@ -1812,7 +1812,7 @@ func (sp setupProber) pointerFile(ctx context.Context, r opssetup.ProbeRequest) 
 // read (a broken row); the caller then checks every setup tool as before.
 // rowSet is true when the context.targets row chose them.
 func (sp setupProber) repoTargetNames(ctx context.Context, root string, reg *toolprofile.Registry, setup []string) (targets map[string]bool, known, rowSet bool) {
-	in := toolprofile.RepoTargetsIn{Setup: setup, Probe: repoProbe{root: root}, Local: UncommittedIn(ctx, root), Shared: true} // devco:D-1174: committed files only
+	in := toolprofile.RepoTargetsIn{Setup: setup, Probe: repoProbe{root: root}, Local: UncommittedIn(ctx, root), Shared: true, Rendered: CommitsLoreFilesFunc(ctx, root)} // devco:D-1174, D-1179: committed files only
 	if top := sp.hereTop(ctx); top != "" && fspath.Canonical(top) == fspath.Canonical(root) {
 		names, ok, _, err := sp.a.contextTargetsSetting(ctx)
 		if err != nil {

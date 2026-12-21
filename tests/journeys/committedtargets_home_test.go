@@ -29,7 +29,7 @@ import (
 func TestJourneyCommittedTargetsMachineLevelD1175(t *testing.T) {
 	t.Parallel()
 	const pathFile = ".claude/rules/lore/lore-path-src.md"
-	for _, variant := range []string{"home-cursor", "home-claude", "home-codex", "config-policy", "linked-store-folder"} {
+	for _, variant := range []string{"home-cursor", "home-claude", "home-codex", "config-policy", "linked-store-folder", "setup-tools", "setup-tools-home-dirs"} {
 		t.Run(variant, func(t *testing.T) {
 			t.Parallel()
 			w := NewWorld(t)
@@ -67,6 +67,14 @@ func TestJourneyCommittedTargetsMachineLevelD1175(t *testing.T) {
 				case "config-policy":
 					prev, _ := os.ReadFile(kai.LorePath("config.yaml")) //nolint:gosec // the test's own home
 					kai.WriteHomeFile(".lore/config.yaml", string(prev)+"policies:\n  context.targets: [claude_code, codex, cursor]\n")
+				case "setup-tools", "setup-tools-home-dirs": // devco:D-1179
+					prev, _ := os.ReadFile(kai.LorePath("config.yaml")) //nolint:gosec // the test's own home
+					kai.WriteHomeFile(".lore/config.yaml", string(prev)+"setups:\n  - name: agency\n    kind: solo\n    default: true\n    tools: [claude_code, codex, cursor, gemini_cli, copilot]\n    folders:\n      - "+kai.Home+"\n")
+					if variant == "setup-tools-home-dirs" {
+						kai.WriteHomeFile(".cursor/argv.json", "{}\n")
+						kai.WriteHomeFile(".claude/CLAUDE.md", "# my own notes\n")
+						kai.WriteHomeFile(".codex/config.toml", "model = \"x\"\n")
+					}
 				case "linked-store-folder":
 					notes := w.Remote("github.com/acme-co/lore-notes")
 					tools := jPlainRepo(t, kai, w.Remote("github.com/acme-co/tools"), filepath.Join(kai.Home, "work", "tools"))

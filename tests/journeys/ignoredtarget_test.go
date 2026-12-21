@@ -10,6 +10,9 @@ package journeys
 // tracked file and Ida's next render does not change it back. Before the
 // fix Ida rendered for codex (16000 bytes) and Teo for gemini_cli (32000)
 // plus a pointer block in the tracked GEMINI.md, every render flipping it.
+// devco:D-1179: since the repo commits lore files, the hand-written GEMINI.md
+// is named with lore render --add-target gemini_cli, not wired: every clone
+// renders generic.
 // devco:D-1169: Ida's ignored AGENTS.md gets lore's pointer on her machine
 // only, and the render says so.
 
@@ -52,11 +55,14 @@ func TestJourneyIgnoredToolFileKeepsCommittedRenderD1164(t *testing.T) {
 				firstP.LoreIn(first, "render").OK(t)
 				fpCommitPush(t, first, "render")
 				committed = ignTargetRead(t, first, ".lore/LORE.md")
-				if !strings.Contains(committed, "budget gemini_cli 32000 bytes") {
-					t.Fatalf("the committed render chose its budget from more than the tracked files:\n%s", ignTargetHead(committed))
+				// devco:D-1179: a repo set up with lore wires no hand-written
+				// tool file without a context.targets row: generic, and the
+				// tracked GEMINI.md is named, not written
+				if !strings.Contains(committed, "budget generic 16000 bytes") {
+					t.Fatalf("the committed render chose its budget from more than the committed setting:\n%s", ignTargetHead(committed))
 				}
-				if got := ignTargetRead(t, first, "GEMINI.md"); !strings.Contains(got, "lore:pointer:start") {
-					t.Errorf("the tracked GEMINI.md has no pointer after the first render:\n%s", got)
+				if got := ignTargetRead(t, first, "GEMINI.md"); strings.Contains(got, "lore:pointer:start") {
+					t.Errorf("the first render wired the hand-written tracked GEMINI.md:\n%s", got)
 				}
 			})
 			w.Step("day1/other-clone-renders-the-same-commit", func() {
@@ -70,7 +76,8 @@ func TestJourneyIgnoredToolFileKeepsCommittedRenderD1164(t *testing.T) {
 				}
 			})
 			w.Step("day2/ida-names-the-ignored-file-and-the-fix", func() {
-				ida.LoreIn(ic, "render").OK(t).Says(t, "AGENTS.md is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets", "lore render --add-target codex")
+				ida.LoreIn(ic, "render").OK(t).Says(t, "AGENTS.md is ignored by git, so lore's pointer in it is for this machine only and it does not choose the targets", "lore render --add-target codex",
+					"found gemini_cli files in this repo", "lore render --add-target gemini_cli")
 				if st := ignTargetTracked(ic); st != "" {
 					t.Errorf("Ida's render changed tracked files:\n%s", st)
 				}
