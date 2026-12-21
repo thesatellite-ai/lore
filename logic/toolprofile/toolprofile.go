@@ -543,6 +543,12 @@ type Selection struct {
 	// another budget (devco:D-1167); the caller names each and the command
 	// that lists it in the committed row.
 	Own []Profile
+	// Found are tools whose files a repo that already commits lore files
+	// has (Resolve detected them) while nothing committed wires them and
+	// no context.targets row lists them, in a Shared choice: never wired,
+	// since those files are the person's (devco:D-1179); the caller names
+	// each and the command that lists it in the committed row.
+	Found []Profile
 }
 
 // ViaImport is a tool left out of the targets because its pointer file
@@ -807,6 +813,12 @@ type RepoTargetsIn struct {
 	// only (devco:D-1167). lore init leaves it false: it saves its pick as
 	// the committed row.
 	Shared bool
+	// Rendered reports a repo that already commits lore files (its .lore
+	// rows or a render of them): with no row, a Shared choice then never
+	// wires a tool only because its files are found here (devco:D-1179).
+	// Asked only when the tool files would choose (ReasonDetected), so a
+	// repo with a row or a wired file pays nothing for it; nil is false.
+	Rendered func() bool
 }
 
 // RepoTargets is the one target choice of render, init, directive install
@@ -832,12 +844,16 @@ func (r *Registry) RepoTargets(in RepoTargetsIn) (Selection, error) {
 	case in.Shared:
 		// devco:D-1169: the committed render's targets come from committed
 		// files only, and no tracked tool file is written unasked.
-		sel = chooser.committedChoice(sel, r.notLocal(in.Setup, in.Local))
+		sel = chooser.committedChoice(sel, r.notLocal(in.Setup, in.Local), in.Rendered)
 	case len(in.Setup) > 0:
 		sel = chooser.FromSetup(r.notLocal(in.Setup, in.Local), sel, probe)
 	}
 	if in.Local != nil {
 		sel.Local = r.localTools(in.Probe, in.Local)
+		// devco:D-1179: a tool named for its ignored file is not named twice
+		sel.Found = slices.DeleteFunc(sel.Found, func(p Profile) bool {
+			return slices.ContainsFunc(sel.Local, func(q Profile) bool { return q.Name == p.Name })
+		})
 	}
 	if in.Shared {
 		sel.Own = r.ownTools(probe, r.notLocal(in.Setup, in.Local))

@@ -163,7 +163,7 @@ func (a *App) DirectiveTargets(ctx context.Context, values []string) (opsdirecti
 	if note != "" {
 		pick.Notes = append(pick.Notes, note)
 	}
-	in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: repoProbe{root: root}, Local: UncommittedIn(ctx, root), Shared: true} // devco:D-1174: committed files only
+	in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: repoProbe{root: root}, Local: UncommittedIn(ctx, root), Shared: true, Rendered: CommitsLoreFilesFunc(ctx, root)} // devco:D-1174, D-1179: committed files only
 	if !ok {
 		// A-9 / D-711: no row, so the setup that applies here takes part,
 		// by the one rule render and init use.
@@ -219,7 +219,7 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target, i
 		case toolprofile.ReasonFallback:
 			why = "no AI tool file found; AGENTS.md is the cross-tool file, change with --target <profile>"
 		case toolprofile.ReasonDefault:
-			why = toolprofile.DefaultReason // devco:D-1169
+			why = sel.DefaultWhy() // devco:D-1169, D-1179
 		}
 		out = append(out, "· context targets: "+strings.Join(parts, ", ")+" ("+why+")")
 	case toolprofile.ReasonWired, toolprofile.ReasonSetting:
@@ -232,6 +232,9 @@ func targetPickNotes(sel toolprofile.Selection, targets []opsdirective.Target, i
 	}
 	for _, p := range sel.Local { // devco:D-1164, D-1174: a file only this clone has does not choose the targets
 		out = append(out, "· "+p.CloneOnlyNote("lore render --add-target", ignored(p.PointerFile)))
+	}
+	for _, p := range sel.Found { // devco:D-1179: a set-up repo's tool files are not wired unasked
+		out = append(out, "· "+p.FoundNote("lore render --add-target"))
 	}
 	for _, p := range sel.Own { // devco:D-1167: nor does a profile of this machine's config.yaml
 		out = append(out, "· "+p.OwnNote("lore render --add-target"))

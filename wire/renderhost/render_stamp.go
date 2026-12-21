@@ -418,9 +418,18 @@ func localPointerCopies(root string, pick targetPick) []opsrender.CopyFinding {
 
 // renderedCopies is the doctor's view (opsrender.CopyChecker): every
 // rendered file and pointer file of the repo at root against its source.
-// A repo that never rendered has none.
+// A repo that never rendered (neither .lore/LORE.md nor LORE.full.md) has
+// none.
+//
+// devco:D-1179 (bug hunt H-440): a repo that git-ignores .lore/LORE.md and
+// commits LORE.full.md has the ignored file on some machines only; asking
+// for LORE.md alone made lore fix refresh the committed LORE.full.md on a
+// machine that had rendered once and leave it stale on a fresh clone.
 func (h *Host) renderedCopies(ctx context.Context, root string) ([]opsrender.CopyFinding, error) {
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(LoreMDRel))); err != nil {
+	if !slices.ContainsFunc(renderFileRels, func(rel string) bool {
+		_, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+		return err == nil
+	}) {
 		return nil, nil
 	}
 	projectID, err := h.projectID(ctx)

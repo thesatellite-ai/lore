@@ -84,8 +84,8 @@ func TestResolveTargetsCommittedOnlyD1174(t *testing.T) {
 // TestWritePathRulesKeepsCommittedD1174: devco:D-1174 (bug hunt H-435).
 // render never deletes a committed lore-path-* file of a tool that is not
 // a target: it is left and named with the commands that keep it current or
-// remove it. An uncommitted stale one still goes, and so does a stale file
-// in the folder of a tool that IS a target (lore owns that folder).
+// remove it. An uncommitted stale one still goes; since devco:D-1179 a
+// committed one in the folder of a tool that IS a target stays too.
 func TestWritePathRulesKeepsCommittedD1174(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
@@ -116,13 +116,24 @@ func TestWritePathRulesKeepsCommittedD1174(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(stray))); !os.IsNotExist(err) {
 		t.Errorf("the uncommitted stale %s was kept: %v", stray, err)
 	}
-	// claude_code a target again: its folder is lore's, a stale file goes
+	// devco:D-1179 (owner 2026-12-21, bug hunt H-440: never delete a
+	// tracked rule file): claude_code a target again, beside codex (no path
+	// loader, so the glob rules stay in LORE.md): the committed file in the
+	// target's own folder is kept and named too; an uncommitted stale one
+	// there still goes
+	writeUnder(t, root, stray, "---\npaths:\n  - \"old/**\"\n---\n")
 	w.Reset()
-	if err := h.writePathRules(&w, root, nil, []contextTarget{{profile: claude, known: true}}, reg.Profiles(), fallbackPathFileBudget, true, wire.TrackedIn(ctx, root)); err != nil {
+	if err := h.writePathRules(&w, root, nil, []contextTarget{{profile: claude, known: true}, {profile: codex, known: true}}, reg.Profiles(), fallbackPathFileBudget, false, wire.TrackedIn(ctx, root)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(committed))); !os.IsNotExist(err) {
-		t.Errorf("a stale file in the folder of a target was kept: %v", err)
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(committed))); err != nil {
+		t.Errorf("the committed %s in a target's folder was deleted: %v", committed, err)
+	}
+	if !strings.Contains(w.String(), "the glob rules are in .lore/LORE.md for every target") || !strings.Contains(w.String(), "git rm -- "+committed) {
+		t.Errorf("no note naming the kept %s in a target's folder:\n%s", committed, w.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(stray))); !os.IsNotExist(err) {
+		t.Errorf("the uncommitted stale %s in a target's folder was kept: %v", stray, err)
 	}
 }
 
@@ -148,5 +159,58 @@ func TestPrivateFileWantedD1174(t *testing.T) {
 	writeUnder(t, root, ".cursor/rules/team.mdc", "x\n")
 	if !privateFileWanted(root, cursorPrivate, "", true, false) {
 		t.Error("the folder exists, yet the setup tool's private file was refused")
+	}
+}
+
+// TestResolveTargetsSetUpRepoD1179: devco:D-1179 (bug hunt H-440, issues
+// #79 #81). The real shape: a repo set up with lore commits
+// .lore/LORE.full.md, git-ignores CLAUDE.md (the only file carrying lore's
+// pointer) and commits a hand-written AGENTS.md and .cursorrules. With no
+// context.targets row, render wires none of them: generic, codex and
+// cursor named with lore render --add-target (before: detected, so render
+// wrote AGENTS.md's pointer and created .cursor/rules/lore.mdc on every
+// machine that rendered). Before the repo commits lore files, the same
+// tool files are its first render's targets as before.
+func TestResolveTargetsSetUpRepoD1179(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	root := t.TempDir()
+	gitIn(t, root, "init", "-q")
+	writeUnder(t, root, ".gitignore", "CLAUDE.md\n.lore/LORE.md\n")
+	writeUnder(t, root, "CLAUDE.md", "<!-- lore:pointer:start -->\n@.lore/LORE.md\n<!-- lore:pointer:end -->\n")
+	writeUnder(t, root, "AGENTS.md", "# how we work\n")
+	writeUnder(t, root, ".cursorrules", "be brief\n")
+	gitIn(t, root, "add", ".gitignore", "AGENTS.md", ".cursorrules")
+	a, err := wire.New(wire.Options{RepoDir: root, Home: t.TempDir(), FlagActor: "human:alice@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	h := New(Options{App: a})
+	none := func(context.Context) ([]string, bool, error) { return nil, false, nil }
+	pick, err := h.resolveTargets(ctx, root, nil, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := describeTargets(pick.targets); got != "codex (AGENTS.md), cursor (.cursor/rules/lore.mdc)" {
+		t.Errorf("a repo not set up yet: targets %s, want its committed tool files", got)
+	}
+	writeUnder(t, root, ".lore/LORE.full.md", "# full\n")
+	gitIn(t, root, "add", ".lore/LORE.full.md")
+	if pick, err = h.resolveTargets(ctx, root, nil, none); err != nil {
+		t.Fatal(err)
+	}
+	if pick.sel.Reason != toolprofile.ReasonDefault || describeTargets(pick.targets) != toolprofile.NameGeneric {
+		t.Fatalf("set-up repo: targets %s (%s), want generic: no committed file carries lore's pointer", describeTargets(pick.targets), pick.sel.Reason)
+	}
+	var w strings.Builder
+	h.printTargetPick(&w, pick)
+	for _, want := range []string{toolprofile.FoundReason, "found codex files", "lore render --add-target codex", "found cursor files", "lore render --add-target cursor"} {
+		if !strings.Contains(w.String(), want) {
+			t.Errorf("render notes do not say %q:\n%s", want, w.String())
+		}
+	}
+	if strings.Contains(w.String(), "found claude_code files") {
+		t.Errorf("claude_code named twice (it is the ignored CLAUDE.md's):\n%s", w.String())
 	}
 }

@@ -8,9 +8,11 @@ package journeys
 // "no-tool-file": no tracked tool file at all; variant "hand-written": a
 // tracked, hand-written AGENTS.md and GEMINI.md without lore's pointer.
 // Whichever clone runs `lore render` or `lore fix` first, every clone
-// renders the same committed .lore/LORE.md: with no tool file the default
-// (generic, its fixed budget) and no tool file created; with the tracked
-// files, those tools, wired once and then left alone by every clone. Ida's
+// renders the same committed .lore/LORE.md: the default (generic, its fixed
+// budget), no tool file created, and (devco:D-1179, owner 2026-12-21: a
+// render wires no hand-written tool file unasked) the tracked hand-written
+// files left exactly as they are, each named with lore render --add-target
+// (before D-1179 they were wired once by whichever clone rendered). Ida's
 // ignored CLAUDE.md gets the pointer on her machine only, and lore fix
 // renders exactly when lore render would. Before the fix (lore 0.1.103) the
 // first command created an AGENTS.md in a repo with no tool file, and
@@ -50,10 +52,7 @@ func ignClaudeJourney(t *testing.T, variant, order, cmd string) {
 	repo := w.Remote("github.com/acme-it/app")
 	ic := ida.Clone(repo, "app")
 	toolFiles := map[string]string{}           // tracked tool file -> its committed text
-	wantBudget := "budget generic 16000 bytes" // no tool file: the default
-	if variant == "hand-written" {
-		wantBudget = "budget codex 16000 bytes" // codex and gemini_cli: the smaller
-	}
+	wantBudget := "budget generic 16000 bytes" // no wired committed tool file: the default (devco:D-1179)
 	w.Step("day1/ida-sets-up-with-an-ignored-claude-md", func() {
 		ic.WriteFile(".gitignore", "CLAUDE.md\n")
 		ic.WriteFile("README.md", "# app\n")
@@ -95,10 +94,11 @@ func ignClaudeJourney(t *testing.T, variant, order, cmd string) {
 			if st := c.Git("status", "--porcelain", "--untracked-files=all", "--", "AGENTS.md", "GEMINI.md", ".cursor", ".github", ".claude"); strings.Contains(st, "??") {
 				t.Errorf("%s's lore %s added a tool file the repo did not ask for:\n%s\n%s", tn.name, cmd, st, out)
 			}
-			// the tracked, hand-written tool files are the targets: wired
-			for f := range toolFiles {
-				if got := ignTargetRead(t, c, f); !strings.Contains(got, "lore:pointer:start") || !strings.Contains(got, "Build with make.") {
-					t.Errorf("%s's lore %s left the tracked %s without lore's pointer or lost its text:\n%s", tn.name, cmd, f, got)
+			// devco:D-1179: the tracked, hand-written tool files are the
+			// person's: never wired without a context.targets row
+			for f, text := range toolFiles {
+				if got := ignTargetRead(t, c, f); got != text {
+					t.Errorf("%s's lore %s wrote into the hand-written tracked %s:\n%s", tn.name, cmd, f, got)
 				}
 			}
 			body := ignTargetRead(t, c, ".lore/LORE.md")
@@ -127,16 +127,16 @@ func ignClaudeJourney(t *testing.T, variant, order, cmd string) {
 	}
 	w.Step("day2/the-printed-command-sizes-the-render-for-claude-code-in-every-clone", func() {
 		fpSync(t, ic)
-		ida.LoreIn(ic, "render").OK(t).Says(t, "CLAUDE.md is ignored by git, so lore's pointer in it is for this machine only", "lore render --add-target claude_code")
+		r := ida.LoreIn(ic, "render").OK(t).Says(t, "CLAUDE.md is ignored by git, so lore's pointer in it is for this machine only", "lore render --add-target claude_code")
+		if variant == "hand-written" {
+			r.Says(t, "found codex files in this repo", "lore render --add-target codex", "found gemini_cli files in this repo", "lore render --add-target gemini_cli")
+		}
 		ida.LoreIn(ic, "render", "--add-target", "claude_code").OK(t)
 		fpCommitPush(t, ic, "list claude_code")
 		committed = ignTargetRead(t, ic, ".lore/LORE.md")
-		// the row lists claude_code (beside codex and gemini_cli in the
-		// hand-written variant, whose smaller budget sizes the file)
+		// the row lists claude_code alone (devco:D-1179: the hand-written
+		// files are named, not listed)
 		want := "budget claude_code 32000 bytes"
-		if variant == "hand-written" {
-			want = "budget codex 16000 bytes"
-		}
 		if !strings.Contains(committed, want) {
 			t.Errorf("after --add-target claude_code the render is not %q:\n%s", want, ignTargetHead(committed))
 		}

@@ -26,6 +26,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -213,4 +214,90 @@ func writeToolIgnoreMemo(file, key string, ignored bool) {
 		lines = lines[len(lines)-toolIgnoreMemoMax:]
 	}
 	_ = os.WriteFile(file, []byte(strings.Join(lines, "\n")+"\n"), memoFileMode) // a lost memo only means git is asked again
+}
+
+// committedLoreFiles are the files a repo set up with lore commits: the
+// rendered .lore/LORE.md and LORE.full.md and the rows' format marker
+// (lore init writes it).
+var committedLoreFiles = []string{".lore/LORE.md", ".lore/LORE.full.md", ".lore/data/_meta.json"}
+
+// commitsLoreSeen maps a commitsLoreKey to CommitsLoreFilesIn's answer, for
+// this process: one git question per clone and index state, however many
+// target choices a command makes (TestJourneyRealShapeAsksEachGitQuestionOnce).
+var commitsLoreSeen sync.Map
+
+// CommitsLoreFilesIn reports whether git tracks one of the files a repo set
+// up with lore commits (committedLoreFiles) in the clone at root.
+//
+// devco:D-1179 (bug hunt H-440, issues #79 #81): such a repo chose its tool
+// targets when it was set up, so with no context.targets row a hand-written
+// tool file found now (a tracked AGENTS.md or .cursorrules, the only wired
+// file being a CLAUDE.md git ignores) is named, never wired
+// (toolprofile.RepoTargetsIn.Rendered). A committed input, so every clone
+// answers the same.
+func CommitsLoreFilesIn(ctx context.Context, root string) bool {
+	key, keyed := commitsLoreKey(root)
+	if keyed {
+		if v, ok := commitsLoreSeen.Load(key); ok {
+			if b, isBool := v.(bool); isBool {
+				return b
+			}
+		}
+	}
+	args := append([]string{"ls-files", "-z", "--"}, committedLoreFiles...)
+	var out []byte
+	if rep, ok := gitfast.Try(ctx, root, args, nil, nil); ok {
+		if rep.Code != 0 {
+			return false
+		}
+		out = rep.Out
+	} else {
+		o, err := gitRun{dir: root, args: args}.output(ctx)
+		if err != nil {
+			return false // not a clone, or git failed: asked again next time
+		}
+		out = o
+	}
+	got := len(out) > 0
+	if keyed {
+		commitsLoreSeen.Store(key, got)
+	}
+	return got
+}
+
+// CommitsLoreFilesFunc is CommitsLoreFilesIn as the lazy question
+// toolprofile.RepoTargetsIn.Rendered takes: git is asked only when a target
+// choice needs the answer.
+func CommitsLoreFilesFunc(ctx context.Context, root string) func() bool {
+	return func() bool { return CommitsLoreFilesIn(ctx, root) }
+}
+
+// commitsLoreKey is root and the state of its git index (size and modified
+// time), so a commit or `git add` in the same process asks again; ok false
+// when the index cannot be found (nothing is kept then).
+func commitsLoreKey(root string) (string, bool) {
+	gitDir := filepath.Join(root, ".git")
+	fi, err := os.Stat(gitDir)
+	if err != nil {
+		return "", false
+	}
+	if !fi.IsDir() { // a worktree or submodule: .git names its git folder
+		b, rerr := os.ReadFile(gitDir) //nolint:gosec // the clone's own .git file
+		if rerr != nil {
+			return "", false
+		}
+		d, found := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
+		if !found {
+			return "", false
+		}
+		if !filepath.IsAbs(d) {
+			d = filepath.Join(root, d)
+		}
+		gitDir = d
+	}
+	ix, err := os.Stat(filepath.Join(gitDir, "index"))
+	if err != nil {
+		return "", false
+	}
+	return fmt.Sprintf("%s\x00%d\x00%d", root, ix.Size(), ix.ModTime().UnixNano()), true
 }

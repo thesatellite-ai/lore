@@ -723,7 +723,9 @@ func (h *Host) setupTools(ctx context.Context) ([]string, string) {
 // names each tool file found but not wired.
 func (h *Host) printTargetPick(w *strings.Builder, pick targetPick) {
 	switch pick.sel.Reason {
-	case toolprofile.ReasonDetected, toolprofile.ReasonFallback, toolprofile.ReasonDefault:
+	case toolprofile.ReasonDefault:
+		fmt.Fprintf(w, "%s context targets: %s (%s)\n", h.decor.muted("·"), describeTargets(pick.targets), pick.sel.DefaultWhy())
+	case toolprofile.ReasonDetected, toolprofile.ReasonFallback:
 		fmt.Fprintf(w, "%s context targets: %s (%s)\n", h.decor.muted("·"), describeTargets(pick.targets), describeReason(pick.sel.Reason))
 	case toolprofile.ReasonSetup:
 		fmt.Fprintf(w, "%s context targets: %s (%s)\n", h.decor.muted("·"), describeTargets(pick.targets), setupReason(pick.setup))
@@ -766,6 +768,11 @@ func (h *Host) skippedLines(w *strings.Builder, pick targetPick) {
 	// committed row is how every clone wires its tool.
 	for _, p := range pick.sel.Local {
 		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.CloneOnlyNote("lore render --add-target", pick.ignored == nil || pick.ignored(p.PointerFile)))
+	}
+	// devco:D-1179: a tool whose files a set-up repo has is not wired
+	// unasked; the committed row is how every clone wires it.
+	for _, p := range pick.sel.Found {
+		fmt.Fprintf(w, "%s %s\n", h.decor.muted("·"), p.FoundNote("lore render --add-target"))
 	}
 	// devco:D-1167: a tool of the user's own config.yaml profiles did not
 	// choose them either; the committed row is how every clone wires it.
@@ -818,6 +825,7 @@ func (h *Host) pickTargets(ctx context.Context, root string, values []string, se
 		// caller but lore init, whose nil local saves its pick as the row)
 		// is Shared: the user's own config.yaml profiles do not choose it.
 		in := toolprofile.RepoTargetsIn{Row: names, RowSet: ok, Probe: rootProbe{root: root}, Local: local, Shared: local != nil}
+		in.Rendered = wire.CommitsLoreFilesFunc(ctx, root) // devco:D-1179
 		if !ok {
 			// A-9 / D-711: no row, so the guided setup that applies here
 			// takes part (the same rule `lore init` and directive install use).

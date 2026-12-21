@@ -155,3 +155,63 @@ func TestCommittedChoiceD1171(t *testing.T) {
 		t.Errorf("init: %s (%s), want codex (setup): init saves it as the row", names(init.Profiles), init.Reason)
 	}
 }
+
+// TestCommittedChoiceFoundD1179: devco:D-1179 (bug hunt H-440, issues #79
+// #81). The real shape: a repo set up with lore (it commits .lore files),
+// no context.targets row, its only wired file a CLAUDE.md git ignores, and
+// a hand-written tracked AGENTS.md and .cursorrules plus tracked .claude/
+// files. A Shared choice there wires none of them (before: claude_code,
+// codex and cursor were detected, so render wrote AGENTS.md's pointer,
+// created .cursor/rules and dropped the committed claude path rule files):
+// generic, each found tool named once (Found; claude_code only as Local),
+// the reason says so. A repo not set up yet (Rendered false) still picks
+// the tools it uses (TOOL NEUTRAL first render), and lore init (not
+// Shared) is unchanged.
+func TestCommittedChoiceFoundD1179(t *testing.T) {
+	reg, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := globProbe{mapProbe{"CLAUDE.md": FileWired, "AGENTS.md": FilePresent}, []string{".cursorrules", ".claude/rules/git-commit.md"}}
+	claudeIgnored := func(rel string) bool { return rel == "CLAUDE.md" }
+	pick := func(in RepoTargetsIn) Selection {
+		t.Helper()
+		in.Probe, in.Local = probe, claudeIgnored
+		sel, err := reg.RepoTargets(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sel
+	}
+	setup := []string{"claude_code", "codex", "cursor", "gemini_cli", "copilot"}
+	for _, s := range [][]string{nil, setup} {
+		sel := pick(RepoTargetsIn{Shared: true, Rendered: func() bool { return true }, Setup: s})
+		if got := names(sel.Profiles); got != NameGeneric || sel.Reason != ReasonDefault {
+			t.Errorf("setup %v: set-up repo, Shared: targets %q (%s), want %s (default)", s, got, sel.Reason, NameGeneric)
+		}
+		if got := names(sel.Found); got != "codex,cursor" {
+			t.Errorf("setup %v: Found = %q, want codex,cursor (claude_code is named as Local)", s, got)
+		}
+		if got := names(sel.Local); got != "claude_code" {
+			t.Errorf("setup %v: Local = %q, want claude_code", s, got)
+		}
+		if got := names(sel.Skipped); s != nil && got != "gemini_cli,copilot" {
+			t.Errorf("setup %v: Skipped = %q, want gemini_cli,copilot", s, got)
+		}
+		if sel.DefaultWhy() != FoundReason {
+			t.Errorf("setup %v: DefaultWhy = %q, want FoundReason", s, sel.DefaultWhy())
+		}
+		if n := sel.Found[0].FoundNote("lore render --add-target"); n == "" || n[len(n)-len("lore render --add-target codex"):] != "lore render --add-target codex" {
+			t.Errorf("FoundNote = %q", n)
+		}
+	}
+	if sel := pick(RepoTargetsIn{Shared: true}); sel.Reason != ReasonDetected || names(sel.Found) != "" {
+		t.Errorf("a repo not set up yet: %s %q, Found %q; want the detected tools", sel.Reason, names(sel.Profiles), names(sel.Found))
+	}
+	if sel := pick(RepoTargetsIn{Setup: setup}); sel.Reason == ReasonDefault {
+		t.Errorf("lore init (not Shared) went generic: %q", names(sel.Profiles))
+	}
+	if sel := (Selection{Reason: ReasonDefault}); sel.DefaultWhy() != DefaultReason {
+		t.Errorf("no tool file: DefaultWhy = %q, want DefaultReason", sel.DefaultWhy())
+	}
+}
