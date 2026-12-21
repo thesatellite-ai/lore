@@ -87,7 +87,7 @@ type dirPlan struct {
 // off in a client repo (CQ10: decided per client org, off until set).
 func (h *Host) loadDirSettings(ctx context.Context) dirSettings {
 	ds := dirSettings{On: true, Budget: fallbackDirBudget, CodexBudget: fallbackDirBudgetCdx, MinEntries: fallbackDirMinEntries, ChainCodex: fallbackChainMaxCodex}
-	set, ok := h.policySet(ctx)
+	set, ok := h.committedPolicySet(ctx)
 	if ok {
 		if n, found := set.Limit(policy.KeyContextBudgetDir); found {
 			ds.Budget = int(n)
@@ -103,8 +103,11 @@ func (h *Host) loadDirSettings(ctx context.Context) dirSettings {
 		}
 	}
 	explicit := false
-	if ok {
-		if e, found := set.Get(policy.KeyContextDirFiles); found {
+	// context.dir_files is decided per client org (CQ10): a row in our
+	// store's folder for that client turns them on, so it keeps the read
+	// of every store (devco:D-1175 leaves it out of the committed keys).
+	if all, allOK := h.policySet(ctx); allOK {
+		if e, found := all.Get(policy.KeyContextDirFiles); found {
 			if b, isBool := e.Value.(value.Bool); isBool {
 				ds.On, explicit = b.Bool(), !e.IsDefault
 			}

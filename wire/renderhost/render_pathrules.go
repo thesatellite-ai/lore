@@ -107,7 +107,7 @@ const fallbackPathFileBudget = 8000
 
 // loadPathFileBudget reads context.budget.path_file (6.1).
 func (h *Host) loadPathFileBudget(ctx context.Context) int {
-	if set, ok := h.policySet(ctx); ok {
+	if set, ok := h.committedPolicySet(ctx); ok {
 		if n, found := set.Limit(policy.KeyContextBudgetPathFile); found {
 			return int(n)
 		}

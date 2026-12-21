@@ -21,7 +21,6 @@ import (
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/fspath"
 	opsdirective "github.com/thesatellite-ai/lore/ops/directive"
-	"github.com/thesatellite-ai/lore/store"
 )
 
 // directiveFileMode is the mode of a tool file directive install creates
@@ -91,12 +90,17 @@ func (a *App) contextTargetsSetting(ctx context.Context) (names []string, ok boo
 		}
 		return nil, false, "WARN: could not read the context.targets setting (" + err.Error() + "); using the repo's tool files", nil
 	}
-	set, err := eng.Policy(ctx, store.SourceRepo)
+	set, err := a.CommittedPolicy(ctx, eng) // devco:D-1175: committed rows only
 	if err != nil {
 		return nil, false, "", err
 	}
 	names, ok = set.ContextTargets()
-	return names, ok, "", nil
+	if !ok {
+		if n := a.StoreOnlyTargetsNote(ctx, eng); n != "" {
+			note = "· " + n
+		}
+	}
+	return names, ok, note, nil
 }
 
 // DirectiveTargets implements opsdirective.Manager (v0.1.17 resolveTargets

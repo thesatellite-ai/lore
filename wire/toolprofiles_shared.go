@@ -27,6 +27,23 @@ func SharedToolProfiles(ctx context.Context, eng *engine.Engine) ([]toolprofile.
 	if err != nil {
 		return nil, err
 	}
+	return sharedProfilesOf(set)
+}
+
+// CommittedToolProfiles is SharedToolProfiles read from the repo's own
+// committed rows when the repo has a committed render (CommittedPolicy,
+// devco:D-1175): a context.profiles row in a linked store folder exists on
+// the machines that attach it only.
+func (a *App) CommittedToolProfiles(ctx context.Context, eng *engine.Engine) ([]toolprofile.Profile, error) {
+	set, err := a.CommittedPolicy(ctx, eng)
+	if err != nil {
+		return nil, err
+	}
+	return sharedProfilesOf(set)
+}
+
+// sharedProfilesOf parses set's context.profiles items.
+func sharedProfilesOf(set policy.Set) ([]toolprofile.Profile, error) {
 	shared, err := toolprofile.ParseShared(set.Strings(policy.KeyContextProfiles))
 	if err != nil {
 		key := string(policy.KeyContextProfiles)
@@ -44,7 +61,7 @@ func (a *App) ToolProfilesOfRepo(ctx context.Context, eng *engine.Engine) ([]too
 	if err != nil || eng == nil {
 		return user, err
 	}
-	shared, err := SharedToolProfiles(ctx, eng)
+	shared, err := a.CommittedToolProfiles(ctx, eng)
 	if err != nil {
 		return nil, err
 	}
