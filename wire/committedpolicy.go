@@ -4,42 +4,43 @@ package wire
 // settings that shape a repo's committed files are read from the repo's
 // own committed rows only.
 //
-//	repo with a .lore folder (a committed .lore/LORE.md)
+//	repo with a .lore folder (a committed .lore/LORE.md), linked or not,
+//	also once its notes all moved to the linked folder (D-1178)
 //	  context.targets, context.profiles, the LORE.md budgets
 //	    ─▶ engine.OwnPolicy(repo): the rows in .lore/data, nothing else
 //	       (a linked store folder, an org folder, config.yaml policies:
 //	        exist on some machines only)
-//	repo with no .lore folder (a linked repo: private render only), or
-//	a linked repo whose notes all moved to the folder (D-736)
+//	repo with no .lore folder (a linked repo: private render only)
 //	    ─▶ engine.Policy: every attached store, as before
 
 import (
 	"context"
 	"strings"
 
-	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/store"
 )
 
-// HasCommittedRender reports whether this App's repo keeps its own lore
-// data in git, so the settings that shape its committed rendered files are
-// its own committed rows: a .lore folder at its lore root, and, when the
-// repo is linked to a store folder, notes of its own still in .lore/data.
-// A linked repo with no .lore folder gets the private render only (D-429,
-// D-481), and one whose notes all moved to the folder keeps no rows in
-// .lore/data at all (D-736, owner item 29): its settings live in the
-// folder, with its notes.
-func (a *App) HasCommittedRender(ctx context.Context) bool {
+// HasCommittedRender reports whether this App's repo commits the files
+// lore renders (.lore/LORE.md and its pointer and rule files), so the
+// settings that shape them are its own committed rows: a .lore folder at
+// its lore root, the one test render itself writes a LORE.md by
+// (renderhost noRepoFileOf, UntouchedRepo). A linked repo with no .lore
+// folder gets the private render only (D-429, D-481).
+//
+// Why (devco:D-1178, bug hunt H-439, owner rule "tracked outputs identical
+// on every machine"): a linked repo whose notes all moved to its folder
+// (`lore store adopt --move`, D-736) still renders a committed .lore/LORE.md
+// while it has a .lore folder; reading its settings from the folder then
+// made that committed file follow whatever the machine attached (the
+// folder, an org folder, config.yaml policies:), so the settings that
+// shape it stay in the repo, linked or not.
+func (a *App) HasCommittedRender(_ context.Context) bool {
 	if a == nil || a.opts.RepoDir == "" {
 		return false
 	}
-	if !loreFolderAt(a.loreRootFrom(a.opts.RepoDir)) {
-		return false
-	}
-	top := a.ownLinkedTop(ctx)
-	return top == "" || orgcfg.HoldsNotes(top, isLeftoverNote)
+	return loreFolderAt(a.loreRootFrom(a.opts.RepoDir))
 }
 
 // CommittedPolicy is the policy set the committed render reads from eng

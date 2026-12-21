@@ -157,6 +157,7 @@ func (a *App) CoreDoctorBase(ctx context.Context, fix bool) (opsdoctor.Base, err
 	if err := a.doctorSupersedes(ctx, fix, warn, note, fail, fixed); err != nil { // hostbase_doctor_supersede.go
 		return opsdoctor.Base{}, err
 	}
+	a.doctorFolderOnlyRender(ctx, warn) // hostbase_doctor_committedrender.go: committed-render settings only the linked folder sets (D-1178)
 	if !strays {
 		a.doctorLinkedRows(ctx, fix, warn, fixed) // hostbase_doctor_linkrows.go: rows a linked repo with no notes left does not need (D-736)
 	}

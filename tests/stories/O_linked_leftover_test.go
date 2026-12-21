@@ -16,6 +16,7 @@ package stories
 // repo as before).
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -143,7 +144,7 @@ func TestStoryOLinkedRepoWithLeftoverNotes(t *testing.T) {
 		ada.Lore(sc.Dir, "doctor", "--fix", "--yes").Says(t, "this linked repo's .lore/data: removed ").Never(t, "could not clean")
 		sc.CommitAll("lore: clean the linked repo")
 		for _, f := range strings.Fields(sc.Git("ls-files", ".lore/data")) {
-			if f != ".lore/data/_meta.json" && f != ".lore/data/_purged.json" {
+			if f != ".lore/data/_meta.json" && f != ".lore/data/_purged.json" && !oCommittedRenderRow(sc.Dir, f) {
 				t.Errorf("doctor --fix left %s in the linked repo", f)
 			}
 		}
@@ -161,7 +162,10 @@ func TestStoryOLinkedRepoWithLeftoverNotes(t *testing.T) {
 		ada.Lore(sc.Dir, "whoami").OK(t).Says(t, place)
 		if st := clean(sc); st != "" {
 			for _, l := range strings.Split(st, "\n") {
-				if strings.Contains(l, ".lore/data/") && !strings.HasSuffix(l, "/_meta.json") { // LORE.md is render's output, not a row
+				// LORE.md is render's output, not a row; render --add-target
+				// writes context.targets, with its writer's actor row, into
+				// the repo (devco:D-1178)
+				if strings.Contains(l, ".lore/data/") && !strings.HasSuffix(l, "/_meta.json") && !strings.Contains(l, ".lore/data/actors/") && !oCommittedRenderRow(sc.Dir, strings.TrimSpace(l[2:])) {
 					t.Errorf("a read, write, render or sync wrote rows into the cleaned linked repo:\n%s", st)
 					break
 				}
@@ -183,4 +187,18 @@ func TestStoryOLinkedRepoWithLeftoverNotes(t *testing.T) {
 			t.Errorf("doctor warns about leftover notes in an unlinked repo:\n%s", out)
 		}
 	})
+}
+
+// oCommittedRenderRow reports whether rel (under dir) is a policies row of
+// a setting that shapes the repo's committed files (context.targets, the
+// .lore/LORE.md budgets). Why (devco:D-1178, owner 2026-12-20, "tracked
+// outputs identical on every machine"): such a row stays in a repo that
+// commits a LORE.md, also once its notes moved to the linked folder, so
+// D-736's clean leaves it and render --add-target writes it there.
+func oCommittedRenderRow(dir, rel string) bool {
+	if !strings.HasPrefix(rel, ".lore/data/policies/") {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel))) //nolint:gosec // the story's own clone
+	return err == nil && regexp.MustCompile(`"key":\s*"context\.(targets|profiles|budget\.[a-z_]+|entry_max|warn_at|full_file|dir_min_entries|chain_max_codex)"`).Match(b)
 }

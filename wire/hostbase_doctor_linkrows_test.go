@@ -17,7 +17,11 @@ import (
 // policy the folder lacks, removes the repo's identity rows (_meta.json's
 // project and repo: the identity lives in the link, owner item 29), and keeps, naming why and the command
 // that moves it, a row the folder does not hold and a policy the folder
-// sets to another value.
+// sets to another value. devco:D-1178 (owner 2026-12-20, "tracked outputs
+// identical on every machine"): a policy that shapes the committed render
+// (context.targets, a LORE.md budget) stays in the repo, also when the
+// folder holds a copy of it by id: D-736 moved it, so the committed files
+// followed whatever the machine attached.
 func TestPlanLinkedRows(t *testing.T) {
 	const (
 		prj       = "prj_01a1f7820f317ea88e77193a2f5a98df"
@@ -30,8 +34,12 @@ func TestPlanLinkedRows(t *testing.T) {
 		polMove   = "pol_01a1af108f8670868b2d8157445678e4"
 		polSame   = "pol_01a1af108f8670868b2d8157445678e5"
 		polOther  = "pol_01a1af108f8670868b2d8157445678e6"
+		polTgt    = "pol_01a1af108f8670868b2d8157445678e7"
+		polBudget = "pol_01a1af108f8670868b2d8157445678e8"
 		target    = "acme/client_billing"
+		keyMove   = "trash.retention_days"
 		keyTarget = "context.targets"
+		keyBudget = "context.budget.codex"
 		keyMode   = "branches.default_mode"
 		keyIso    = "branches.isolate"
 	)
@@ -59,11 +67,13 @@ func TestPlanLinkedRows(t *testing.T) {
 		{Key: key(schema.TableComments, cmtHeld)},
 		{Key: key(schema.TableMemories, memTomb), Deleted: true},
 		{Key: key(schema.TableMemories, memLost), Deleted: true},
-		{Key: key(schema.TablePolicies, polMove), PolicyKey: keyTarget, PolicyScope: "repo", PolicyValue: text("claude")},
+		{Key: key(schema.TablePolicies, polMove), PolicyKey: keyMove, PolicyScope: "repo", PolicyValue: text("365")},
+		{Key: key(schema.TablePolicies, polTgt), PolicyKey: keyTarget, PolicyScope: "repo", PolicyValue: text("codex")},
+		{Key: key(schema.TablePolicies, polBudget), PolicyKey: keyBudget, PolicyScope: "repo", PolicyValue: text("12000")},
 		{Key: key(schema.TablePolicies, polSame), PolicyKey: keyMode, PolicyScope: "repo", PolicyValue: text("shared")},
 		{Key: key(schema.TablePolicies, polOther), PolicyKey: keyIso, PolicyScope: "repo", PolicyValue: text("feature/*")},
 	}
-	held := map[string]bool{actHeld: true, cmtHeld: true, memTomb: true, otherPrj: true}
+	held := map[string]bool{actHeld: true, cmtHeld: true, memTomb: true, otherPrj: true, polBudget: true}
 	folder := map[string]value.Value{keyMode + "|repo": text("shared"), keyIso + "|repo": text("spike/*")}
 	facts := linkedRowFacts{
 		Holds:        func(k store.Key, _ bool) bool { return held[k.ID.String()] },
@@ -82,7 +92,12 @@ func TestPlanLinkedRows(t *testing.T) {
 		t.Errorf("Remove = %s\nwant      %s", got, want)
 	}
 	if got := idsOf(p.MovePolicies); got != polMove {
-		t.Errorf("MovePolicies = %q, want %s (the folder sets no %s)", got, polMove, keyTarget)
+		t.Errorf("MovePolicies = %q, want %s (the folder sets no %s)", got, polMove, keyMove)
+	}
+	for _, id := range []string{polTgt, polBudget} {
+		if all := idsOf(p.Remove) + " " + idsOf(p.MovePolicies) + " " + strings.Join(p.Kept, " "); strings.Contains(all, id) {
+			t.Errorf("policies/%s shapes the committed render and must stay in the repo unnamed (D-1178): Remove %s, MovePolicies %s, Kept %q", id, idsOf(p.Remove), idsOf(p.MovePolicies), p.Kept)
+		}
 	}
 	kept := strings.Join(p.Kept, "\n")
 	for _, want := range []string{

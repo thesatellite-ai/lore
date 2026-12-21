@@ -45,6 +45,7 @@ import (
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/logic/auditfill"
+	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
@@ -511,6 +512,25 @@ var adoptSkipped = map[row.Table]string{
 	schema.TableRepos:    "the code repo's own row; a folder links repos with lore org link",
 }
 
+// adoptCommittedRenderWhy says why adopt leaves a policies row of a
+// committed-render key in the repo (devco:D-1178).
+const adoptCommittedRenderWhy = "the settings that shape the repo's committed files, such as context.targets and the .lore/LORE.md budgets, stay in the repo so every clone renders them the same"
+
+// committedRenderPolicy reports a live policies row whose key shapes the
+// repo's committed rendered files (policy.ShapesCommittedRender:
+// context.targets, context.profiles, the LORE.md budgets).
+//
+// Why (devco:D-1178, bug hunt H-439, owner rule "tracked outputs identical
+// on every machine"): such a row belongs to the repo whenever the repo
+// commits a .lore/LORE.md, also once its notes moved to a store folder:
+// `lore store adopt` and `lore doctor --fix` (D-736) took it to the
+// folder, which only the machines that attach it read, so the committed
+// files differed per machine again.
+func committedRenderPolicy(r row.Row) bool {
+	return r.Table == schema.TablePolicies && !r.Deleted &&
+		policy.ShapesCommittedRender(policy.Key(fieldText(r, policyKeyField)))
+}
+
 // adoptChanges turns the source rows into the folder's changes (see the
 // file comment), filling out's counts; adopted lists the branch rows now
 // in the folder (written, unchanged or kept), for --remove-source.
@@ -555,6 +575,10 @@ func adoptChanges(ctx context.Context, rows []adoptRow, have []store.Row, pid id
 		}
 		if why, skip := adoptSkipped[r.Table]; skip {
 			leftCount[r.Table.String()+": "+why]++
+			continue
+		}
+		if committedRenderPolicy(r) {
+			leftCount[r.Table.String()+": "+adoptCommittedRenderWhy]++ // devco:D-1178
 			continue
 		}
 		if r.SourceVersion < row.FormatVersion {
