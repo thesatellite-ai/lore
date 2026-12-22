@@ -122,7 +122,7 @@ func (a *App) CheckAsClient(ctx context.Context, orgRes *OrgResolution, root str
 	}
 	var lines []string
 	fs := leakcheck.Blocking(leakcheck.Check(items, idx, leakcheck.Options{Secrets: true, SecretScan: secrets,
-		RepoProjectID: pid, ClientRepo: true, DataPrefix: prefix, SessionIDs: sessions}))
+		RepoProjectID: pid, ClientRepo: true, DataPrefix: prefix, SessionIDs: sessions, LoreText: orgRes.loreText()}))
 	for _, f := range fs {
 		lines = append(lines, asClientLine(f, explain))
 	}

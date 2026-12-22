@@ -336,6 +336,15 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.foundFiles() },
 	},
+	// devco:D-1180 (H-441): a notes repo with no git remote whose row moves
+	// to the person's own store: commits pass, a push after a remote is added
+	// is refused, and the kept refusal is approved
+	"localnotes": {
+		Name: "localnotes", Doc: "the git remote removed, a rule quoted in a file and committed, the rule moved to Alice's personal store and committed (passes); the remote added again: the push is refused, lore leaks allow --from-refusal approves it, the push passes",
+		Ready: func(m lcModel) bool { return m.inited && !m.linked && !m.done["localnotes"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.localNotes() },
+	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
 		Ready: func(m lcModel) bool { return m.bobAdmin },
@@ -409,6 +418,10 @@ var lcNamed = []struct{ Name, Order string }{
 	// devco:D-1179 (H-440): an ignored CLAUDE.md, a hand-written tracked
 	// AGENTS.md and .cursorrules, no row; Bob joins, renders and runs lore fix
 	{"h440-found-tool-files", "init,foundfiles,rows,link,sync,join,rows2,sync"},
+	// devco:D-1180 (H-441): a notes repo with no remote, a row moved to the
+	// person's own store, a remote added later; then more rows and the link
+	{"h441-local-notes-own-store", "init,rows,localnotes,rows2,sync"},
+	{"h441-local-notes-then-link", "init,localnotes,rows,link,sync"},
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
@@ -1148,6 +1161,47 @@ func (w *lcWorld) landPR() {
 	}
 	if !w.appR.Has("refs/heads/lore/land") {
 		t.Fatalf("%v: no lore/land branch on the remote:\n%s", w.order, out)
+	}
+}
+
+// localNotes is a notes repo's own history (devco:D-1180): no remote, a rule
+// a file quotes, the rule moved to the person's own store. No commit there
+// is refused, the push that later takes the text out is, and the refusal
+// the hook left is approved with one command.
+func (w *lcWorld) localNotes() {
+	t := w.t()
+	const note = "the boat is moored behind the old mill from october until the end of may every year"
+	url := strings.TrimSpace(w.app.Git("config", "--get", "remote.origin.url"))
+	w.app.Git("push", "-q", "origin", "HEAD:main")
+	w.app.Git("remote", "remove", "origin")
+	w.lore("store", "init", "--name", "me", "--url", w.s.Remote("github.com/alice-gh/me").SSHURL(), "--yes").OK(t)
+	id := lcRowID.FindString(w.lore("rule", "add", "--body", note, "--to", "repo", "--yes").OK(t).Out())
+	if id == "" {
+		t.Fatalf("%v: rule add printed no id", w.order)
+	}
+	w.lore("render").OK(t)
+	w.app.CommitAll("the boat")
+	w.lore("row", "move", "--id", id, "--to", "me", "--yes").OK(t)
+	w.lore("render").OK(t)
+	w.app.WriteFile("notes/boat.md", "# boat\n\n"+note+"\n")
+	w.app.Git("add", "-A")
+	if r := w.app.TryGit("commit", "-q", "-m", "the boat moved"); r.Code != 0 {
+		w.fail(t, "a commit in a repo with no remote was refused for the person's own notes", r)
+	}
+	w.app.Git("remote", "add", "origin", url)
+	w.app.Git("fetch", "-q", "origin")
+	w.app.Git("branch", "-q", "--set-upstream-to=origin/main")
+	r := w.app.TryGit("push", "-q", "origin", "HEAD:main")
+	if r.Code == 0 {
+		w.fail(t, "the push took the person's own notes off the machine unchecked", r)
+	}
+	r.Says(t, "E_LEAK_BLOCKED", "notes/boat.md:3")
+	for i := 0; r.Code != 0; i++ {
+		if i == 4 {
+			w.fail(t, "the push is still refused after 4 approvals", r)
+		}
+		w.lore("leaks", "allow", "--from-refusal", "--reason", "my own notes", "--yes").OK(t)
+		r = w.app.TryGit("push", "-q", "origin", "HEAD:main")
 	}
 }
 

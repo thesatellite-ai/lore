@@ -517,6 +517,11 @@ type Options struct {
 	// a text finding whose note, passage hash and (when set) path match one
 	// is reported as allowed, never blocking.
 	TextAllows []TextAllow
+	// LoreText is text lore itself ships and writes into repo files (the
+	// fixed parts of a render, a pointer block). It is published with lore,
+	// so a note that quotes it makes no line of it internal: a text finding
+	// it holds is dropped (devco:D-1180). nil holds nothing.
+	LoreText *Carried
 }
 
 // SecretHit is one secret finding in an item, safe to print: the rule id
@@ -811,6 +816,9 @@ func checkItem(it Item, idx *Index, o Options, secrets SecretScan, projected map
 			}
 			out = append(out, f)
 		}
+	}
+	if o.LoreText != nil {
+		out = slices.DeleteFunc(out, func(f Finding) bool { return f.Rule == RuleText && o.LoreText.Holds(f) })
 	}
 	for i := range out {
 		out[i].Path = it.Path

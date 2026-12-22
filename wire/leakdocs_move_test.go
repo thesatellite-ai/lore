@@ -7,6 +7,9 @@ import (
 	"github.com/thesatellite-ai/lore/logic/leakcheck"
 )
 
+// noRowGone is withoutSelfMatches' gone for a write whose rows all live.
+func noRowGone(string) bool { return false }
+
 // TestLeakSelfMatchByPath: a row moved into a client repo keeps its id, so
 // its own row file matches the internal row of that id; withoutSelfMatches
 // drops that self match only for a real row file of the write: a
@@ -37,7 +40,7 @@ func TestLeakSelfMatchByPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fs := []leakcheck.Finding{{Rule: leakcheck.RuleID, Where: tc.where + " " + tc.path, Path: tc.path, RowID: id, Label: "store northwind"}}
-			out, moved := withoutSelfMatches(tc.where, fs, rows)
+			out, moved := withoutSelfMatches(tc.where, fs, rows, noRowGone)
 			if moved != tc.moved || (len(out) == 0) != tc.moved {
 				t.Fatalf("moved %v, %d findings left; want moved %v", moved, len(out), tc.moved)
 			}
@@ -50,7 +53,7 @@ func TestLeakSelfMatchByPath(t *testing.T) {
 	p := "_root/tasks/" + id + ".json"
 	out, moved := withoutSelfMatches(leakWhereLiveWrite, []leakcheck.Finding{
 		{Rule: leakcheck.RuleID, Path: p, RowID: id}, {Rule: leakcheck.RuleRef, Path: p, RowID: other},
-	}, rows2)
+	}, rows2, noRowGone)
 	if !moved || len(out) != 1 || out[0].RowID != other {
 		t.Fatalf("moved %v, left %+v; want the other note's finding only", moved, out)
 	}
@@ -75,7 +78,7 @@ func TestLeakRosterActorCopyIsNoMove(t *testing.T) {
 	rows := []leakcheck.IndexRow{{ID: actor, Table: "actors", Label: "store northwind/org"}}
 	for _, p := range []string{".lore/data/actors/" + actor + ".json", "_root/actors/" + actor + ".json"} {
 		fs := []leakcheck.Finding{{Rule: leakcheck.RuleActor, Path: p, RowID: actor}}
-		out, moved := withoutSelfMatches(leakWhereLiveWrite, fs, rows)
+		out, moved := withoutSelfMatches(leakWhereLiveWrite, fs, rows, noRowGone)
 		if moved || len(out) != 1 {
 			t.Fatalf("%s: moved %v, %d findings left; want the actor finding kept, no move", p, moved, len(out))
 		}

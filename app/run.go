@@ -255,6 +255,7 @@ func run(ctx context.Context, args []string) (code int) {
 	org.RepoWriteCheck = func(ctx context.Context, _, kind, text string) error {
 		return app.LeakCheckDocs(ctx, org, "repo write", map[string][]byte{kind: []byte(text)})
 	}
+	org.LoreText = renderhost.FixedText // devco:D-1180: a note quoting lore's own render makes no render internal
 	// --trace / LORE_TRACE=1 print every git command of live rows (trace.go);
 	// the flag is parsed later, so the runner reads it per call.
 	flags := &rootFlags{} // rootflags.go: --trace, --color
