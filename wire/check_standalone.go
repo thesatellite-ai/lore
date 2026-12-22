@@ -213,6 +213,11 @@ func (l *standaloneLeaks) CheckLeaks(ctx context.Context, in opscheck.LeaksIn) (
 	// the remote): let through, named once
 	lines = append(lines, historyLines(old, checkWhereCommit)...)
 	lines = append(lines, textAllowedLines(allowed)...)
+	if in.Explain {
+		if _, here := a.leakStaysHere(ctx, l.res, checkWhereCommit); here {
+			lines = append(lines, leakStaysHereLine) // devco:D-1180
+		}
+	}
 	if compiled != "" {
 		lines = append(lines, "lore: "+compiled)
 	}

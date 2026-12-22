@@ -86,6 +86,34 @@ type Details struct {
 	// HandHeld are the row files changed by hand in a store clone that a
 	// `lore sync` held: none was adopted, committed or pushed.
 	HandHeld []HeldFile `json:"hand_held,omitempty"`
+	// Leaks are the findings of a refused leak check (E_LEAK_BLOCKED), one
+	// each, so a script reads what the message lists as text (devco:D-1180).
+	Leaks []LeakFinding `json:"leaks,omitempty"`
+}
+
+// LeakFinding is one finding of a refused leak check. RowID and MatchHash
+// are what `lore leaks allow --note <row_id> --match-hash <match_hash>`
+// takes; Allow is that whole command, with the reason left to write. A
+// finding no allow can clear has no MatchHash and no Allow.
+type LeakFinding struct {
+	// Where is the place as the refusal prints it ("commit docs/a.md");
+	// File the path from the repo top ("" for a commit message or a PR
+	// body) and Line its 1-based line (0: the whole file).
+	Where string `json:"where"`
+	File  string `json:"file,omitempty"`
+	Line  int    `json:"line,omitempty"`
+	Rule  string `json:"rule"`
+	RowID string `json:"row_id,omitempty"`
+	// Store is the store that holds the row.
+	Store string `json:"store,omitempty"`
+	Words int    `json:"words,omitempty"`
+	// MatchHash is a pointer so that a finding without one says so.
+	MatchHash *uint32 `json:"match_hash,omitempty"`
+	// Phrase is the matched run of words, only with --explain and never in
+	// CI (a CI log may be the client's to read).
+	Phrase string `json:"phrase,omitempty"`
+	Detail string `json:"detail"`
+	Allow  string `json:"allow,omitempty"`
 }
 
 // HeldFile is one row file changed by hand in a store clone that a run held

@@ -421,6 +421,11 @@ type App struct {
 	// read once (storesnap.go).
 	snapMu sync.Mutex
 	snaps  snapMemo
+	// leakBelow are the lore projects below RepoDir a leak check run above
+	// them asks (leak_below.go), opened once and closed with the App.
+	leakBelowOnce sync.Once
+	leakBelow     []leakProject
+	leakBelowErr  error
 
 	// watchPlaces (ServeAsPerson): each request checks whether a store
 	// moved since the state opened (servestale.go); placeFiles/placesAt
@@ -1701,6 +1706,9 @@ func (a *App) Close() error {
 	// and must not outlive the App: orphan ssh, setupaliases.go).
 	a.aliasCache.close()
 	var all []error
+	for _, p := range a.leakBelow { // leak_below.go
+		all = append(all, p.app.Close())
+	}
 	a.doctorMu.Lock()
 	if a.machDoctor != nil {
 		all = append(all, a.machDoctor.Close())

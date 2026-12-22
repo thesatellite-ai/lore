@@ -30,7 +30,7 @@ func (a *App) ShareableStores(ctx context.Context) ([]store.Source, error) {
 			continue
 		}
 		m, ok := concrete(st.byName[name]).(markerOf)
-		if ok && m.Marker().Visibility == rowfs.VisibilityShareable {
+		if ok && mayStandInRepo(m.Marker().Visibility) {
 			out = append(out, name)
 		}
 	}

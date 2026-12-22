@@ -65,6 +65,12 @@ type OrgResolution struct {
 	// it (the commit hooks still check). The old binary passes its
 	// v0.1.17 check (P3-ORG-3).
 	RepoWriteCheck func(ctx context.Context, root, kind, text string) error
+	// LoreText returns the fixed text lore writes into repo files (a
+	// render's own lines, the pointer block): the leak checks never call it
+	// internal, whatever a note quotes of it (devco:D-1180). nil = none.
+	// cmd/lore passes the renderer's (renderhost.FixedText), which this
+	// package cannot import.
+	LoreText func() []string
 	// Now is the clock of live decisions (a store clone's live.fetch_ttl,
 	// storePush); nil = time.Now. cmd/lore passes its live clock, so a
 	// test build's LORE_NOW decides the fetch as it stamps the rows (the

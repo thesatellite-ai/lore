@@ -118,7 +118,7 @@ func (a *App) historyNotesAsClient(ctx context.Context, res *OrgResolution, root
 		return nil, "", leakCannotCheckErr("this machine's session ids", err)
 	}
 	opts := leakcheck.Options{RepoProjectID: pid, ClientRepo: true, DataPrefix: asClientDataPrefix(gitTop(ctx, root), root),
-		SessionIDs: sessions, TextAllows: allows}
+		SessionIDs: sessions, TextAllows: allows, LoreText: res.loreText()}
 	return &historyNotes{asClient: true, client: true, explain: explain, run: func(items []leakcheck.Item) []leakcheck.Finding {
 		return leakcheck.Check(items, idx, opts)
 	}}, "", nil

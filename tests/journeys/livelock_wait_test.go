@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesatellite-ai/lore/internal/testtime"
 	"github.com/thesatellite-ai/lore/tests/teame2e/teamharness"
 )
 
@@ -57,6 +58,15 @@ func TestJourneyLiveLockWaitNamesTheHolder(t *testing.T) {
 			t.Fatal(err)
 		}
 		go func() {
+			// let go only once the command waits in the lock's queue, and
+			// then past the second after which it says so: a command slow
+			// to start would find the lock free and say nothing (devco:D-1181)
+			queue := filepath.Join(a.Dir, ".git", "lore", "live.queue")
+			for deadline := time.Now().Add(testtime.Scale(time.Minute)); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if waiting, _ := os.ReadDir(queue); len(waiting) > 0 {
+					break
+				}
+			}
 			time.Sleep(2500 * time.Millisecond)
 			_ = f.Truncate(0)
 			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)

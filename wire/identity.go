@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/cache/sqlite"
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/adapters/machine"
@@ -59,7 +58,7 @@ func (a *App) StoreIdentities(ctx context.Context) ([]StoreIdentity, error) {
 			if !mk.ID.IsZero() {
 				si.ID = mk.ID.String()
 			}
-			si.Shareable = mk.Visibility == rowfs.VisibilityShareable
+			si.Shareable = mayStandInRepo(mk.Visibility) // the leak check never indexes it (leak_ownrows.go)
 		}
 		out = append(out, si)
 	}

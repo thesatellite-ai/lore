@@ -13,6 +13,7 @@ package git
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -160,6 +161,40 @@ func TestLayerPushListsTipsOnceD1128(t *testing.T) {
 	}
 }
 
+// keptBatchHeld is an idle limit no pause of a slow or stopped test runner
+// reaches: a test that counts the clone's kept cat-file processes holds
+// them open with it (devco:D-1181).
+const keptBatchHeld = time.Hour
+
+// setKeptBatchIdle sets how long a kept cat-file process waits for its next
+// read, for the rest of the test. The test must not be parallel: the limit
+// is the package's. A process already running takes it at its next read.
+func setKeptBatchIdle(t *testing.T, d time.Duration) {
+	t.Helper()
+	was := keptBatchIdle
+	keptBatchIdle = d
+	t.Cleanup(func() { keptBatchIdle = was })
+}
+
+// keptBatchesOf is the clone's kept cat-file processes.
+func keptBatchesOf(b *Backend) []*keptBatch {
+	cr := b.shared()
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	return slices.Collect(maps.Values(cr.batches))
+}
+
+// endKeptBatches ends the clone's kept processes at the end of a test that
+// held them open.
+func endKeptBatches(t *testing.T, b *Backend) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, kb := range keptBatchesOf(b) {
+			kb.close()
+		}
+	})
+}
+
 // TestFolderReadsShareOneCatFileD1128: every folder's row read of one
 // clone goes to the clone's one kept `git cat-file --batch`, with the same
 // rows as each folder's own process, and the process ends when reads stop.
@@ -167,31 +202,37 @@ func TestFolderReadsShareOneCatFileD1128(t *testing.T) {
 	folders := []string{rowfs.FolderRoot, "alpha", "beta", "gamma"}
 	remote, dir := perCloneStore(t, folders, 0)
 	bin, count, reset := countingGit(t)
-	defer func(was time.Duration) { keptBatchIdle = was }(keptBatchIdle)
-	keptBatchIdle = 200 * time.Millisecond
+	setKeptBatchIdle(t, keptBatchHeld) // however long the runner pauses between two folders
 
 	reset()
 	got := cloneFolderRows(t, remote, dir, folders, map[string]store.Cursor{}, WithGit(bin))
 	if n := count("cat-file --batch"); n != 1 {
 		t.Errorf("reading %d folders of one clone started %d git cat-file --batch, want the clone's one", len(folders), n)
 	}
-	kept := map[string]*keptBatch{}
-	cr := b0(t, remote, dir).shared()
-	cr.mu.Lock()
-	for k, kb := range cr.batches {
-		kept[k] = kb
-	}
-	cr.mu.Unlock()
+	b := b0(t, remote, dir)
+	endKeptBatches(t, b)
+	kept := keptBatchesOf(b)
 	if len(kept) == 0 {
 		t.Fatal("no kept cat-file process")
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	// one more read of each process, now with a short idle limit: with no
+	// read after it the process ends by itself (the wait below only bounds
+	// a process that never ends)
+	setKeptBatchIdle(t, time.Millisecond)
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	for _, kb := range kept {
+		if _, err := kb.read(context.Background(), []string{head}, map[string][]byte{}); err != nil {
+			t.Fatalf("the kept cat-file process ended while it was held open: %v", err)
+		}
+	}
+	const endWait = 30 * time.Second
+	deadline := time.Now().Add(endWait)
 	for _, kb := range kept {
 		for !kb.gone() && time.Now().Before(deadline) {
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 		if !kb.gone() {
-			t.Errorf("the kept cat-file process still runs %s after the last read", 5*time.Second)
+			t.Errorf("the kept cat-file process still runs %s after the last read", endWait)
 		}
 	}
 
@@ -214,13 +255,15 @@ func TestFolderReadsShareOneCatFileD1128(t *testing.T) {
 // share it; a name that names nothing is absent from the result, as from
 // git's own process.
 func TestKeptCatFileAnswersMissingNamesD1128(t *testing.T) {
-	t.Setenv("LORE_GIT_FAST", "0") // a small read: gitfast would answer it in process
+	t.Setenv("LORE_GIT_FAST", "0")     // a small read: gitfast would answer it in process
+	setKeptBatchIdle(t, keptBatchHeld) // the reads below count its processes
 	remote, dir := perCloneStore(t, []string{rowfs.FolderRoot}, 0)
 	bin, count, reset := countingGit(t)
 	head := gitT(t, dir, "rev-parse", "HEAD")
 	found := []string{head + ":" + rowfs.MarkerFile, head}
 	reset()
 	b := openFolders(t, context.Background(), remote, dir, []string{rowfs.FolderRoot}, WithGit(bin))[0]
+	endKeptBatches(t, b)
 	for range 3 {
 		got, err := b.readBlobs(context.Background(), found)
 		if err != nil {

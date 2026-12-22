@@ -146,13 +146,20 @@ func (a *App) LeakCheckDocsExplain(ctx context.Context, res *OrgResolution, wher
 // findings a text allow covered (#129), and those whose passage the remote
 // already has (#267, WithKnownText), which `lore check leaks` names.
 func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, where string, docs map[string][]byte, explain bool) ([]leakcheck.Finding, error) {
+	whole := docs                    // before narrowing: a generated file is told by its head
 	docs = AddedLinesOnly(ctx, docs) // devco:D-728: a push reads only the lines its commits add
 	if len(docs) == 0 || res == nil {
 		return nil, nil
 	}
-	set, err := a.leakDocsSetupOf(ctx, res)
-	if err != nil || set == nil {
-		return nil, err // an own repo with a known link (or no project) is not checked
+	set, err := a.leakCheckSetupOf(ctx, res, where) // leak_localonly.go (devco:D-1180)
+	if err != nil {
+		return nil, err
+	}
+	if set == nil {
+		// an own repo with a known link is not checked; above the repo's
+		// lore projects, each of them checks (devco:D-1180: the pre-push
+		// hook runs at the top of the repo)
+		return a.leakCheckBelow(ctx, res, where, whole, explain)
 	}
 	s, rows := set.situation, set.rows
 	items := make([]leakcheck.Item, 0, len(docs))
@@ -165,7 +172,15 @@ func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, wher
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
 	all := a.leakCheckByProject(ctx, items, set.idx, set.opts) // per monorepo project folder (leakdocs_projects.go)
-	fs, moved := withoutSelfMatches(where, leakcheck.Blocking(all), rows)
+	fs, moved := withoutSelfMatches(where, leakcheck.Blocking(all), rows, func(p string) bool { return leakcheck.RowDeleted(docs[p]) })
+	if where == LeakWhereCommit || where == LeakWherePush {
+		// devco:D-1180: a move is over when its files are committed or
+		// pushed. The refusal is the commit's or push's own: its advice, and
+		// kept for --from-refusal. It used to be read as the move ("Nothing
+		// written"), and `lore leaks allow --from-refusal` found nothing.
+		moved = false
+		fs = a.withoutCarried(ctx, where, whole, fs) // leak_ownrows.go
+	}
 	var known []leakcheck.Finding
 	if !moved {
 		// #267: a passage the remote already has, in any file, is not new
@@ -176,6 +191,9 @@ func (a *App) leakCheckDocsAllowed(ctx context.Context, res *OrgResolution, wher
 	}
 	fs = metaEmailsUnallowed(fs)
 	repo := leakRepoOf(s) // devco:D-1049: the refusal names the repo by its kind
+	if repo == leakRepoPersonal {
+		repo.Why = leakPersonalWhy(where) // devco:D-1180
+	}
 	if moved {
 		return nil, leakBlockedIn(repo, leakWhereMove, fs, explain)
 	}
@@ -243,7 +261,7 @@ func (a *App) leakDocsSetupOf(ctx context.Context, res *OrgResolution) (*leakDoc
 		rows = withRepoKeyRecs(rows, stored.repoKeys)
 	}
 	return &leakDocsSetup{situation: s, rows: rows, idx: leakcheck.NewIndex(rows, nil),
-		opts: leakcheck.Options{RepoProjectID: s.ProjectID, ClientRepo: client, TextAllows: allows}}, nil
+		opts: leakcheck.Options{RepoProjectID: s.ProjectID, ClientRepo: client, TextAllows: allows, LoreText: res.loreText()}}, nil
 }
 
 // leakDocsExtra is the org folders leakDocsSetupOf attaches for the leak
@@ -308,7 +326,13 @@ const leakWhereMove = "move"
 //
 // where is the action (leakRowFileOf: which paths are row files); a move keeps
 // the row's table, so the internal row must be of the file's table too.
-func withoutSelfMatches(where string, fs []leakcheck.Finding, rows []leakcheck.IndexRow) ([]leakcheck.Finding, bool) {
+//
+// gone reports whether the row file at a path is a deleted row's: a row
+// moved OUT of the repo leaves one, with the id the internal row now has.
+// Its self match is dropped too, but it is no move into the repo
+// (devco:D-1180: every commit that carried one was refused as "this move
+// would share", with a move's advice).
+func withoutSelfMatches(where string, fs []leakcheck.Finding, rows []leakcheck.IndexRow, gone func(path string) bool) ([]leakcheck.Finding, bool) {
 	internal := make(map[string]string, len(rows))
 	for _, r := range rows {
 		// a roster actor or team is never moved (a client row names it by
@@ -325,7 +349,7 @@ func withoutSelfMatches(where string, fs []leakcheck.Finding, rows []leakcheck.I
 	for _, f := range fs {
 		id, table, isRow := leakRowFileOf(where, f.Path)
 		if t, ok := internal[id]; isRow && ok && t == table {
-			moved = true
+			moved = moved || !gone(f.Path)
 			if f.RowID == id {
 				continue
 			}
@@ -358,6 +382,9 @@ type leakRepo struct {
 	MoveTo string
 	// MoveNoun names that place in prose ("move the row to <MoveNoun>").
 	MoveNoun string
+	// Why says why the content counts as internal here, on a line of its
+	// own under the findings; "" prints none.
+	Why string
 }
 
 // leakRepoClient is a client repo of an org: the client reads every commit,
@@ -409,6 +436,9 @@ func leakBlockedIn(repo leakRepo, where string, fs []leakcheck.Finding, explain 
 			at += ":" + strconv.Itoa(f.Line) // devco:D-720: name the line that matched
 		}
 		fmt.Fprintf(&b, "\n  %-40s %s", at, detail)
+		if explain {
+			b.WriteString(leakExplainLine(f)) // leak_findings.go (devco:D-1180)
+		}
 		if f.Rule == leakcheck.RuleActor {
 			continue // its detail says what to remove; `lore actor delete` is refused (v0.1.17 leakFix gives none)
 		}
@@ -439,10 +469,15 @@ func leakBlockedIn(repo leakRepo, where string, fs []leakcheck.Finding, explain 
 	if where != leakWhereMove && slices.ContainsFunc(fs, leakcheck.Allowable) {
 		hints = append(hints, leakFromRefusalFix) // #226: every passage above in one command
 	}
+	if repo.Why != "" {
+		b.WriteString("\n" + repo.Why)
+	}
 	if leakWritesNothing[where] {
 		b.WriteString("\nNothing written.")
 	}
-	return errs.New(errs.LeakBlocked, b.String()).WithHint(strings.Join(hints, "; "))
+	out := errs.New(errs.LeakBlocked, b.String()).WithHint(strings.Join(hints, "; "))
+	out.Details = leakDetails(fs, where, explain) // leak_findings.go (devco:D-1180)
+	return out
 }
 
 // leakFromRefusalFix is the way to approve every passage a refusal listed

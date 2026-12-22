@@ -78,6 +78,7 @@ func (h *liveHost) prePushLeakCheck(ctx context.Context, repo *gitref.Repo, remo
 	bases := pushBases(ctx, repo, remote, updates)
 	// #267: a passage already in a commit the remote has, in any file, is not new
 	known := wire.WithKnownText(wire.WithPushBases(ctx, bases), repo.Dir(), func() []string { return bases })
+	known = wire.WithPushRows(known, pushRows(sets)) // devco:D-1180: a render is judged with the rows it shows
 	return checkPushDocs(known, h.cfg.LeakCheck, sets, pushAddedLines(ctx, repo, remote, updates), pushKnown(ctx, repo, remote, updates))
 }
 
@@ -152,6 +153,19 @@ func pushPaths(sets []pushSet) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// pushRows is every version of every row file a push sends, by path.
+func pushRows(sets []pushSet) map[string][][]byte {
+	out := map[string][][]byte{}
+	for _, set := range sets {
+		for p, b := range set.docs {
+			if wire.IsRowFile(p) {
+				out[p] = append(out[p], b)
+			}
+		}
+	}
 	return out
 }
 
