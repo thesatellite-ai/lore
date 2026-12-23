@@ -28,21 +28,18 @@ func CommitEach(ctx context.Context) (written []store.Source, warns []Warning, e
 		return nil, nil, nil
 	}
 	s.closed = true
-	e, order := s.e, slices.Clone(s.order)
+	order := slices.Clone(s.order)
 	s.mu.Unlock()
-	if e == nil {
-		return nil, nil, nil
-	}
-	defer e.trackStage(s, false) // committed rows are read from the backend from now on
+	defer s.untrack() // committed rows are read from the backend from now on
 	for _, name := range order {
 		p := s.bySrc[name]
 		if len(p.changes) == 0 {
 			continue
 		}
-		if err = e.writeChanges(ctx, p.st, p.changes, p.journal); err != nil {
+		if err = p.e.writeChanges(ctx, p.st, p.changes, p.journal); err != nil {
 			return written, warns, err
 		}
-		w, ferr := e.finishW(ctx, p.st.Name, p.docs, p.events...)
+		w, ferr := p.e.finishW(ctx, p.st.Name, p.docs, p.events...)
 		warns = append(warns, w...)
 		written = append(written, name)
 		if ferr != nil {

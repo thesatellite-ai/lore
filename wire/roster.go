@@ -350,7 +350,10 @@ func (a *App) rosterProject(ctx context.Context, st *state, target store.Source,
 	if err != nil {
 		return value.Ref{}, err
 	}
-	rows, err := st.eng.List(ctx, target, schema.TableProjects)
+	// staged reads (devco:D-1182): a place with no natural project id got one
+	// more nameless project row for every line of a batch, each line not
+	// seeing the row the line before it staged
+	rows, err := st.eng.List(engine.WithStagedReads(ctx), target, schema.TableProjects)
 	if err != nil {
 		return value.Ref{}, err
 	}
@@ -621,11 +624,12 @@ func storeOnlyApp(ctx context.Context, opts Options, one attach.Store) (*App, er
 // also are attached beside one for reads (the org's company folder above
 // a project folder, so its kinds resolve); writes still go to one.
 func (a *App) openStoreOnlyOn(ctx context.Context, one attach.Store, here store.Source, also ...attach.Store) error {
+	want := &storeOpen{one: one, here: here, also: also, personOnly: a.opts.PersonOnly}
+	st := a.stagedOpen(ctx, want) // setaside.go: the lines of a batch share one open per place
 	key := ""
-	if stateReuseOn() { // statepool.go: the read server keeps a store-only open (devco:D-890)
+	if st == nil && stateReuseOn() { // statepool.go: the read server keeps a store-only open (devco:D-890)
 		key = stateKey(a.opts, one, here, also)
 	}
-	var st *state
 	if key != "" {
 		st = takeState(key, a.opts.Home, a.opts.RepoDir)
 	}
@@ -637,13 +641,14 @@ func (a *App) openStoreOnlyOn(ctx context.Context, one attach.Store, here store.
 		}
 		st.poolKey, st.openedAt = key, time.Now()
 	}
+	st.asked = want
 	st.here = here      // "" for the roster: its rows name no project folder
 	st.storeOnly = true // its folders are the read's whole scope (lensFolders)
 	a.armEngine(st)     // D21 and D-694, as App.state does
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.st != nil {
-		_ = a.st.close()
+	if a.st != st {
+		_ = a.letGoLocked(a.st) // setaside.go: a batch's earlier line, or the batch itself, may hold it
 	}
 	a.opened, a.st, a.err = true, st, nil
 	a.cfgOpened = true

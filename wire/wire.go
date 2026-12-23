@@ -434,6 +434,10 @@ type App struct {
 	placeFiles  []string
 	placesAt    string
 	retired     []*state
+	// runs is how many runs of this App are under way and aside the states
+	// they gave up but may still hold (setaside.go). Guarded by mu.
+	runs  int
+	aside []*state
 
 	mu     sync.Mutex
 	opened bool
@@ -557,6 +561,9 @@ type state struct {
 	// setup's default store): the sql lens adds no folders beside it
 	// (lensFolders), else every folder it attached read twice (D-473).
 	storeOnly bool
+	// asked is what openStoreOnlyOn opened this state for, so the next
+	// line of a batch asking for the same takes it up again (setaside.go).
+	asked *storeOpen
 	// actorMu / actorDone: the actor row is written once per store.
 	actorMu   sync.Mutex
 	actorDone map[store.Source]bool
@@ -869,7 +876,7 @@ func (a *App) reopenAsPerson(watch bool) {
 	a.opts.PersonOnly = true
 	a.watchPlaces = a.watchPlaces || watch
 	if a.opened && a.st != nil {
-		_ = a.st.close()
+		_ = a.letGoLocked(a.st) // setaside.go
 	}
 	a.opened, a.st, a.err = false, nil, nil
 }
@@ -1244,6 +1251,7 @@ func (a *App) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 			top = t
 		}
 	}
+	defer a.beginRun()()   // setaside.go: no state is closed under a run that may hold it (devco:D-1182)
 	a.refreshMovedStores() // servestale.go: a serving App follows a store set-url made since it opened
 	// devco:D-1070: --everywhere runs the read once per place of this
 	// machine and merges the answers (everywhere.go)
@@ -1722,6 +1730,7 @@ func (a *App) Close() error {
 		a.cfg = nil
 		a.cfgErr = errs.New(errs.Internal, "wire: the app is closed")
 	}
+	all = append(all, a.closeAsideLocked(a.st)) // setaside.go
 	if a.st != nil {
 		if a.err != nil || !putState(a.st, a.opts.Home, a.opts.RepoDir) { // statepool.go: the read server keeps it (devco:D-890)
 			all = append(all, a.st.close())

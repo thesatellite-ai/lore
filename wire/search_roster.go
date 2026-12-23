@@ -143,7 +143,7 @@ func (a *App) runOnOpen(ctx context.Context, e op.Entry, d op.Decoder, c op.Call
 	res, err := runDirect(profileContext(ctx, c), e, d)
 	a.mu.Lock()
 	if a.st != nil && a.st != st {
-		_ = a.st.close()
+		a.closeOwnLocked(a.st)
 	}
 	a.opened, a.st, a.err, a.cfgOpened, a.cfgErr, a.cfg = opened, st, serr, cfgOpened, cfgErr, cfg
 	a.extra = extra

@@ -116,6 +116,10 @@ func (a *App) actorHomeFor(ctx context.Context, st *state, target store.Source) 
 	if len(cloneSiblings(st, target)) == 0 {
 		return target, nil
 	}
+	// a sibling's row an earlier line of the same batch staged counts too
+	// (devco:D-1182): else each folder of the clone gets a copy that single
+	// commands never write
+	ctx = engine.WithStagedReads(ctx)
 	who, person := st.who, st.actor
 	if w, ok := st.storeWho[target]; ok {
 		who, person = w.who, w.id

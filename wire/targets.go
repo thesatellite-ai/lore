@@ -294,7 +294,7 @@ func (a *App) attachFolderPlace(ctx context.Context, to string, mayCreate bool, 
 		a.extra = append(a.extra, target)
 	}
 	if a.st != nil { // already open (a long-lived `lore api`): reopen with the new target
-		cerr := a.st.close()
+		cerr := a.letGoLocked(a.st) // setaside.go: an earlier line of a batch may hold it
 		a.st, a.opened, a.err = nil, false, nil
 		if cerr != nil {
 			return "", "", newFolder{}, cerr

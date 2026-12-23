@@ -34,6 +34,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -345,6 +346,15 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.localNotes() },
 	},
+	// devco:D-1182 (H-443, issue #90): several rows written to the linked
+	// folder by one process, from the code repo and from the store's own
+	// clone, where the second line failed "git: closed"
+	"batchrows": {
+		Name: "batchrows", Doc: "lore batch apply of four notes for the linked folder from the code repo, then of six more run in the store's own clone, two of them for a second folder",
+		Ready: func(m lcModel) bool { return m.linked && m.writable() && !m.done["batchrows"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.batchRows() },
+	},
 	"demote": {
 		Name: "demote", Doc: "Alice makes Bob a member again; his next sync says once that lore-secret is no longer read, with who to ask and the command",
 		Ready: func(m lcModel) bool { return m.bobAdmin },
@@ -422,6 +432,10 @@ var lcNamed = []struct{ Name, Order string }{
 	// person's own store, a remote added later; then more rows and the link
 	{"h441-local-notes-own-store", "init,rows,localnotes,rows2,sync"},
 	{"h441-local-notes-then-link", "init,localnotes,rows,link,sync"},
+	// devco:D-1182 (H-443, issue #90): batches of rows from the repo and
+	// from the store's clone, into a folder with no row yet and one with
+	{"h443-batch-rows-new-folder", "init,link,batchrows,rows,sync,join"},
+	{"h443-batch-rows-moved-folder", "init,rows,link,move,batchrows,sync"},
 	// devco:D-1098 (H-362): an open layer, the store branch rewritten by
 	// hand under it, then the agent-commits clean-up
 	{"h362-layer-rewrite-resign", "init,link,rows,sync,branch,rewrite,resign,sync"},
@@ -1110,6 +1124,56 @@ func (w *lcWorld) link() {
 		"--key", "human:"+lcAlice.Email, "--name", lcAlice.Name, "--yes").OK(t)
 	w.lore("org", "link", "--org", lcOrg, "--project", "demo-app", "--own", "--default", "--yes").OK(t)
 	w.st.linked = true
+}
+
+// batchRows writes several rows to the linked folder in one process, once
+// from the code repo and once from the store's own clone, whose file also
+// writes a second folder (devco:D-1182: its first line there closed the
+// store the lines before it waited for). Every row is kept like a single
+// add's.
+func (w *lcWorld) batchRows() {
+	t := w.t()
+	clones := w.alice.ClonesOfStore(w.store)
+	if len(clones) == 0 {
+		t.Fatalf("%v: Alice has no clone of the store", w.order)
+	}
+	const side = lcOrg + "/side_notes"
+	w.lore("store", "folder", "add", "--store", lcOrg, "--folder", "side_notes").OK(t)
+	file := filepath.Join(t.TempDir(), "rows.jsonl")
+	for _, from := range []struct{ dir, name string }{{w.app.Dir, "repo"}, {clones[0], "clone"}} {
+		before := w.folderIDs()
+		var b strings.Builder
+		for i := range 2 {
+			fmt.Fprintf(&b, `{"op":"rule add","input":{"to":"%s","body":"batch rule %d written from the %s"}}`+"\n", lcFolder, i, from.name)
+			fmt.Fprintf(&b, `{"op":"memory add","input":{"to":"%s","body":"batch note %d written from the %s"}}`+"\n", lcFolder, i, from.name)
+			if from.name == "clone" {
+				fmt.Fprintf(&b, `{"op":"memory add","input":{"to":"%s","body":"side note %d written from the clone"}}`+"\n", side, i)
+			}
+		}
+		writeFile(t, file, b.String())
+		w.alice.Lore(from.dir, "batch", "apply", "--file", file, "--yes").OK(t).Says(t, "applied "+strconv.Itoa(strings.Count(b.String(), "\n"))+" line(s)", lcFolder)
+		added := 0
+		for _, id := range w.folderIDs() {
+			if !slices.Contains(before, id) {
+				w.st.rows = append(w.st.rows, &lcRow{ID: id, InStore: true})
+				added++
+			}
+		}
+		if added != 4 {
+			t.Fatalf("%v: the batch from the %s added %d rows to %s, want 4", w.order, from.name, added, lcFolder)
+		}
+	}
+}
+
+// folderIDs is the ids of the linked folder's rules and memories.
+func (w *lcWorld) folderIDs() []string {
+	t := w.t()
+	var out []string
+	for _, noun := range []string{"rule", "memory"} {
+		out = append(out, lcRowID.FindAllString(w.lore(noun, "list", "--store", lcFolder, "--json").OK(t).Out(), -1)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // move moves every repo row to the linked folder.

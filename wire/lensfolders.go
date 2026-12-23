@@ -157,7 +157,7 @@ func (a *App) withExtra(extra []attach.Store, fn func() error) error {
 		if withExtraClosing != nil {
 			withExtraClosing(a.st)
 		}
-		_ = a.st.close() // fn's own state: the held one comes back below
+		a.closeOwnLocked(a.st) // fn's own state: the held one comes back below
 	}
 	a.st, a.opened, a.err = held, heldOpened, heldErr
 	return err

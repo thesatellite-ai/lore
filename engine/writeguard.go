@@ -160,25 +160,22 @@ func GuardStagedSince(ctx context.Context, m StageMark) error {
 		return nil
 	}
 	type part struct {
+		e       *Engine
 		st      Attached
 		changes []store.Change
 	}
 	s.mu.Lock()
-	e := s.e
 	var parts []part
 	for _, name := range s.order {
 		p := s.bySrc[name]
 		if from := m[name]; from < len(p.changes) {
-			parts = append(parts, part{st: p.st, changes: slices.Clone(p.changes[from:])})
+			parts = append(parts, part{e: p.e, st: p.st, changes: slices.Clone(p.changes[from:])})
 		}
 	}
 	s.mu.Unlock()
-	if e == nil {
-		return nil
-	}
 	ctx = unstaged(ctx) // the guard reads the store as Commit's would
 	for _, p := range parts {
-		if err := e.guardWrites(ctx, p.st, p.changes); err != nil {
+		if err := p.e.guardWrites(ctx, p.st, p.changes); err != nil {
 			return err
 		}
 	}
