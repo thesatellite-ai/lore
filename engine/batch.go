@@ -135,12 +135,10 @@ func Interactive(ctx context.Context) bool {
 // stores.
 type stage struct {
 	mu      sync.Mutex
-	e       *Engine
+	engines []*Engine // every engine that staged a write here, each holding the stage in open
 	closed  bool
 	order   []store.Source
 	bySrc   map[store.Source]*stagedStore
-	written map[store.Key]bool
-	created map[store.Key]bool // rows whose create event is staged
 	// scanned: the scanner's rules were refreshed for this stage (detect)
 	scanned bool
 }
@@ -162,11 +160,22 @@ func stageScanned(ctx context.Context) bool {
 
 // stagedStore is what one store's part of a stage holds.
 type stagedStore struct {
+	// e is the engine that staged the part's first write and writes it. A
+	// stage may hold the parts of several engines: each line of `lore batch
+	// apply` run in a store clone opens the store it names (devco:D-1182),
+	// and an engine knows (cache, audit, guard) only its own stores.
+	e       *Engine
 	st      Attached
 	changes []store.Change
 	journal []Event // put's events, for the backend's audit journal
 	docs    []store.Row
 	events  []Event // finishW's full events, recorded after the write
+	// written is the rows the part's changes hold and created the ones whose
+	// create event is staged. Per store, never per stage (devco:D-1182): one
+	// file writing two folders makes the caller's actor row in each, and the
+	// second folder's was dropped as a second create of the first's.
+	written map[store.Key]bool
+	created map[store.Key]bool
 }
 
 // stages reports whether r is the version of its row the part's changes
@@ -186,7 +195,7 @@ type stageKey struct{}
 // Staging returns ctx with a new, empty stage: every engine write made
 // with it is held until Commit (FB-RES-1). Nesting replaces the stage.
 func Staging(ctx context.Context) context.Context {
-	return context.WithValue(ctx, stageKey{}, &stage{bySrc: map[store.Source]*stagedStore{}, written: map[store.Key]bool{}, created: map[store.Key]bool{}})
+	return context.WithValue(ctx, stageKey{}, &stage{bySrc: map[store.Source]*stagedStore{}})
 }
 
 // stageOf returns ctx's open stage, nil when there is none (or it was
@@ -223,10 +232,18 @@ func Discard(ctx context.Context) {
 		return
 	}
 	s.mu.Lock()
-	e := s.e
 	s.closed = true
 	s.mu.Unlock()
-	if e != nil {
+	s.untrack()
+}
+
+// untrack removes s, closed, from the open stages of every engine that
+// staged a write in it.
+func (s *stage) untrack() {
+	s.mu.Lock()
+	engines := slices.Clone(s.engines)
+	s.mu.Unlock()
+	for _, e := range engines {
 		e.trackStage(s, false)
 	}
 }
@@ -339,15 +356,6 @@ func absorbStaged(ctx context.Context, name store.Source) stagedStore {
 	}
 	delete(s.bySrc, name)
 	s.order = slices.DeleteFunc(s.order, func(n store.Source) bool { return n == name })
-	// The taken rows are no longer the stage's: a later write of the same
-	// key in another store (a move's source tombstone after its copy was
-	// absorbed, batch leftover-3) is not a second write of a staged row.
-	for _, c := range p.changes {
-		delete(s.written, c.Row.Key())
-	}
-	for _, ev := range p.events {
-		delete(s.created, store.Key{Table: ev.Table, ID: ev.ID})
-	}
 	return *p
 }
 
@@ -371,13 +379,13 @@ func (p stagedStore) finishDirect(docs []store.Row, evs []Event) ([]store.Row, [
 
 // part returns (making it) the staged part of store st.
 func (s *stage) part(e *Engine, st Attached) *stagedStore {
-	if s.e == nil {
-		s.e = e
+	if !slices.Contains(s.engines, e) {
+		s.engines = append(s.engines, e)
 		e.trackStage(s, true)
 	}
 	p, ok := s.bySrc[st.Name]
 	if !ok {
-		p = &stagedStore{st: st}
+		p = &stagedStore{e: e, st: st, written: map[store.Key]bool{}, created: map[store.Key]bool{}}
 		s.bySrc[st.Name] = p
 		s.order = append(s.order, st.Name)
 	}
@@ -385,7 +393,7 @@ func (s *stage) part(e *Engine, st Attached) *stagedStore {
 }
 
 // addWrite holds one put's changes and journal events. A second create of
-// a row the stage already creates (an actor row two staged writes both
+// a row the stage already creates in that store (an actor row two staged writes both
 // ensure) is dropped: the first one stands. Any other second write of a
 // staged row is ErrBatch unless the stage reads its rows back (over: a
 // check-only stage, or WithStagedReads): the write was then checked
@@ -397,14 +405,14 @@ func (s *stage) addWrite(e *Engine, st Attached, changes []store.Change, evs []E
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	main := changes[0].Row.Key()
-	if s.written[main] && changes[0].Expect.IsZero() {
+	p := s.part(e, st)
+	if p.written[main] && changes[0].Expect.IsZero() {
 		return false, nil
 	}
-	p := s.part(e, st)
 	changes = slices.Clone(changes) // the caller's slice keeps its own Expects
 	for i, c := range changes {
 		k := c.Row.Key()
-		if s.written[k] {
+		if p.written[k] {
 			if !over {
 				return false, errs.Wrap(errs.InvalidInput, "staged batch writes "+k.ID.String()+" twice", store.ErrBatch)
 			}
@@ -418,7 +426,7 @@ func (s *stage) addWrite(e *Engine, st Attached, changes []store.Change, evs []E
 			}
 			p.changes = slices.DeleteFunc(p.changes, func(x store.Change) bool { return x.Row.Key() == k })
 		}
-		s.written[k] = true
+		p.written[k] = true
 	}
 	p.changes = append(p.changes, changes...)
 	p.journal = append(p.journal, evs...)
@@ -458,11 +466,11 @@ func (s *stage) addFinish(e *Engine, source store.Source, rows []store.Row, evs 
 	}
 	for _, ev := range evs {
 		k := store.Key{Table: ev.Table, ID: ev.ID}
-		if ev.Action == ActionCreate && s.created[k] {
+		if ev.Action == ActionCreate && p.created[k] {
 			continue // the dropped duplicate create's event
 		}
 		if ev.Action == ActionCreate {
-			s.created[k] = true
+			p.created[k] = true
 		}
 		p.events = append(p.events, ev)
 	}
@@ -485,12 +493,9 @@ func Commit(ctx context.Context) ([]Warning, error) {
 		return nil, nil
 	}
 	s.closed = true
-	e, order := s.e, slices.Clone(s.order)
+	order := slices.Clone(s.order)
 	s.mu.Unlock()
-	if e == nil {
-		return nil, nil
-	}
-	defer e.trackStage(s, false) // committed rows are read from the backend from now on
+	defer s.untrack() // committed rows are read from the backend from now on
 	var touched []store.Source
 	for _, name := range order {
 		if len(s.bySrc[name].changes) > 0 {
@@ -509,10 +514,10 @@ func Commit(ctx context.Context) ([]Warning, error) {
 		return nil, nil
 	}
 	p := s.bySrc[touched[0]]
-	if err := e.writeChanges(ctx, p.st, p.changes, p.journal); err != nil {
+	if err := p.e.writeChanges(ctx, p.st, p.changes, p.journal); err != nil {
 		return nil, err
 	}
-	return e.finishW(ctx, p.st.Name, p.docs, p.events...)
+	return p.e.finishW(ctx, p.st.Name, p.docs, p.events...)
 }
 
 // createIDKey is the context key of a pinned create id.

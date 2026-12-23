@@ -216,7 +216,7 @@ func (a *App) runOrgReadAside(ctx context.Context, e op.Entry, d op.Decoder, c o
 	res, handled, err := a.runStoreOnly(ctx, e, d, c)
 	a.mu.Lock()
 	if a.st != nil && a.st != st {
-		_ = a.st.close()
+		a.closeOwnLocked(a.st)
 	}
 	a.opened, a.st, a.err, a.cfgOpened, a.cfgErr, a.cfg = opened, st, serr, cfgOpened, cfgErr, cfg
 	a.mu.Unlock()

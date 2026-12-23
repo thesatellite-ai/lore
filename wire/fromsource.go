@@ -61,7 +61,7 @@ func (a *App) prepareSource(ctx context.Context, e op.Entry, d op.Decoder) error
 	defer a.mu.Unlock()
 	a.extra = append(a.extra, attach.Store{Name: src.Name, URL: src.URL, Folder: src.Folder, Branch: src.Branch, ReadOnly: src.ReadOnly})
 	if a.st != nil { // already open (a long-lived `lore api`): reopen with the source
-		cerr := a.st.close()
+		cerr := a.letGoLocked(a.st) // setaside.go
 		a.st, a.opened, a.err = nil, false, nil
 		return cerr
 	}

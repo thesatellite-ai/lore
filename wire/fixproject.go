@@ -496,7 +496,7 @@ func (a *App) reopenState() error {
 	defer a.mu.Unlock()
 	var cerr error
 	if a.st != nil {
-		cerr = a.st.close()
+		cerr = a.st.close() // between steps: no write is under way that could hold it
 	}
 	a.st, a.opened, a.err = nil, false, nil
 	return cerr

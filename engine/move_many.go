@@ -72,7 +72,7 @@ func (e *Engine) MoveMany(ctx context.Context, refs []Ref, to store.Source, opt 
 		ctx = Staging(ctx)
 		defer Discard(ctx)
 	}
-	tombs := &stage{bySrc: map[store.Source]*stagedStore{}, written: map[store.Key]bool{}, created: map[store.Key]bool{}}
+	tombs := &stage{bySrc: map[store.Source]*stagedStore{}}
 	tctx := context.WithValue(ctx, moveTombsKey{}, tombs)
 	closeTombs := func() { Discard(context.WithValue(ctx, stageKey{}, tombs)) }
 	defer closeTombs()

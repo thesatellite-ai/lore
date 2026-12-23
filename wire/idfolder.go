@@ -272,7 +272,7 @@ func (a *App) attachExtra(target attach.Store) {
 	defer a.mu.Unlock()
 	a.extra = append(a.extra, target)
 	if a.st != nil {
-		_ = a.st.close() // reopened below with the new target; a close error has nothing left to lose
+		_ = a.letGoLocked(a.st) // setaside.go; reopened below with the new target; a close error has nothing left to lose
 		a.st, a.opened, a.err = nil, false, nil
 	} else if a.opened {
 		a.opened, a.err = false, nil
