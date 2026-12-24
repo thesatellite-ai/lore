@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -61,21 +62,24 @@ func notePeak(n int) {
 // order the replay decides commits, every file each commit changed with
 // its blob ids on both sides (a merge: the files whose merged version
 // neither parent had, git log -c), records started by commitMark.
-var replayLogArgs = []string{"log", "--reverse", "--topo-order", "-c", "--no-renames", "--raw", "--no-abbrev", "-z", "--format=" + "%x01%H%x00%P%x00%ae%x00"}
+var replayLogArgs = []string{"log", "--reverse", "--topo-order", "-c", "--no-renames", "--raw", "--no-abbrev", "-z", "--format=" + "%x01%H%x00%P%x00%ae%x00%ct%x00"}
 
 // parseReplayRecord is one commit of the replay log (the text after its
 // commitMark); ok is false for a record that is not one. Every string it
 // keeps is a copy, so the replay never holds the log text it came from.
 func parseReplayRecord(rec string) (replayCommit, bool) {
-	parts := strings.SplitN(rec, "\x00", 4)
-	if len(parts) < 4 {
+	parts := strings.SplitN(rec, "\x00", 5)
+	if len(parts) < 5 {
 		return replayCommit{}, false
 	}
 	c := replayCommit{id: strings.Clone(parts[0]), author: strings.ToLower(strings.Clone(parts[2]))}
+	if at, err := strconv.ParseInt(parts[3], 10, 64); err == nil {
+		c.at = at
+	}
 	for _, p := range strings.Fields(parts[1]) {
 		c.parents = append(c.parents, strings.Clone(p))
 	}
-	fields := strings.Split(strings.TrimLeft(parts[3], "\x00\n"), "\x00")
+	fields := strings.Split(strings.TrimLeft(parts[4], "\x00\n"), "\x00")
 	for i := 0; i+1 < len(fields); i += 2 {
 		// ":<modes…> <blobs…> <status>": one colon per parent, then
 		// parents+1 modes and parents+1 blobs (the last is the result)
@@ -114,6 +118,7 @@ func (b *Backend) fullReplay(ctx context.Context, head string) (*authority, erro
 	if err != nil {
 		return nil, err
 	}
+	a.goal, a.times = "", nil
 	return a, nil
 }
 

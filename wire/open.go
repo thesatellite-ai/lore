@@ -901,6 +901,7 @@ func newOpeners(reg *schema.Registry, origins map[string]string, who git.Option,
 		b, err := git.NewOpener(opts...)(ctx, u, oo)
 		if err == nil {
 			sayCloneIdentity(ctx, b, notice) // the clone got its git identity (storeidentity.go)
+			linkHomeRoster(oo.Home, b)       // rosterlookup.go: a client store opened alone has its org's roster too
 		}
 		return b, err
 	}

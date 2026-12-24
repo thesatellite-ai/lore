@@ -56,7 +56,8 @@ package git
 // dropped a parent's change.
 // A store with no org folder (a client store) is checked against the
 // roster of its org's store (SetRosterSource): the contractor wall and
-// the stated writer, with that roster as it is now.
+// the stated writer, with that roster as it is now, and what a person
+// committed after their last stint ended (authorityleft.go).
 //
 // Cost: one `git log` of the whole history and one `git cat-file
 // --batch` of every row version, once per clone; the result is kept in
@@ -455,6 +456,9 @@ type rosterState struct {
 	// orgless is set for a store with no org folder checked against its
 	// org's roster (SetRosterSource): no admin-only roster rules apply
 	orgless bool
+	// leftSince is, per person whose stints all ended, the unix time of
+	// the commit that ended the last one (noteLeft, authorityleft.go)
+	leftSince map[string]int64
 	// tables is docs' live rows by table, in path order (byTable); nil
 	// when docs changed since (setDoc, dropDoc). Why (bug hunt H-279,
 	// devco:D-1017): the checks of every commit ask byTable several
@@ -697,19 +701,13 @@ func (s *rosterState) isAdmin(actor string) bool {
 // left reports whether actor is marked left: status left, or stints on
 // the roster and none of them open.
 func (s *rosterState) left(actor string) bool {
-	for _, d := range s.byTable(schema.TableActors) {
-		if d.ID == actor && d.Status == schema.ActorStatusLeft {
+	for _, d := range s.actorIdx().byID[actor] {
+		if d.Status == schema.ActorStatusLeft {
 			return true
 		}
 	}
-	stints, open := 0, false
-	for _, d := range s.byTable(schema.TableActorPeriods) {
-		if d.ActorID == actor {
-			stints++
-			open = open || d.EndedOn == ""
-		}
-	}
-	return stints > 0 && !open
+	open, stints := s.periodIdx().open[actor]
+	return stints && !open
 }
 
 // stints counts actor's stints.
@@ -766,6 +764,7 @@ type replayCommit struct {
 	id      string
 	parents []string // its parents' commit ids (replayRangeAfter)
 	author  string
+	at      int64 // its committer time (unix seconds)
 	changes []fileChange
 	// merge marks a merge commit: changes are then only the files whose
 	// merged version neither parent had (git log -c)
@@ -798,6 +797,10 @@ type authority struct {
 	// commits after head goes on from them (replayOver)
 	accepted map[string]string
 	snap     *adminSet
+	// goal is the commit a replay under way ends at ("" = none), and times
+	// is leftCommitTimes up to it, nil until asked (commitTime)
+	goal  string
+	times map[string]int64
 	// orgFile is every change to an org file (lore-org.yaml) in the
 	// replay's order, merges included: the org file check of
 	// adapters/orgcfg judges them from here (OrgFileChanges) instead of
@@ -1214,7 +1217,8 @@ func (b *Backend) replayOverHeld(ctx context.Context, held *authority, head, org
 // file too, whose lists it appends to). The values themselves (row docs,
 // admin sets, holds) are never changed in place, so they are shared.
 func (a *authority) clone() *authority {
-	st := &rosterState{docs: maps.Clone(a.state.docs), stamps: make(map[string][]stampRec, len(a.state.stamps)), orgless: a.state.orgless}
+	st := &rosterState{docs: maps.Clone(a.state.docs), stamps: make(map[string][]stampRec, len(a.state.stamps)), orgless: a.state.orgless,
+		leftSince: maps.Clone(a.state.leftSince)}
 	for p, recs := range a.state.stamps {
 		st.stamps[p] = slices.Clip(recs) // an append copies instead of writing past a's end
 	}
@@ -1341,6 +1345,7 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 	if err := b.replayOver(ctx, a, commits); err != nil {
 		return nil, err
 	}
+	a.goal, a.times = "", nil
 	return a, nil
 }
 
@@ -1350,8 +1355,9 @@ func (b *Backend) newReplay(ctx context.Context, head string) (*authority, error
 	st := newRosterState()
 	orgHead := ""
 	if src := b.rosterSource(); src != nil {
-		// a store with no org folder: its org's roster, as it is now
-		base, h, serr := src(ctx)
+		// a store with no org folder: its org's roster, as it is now, by
+		// this lore's rules in a git hook too (the replay made here is saved)
+		base, h, serr := src(withoutHookRead(ctx))
 		if serr != nil {
 			return nil, serr
 		}
@@ -1359,7 +1365,7 @@ func (b *Backend) newReplay(ctx context.Context, head string) (*authority, error
 			st, orgHead = base.forOrgless(), h
 		}
 	}
-	return &authority{head: head, orgHead: orgHead, state: st, admins: map[string]*adminSet{}, held: map[string]HeldChange{}, trusted: map[string]string{}, refused: map[string]bool{}, credited: map[string]credit{},
+	return &authority{head: head, goal: head, orgHead: orgHead, state: st, admins: map[string]*adminSet{}, held: map[string]HeldChange{}, trusted: map[string]string{}, refused: map[string]bool{}, credited: map[string]credit{},
 		accepted: map[string]string{}, snap: st.adminSnapshot()}, nil
 }
 
@@ -1401,6 +1407,10 @@ var replayedCommits atomic.Int64
 // every row version it read at once (bug hunt H-279, devco:D-1017).
 func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replayCommit) error {
 	a.dropHeldIndex()
+	if a.goal == "" && len(commits) > 0 { // carried on: the range ends at the new head
+		a.goal = commits[len(commits)-1].id
+		defer func() { a.goal, a.times = "", nil }()
+	}
 	if len(commits) > replayChunkCommits {
 		paceReplayGC()
 	}
@@ -1446,6 +1456,7 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 		return err
 	}
 	st, accepted, snap := a.state, a.accepted, a.snap
+	now := b.clockNow().Unix()
 	for ci, c := range commits {
 		rosterMoved := false
 		actor := st.authorActor(c, docOf)
@@ -1463,9 +1474,18 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 			}
 		}
 		reason := ""
-		if len(own.changes) > 0 && !st.orgless && !c.snapshot {
+		switch {
+		case len(own.changes) == 0 || c.snapshot:
+		case st.orgless:
+			at, terr := b.commitTime(ctx, a, c, actor)
+			if terr != nil {
+				return terr
+			}
+			reason = st.orglessRefusal(c, actor, at)
+		default:
 			reason = st.refusal(own, docOf)
 		}
+		about := map[string]bool{} // the people whose roster rows c changes
 		for fi, f := range c.changes {
 			if path.Base(f.path) == orgFileName {
 				parent := ""
@@ -1482,6 +1502,9 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 					return err
 				}
 			}
+			if old, ok := st.docs[f.path]; ok && !st.orgless {
+				leftSubject(about, f.path, old)
+			}
 			reason := reason
 			credited := false
 			carried := m.carried[f.path]
@@ -1489,7 +1512,9 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 				reason = "" // each parent's version was judged where it was made
 			}
 			if reason == "" && !c.snapshot && !carried {
-				if reason, credited = st.fileRefusal(c, actor, f, docOf); reason == "" {
+				if d, ok := docOf(f.newBlob); ok && !zeroBlob(f.newBlob) && st.rowAfterLeft(actor, d, now) {
+					reason = leftRefusalOf(c)
+				} else if reason, credited = st.fileRefusal(c, actor, f, docOf); reason == "" {
 					reason = st.removalRefusal(c, actor, f, accepted[f.path], docOf)
 				}
 			}
@@ -1547,9 +1572,13 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 				st.stamp(f.path, d.HLC, stamper, d.content)
 				if t := tableOfPath(f.path); kept(t) && (!st.orgless || t == schema.TableProjects) {
 					st.setDoc(f.path, d)
+					if !st.orgless {
+						leftSubject(about, f.path, d)
+					}
 				}
 			}
 		}
+		st.noteLeft(c, about)
 		if rosterMoved {
 			snap = st.adminSnapshot()
 		}
@@ -1583,7 +1612,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 	// an invite counts only while it is pending
 	_, invited := s.pendingInvite(c.author)
 	if actor != "" && s.left(actor) && !(invited && s.takesUpInvite(c, actor, docOf)) {
-		return "written by " + c.author + " after they were marked as left"
+		return leftRefusalOf(c)
 	}
 	if why := s.addsPerson(c, actor, docOf); why != "" {
 		return why
@@ -2036,7 +2065,7 @@ func (s *rosterState) onTeamOf(actor, folder string) bool {
 }
 
 // forOrgless is a copy of s's roster for checking a store with no org
-// folder: roster rows only, no stamps, orgless set.
+// folder: roster rows and when people left only, no stamps, orgless set.
 func (s *rosterState) forOrgless() *rosterState {
 	out := newRosterState()
 	out.orgless = true
@@ -2045,6 +2074,7 @@ func (s *rosterState) forOrgless() *rosterState {
 			out.docs[p] = d
 		}
 	}
+	out.leftSince = maps.Clone(s.leftSince)
 	return out
 }
 
@@ -2065,17 +2095,7 @@ func (b *Backend) SetRosterSource(org *Backend) {
 		return
 	}
 	b.rosterAt = org.head
-	b.rosterFrom = func(ctx context.Context) (*rosterState, string, error) {
-		h, err := org.head(ctx)
-		if err != nil || h == "" {
-			return nil, "", err
-		}
-		a, err := org.authorityOf(ctx, h)
-		if err != nil || a == nil {
-			return nil, h, err
-		}
-		return a.state, h, nil
-	}
+	b.rosterFrom = func(ctx context.Context) (*rosterState, string, error) { return rosterOf(ctx, org) }
 }
 
 // rosterSource is the SetRosterSource function, nil when none.

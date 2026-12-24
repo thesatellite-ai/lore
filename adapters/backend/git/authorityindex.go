@@ -53,7 +53,8 @@ type actorIndex struct {
 type periodIndex struct {
 	anyAdmin    bool            // an open admin stint exists
 	admins      map[string]bool // actors with an open admin stint
-	contractors map[string]bool // actors with an open contractor stint
+	contractors map[string]bool // actors with an open contractor stint (or, in a store with no org folder, whose last one was)
+	open        map[string]bool // actors with any stint: whether one is open
 }
 
 // actorIdx is the actor index of s's roster, built on first use.
@@ -121,8 +122,10 @@ func (s *rosterState) periodIdx() *periodIndex {
 	if s.periods != nil {
 		return s.periods
 	}
-	x := &periodIndex{admins: map[string]bool{}, contractors: map[string]bool{}}
-	for _, d := range s.byTable(schema.TableActorPeriods) {
+	x := &periodIndex{admins: map[string]bool{}, contractors: map[string]bool{}, open: map[string]bool{}}
+	periods := s.byTable(schema.TableActorPeriods)
+	for _, d := range periods {
+		x.open[d.ActorID] = x.open[d.ActorID] || d.EndedOn == ""
 		if d.EndedOn != "" {
 			continue
 		}
@@ -133,6 +136,9 @@ func (s *rosterState) periodIdx() *periodIndex {
 		if d.Type == schema.PeriodTypeContractor {
 			x.contractors[d.ActorID] = true
 		}
+	}
+	if s.orgless {
+		lastStintContractors(periods, x.contractors)
 	}
 	s.periods = x
 	return x
