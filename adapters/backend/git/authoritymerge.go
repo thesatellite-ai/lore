@@ -138,7 +138,7 @@ func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow,
 	st := a.state
 	// whose every change is judged, an ordinary row's too: only for them
 	// can putting back an accepted version of one be refused
-	walled := actor != "" && (st.contractor(actor) || st.left(actor))
+	walled := actor != "" && (st.everContractor(actor) || st.left(actor))
 	var look []mergeFile
 	for _, f := range files {
 		t := tableOfPath(f.path)

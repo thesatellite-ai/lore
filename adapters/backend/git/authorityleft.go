@@ -17,8 +17,8 @@ package git
 //
 // A commit whose own dates say "before" is therefore judged by what it was
 // built on too, never by the dates its author gave it alone. The dates come
-// from one more `git log`, run only when a person who left wrote one of the
-// commits being decided.
+// from one more `git log`, run only when a person who left, or whose role
+// changed since (authorityrole.go), wrote one of the commits being decided.
 
 import (
 	"context"
@@ -33,10 +33,9 @@ import (
 )
 
 // orglessRefusal is refusal for a store with no org folder: the change was
-// committed after its author's last stint ended. commit is the time of the
-// commit (commitTime); "" = accepted.
-func (s *rosterState) orglessRefusal(c replayCommit, actor string, at int64) string {
-	if !s.leftBefore(actor, at) {
+// committed after its author's last stint ended; "" = accepted.
+func (s *rosterState) orglessRefusal(c replayCommit, actor string) string {
+	if !s.leftBefore(actor, c.made) {
 		return ""
 	}
 	return leftRefusalOf(c)
@@ -140,14 +139,15 @@ func leftSubject(ids map[string]bool, p string, docs ...rosterDoc) {
 
 // commitTime is the earliest unix time commit c by actor can have been made
 // at (see the file comment). The commits c is built on are read from git
-// only for a person who left whose commit is not already late by its own
-// committer date.
+// only for a person who left, or whose role changed, whose commit is not
+// already later than that by its own committer date.
 func (b *Backend) commitTime(ctx context.Context, a *authority, c replayCommit, actor string) (int64, error) {
-	if actor == "" || !a.state.left(actor) || a.state.leftBefore(actor, c.at) {
+	st := a.state
+	if actor == "" || (!(st.left(actor) && !st.leftBefore(actor, c.at)) && !st.roleChangedSince(actor, c.at)) {
 		return c.at, nil
 	}
 	if a.times == nil {
-		times, err := b.leftCommitTimes(ctx, a.state, a.goal)
+		times, err := b.leftCommitTimes(ctx, st, a.goal)
 		if err != nil {
 			return 0, err
 		}
@@ -157,14 +157,14 @@ func (b *Backend) commitTime(ctx context.Context, a *authority, c replayCommit, 
 }
 
 // leftCommitTimes is commitTime's answer for every commit up to tip by a
-// person who left: the latest of its author and committer dates and the
+// person who left or had more than one role: the latest of its author and committer dates and the
 // committer dates of all commits it is built on. A date ahead of this
 // machine's clock is a wrong clock, so it says nothing about the commits
 // built on it.
 func (b *Backend) leftCommitTimes(ctx context.Context, st *rosterState, tip string) (map[string]int64, error) {
 	now := b.clockNow().Unix()
 	built := map[string]int64{} // commit ─▶ the latest committer date of it and what it is built on
-	gone := map[string]bool{}   // author email ─▶ left
+	timed := map[string]bool{}  // author email ─▶ left, or had more than one role
 	out := map[string]int64{}
 	args := []string{"log", "--reverse", "--topo-order", "--format=%H %at %ct %ae%x00%P", tip, "--"}
 	err := b.git.stream(ctx, call{dir: b.work, args: args}, '\n', func(rec []byte) error {
@@ -183,12 +183,13 @@ func (b *Backend) leftCommitTimes(ctx context.Context, st *rosterState, tip stri
 			on = max(on, built[p])
 		}
 		email := strings.ToLower(f[3])
-		left, seen := gone[email]
+		asked, seen := timed[email]
 		if !seen {
-			left = st.left(st.actorOf(email))
-			gone[email] = left
+			actor := st.actorOf(email)
+			asked = st.left(actor) || len(st.roles[actor]) > 1
+			timed[email] = asked
 		}
-		if left {
+		if asked {
 			out[f[0]] = max(authored, committed, on)
 		}
 		if committed <= now {

@@ -56,8 +56,9 @@ package git
 // dropped a parent's change.
 // A store with no org folder (a client store) is checked against the
 // roster of its org's store (SetRosterSource): the contractor wall and
-// the stated writer, with that roster as it is now, and what a person
-// committed after their last stint ended (authorityleft.go).
+// the stated writer, with that roster as it is now and the role the author
+// had when they committed (authorityrole.go), and what a person committed
+// after their last stint ended (authorityleft.go).
 //
 // Cost: one `git log` of the whole history and one `git cat-file
 // --batch` of every row version, once per clone; the result is kept in
@@ -464,6 +465,9 @@ type rosterState struct {
 	// leftSince is, per person whose stints all ended, the unix time of
 	// the commit that ended the last one (noteLeft, authorityleft.go)
 	leftSince map[string]int64
+	// roles is, per person, the roles their stints gave them, oldest first
+	// (noteRoles, authorityrole.go)
+	roles map[string][]roleSpan
 	// tables is docs' live rows by table, in path order (byTable); nil
 	// when docs changed since (setDoc, dropDoc). Why (bug hunt H-279,
 	// devco:D-1017): the checks of every commit ask byTable several
@@ -831,7 +835,10 @@ type replayCommit struct {
 	parents []string // its parents' commit ids (replayRangeAfter)
 	author  string
 	at      int64 // its committer time (unix seconds)
-	changes []fileChange
+	// made is when it can have been made at the earliest, in a store with
+	// no org folder (commitTime), and now is the replay's clock
+	made, now int64
+	changes   []fileChange
 	// merge marks a merge commit: changes are then only the files whose
 	// merged version neither parent had (git log -c)
 	merge bool
@@ -1284,7 +1291,7 @@ func (b *Backend) replayOverHeld(ctx context.Context, held *authority, head, org
 // admin sets, holds) are never changed in place, so they are shared.
 func (a *authority) clone() *authority {
 	st := &rosterState{docs: maps.Clone(a.state.docs), stamps: make(map[string][]stampRec, len(a.state.stamps)), orgless: a.state.orgless,
-		leftSince: maps.Clone(a.state.leftSince)}
+		leftSince: maps.Clone(a.state.leftSince), roles: a.state.cloneRoles()}
 	for p, recs := range a.state.stamps {
 		st.stamps[p] = slices.Clip(recs) // an append copies instead of writing past a's end
 	}
@@ -1526,6 +1533,12 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 	for ci, c := range commits {
 		rosterMoved := false
 		actor := st.authorActor(c, docOf)
+		c.now, c.made = now, c.at
+		if st.orgless {
+			if c.made, err = b.commitTime(ctx, a, c, actor); err != nil {
+				return err
+			}
+		}
 		listed := len(c.changes) // the files the window reads; a merge's further ones are read by judgeMerge
 		var m mergeOwn
 		own := c
@@ -1543,11 +1556,7 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 		switch {
 		case len(own.changes) == 0 || c.snapshot:
 		case st.orgless:
-			at, terr := b.commitTime(ctx, a, c, actor)
-			if terr != nil {
-				return terr
-			}
-			reason = st.orglessRefusal(c, actor, at)
+			reason = st.orglessRefusal(c, actor)
 		default:
 			reason = st.refusal(own, docOf)
 		}
@@ -1648,6 +1657,7 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 				}
 			}
 		}
+		st.noteRoles(c, about)
 		st.noteLeft(c, about)
 		if rosterMoved {
 			snap = st.adminSnapshot()
@@ -1898,7 +1908,8 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 	if !ok {
 		return "", false // not a row: rowfs reports the file
 	}
-	if actor != "" && s.isAdmin(actor) {
+	role := s.roleIn(c, actor, d)
+	if role.Admin {
 		return "", false
 	}
 	if why := s.mergeRefusal(c, actor, f, d); why != "" {
@@ -1927,7 +1938,7 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 		}
 		credit = true // C35: read, with the author named as the writer
 	}
-	if actor == "" || !s.contractor(actor) {
+	if actor == "" || !role.Contractor {
 		return "", credit
 	}
 	switch tableOfPath(f.path) {
@@ -1967,7 +1978,7 @@ func (s *rosterState) removalRefusal(c replayCommit, actor string, f fileChange,
 	if !zeroBlob(f.newBlob) || (!s.orgless && !s.hasAdmin()) {
 		return ""
 	}
-	if actor != "" && (s.isAdmin(actor) || !s.contractor(actor)) {
+	if role := s.roleIn(c, actor, rosterDoc{}); actor != "" && (role.Admin || !role.Contractor) {
 		return "" // a member removes any ordinary row, as they may edit it
 	}
 	d, ok := docOf(acceptedBlob)
@@ -2139,7 +2150,8 @@ func (s *rosterState) onTeamOf(actor, folder string) bool {
 }
 
 // forOrgless is a copy of s's roster for checking a store with no org
-// folder: roster rows and when people left only, no stamps, orgless set.
+// folder: roster rows, people's roles and when they left only, no stamps,
+// orgless set.
 func (s *rosterState) forOrgless() *rosterState {
 	out := newRosterState()
 	out.orgless = true
@@ -2148,7 +2160,7 @@ func (s *rosterState) forOrgless() *rosterState {
 			out.docs[p] = d
 		}
 	}
-	out.leftSince = maps.Clone(s.leftSince)
+	out.leftSince, out.roles = maps.Clone(s.leftSince), s.cloneRoles()
 	return out
 }
 

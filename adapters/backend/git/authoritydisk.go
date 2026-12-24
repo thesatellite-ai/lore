@@ -88,7 +88,10 @@ type savedAuthority struct {
 	// LeftSince is rosterState.leftSince. A file saved before it existed is
 	// of other rules, so it is read by a git hook only
 	LeftSince map[string]int64
-	Docs      map[string]savedDoc
+	// Roles is rosterState.roles (absent in a file of earlier rules, as
+	// LeftSince)
+	Roles map[string][]roleSpan
+	Docs  map[string]savedDoc
 	// Stamps is the replay's own stamp lists (rosterState.stamps), shared
 	// with it, not copied; the file holds them, Admins, Accepted and
 	// Refused in savedParts after the header (writeAuthority)
@@ -150,7 +153,7 @@ type savedAdmins struct {
 // at 1M. TestAuthorityRulesArePinned pins the rule sources: an edit to
 // them fails it until this is bumped (or, for an edit that judges nothing
 // differently, the pin is renewed).
-const authorityRules = 7 // 2: an email several actors name is the live admin among them (devco:D-1165); 3: a merged actor is the one it was merged into, and a row in the trash counts no more (devco:D-1183); 4: what a merge commit changes itself is judged like a plain commit (devco:D-1184); 5: only a pending invite lets a person who left write, to take it up, and a removal is judged like an edit (devco:D-1186); 6: a store with no org folder holds what a person committed after they left, and the contractor wall outlasts the stint there (devco:D-1188); 7: a person who left comes back only by an invite made since, and not for what they wrote before it (devco:D-1187)
+const authorityRules = 8 // 2: an email several actors name is the live admin among them (devco:D-1165); 3: a merged actor is the one it was merged into, and a row in the trash counts no more (devco:D-1183); 4: what a merge commit changes itself is judged like a plain commit (devco:D-1184); 5: only a pending invite lets a person who left write, to take it up, and a removal is judged like an edit (devco:D-1186); 6: a store with no org folder holds what a person committed after they left, and the contractor wall outlasts the stint there (devco:D-1188); 7: a person who left comes back only by an invite made since, and not for what they wrote before it (devco:D-1187); 8: the commits of a store with no org folder are judged by the role their author had when they were made (devco:D-1189)
 
 // binaryStamp is the stamp a saved replay must carry to be used: the
 // rules it was judged by (savedAuthority.Binary keeps it, a name kept so
@@ -360,7 +363,7 @@ func (s savedAuthority) authority() *authority {
 		}
 	}
 	st := newRosterState()
-	st.orgless, st.leftSince = s.Orgless, s.LeftSince
+	st.orgless, st.leftSince, st.roles = s.Orgless, s.LeftSince, s.Roles
 	for p, d := range s.Docs {
 		d.Doc.content = d.Content
 		st.docs[p] = d.Doc
@@ -743,7 +746,7 @@ func (a *authority) saved(bin string) (savedAuthority, bool) {
 // Stamps, Admins, Accepted and Refused (writeAuthority writes them in
 // parts after it), with the index of each admin set in its Snaps.
 func (a *authority) savedHeader(bin string) (savedAuthority, map[*adminSet]int, bool) {
-	s := savedAuthority{Format: authorityFormat, Binary: bin, Head: a.head, OrgHead: a.orgHead, Orgless: a.state.orgless, LeftSince: a.state.leftSince,
+	s := savedAuthority{Format: authorityFormat, Binary: bin, Head: a.head, OrgHead: a.orgHead, Orgless: a.state.orgless, LeftSince: a.state.leftSince, Roles: a.state.roles,
 		Docs: make(map[string]savedDoc, len(a.state.docs)),
 		Held: a.held, Trusted: a.trusted, Credited: make(map[string]savedCredit, len(a.credited))}
 	for p, d := range a.state.docs {

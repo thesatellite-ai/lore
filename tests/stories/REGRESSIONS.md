@@ -10,7 +10,7 @@ Every new scenario or finding lands with its test and its row here in the same c
 
 | state | rows |
 |---|---|
-| fixed | 2511 |
+| fixed | 2512 |
 | open | 1 |
 | on-hold | 14 |
 | owner | 6 |
@@ -1497,6 +1497,7 @@ Every new scenario or finding lands with its test and its row here in the same c
 | devco:D-1186 | finding | bug hunt H-447: a store checks the removal of a row file like an edit of the row, and every commit after its author's stint ended the same way | fixed | TestCommitsAfterAStintEnds, TestOwnStintIsAnAdminsToOpen, TestInviteIsAnAdminsToWrite, TestRemovalIsJudgedLikeAnEdit, TestJourneyCommitsAfterAStintEnds | adapters/backend/git/authority.go: refusal reads pending invites only (takesUpInvite, takenUp); removalRefusal is the removal's own check, in plain and merge commits. authorityRules 5: each store's history is checked once after the upgrade. Break-verified |
 | devco:D-1187 | finding | bug hunt H-448: a person marked as left could not come back by a new invite (`setup apply --step join` answered E_REFUSED "you are marked as left"), though the docs say so and `member add` worked | fixed | TestJourneyRejoinByInvite, TestInviteAfterLeaving, TestDecideInvite, TestOffboardRevokesTheirPendingInvites, TestRejoinByInvite, TestRejoinDoesNotCarryWhatCameBefore | wire/leftgate.go lets the join of an invite already decided on through (profilestore.TakesUpInvite); offboard revokes the person's pending invites; an invite made before the day they left is refused by the join, setup check, resend and the replay (authorityRules 7), and a row stamped before the new stint stays held when a push folded it into the join's commit. Break-verified. The new journey filled the gate step journey-rest: its 17 unmeasured journeys are measured and TestJourneyLandRealShapeBudgetsA runs in journey-land |
 | devco:D-1188 | finding | bug hunt H-449: a client store (no org folder) is checked against its org's roster by every command, with the time each commit was made | fixed | TestClientStoreCommitsAfterAStintEnds, TestClientStoreCommitDates, TestClientStorePushAgrees, TestClientStoreWallOutlastsTheStint, TestLeftSinceOfASnapshot, TestRosterLookup, TestJourneyClientStoreAfterAStintEnds | adapters/backend/git/authorityleft.go: the org replay keeps the time of the commit that ended a person's last stint (leftSince), and a client store's commit is timed by its dates, its ancestors' and its rows' stamps. git SetRosterLookup and wire/rosterlookup.go give a client store opened alone its org's roster. authorityRules 6: each store's history is checked once after the upgrade. Break-verified |
+| devco:D-1189 | finding | bug hunt H-451: a client store (no org folder) checks each commit with the role its author had when it was made | fixed | TestClientStoreRoleAtCommitTime, TestClientStoreRoleClock, TestRoleHistory, TestJourneyClientStoreAfterARoleChange | adapters/backend/git/authorityrole.go: the org replay keeps when each person's role changed (roles), and a client store's commit is judged by the role at its time (the clock of D-1188). authorityRules 8: each store's history is checked once after the upgrade. Break-verified |
 
 ## lore-adoptfix
 
