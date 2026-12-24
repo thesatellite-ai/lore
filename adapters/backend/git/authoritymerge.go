@@ -138,11 +138,13 @@ func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow,
 	st := a.state
 	// whose every change is judged, an ordinary row's too: only for them
 	// can putting back an accepted version of one be refused
-	walled := actor != "" && (st.contractor(actor) || (st.left(actor) && !st.invited(c.author)))
+	walled := actor != "" && (st.contractor(actor) || st.left(actor))
 	var look []mergeFile
 	for _, f := range files {
 		t := tableOfPath(f.path)
-		if f.kept() < 0 || walled || !isRowFile(f.path) || crossFile(t) || pinnable(t) || t == schema.TablePolicies {
+		// and a row it leaves out, by someone who is not on the roster
+		dropped := actor == "" && zeroBlob(f.blob)
+		if f.kept() < 0 || walled || dropped || !isRowFile(f.path) || crossFile(t) || pinnable(t) || t == schema.TablePolicies {
 			look = append(look, f)
 		}
 	}

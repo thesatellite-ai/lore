@@ -723,14 +723,27 @@ func (s *rosterState) stints(actor string) int {
 	return n
 }
 
-// invited reports whether an invite for email exists.
-func (s *rosterState) invited(email string) bool {
-	for _, d := range s.byTable(schema.TableInvites) {
-		if email != "" && strings.EqualFold(d.Email, email) {
-			return true
+// takesUpInvite reports whether commit c, by actor who is marked as left
+// and whom a pending invite names, is them taking that invite up: it opens
+// a stint of their own (rows written since the join may be folded into the
+// same commit), or it changes only roster and membership rows, which
+// refusal judges one by one (an older lore joined in several commits).
+// Any other commit is one made after they left.
+func (s *rosterState) takesUpInvite(c replayCommit, actor string, docOf func(string) (rosterDoc, bool)) bool {
+	only := true
+	for _, f := range c.changes {
+		if !isRowFile(f.path) {
+			continue
 		}
+		t := tableOfPath(f.path)
+		if t == schema.TableActorPeriods && !zeroBlob(f.newBlob) {
+			if d, ok := docOf(f.newBlob); ok && d.ActorID == actor && d.EndedOn == "" && !d.deleted() {
+				return true
+			}
+		}
+		only = only && crossFile(t)
 	}
-	return false
+	return only
 }
 
 // tableOfPath is the table folder of a row file path ("org/actors/act_x.json" ─▶ "actors").
@@ -1476,7 +1489,9 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 				reason = "" // each parent's version was judged where it was made
 			}
 			if reason == "" && !c.snapshot && !carried {
-				reason, credited = st.fileRefusal(c, actor, f, docOf)
+				if reason, credited = st.fileRefusal(c, actor, f, docOf); reason == "" {
+					reason = st.removalRefusal(c, actor, f, accepted[f.path], docOf)
+				}
 			}
 			if reason == "" && !c.snapshot && !m.settled[f.path] {
 				reason = st.roleRefusal(c, actor, f, accepted[f.path], b.orgFolderName(), docOf)
@@ -1565,8 +1580,9 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 	if actor != "" && s.isAdmin(actor) {
 		return ""
 	}
-	invited := s.invited(c.author)
-	if actor != "" && s.left(actor) && !invited {
+	// an invite counts only while it is pending
+	_, invited := s.pendingInvite(c.author)
+	if actor != "" && s.left(actor) && !(invited && s.takesUpInvite(c, actor, docOf)) {
 		return "written by " + c.author + " after they were marked as left"
 	}
 	if why := s.addsPerson(c, actor, docOf); why != "" {
@@ -1617,7 +1633,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 			if !hasNext {
 				subject = old
 			}
-			if !hadOld || !strings.EqualFold(subject.Email, c.author) {
+			if !hadOld || !strings.EqualFold(subject.Email, c.author) || (hasNext && !takenUp(old, next)) {
 				return "changes an invite and " + c.author + " is not an admin"
 			}
 		case schema.TableProjectMembers, schema.TableTeams:
@@ -1629,6 +1645,15 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 		}
 	}
 	return ""
+}
+
+// takenUp reports whether next is the invite old as its invitee may leave
+// it: the same person, projects, roles and teams, its status as it was or
+// accepted. What an invite gives and whether it is open is an admin's.
+func takenUp(old, next rosterDoc) bool {
+	return strings.EqualFold(old.Email, next.Email) && slices.Equal(old.Projects, next.Projects) && slices.Equal(old.Roles, next.Roles) &&
+		slices.Equal(old.Teams, next.Teams) && (next.Status == old.Status || next.Status == schema.InviteStatusAccepted) &&
+		(next.deleted() || !old.deleted())
 }
 
 // addsPerson names what commit c does when it puts a new person on the
@@ -1764,7 +1789,7 @@ func (s *rosterState) authorActor(c replayCommit, docOf func(string) (rosterDoc,
 // else, committed by a member (C35).
 func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, docOf func(string) (rosterDoc, bool)) (reason string, credit bool) {
 	if zeroBlob(f.newBlob) || (!s.orgless && !s.hasAdmin()) {
-		return "", false // a removed file (rowfs reports a missing row), or no org yet
+		return "", false // a removed file (removalRefusal), or no org yet
 	}
 	d, ok := docOf(f.newBlob)
 	if !ok {
@@ -1826,6 +1851,42 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 		return "", credit
 	}
 	return "written by " + c.author + ", a contractor in this org, outside their projects' folders", false
+}
+
+// removalRefusal is why the removal of row file f by commit c is held back
+// ("" = it is read): who may not change a row may not take its file away.
+// The author is not on the roster and the row's writer is, or the author is
+// a contractor outside their projects' folders (their own roster and
+// membership rows are refusal's). acceptedBlob is the version the replay
+// accepted last ("" none). The file of a deleted row is anyone's to clear
+// away: nobody reads it.
+func (s *rosterState) removalRefusal(c replayCommit, actor string, f fileChange, acceptedBlob string, docOf func(string) (rosterDoc, bool)) string {
+	if !zeroBlob(f.newBlob) || (!s.orgless && !s.hasAdmin()) {
+		return ""
+	}
+	if actor != "" && (s.isAdmin(actor) || !s.contractor(actor)) {
+		return "" // a member removes any ordinary row, as they may edit it
+	}
+	d, ok := docOf(acceptedBlob)
+	if !ok {
+		d, ok = docOf(f.oldBlob)
+	}
+	if !ok || d.deleted() {
+		return ""
+	}
+	if actor == "" {
+		if !s.known(d.UpdatedBy) {
+			return "" // neither side is on the roster: nothing to compare
+		}
+		return "removes a row of " + s.name(d.UpdatedBy) + " and " + c.author + " is not on the roster"
+	}
+	if crossFile(tableOfPath(f.path)) && !s.orgless {
+		return "" // refusal already allowed it
+	}
+	if folder, _, ok := rowPlace(f.path); ok && s.folderHoldsProjectOf(folder, actor) {
+		return ""
+	}
+	return "removed by " + c.author + ", a contractor in this org, outside their projects' folders"
 }
 
 // mergeRefusal is why a non-admin's version d of an actors row may not be

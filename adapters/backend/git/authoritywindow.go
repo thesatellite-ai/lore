@@ -57,8 +57,9 @@ func (w *replayWindow) docOf(sha string) (rosterDoc, bool) {
 
 // reach makes sure the versions change fi of commit ci needs are read:
 // when it is past the window, the next window starts there. A window
-// reads each file's new version and, for a pinnable table, the version it
-// replaced and the one the replay accepted last (roleRefusal). The
+// reads each file's new version and, for a pinnable table or a removed
+// file, the version it replaced and the one the replay accepted last
+// (roleRefusal, removalRefusal). The
 // accepted version is read when the window starts: a file of the window
 // that changes it later names the new one itself, so it is read as well.
 func (w *replayWindow) reach(ctx context.Context, ci, fi int) error {
@@ -92,8 +93,8 @@ scan:
 			}
 			files++
 			want(ch.newBlob)
-			if pinnable(tableOfPath(ch.path)) {
-				// the role rule judges the version a commit replaced
+			if pinnable(tableOfPath(ch.path)) || zeroBlob(ch.newBlob) {
+				// a removal is judged by the row it takes away, and the role rule judges the version a commit replaced
 				// (devco D-851): an incremental replay has not read it
 				want(ch.oldBlob)
 				want(w.accepted[ch.path])
