@@ -141,22 +141,31 @@ func zeroBlob(sha string) bool { return strings.Trim(sha, "0") == "" }
 
 // rosterDoc is the part of a roster row file the check reads.
 type rosterDoc struct {
-	ID        string          `json:"id"`
-	Deleted   json.RawMessage `json:"_deleted,omitempty"`
-	ActorID   string          `json:"actor_id"`
-	Type      string          `json:"type"`
-	OrgRole   string          `json:"org_role"`
-	StartedOn string          `json:"started_on"`
-	EndedOn   string          `json:"ended_on"`
-	Status    string          `json:"status"`
-	StableKey string          `json:"stable_key"`
+	ID      string          `json:"id"`
+	Deleted json.RawMessage `json:"_deleted,omitempty"`
+	// DeletedAt is set while the row is in the trash (lore delete, a stint
+	// `lore actor merge` folded): it counts no more than a tombstone
+	// (devco:D-1183), until a restore clears it.
+	DeletedAt string `json:"deleted_at"`
+	ActorID   string `json:"actor_id"`
+	Type      string `json:"type"`
+	OrgRole   string `json:"org_role"`
+	StartedOn string `json:"started_on"`
+	EndedOn   string `json:"ended_on"`
+	Status    string `json:"status"`
+	StableKey string `json:"stable_key"`
 	// KeyAliases is an actor's earlier keys after an email change: a
 	// person still known on a machine by an earlier email is the same
 	// admin or team member (devco:D-1087).
 	KeyAliases aliasList `json:"key_aliases"`
-	Owner      string    `json:"owner_actor_id"`
-	ValueNorm  string    `json:"value_norm"`
-	Email      string    `json:"email"`
+	// MergedInto is the actor an admin merged this one into (`lore actor
+	// merge`): who its email is from then on (devco:D-1183). A replay
+	// saved before the field existed is of other rules (authorityRules);
+	// only a git hook still reads one, with the verdicts it had.
+	MergedInto string `json:"merged_into"`
+	Owner      string `json:"owner_actor_id"`
+	ValueNorm  string `json:"value_norm"`
+	Email      string `json:"email"`
 	// the row-author check (R-4) and the contractor wall (R-15)
 	DisplayName string `json:"display_name"`
 	UpdatedBy   string `json:"updated_by"`
@@ -390,15 +399,18 @@ func appendCompact(dst, v []byte) []byte {
 	return buf.Bytes()
 }
 
-// deleted reports a tombstone.
+// deleted reports a tombstone or a row in the trash.
 func (d rosterDoc) deleted() bool {
+	if d.DeletedAt != "" {
+		return true
+	}
 	s := strings.TrimSpace(string(d.Deleted))
 	return s != "" && s != "null" && s != "false"
 }
 
 // stintFields are a stint's fields only an admin may change.
 func (d rosterDoc) stintFields() [6]string {
-	return [6]string{d.ActorID, d.Type, d.OrgRole, d.StartedOn, d.EndedOn, string(d.Deleted)}
+	return [6]string{d.ActorID, d.Type, d.OrgRole, d.StartedOn, d.EndedOn, strconv.FormatBool(d.deleted())}
 }
 
 // rosterTables are the tables whose rows the replay keeps.
@@ -527,7 +539,7 @@ func (s *rosterState) stampKnown(p, hlc string) bool {
 func (s *rosterState) stampBy(p, hlc, claimed string, content contentSum) bool {
 	sum := stampSum(hlc)
 	for _, r := range s.stamps[p] {
-		if r.HLC == sum && r.Actor != "" && content != (contentSum{}) && r.Content == content && (r.Actor == claimed || s.owns(r.Actor, claimed)) {
+		if r.HLC == sum && r.Actor != "" && content != (contentSum{}) && r.Content == content && (r.Actor == claimed || s.mergedEnd(r.Actor) == s.mergedEnd(claimed) || s.owns(r.Actor, claimed)) {
 			return true
 		}
 	}
@@ -630,6 +642,11 @@ func (s *rosterState) hasAdmin() bool {
 // be pushed from their machine. Preferring the live admin grants no one
 // more: each candidate's claim to the email was accepted by the roster,
 // and a left actor has no open stint, so it is never an admin here.
+//
+// An actor merged into another is that other one (mergedInto,
+// devco:D-1183): a machine of the admin that still signs with the merged
+// duplicate's email was judged as the left duplicate, and every member
+// held what it wrote.
 func (s *rosterState) actorOf(email string) string {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
@@ -639,7 +656,7 @@ func (s *rosterState) actorOf(email string) string {
 	var cands []string // stable key or an earlier one (devco:D-1087), then contacts
 	for _, ids := range [][]string{x.byEmail[email], x.byContact[email]} {
 		for _, id := range ids {
-			if !slices.Contains(cands, id) {
+			if id = s.mergedInto(id); !slices.Contains(cands, id) {
 				cands = append(cands, id)
 			}
 		}
@@ -663,6 +680,27 @@ func (s *rosterState) actorOf(email string) string {
 		return live
 	}
 	return cands[0]
+}
+
+// mergedEnd is the actor that stays of actor's merges (`lore actor
+// merge`; the end of the merged_into chain), actor itself when it was not
+// merged. Only an admin's merge is on the trusted roster (mergeRefusal).
+func (s *rosterState) mergedEnd(actor string) string {
+	if to, ok := s.actorIdx().merged[actor]; ok {
+		return to
+	}
+	return actor
+}
+
+// mergedInto is mergedEnd, except that an actor whose open admin stint the
+// merge left behind stays itself (a contact's merge rewrites no row): a
+// merge never takes from its person what the roster still gives them.
+func (s *rosterState) mergedInto(actor string) string {
+	to := s.mergedEnd(actor)
+	if to != actor && s.isAdmin(actor) && !s.isAdmin(to) {
+		return actor
+	}
+	return to
 }
 
 // isAdmin reports whether actor has an open admin stint.
@@ -830,7 +868,7 @@ func (s *rosterState) adminSnapshot() *adminSet {
 		}
 	}
 	for _, d := range s.byTable(schema.TableActors) {
-		if !admin[d.ID] {
+		if !admin[d.ID] && !admin[s.mergedEnd(d.ID)] { // a duplicate merged into an admin is that admin (devco:D-1183)
 			continue
 		}
 		for _, e := range d.humanEmails() { // an earlier email too (devco:D-1087)
@@ -838,7 +876,7 @@ func (s *rosterState) adminSnapshot() *adminSet {
 		}
 	}
 	for _, d := range s.byTable(schema.TableActorContacts) {
-		if admin[d.ActorID] && d.ValueNorm != "" {
+		if (admin[d.ActorID] || admin[s.mergedEnd(d.ActorID)]) && d.ValueNorm != "" {
 			out.emails[strings.ToLower(d.ValueNorm)] = true
 		}
 	}
@@ -1680,7 +1718,7 @@ func (s *rosterState) membershipRefusal(author, actor, table string, old rosterD
 // their actors.
 func sameTeam(a, b rosterDoc) bool {
 	return a.Handle == b.Handle && a.ProjectID == b.ProjectID && a.DisplayName == b.DisplayName &&
-		string(a.Active) == string(b.Active) && a.LeftAt == b.LeftAt && string(a.Deleted) == string(b.Deleted)
+		string(a.Active) == string(b.Active) && a.LeftAt == b.LeftAt && a.deleted() == b.deleted()
 }
 
 // authorActor is the actor of commit c's author: by the roster before
@@ -1719,6 +1757,9 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 	}
 	if actor != "" && s.isAdmin(actor) {
 		return "", false
+	}
+	if why := s.mergeRefusal(c, actor, f, d); why != "" {
+		return why, false
 	}
 	claimed := []string{d.UpdatedBy}
 	if zeroBlob(f.oldBlob) {
@@ -1772,6 +1813,22 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 	return "written by " + c.author + ", a contractor in this org, outside their projects' folders", false
 }
 
+// mergeRefusal is why a non-admin's version d of an actors row may not be
+// read: it merges the row into an actor that is not one of the author's
+// own. Why (devco:D-1183): a merged actor's email is judged as the actor
+// it was merged into, so without this a member who wrote an admin's id
+// into merged_into of their own row would be that admin for every reader.
+// Judged per file, so a merge commit's own version is checked too.
+func (s *rosterState) mergeRefusal(c replayCommit, actor string, f fileChange, d rosterDoc) string {
+	if s.orgless || tableOfPath(f.path) != schema.TableActors || d.MergedInto == "" || d.MergedInto == s.docs[f.path].MergedInto {
+		return ""
+	}
+	if slices.Contains(s.authorIDs(c, actor), d.MergedInto) {
+		return ""
+	}
+	return "merges an actor into another person's and " + c.author + " is not an admin"
+}
+
 // pinnable reports whether table's rows can be company pinned (a must
 // rule, a critical/high hotfix: profilestore.CompanyPinned).
 func pinnable(table string) bool {
@@ -1823,7 +1880,7 @@ func (s *rosterState) roleRefusal(c replayCommit, actor string, f fileChange, ac
 	if zeroBlob(f.newBlob) {
 		hasNext = false
 	}
-	if hasNext && next.UpdatedBy != "" && s.isAdmin(next.UpdatedBy) && s.stampBy(f.path, next.HLC, next.UpdatedBy, next.content) {
+	if hasNext && next.UpdatedBy != "" && s.isAdmin(s.mergedInto(next.UpdatedBy)) && s.stampBy(f.path, next.HLC, next.UpdatedBy, next.content) {
 		return "" // an admin's accepted version, carried as it was
 	}
 	who := c.author + " is not an admin"
@@ -2038,7 +2095,8 @@ func (s *rosterState) owns(actor, agent string) bool {
 // e-mail. Why: one person can stand on the roster under two rows (an
 // identity contact an admin added, a copy made under another identity),
 // and a row their agent wrote names whichever one the agent was
-// registered to; judging the author by the first row the e-mail matched
+// registered to (an actor merged into one of them included, devco:D-1183:
+// rows keep the merged id in their history stamps); judging the author by the first row the e-mail matched
 // called that person's own agent a forgery once `lore store compact
 // --agent-commits` signed its commits with the e-mail. nil when actor is
 // "" (the author is not on the roster).
@@ -2056,6 +2114,13 @@ func (s *rosterState) authorIDs(c replayCommit, actor string) []string {
 		for _, id := range ids {
 			if !slices.Contains(out, id) {
 				out = append(out, id)
+			}
+		}
+	}
+	for _, id := range slices.Clone(out) {
+		for _, from := range x.mergedFrom[id] {
+			if !slices.Contains(out, from) {
+				out = append(out, from)
 			}
 		}
 	}

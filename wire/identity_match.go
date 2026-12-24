@@ -187,17 +187,17 @@ func (st *state) canonicalActor(ctx context.Context, notice func(string)) error 
 		st.actor, st.who.Aliases = moved.id, moved.aliases
 		return nil
 	}
-	if len(in.contacts) == 0 {
-		return nil
-	}
 	key, ok := identmatch.KeyOf(st.who.StableKey, in.types)
-	if !ok {
-		return nil
+	if len(in.contacts) == 0 || !ok {
+		return st.followMerge(ctx)
 	}
 	res := in.resolve(key)
 	if len(res.Ambiguous) > 0 && notice != nil {
 		notice("identity contact " + key.String() + " is held by " + in.displays(res.Ambiguous) +
 			"; writing as " + st.actor.String() + " (lore doctor names the fix)")
+	}
+	if len(res.Ambiguous) == 0 && !res.Matched() {
+		return st.followMerge(ctx)
 	}
 	if !res.Matched() || res.Actor == st.actor {
 		return nil
@@ -206,6 +206,43 @@ func (st *state) canonicalActor(ctx context.Context, notice func(string)) error 
 		return err
 	}
 	st.actor = res.Actor
+	return nil
+}
+
+// followMerge makes the caller write as the actor an admin merged theirs
+// into (`lore actor merge`), when no contact of theirs says so already: a
+// non-client store's row of the caller is marked gone and names it. Why
+// (devco:D-1183): the machine still signs in with the merged duplicate's
+// email, and was refused as a person who left the org.
+func (st *state) followMerge(ctx context.Context) error {
+	var merged []identmatch.Actor
+	for _, src := range st.eng.Stores() {
+		if src == store.SourceMachine || st.eng.IsClient(src) {
+			continue
+		}
+		rows, err := st.eng.List(ctx, src, schema.TableActors)
+		if err != nil {
+			continue // an unreadable store: the store checks report it
+		}
+		for _, r := range rows {
+			if r.Deleted || !rosterGone(fieldText(r, schema.FieldActorStatus)) {
+				continue
+			}
+			id, ierr := ids.As[ids.Actor](r.ID)
+			into, merr := ids.Parse[ids.Actor](fieldText(r, actorFieldMergedInto))
+			if ierr == nil && merr == nil {
+				merged = append(merged, identmatch.Actor{ID: id, MergedInto: into})
+			}
+		}
+	}
+	to := identmatch.Follow(st.actor, merged)
+	if to == st.actor {
+		return nil
+	}
+	if err := st.eng.RebindActor(to); err != nil {
+		return err
+	}
+	st.actor = to
 	return nil
 }
 

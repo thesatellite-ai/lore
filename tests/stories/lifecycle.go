@@ -282,6 +282,15 @@ var lcSteps = map[string]lcStep{
 		Apply: func(m *lcModel) {},
 		Run:   func(w *lcWorld) { w.agentResign() },
 	},
+	// devco:D-1183 (H-444): the admin's second actor, marked left and
+	// merged into the first; what is signed with its address afterwards is
+	// the admin's on every machine
+	"mergedup": {
+		Name: "mergedup", Doc: "Alice adds a second actor for her home address, takes it off the roster (no contact row, as older rosters have it) and merges it into her own; a memory committed under the home address afterwards is read by Alice and Bob, nothing is held back",
+		Ready: func(m lcModel) bool { return m.joined && !m.done["mergedup"] },
+		Apply: func(m *lcModel) {},
+		Run:   func(w *lcWorld) { w.mergeDup() },
+	},
 	// devco:D-1164 (H-425): a git-ignored tool file in one clone only, a
 	// tracked one, and no context.targets row: every clone must render the
 	// committed .lore/LORE.md the same (check: Bob's render changes nothing)
@@ -443,6 +452,9 @@ var lcNamed = []struct{ Name, Order string }{
 	// older lore (agent-signed commits), re-signed by the admin's
 	// agent-commits clean-up: lore fix / render held them back as forged
 	{"h378-agent-rows-resign", "init,link,rows,join,agentold,agentresign,sync"},
+	// devco:D-1183 (H-444): the admin merges her left duplicate actor, then
+	// something is committed under the duplicate's address
+	{"h444-admin-merges-duplicate", "init,link,rows,join,mergedup,rows2,sync"},
 	// devco:D-1090 (H-355, owner decision 17): every settings kind written
 	// with no --to in a linked repo lands in the linked folder and reads
 	// back from there: with no lore data of its own, and after lore init
@@ -1429,6 +1441,62 @@ func (w *lcWorld) agentOld() {
 	w.st.agentRows = []string{note}
 	w.lore("sync")
 	bob.LoreIn(app, "sync")
+}
+
+// lcMergedNote is the memory the mergedup step commits by hand.
+const lcMergedNote = "the h444 note was signed with the merged address"
+
+// mergeDup makes, removes and merges Alice's second actor, then commits a
+// memory signed with that actor's address straight to the store
+// (devco:D-1183): both machines read it and hold nothing back.
+func (w *lcWorld) mergeDup() {
+	t := w.t()
+	const home = "alice@home.example"
+	bob, app := w.st.bob, w.st.bobApp
+	w.lore("member", "add", "--email", home, "--name", lcAlice.Name, "--handle", "alicehome", "--yes").OK(t)
+	w.lore("sync").OK(t)
+	w.sync(t, bob, app)
+	w.lore("member", "remove", "--who", home, "--yes").OK(t)
+	w.lore("sync").OK(t)
+	dir := filepath.Join(t.TempDir(), "mergedup")
+	lcGit(t, filepath.Dir(dir), nil, "clone", "-q", w.store.Dir, dir)
+	idOf := func(email string) string {
+		return strings.TrimSuffix(filepath.Base(lcGit(t, dir, nil, "grep", "-l", `"stable_key": *"human:`+email, "HEAD", "--", "org/actors")), ".json")
+	}
+	keep, dup := idOf(lcAlice.Email), idOf(home)
+	// a roster from before contacts: the duplicate has no contact row, so
+	// only merged_into says whose address it is
+	lcGit(t, dir, nil, "rm", "-q", strings.TrimPrefix(lcGit(t, dir, nil, "grep", "-l", dup, "HEAD", "--", "org/actor_contacts"), "HEAD:"))
+	lcGit(t, dir, []string{"GIT_AUTHOR_NAME=" + lcAlice.Name, "GIT_AUTHOR_EMAIL=" + lcAlice.Email, "GIT_COMMITTER_NAME=" + lcAlice.Name, "GIT_COMMITTER_EMAIL=" + lcAlice.Email},
+		"commit", "-q", "--no-verify", "-m", "no contact row")
+	lcGit(t, dir, nil, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/main")
+	w.lore("sync").OK(t)
+	w.lore("actor", "merge", "--from", dup, "--into", keep, "--store", lcOrg+"/org", "--yes").OK(t)
+	w.lore("sync").OK(t)
+	lcGit(t, dir, nil, "pull", "-q")
+	m := lcProjectID.FindStringSubmatch(lcGit(t, dir, nil, "grep", "-h", "project_id", "HEAD", "--", "demo-app/memories"))
+	if m == nil {
+		t.Fatalf("%v: no memory of demo-app names its project", w.order)
+	}
+	note := lcNaturalID("mem", "lc-h444-note")
+	const at = "2026-01-05T10:00:00.000000000Z"
+	writeFile(t, filepath.Join(dir, "demo-app", "memories", note+".json"), `{"_hlc":"2026-01-05T10:00:00.000Z/0001/`+dup+`","_table":"memories","_v":2,"body":"`+lcMergedNote+`","created_at":"`+at+
+		`","created_by":"`+dup+`","created_by_actor_id":"`+dup+`","id":"`+note+`","project_id":"`+m[1]+`","updated_at":"`+at+`","updated_by":"`+dup+`"}`+"\n")
+	lcGit(t, dir, nil, "add", "-A")
+	lcGit(t, dir, []string{"GIT_AUTHOR_NAME=" + lcAlice.Name, "GIT_AUTHOR_EMAIL=" + home, "GIT_COMMITTER_NAME=" + lcAlice.Name, "GIT_COMMITTER_EMAIL=" + home},
+		"commit", "-q", "--no-verify", "-m", "a note from home")
+	lcGit(t, dir, nil, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/main")
+	for _, who := range []struct {
+		m *journeys.Machine
+		c *teamharness.Clone
+	}{{w.alice, w.app}, {bob, app}} {
+		if r := who.m.LoreIn(who.c, "sync"); r.Code != 0 || strings.Contains(r.Out(), "held") || strings.Contains(r.Out(), "marked as left") {
+			w.fail(t, "lore sync after the admin merged her duplicate actor holds changes back", r)
+		}
+		if r := who.m.LoreIn(who.c, "memory", "show", "--id", note); r.Code != 0 || !strings.Contains(r.Out(), lcMergedNote) {
+			w.fail(t, "a memory signed with the merged address is not read", r)
+		}
+	}
 }
 
 // agentResign runs the admin's agent-commits clean-up on a history that
