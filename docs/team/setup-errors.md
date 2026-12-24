@@ -125,7 +125,7 @@ ERROR: [E_INVITE_INVALID] this is not a lore invite; copy the whole line startin
 
 ### `E_INVITE_REVOKED` (exit 23)
 
-**Cause:** an admin revoked the invite.
+**Cause:** an admin revoked the invite, or removed the person it names, or it was made before that person left the org.
 
 ```console
 $ lore team invite resend --ref mira@agency.example

@@ -540,6 +540,7 @@ What it does:
 - lists every open task where the person is an assignee or the lead (a task they only hold a claim on is not listed yet), with a `reassign:` line for each. **No task is changed:** reassign them yourself;
 - marks every agent the person owns as inactive;
 - takes the person off every team that lists them (the preview names them: `teams      @web: taken off`);
+- revokes an invite still pending for one of their addresses (the preview names it: `invite     inv_…: revoked`), so only one an admin makes afterwards brings them back;
 - sets the status to `left`, or `archived` with `--archive`.
 
 On a terminal, lore asks before writing. Without a terminal (a script, an agent), it answers `E_NEEDS_CONFIRM` with the preview; rerun with `--yes` to apply. With `--json` and no `--yes`, the preview is in the error's message.

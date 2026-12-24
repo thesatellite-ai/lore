@@ -95,12 +95,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/logic/actorsource"
 	"github.com/thesatellite-ai/lore/logic/teamprofile"
 	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/model/hlc"
 	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/model/row"
 	"github.com/thesatellite-ai/lore/model/value"
@@ -186,6 +188,9 @@ type rosterDoc struct {
 	Handle   string          `json:"handle"`
 	Active   json.RawMessage `json:"active,omitempty"`
 	LeftAt   string          `json:"left_at"`
+	// CreatedAt tells an invite made before its person left from one made
+	// since (devco:D-1187)
+	CreatedAt string `json:"created_at"`
 	// content is the row's content key (contentKey), not a file field:
 	// the stamp carry is accepted only for content the stated writer
 	// committed (devco D-329)
@@ -550,9 +555,10 @@ func (s *rosterState) leads(actor, project string) bool {
 	return false
 }
 
-// pendingInvite is the pending invite for email, if any.
+// pendingInvite is the newest pending invite for email, if any (ids sort
+// by time): an older one never hides the invite an admin made since.
 func (s *rosterState) pendingInvite(email string) (rosterDoc, bool) {
-	for _, d := range s.byTable(schema.TableInvites) {
+	for _, d := range slices.Backward(s.byTable(schema.TableInvites)) {
 		if email != "" && strings.EqualFold(d.Email, email) && d.Status == schema.InviteStatusPending {
 			return d, true
 		}
@@ -708,6 +714,66 @@ func (s *rosterState) left(actor string) bool {
 	}
 	open, stints := s.periodIdx().open[actor]
 	return stints && !open
+}
+
+// leftDay is the day actor, who is marked left, left: left_at, else the
+// end of their last stint; "" when the roster does not say.
+func (s *rosterState) leftDay(actor string) string {
+	for _, d := range s.byTable(schema.TableActors) {
+		if d.ID == actor && d.LeftAt != "" {
+			return dayOf(d.LeftAt)
+		}
+	}
+	last := ""
+	for _, d := range s.byTable(schema.TableActorPeriods) {
+		if d.ActorID == actor {
+			last = max(last, dayOf(d.EndedOn))
+		}
+	}
+	return last
+}
+
+// dayOf is the calendar day of a stored day or time (YYYY-MM-DD…, UTC).
+func dayOf(at string) string {
+	return at[:min(len(at), len(time.DateOnly))]
+}
+
+// rejoinStamp is the _hlc of the stint commit c opens for actor, who is
+// marked as left and takes up an invite with it; zero for any other
+// commit. Why (devco:D-1187): a push folds one author's waiting commits,
+// so what they wrote while they were left can arrive in the commit that
+// brings them back; a row stamped before the stint is such a write.
+func (s *rosterState) rejoinStamp(c replayCommit, actor string, docOf func(string) (rosterDoc, bool)) hlc.HLC {
+	if s.orgless || actor == "" {
+		return hlc.HLC{}
+	}
+	for _, f := range c.changes {
+		if !isRowFile(f.path) || tableOfPath(f.path) != schema.TableActorPeriods || zeroBlob(f.newBlob) {
+			continue
+		}
+		if d, ok := docOf(f.newBlob); ok && d.ActorID == actor && d.EndedOn == "" && !d.deleted() {
+			// the roster is read only for a commit that opens a stint
+			if at, err := hlc.Parse(d.HLC); err == nil && s.hasAdmin() && !s.isAdmin(actor) && s.left(actor) {
+				return at
+			}
+		}
+	}
+	return hlc.HLC{}
+}
+
+// writtenBefore reports whether file f of commit c is an ordinary row its
+// author wrote before at (rejoinStamp). A version accepted before keeps
+// its stamp and is not such a write.
+func (s *rosterState) writtenBefore(f fileChange, at hlc.HLC, docOf func(string) (rosterDoc, bool)) bool {
+	if at.IsZero() || zeroBlob(f.newBlob) || crossFile(tableOfPath(f.path)) {
+		return false
+	}
+	d, ok := docOf(f.newBlob)
+	if !ok || s.stampBy(f.path, d.HLC, d.UpdatedBy, d.content) {
+		return false
+	}
+	h, err := hlc.Parse(d.HLC)
+	return err == nil && (h.Wall.Before(at.Wall) || (h.Wall.Equal(at.Wall) && h.Counter < at.Counter))
 }
 
 // stints counts actor's stints.
@@ -1486,6 +1552,7 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 			reason = st.refusal(own, docOf)
 		}
 		about := map[string]bool{} // the people whose roster rows c changes
+		rejoined := st.rejoinStamp(own, actor, docOf)
 		for fi, f := range c.changes {
 			if path.Base(f.path) == orgFileName {
 				parent := ""
@@ -1516,6 +1583,9 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 					reason = leftRefusalOf(c)
 				} else if reason, credited = st.fileRefusal(c, actor, f, docOf); reason == "" {
 					reason = st.removalRefusal(c, actor, f, accepted[f.path], docOf)
+				}
+				if reason == "" && st.writtenBefore(f, rejoined, docOf) {
+					reason = leftRefusalOf(c)
 				}
 			}
 			if reason == "" && !c.snapshot && !m.settled[f.path] {
@@ -1609,8 +1679,12 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 	if actor != "" && s.isAdmin(actor) {
 		return ""
 	}
-	// an invite counts only while it is pending
-	_, invited := s.pendingInvite(c.author)
+	// an invite counts only while it is pending, and brings someone back
+	// only when it was made since they left
+	inv, invited := s.pendingInvite(c.author)
+	if made := dayOf(inv.CreatedAt); invited && made != "" && actor != "" && s.left(actor) && made < s.leftDay(actor) {
+		invited = false
+	}
 	if actor != "" && s.left(actor) && !(invited && s.takesUpInvite(c, actor, docOf)) {
 		return leftRefusalOf(c)
 	}
@@ -1681,7 +1755,7 @@ func (s *rosterState) refusal(c replayCommit, docOf func(string) (rosterDoc, boo
 // accepted. What an invite gives and whether it is open is an admin's.
 func takenUp(old, next rosterDoc) bool {
 	return strings.EqualFold(old.Email, next.Email) && slices.Equal(old.Projects, next.Projects) && slices.Equal(old.Roles, next.Roles) &&
-		slices.Equal(old.Teams, next.Teams) && (next.Status == old.Status || next.Status == schema.InviteStatusAccepted) &&
+		slices.Equal(old.Teams, next.Teams) && old.CreatedAt == next.CreatedAt && (next.Status == old.Status || next.Status == schema.InviteStatusAccepted) &&
 		(next.deleted() || !old.deleted())
 }
 

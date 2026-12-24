@@ -888,6 +888,35 @@ func TestOffboardTakesThemOffTeams(t *testing.T) {
 	}
 }
 
+// TestOffboardRevokesTheirPendingInvites (devco:D-1187): offboard (and
+// member remove) revokes each invite still pending for an address of the
+// person and names it in the preview; an accepted one, and another
+// person's, stay as they are.
+func TestOffboardRevokesTheirPendingInvites(t *testing.T) {
+	w := newWorld(t)
+	mail := strings.TrimPrefix(text(w.get(t, schema.TableActors, w.mira), "stable_key"), "human:")
+	put := func(n int, email, status string) ids.AnyID {
+		id := testID(t, ids.PrefixInvite, n)
+		w.f.Put(row.Row{Table: schema.TableInvites, ID: id, Fields: map[string]value.Value{schema.FieldInviteEmail: txt(t, email), schema.FieldInviteStatus: txt(t, status),
+			schema.FieldInvitePeriodType: txt(t, schema.PeriodTypeEmployee), schema.FieldInviteExpiresOn: date(t, "2026-12-01")}})
+		return id
+	}
+	open, used, other := put(1, mail, schema.InviteStatusPending), put(2, mail, schema.InviteStatusAccepted), put(3, "someone@else.example", schema.InviteStatusPending)
+	_, err := w.ops().offboard(context.Background(), OffboardIn{Actor: "@mira"})
+	if err == nil || !strings.Contains(err.(*errs.Error).Question, open.String()+": revoked") {
+		t.Fatalf("the preview does not name the invite: %v", err)
+	}
+	out, err := w.ops().offboard(yes(), OffboardIn{Actor: "@mira"})
+	if err != nil || !slices.Equal(out.Invites, []string{open.String()}) {
+		t.Fatalf("offboard: %+v %v", out, err)
+	}
+	for id, want := range map[ids.AnyID]string{open: schema.InviteStatusRevoked, used: schema.InviteStatusAccepted, other: schema.InviteStatusPending} {
+		if got := text(w.get(t, schema.TableInvites, id), schema.FieldInviteStatus); got != want {
+			t.Errorf("invite %s is %s, want %s", id, got, want)
+		}
+	}
+}
+
 // TestRejoinSameDayReopens (B2-24): offboarded today by mistake, rejoined
 // today: the stint that ended today is reopened (no E_PERIOD_OVERLAP for
 // a new stint starting the same day), and the person is active again.

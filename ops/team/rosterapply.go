@@ -134,6 +134,10 @@ func ApplyJoin(ctx context.Context, d JoinDeps, req JoinRequest) (RosterResult, 
 	// W-12: the whole join is ONE store commit and one push: the roster
 	// opens without registering the caller (RegisterInCommit), and the
 	// registration is the first staged row below.
+	//
+	// A person marked as left writes nothing here until the invite is
+	// decided on; WithInviteJoin below then lets the join through
+	// (devco:D-1187).
 	sctx := engine.Staging(store.WithCommitTitle(ctx, "setup join: "+email))
 	committed := false
 	defer func() {
@@ -175,7 +179,7 @@ func ApplyJoin(ctx context.Context, d JoinDeps, req JoinRequest) (RosterResult, 
 	}
 	res.Actor = actor.ID.String()
 	today := r.Today()
-	verdict, err := onboard.DecideInvite(x.record(), inv.By, today, onboard.Acceptor{Actor: res.Actor, Email: email, Rerun: !res.Imported})
+	verdict, err := onboard.DecideInvite(x.record(), inv.By, today, onboard.Acceptor{Actor: res.Actor, Email: email, Rerun: !res.Imported, Left: actorLeft(actor)})
 	if err = je.allow(verdict, err); err != nil {
 		return RosterResult{}, err
 	}
@@ -351,6 +355,7 @@ func checkInvite(ctx context.Context, profiles profilestore.Store, inv onboard.I
 	self := ""
 	if a, ok := actorByEmail(ctx, r, email); ok {
 		self = a.ID.String() // a rejoin or a re-run: the invite's address is on the roster
+		who.Left = actorLeft(a)
 	}
 	if rerun {
 		// a re-run of a join done here: the entry's caller is the acceptor

@@ -108,8 +108,14 @@ func (o ops) invite(ctx context.Context, in setup.TeamInviteIn) (setup.TeamInvit
 	if err != nil {
 		return setup.TeamInviteOut{}, err
 	}
+	left := leftDay(ctx, r, email)
+	var old []inviteRow // pending ones from before they left: nobody can take them up, the new invite ends them
 	for _, x := range all {
 		if x.Email == email && onboard.EffectiveInviteStatus(x.record(), today) == schema.InviteStatusPending {
+			if x.record().MadeBeforeLeaving(left) {
+				old = append(old, x)
+				continue
+			}
 			return setup.TeamInviteOut{}, errs.New(errs.InvalidInput, "invite "+x.ID.String()+" for "+email+" is still pending (until "+x.day()+"); one invite per person").
 				WithHint("lore team invite resend --ref " + email + " prints it again; lore team invite revoke --ref " + email + " ends it")
 		}
@@ -121,6 +127,11 @@ func (o ops) invite(ctx context.Context, in setup.TeamInviteIn) (setup.TeamInvit
 	}
 	if len(teams) > 0 {
 		if fields[schema.FieldInviteTeams], err = textList("--team", teams); err != nil {
+			return setup.TeamInviteOut{}, err
+		}
+	}
+	for _, x := range old {
+		if err = revokeInvite(ctx, r, x); err != nil {
 			return setup.TeamInviteOut{}, err
 		}
 	}
@@ -254,6 +265,7 @@ type inviteRow struct {
 	ExpiresOn  time.Time
 	AcceptedBy string
 	CreatedBy  ids.ID[ids.Actor]
+	CreatedAt  time.Time
 	// w is the row's writers (auditrec), for the list record.
 	w auditrec.Writers
 }
@@ -261,7 +273,7 @@ type inviteRow struct {
 func (x inviteRow) day() string { return x.ExpiresOn.Format(value.DateLayout) }
 
 func (x inviteRow) record() onboard.InviteRecord {
-	return onboard.InviteRecord{ID: x.ID.String(), Email: x.Email, Status: x.Status, ExpiresOn: x.ExpiresOn, AcceptedBy: x.AcceptedBy}
+	return onboard.InviteRecord{ID: x.ID.String(), Email: x.Email, Status: x.Status, ExpiresOn: x.ExpiresOn, AcceptedBy: x.AcceptedBy, CreatedAt: x.CreatedAt}
 }
 
 // inviteOf reads an invites row; a missing or bad expires_on is
@@ -271,7 +283,7 @@ func inviteOf(r row.Row) (inviteRow, error) {
 		Roles: value.ItemStrings(r.Fields[schema.FieldInviteRoles]), Projects: value.ItemStrings(r.Fields[schema.FieldInviteProjects]),
 		Teams:      value.ItemStrings(r.Fields[schema.FieldInviteTeams]),
 		PeriodType: fieldText(r, schema.FieldInvitePeriodType), Status: fieldText(r, schema.FieldInviteStatus),
-		AcceptedBy: fieldText(r, schema.FieldInviteAcceptedBy), CreatedBy: r.CreatedBy, w: auditrec.Of(r)}
+		AcceptedBy: fieldText(r, schema.FieldInviteAcceptedBy), CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt, w: auditrec.Of(r)}
 	t, err := time.Parse(value.DateLayout, fieldText(r, schema.FieldInviteExpiresOn))
 	if err != nil {
 		return inviteRow{}, errs.Wrap(errs.InvalidInput, "invite "+r.ID.String()+": expires_on is not YYYY-MM-DD", err).
@@ -487,15 +499,43 @@ func (o ops) revoke(ctx context.Context, in setup.TeamInviteRefIn) (setup.TeamIn
 		return setup.TeamInviteRevokeOut{}, errs.New(errs.NeedsConfirm, q).WithQuestion(q).
 			WithHint("nothing written; confirm with --yes (or \"yes\": true over lore api)")
 	}
-	status, err := textValue("status", schema.InviteStatusRevoked)
-	if err != nil {
-		return setup.TeamInviteRevokeOut{}, err
-	}
-	if _, err := r.Update(ctx, schema.TableInvites, x.ID, map[string]value.Value{schema.FieldInviteStatus: status}); err != nil {
+	if err := revokeInvite(ctx, r, x); err != nil {
 		return setup.TeamInviteRevokeOut{}, err
 	}
 	r.Push(ctx)
 	return setup.TeamInviteRevokeOut{ID: x.ID.String(), Status: schema.InviteStatusRevoked}, nil
+}
+
+// revokeInvite marks x revoked.
+func revokeInvite(ctx context.Context, r profilestore.Roster, x inviteRow) error {
+	status, err := textValue("status", schema.InviteStatusRevoked)
+	if err != nil {
+		return err
+	}
+	_, err = r.Update(ctx, schema.TableInvites, x.ID, map[string]value.Value{schema.FieldInviteStatus: status})
+	return err
+}
+
+// leftDay is when the person email names left the org: zero while they are
+// in it, or when the roster does not know them.
+func leftDay(ctx context.Context, r profilestore.Roster, email string) time.Time {
+	a, ok := actorByEmail(ctx, r, email)
+	if !ok {
+		return time.Time{}
+	}
+	return actorLeft(a)
+}
+
+// actorLeft is a's left_at when its status is left or archived, else zero.
+func actorLeft(a row.Row) time.Time {
+	if teamprofile.Pickable(teamprofile.StatusOf(a.Fields)) {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, fieldText(a, schema.FieldActorLeftAt))
+	if err != nil {
+		return time.Time{} // unknown: the invite's own status decides
+	}
+	return t
 }
 
 // resend is team.invite.resend: the same line again, nothing written. A
@@ -518,6 +558,10 @@ func (o ops) resend(ctx context.Context, in setup.TeamInviteResendIn) (setup.Tea
 	by := inviterEmail(ctx, r, e, x)
 	switch onboard.EffectiveInviteStatus(x.record(), r.Today()) {
 	case schema.InviteStatusPending:
+		if x.record().MadeBeforeLeaving(leftDay(ctx, r, x.Email)) {
+			return setup.TeamInviteResendOut{}, errs.New(errs.InviteRevoked, "invite "+x.ID.String()+" was made before "+x.Email+" left; only a newer one brings them back").
+				WithHint("lore team invite --email " + x.Email)
+		}
 	case schema.InviteStatusAccepted:
 		return setup.TeamInviteResendOut{}, errs.New(errs.InviteUsed, "invite "+x.ID.String()+" was already used by "+x.AcceptedBy).
 			WithHint("lore team invite --email " + x.Email + " writes a new one if another person needs it")

@@ -137,6 +137,18 @@ type InviteRecord struct {
 	ExpiresOn time.Time
 	// AcceptedBy is the act_ id that accepted it ("" while pending).
 	AcceptedBy string
+	// CreatedAt is when an admin made it (zero: unknown).
+	CreatedAt time.Time
+}
+
+// MadeBeforeLeaving reports whether the invite is older than the day its
+// person left the org (zero: they did not leave). Such an invite does not
+// bring them back, only one made since does (devco:D-1187). Days are
+// compared, as a leaving is recorded by day; an invite still pending when
+// an admin removes someone is revoked with them, so none of the same day
+// is left over.
+func (rec InviteRecord) MadeBeforeLeaving(left time.Time) bool {
+	return !left.IsZero() && !rec.CreatedAt.IsZero() && rec.CreatedAt.UTC().Format(time.DateOnly) < left.UTC().Format(time.DateOnly)
 }
 
 // EffectiveInviteStatus is the status shown and decided on: a pending
@@ -165,6 +177,9 @@ type Acceptor struct {
 	// by the invite's address, which anyone can type, so an accepted
 	// invite would make a second person the invitee.
 	Rerun bool
+	// Left is the day the person this address names left the org, zero for
+	// anyone else: an invite made before it does not bring them back.
+	Left time.Time
 }
 
 // InviteVerdict is DecideInvite's answer when the invite may be used.
@@ -183,7 +198,7 @@ const (
 // invite.email), in this order: revoked, used (by someone else, or on a
 // fresh join; the same actor re-running a join done on this machine is
 // VerdictAlready), expired (status or past expires_on), wrong
-// email. by is the inviter from the invite line, for the messages. Fail
+// email, made before the person left. by is the inviter from the invite line, for the messages. Fail
 // closed: an unknown status is E_INVITE_INVALID.
 func DecideInvite(rec InviteRecord, by string, today time.Time, who Acceptor) (InviteVerdict, error) {
 	ask := "ask " + orSomeone(by)
@@ -209,6 +224,10 @@ func DecideInvite(rec InviteRecord, by string, today time.Time, who Acceptor) (I
 	if !SameEmail(rec.Email, who.Email) {
 		return "", errs.New(errs.InviteEmail, "invite "+rec.ID+" is for "+rec.Email+"; use that address or ask for a new invite").
 			WithHint("lore setup edit --name <setup> with identity email " + rec.Email + ", or " + ask + " to invite " + orSomeone(who.Email))
+	}
+	if rec.MadeBeforeLeaving(who.Left) {
+		return "", errs.New(errs.InviteRevoked, "invite "+rec.ID+" was made before "+rec.Email+" left on "+who.Left.UTC().Format(value.DateLayout)+", and only a newer one brings them back; "+ask).
+			WithHint(ask + " to run lore team invite --email " + rec.Email)
 	}
 	return VerdictAccept, nil
 }
