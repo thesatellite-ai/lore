@@ -9,7 +9,7 @@ package git
 // teammate; a person already offboarded kept adding company notes).
 //
 //	read of a clone ─▶ authorityOf(HEAD): replay the store's commits
-//	  oldest first (merges skipped: they only join two lines of commits),
+//	  oldest first (a merge: only what it changes itself),
 //	  keeping the roster as the accepted commits left it
 //	  ┌ commit author (git author email ─▶ actor via stable_key/contacts)
 //	  │   left at that point (offboarded, no open stint) ─▶ every row the
@@ -50,10 +50,10 @@ package git
 //	      one of their own roster rows nor in a folder that holds one of
 //	      their projects ─▶ that file is held back
 //
-// A merge commit is checked for the files whose merged version neither
-// parent had (git log -c): lore's own field merge keeps the larger
-// side's stamp, so a merged row whose stamp an earlier accepted version
-// carries passes; anything else is judged as the merger's own change.
+// A merge commit is checked like any other for what it changes itself
+// (authoritymerge.go, devco:D-1184): a file whose version neither parent
+// had, unless it is lore's own row merge of the two, and a file where it
+// dropped a parent's change.
 // A store with no org folder (a client store) is checked against the
 // roster of its org's store (SetRosterSource): the contractor wall and
 // the stated writer, with that roster as it is now.
@@ -517,20 +517,6 @@ func (s *rosterState) stamp(p, hlc, actor string, content contentSum) {
 	s.stamps[p] = append(s.stamps[p], stampRec{HLC: stampSum(hlc), Actor: actor, Content: content})
 }
 
-// stampKnown reports whether an accepted version of p carries hlc.
-func (s *rosterState) stampKnown(p, hlc string) bool {
-	if hlc == "" {
-		return false
-	}
-	sum := stampSum(hlc)
-	for _, r := range s.stamps[p] {
-		if r.HLC == sum {
-			return true
-		}
-	}
-	return false
-}
-
 // stampBy reports whether an accepted version of p with stamp hlc and
 // the same content was committed by claimed, or by the person who runs
 // the agent claimed. The content must match, not only the stamp: an old
@@ -762,7 +748,7 @@ type fileChange struct {
 	newBlob string
 }
 
-// replayCommit is one non-merge commit of the replay.
+// replayCommit is one commit of the replay.
 type replayCommit struct {
 	id      string
 	parents []string // its parents' commit ids (replayRangeAfter)
@@ -1442,14 +1428,31 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 	notePeak(len(names))
 	w := &replayWindow{b: b, commits: commits, accepted: a.accepted, fixed: fixed}
 	docOf := w.docOf
+	merges, err := b.mergeFiles(ctx, commits)
+	if err != nil {
+		return err
+	}
 	st, accepted, snap := a.state, a.accepted, a.snap
 	for ci, c := range commits {
 		rosterMoved := false
-		reason := ""
-		if !c.merge && !st.orgless && !c.snapshot {
-			reason = st.refusal(c, docOf)
-		}
 		actor := st.authorActor(c, docOf)
+		listed := len(c.changes) // the files the window reads; a merge's further ones are read by judgeMerge
+		var m mergeOwn
+		own := c
+		if files := merges[c.id]; len(files) > 0 && (st.orgless || st.hasAdmin()) {
+			// a merge: only what it changes itself is judged (authoritymerge.go)
+			if m, err = b.judgeMerge(ctx, a, w, c, actor, files); err != nil {
+				return err
+			}
+			c, own = m.commit, m.own
+			for _, f := range m.orgFiles {
+				a.orgFile = append(a.orgFile, orgFileChange{commit: c.id, parent: c.parents[0], author: c.author, path: f.path, blob: f.newBlob, merge: true})
+			}
+		}
+		reason := ""
+		if len(own.changes) > 0 && !st.orgless && !c.snapshot {
+			reason = st.refusal(own, docOf)
+		}
 		for fi, f := range c.changes {
 			if path.Base(f.path) == orgFileName {
 				parent := ""
@@ -1461,23 +1464,29 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 			if !isRowFile(f.path) {
 				continue
 			}
-			if err := w.reach(ctx, ci, fi); err != nil {
-				return err
+			if fi < listed {
+				if err := w.reach(ctx, ci, fi); err != nil {
+					return err
+				}
 			}
 			reason := reason
 			credited := false
-			if reason == "" && !c.snapshot {
+			carried := m.carried[f.path]
+			if carried {
+				reason = "" // each parent's version was judged where it was made
+			}
+			if reason == "" && !c.snapshot && !carried {
 				reason, credited = st.fileRefusal(c, actor, f, docOf)
 			}
-			if reason == "" && !c.snapshot {
+			if reason == "" && !c.snapshot && !m.settled[f.path] {
 				reason = st.roleRefusal(c, actor, f, accepted[f.path], b.orgFolderName(), docOf)
 			}
 			if reason != "" {
 				a.refused[c.id] = true
 			}
-			if reason != "" && f.newBlob == accepted[f.path] {
-				// back to the accepted content (a revert of a held change):
-				// nothing to hold
+			if reason != "" && (f.newBlob == accepted[f.path] || (zeroBlob(f.newBlob) && accepted[f.path] == "")) {
+				// back to the accepted content (a revert of a held change,
+				// one that added the file included): nothing to hold
 				a.release(c.id, f.path)
 				continue
 			}
@@ -1495,6 +1504,7 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 				continue
 			}
 			a.release(c.id, f.path)
+			was := a.credited[f.path]
 			delete(a.credited, f.path) // a held change keeps serving the accepted version, credit and all
 			rosterMoved = rosterMoved || rosterTables[tableOfPath(f.path)]
 			if zeroBlob(f.newBlob) {
@@ -1506,6 +1516,14 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 			if d, ok := docOf(f.newBlob); ok {
 				if credited {
 					a.credited[f.path] = credit{actor: actor, claimed: d.UpdatedBy, hlc: d.HLC, created: zeroBlob(f.oldBlob), commit: c.id}
+				}
+				if carried {
+					if cr, ok := st.carriedCredit(f.path, d, was); ok {
+						if cr.commit == "" {
+							cr.commit = c.id
+						}
+						a.credited[f.path] = cr
+					}
 				}
 				stamper := actor
 				if c.snapshot && d.UpdatedBy != "" {
@@ -1751,9 +1769,6 @@ func (s *rosterState) fileRefusal(c replayCommit, actor string, f fileChange, do
 	d, ok := docOf(f.newBlob)
 	if !ok {
 		return "", false // not a row: rowfs reports the file
-	}
-	if c.merge && s.stampKnown(f.path, d.HLC) {
-		return "", false // lore's field merge keeps an accepted side's stamp
 	}
 	if actor != "" && s.isAdmin(actor) {
 		return "", false

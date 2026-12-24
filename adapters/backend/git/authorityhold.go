@@ -38,7 +38,7 @@ func (b *Backend) authorityHold(ctx context.Context, tip string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	args := []string{"rev-list", tip}
+	args := []string{"rev-list", "--parents", tip}
 	if remote != "" {
 		args = append(args, "--not", remote)
 	}
@@ -46,10 +46,13 @@ func (b *Backend) authorityHold(ctx context.Context, tip string) (string, error)
 	if err != nil {
 		return "", errs.Wrap(errs.Internal, "git: list the local commits for the roster check", err)
 	}
-	order := strings.Fields(string(out)) // newest first: the order a revert undoes them in
+	var order []string // newest first: the order a revert undoes them in
 	local := map[string]bool{}
-	for _, c := range order {
-		local[c] = true
+	parents := map[string][]string{}
+	for line := range strings.Lines(string(out)) {
+		if f := strings.Fields(line); len(f) > 0 {
+			order, parents[f[0]], local[f[0]] = append(order, f[0]), f[1:], true
+		}
 	}
 	var held []HeldChange
 	commits := map[string]bool{}
@@ -66,7 +69,7 @@ func (b *Backend) authorityHold(ctx context.Context, tip string) (string, error)
 	first := held[0]
 	undo := make([]string, 0, len(commits))
 	for _, c := range order {
-		if commits[c] {
+		if commits[c] && len(parents[c]) < 2 {
 			undo = append(undo, c[:min(len(c), shortCommitLen)])
 		}
 	}
@@ -89,5 +92,60 @@ func (b *Backend) authorityHold(ctx context.Context, tip string) (string, error)
 			" Your own rows are fine; do not undo the commit. Run: " + RepairCommand +
 			", which makes your local commits again with only your own rows and sends them)", nil
 	}
-	return line + " (an admin makes that change with lore; to drop yours run: git -C " + b.work + " revert --no-edit " + strings.Join(undo, " ") + ", then lore sync)", nil
+	return line + " (an admin makes that change with lore; to drop yours run: " + strings.Join(append(b.undoMerged(ctx, a, held, parents), revertOf(b.work, undo)...), " && ") + ", then lore sync)", nil
+}
+
+// revertOf is the command that undoes the plain commits undo in the clone
+// at work, none when there are none.
+func revertOf(work string, undo []string) []string {
+	if len(undo) == 0 {
+		return nil
+	}
+	return []string{"git -C " + work + " revert --no-edit " + strings.Join(undo, " ")}
+}
+
+// undoMerged are the commands that undo the held files of merge commits:
+// each file put back to its accepted version. Never a revert of the merge
+// (devco:D-1184): git refuses one without a parent, and with one it takes
+// back every row of the line merged in.
+func (b *Backend) undoMerged(ctx context.Context, a *authority, held []HeldChange, parents map[string][]string) []string {
+	git := "git -C " + b.work + " "
+	from := map[string][]string{} // blob source ─▶ paths
+	var srcs, gone []string
+	for _, h := range held {
+		if len(parents[h.Commit]) < 2 {
+			continue
+		}
+		want := a.trusted[h.Path]
+		if want == "" || zeroBlob(want) {
+			gone = append(gone, h.Path)
+			continue
+		}
+		src := ""
+		for i := range parents[h.Commit] {
+			rev := h.Short() + "^" + strconv.Itoa(i+1)
+			if id, err := b.git.run(ctx, call{dir: b.work, args: []string{"rev-parse", "--verify", "--quiet", rev + ":" + h.Path}}); err == nil && trimmed(id) == want {
+				src = rev
+				break
+			}
+		}
+		if src == "" {
+			continue // no parent has it: an admin's to settle
+		}
+		if from[src] == nil {
+			srcs = append(srcs, src)
+		}
+		from[src] = append(from[src], h.Path)
+	}
+	var cmds []string
+	for _, src := range srcs {
+		cmds = append(cmds, git+"checkout "+src+" -- "+strings.Join(from[src], " "))
+	}
+	if len(gone) > 0 {
+		cmds = append(cmds, git+"rm --quiet --ignore-unmatch -- "+strings.Join(gone, " "))
+	}
+	if len(cmds) > 0 {
+		cmds = append(cmds, git+"commit --quiet -m undo-held-changes")
+	}
+	return cmds
 }

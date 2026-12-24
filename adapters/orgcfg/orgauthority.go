@@ -117,9 +117,7 @@ func acceptedOrgFileIndexed(ctx context.Context, dir, tip, folder string) (strin
 		switch {
 		case unread:
 		case c.Merge:
-			// a merge is reverted against its first parent: the plain
-			// `git revert <merge>` git refuses
-			why = fmt.Sprintf(heldOrgWhy, name, "-m 1 "+short)
+			why = heldMergeWhy(ctx, dir, c.Commit, c.Path, name)
 		default:
 			why = fmt.Sprintf(heldOrgWhy, name, short)
 		}
@@ -191,10 +189,9 @@ func commitNameSubject(ctx context.Context, dir, commit string) (name, subject s
 func acceptedOrgFileLog(ctx context.Context, dir, tip, folder string) (string, []HeldOrgChange) {
 	orgLogWalks.Add(1)
 	paths := orgFilePaths(folder)
-	// merges too: git's path-limited log keeps a merge only when its
-	// version is neither parent's (a hand-made merge), the one a member
-	// could slip a change in by (devco:D-999)
-	args := append([]string{"-C", dir, "log", "--reverse", "--topo-order", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%s", tip, "--"}, paths...)
+	// merges too, and every line of commits (--full-history), as the
+	// replay reads them (devco:D-999, D-1184)
+	args := append([]string{"-C", dir, "log", "--full-history", "--reverse", "--topo-order", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%s", tip, "--"}, paths...)
 	out, err := gitRun(ctx, args...)
 	if err != nil {
 		return "", nil
@@ -235,18 +232,19 @@ func acceptedOrgFileLog(ctx context.Context, dir, tip, folder string) (string, [
 		switch {
 		case acceptedDoc != nil && sameOrgDoc(*acceptedDoc, doc):
 		case acceptedDoc == nil && c.parent == "":
+		case c.merge && carriesOrgFile(ctx, dir, c.sha, p):
+			continue // the version of the line that changed it: judged there
 		case orgAdminAt(ctx, dir, c.parent, folder, c.email):
 		default:
 			short := c.sha
 			if len(short) > 7 {
 				short = short[:7]
 			}
-			revert := short
+			why := fmt.Sprintf(heldOrgWhy, c.author, short)
 			if c.merge {
-				revert = "-m 1 " + short
+				why = heldMergeWhy(ctx, dir, c.sha, p, c.author)
 			}
-			held = append(held, HeldOrgChange{Commit: short, Author: c.author, Email: c.email, Subject: c.subject, Path: p,
-				Why: fmt.Sprintf(heldOrgWhy, c.author, revert)})
+			held = append(held, HeldOrgChange{Commit: short, Author: c.author, Email: c.email, Subject: c.subject, Path: p, Why: why})
 			continue
 		}
 		d := doc
@@ -256,6 +254,61 @@ func acceptedOrgFileLog(ctx context.Context, dir, tip, folder string) (string, [
 		return "", nil
 	}
 	return accepted, held
+}
+
+// heldMergeWhy is why the change merge commit makes to path is held back,
+// with a way to undo it git accepts: a revert against the first parent,
+// or, when the merge kept the first parent's version over another line's
+// change (a revert would leave it as it is), that line's version again.
+func heldMergeWhy(ctx context.Context, dir, commit, path, name string) string {
+	short := shortCommit(commit)
+	if blobAt(ctx, dir, commit, path) != blobAt(ctx, dir, commit+"^1", path) {
+		return fmt.Sprintf(heldOrgWhy, name, "-m 1 "+short)
+	}
+	return fmt.Sprintf(droppedOrgWhy, name, short, path)
+}
+
+// droppedOrgWhy is heldOrgWhy for a merge that left out a change of the
+// line merged in.
+const droppedOrgWhy = "%s is not an admin of the org at that commit and the merge leaves out a change made to the org's stores, own: or repos: (an admin makes the change with lore, or put the version merged in back in the store clone: git checkout %s^2 -- %s, then git commit and lore sync)"
+
+// blobAt is the id of path's version at rev, "" when rev has none.
+func blobAt(ctx context.Context, dir, rev, path string) string {
+	out, err := gitRun(ctx, "-C", dir, "rev-parse", "--verify", "--quiet", rev+":"+path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// carriesOrgFile reports whether merge commit sha only carries path: its
+// version is one parent's, and that line changed the file since the lines
+// parted, or no other line did. False: the version is the merge's own, or
+// it puts back the one from before another line's change (devco:D-1184).
+func carriesOrgFile(ctx context.Context, dir, sha, path string) bool {
+	out, err := gitRun(ctx, "-C", dir, "rev-list", "--parents", "-n1", sha)
+	if err != nil {
+		return false
+	}
+	parents := strings.Fields(out)[1:]
+	at := blobAt(ctx, dir, sha, path)
+	keep := slices.IndexFunc(parents, func(p string) bool { return blobAt(ctx, dir, p, path) == at })
+	if keep < 0 {
+		return false
+	}
+	for _, p := range parents {
+		if blobAt(ctx, dir, p, path) == at {
+			continue
+		}
+		base, err := gitRun(ctx, "-C", dir, "merge-base", parents[keep], p)
+		if err != nil {
+			continue // unrelated lines: no version from before
+		}
+		if b := blobAt(ctx, dir, strings.TrimSpace(base), path); b == at {
+			return false
+		}
+	}
+	return true
 }
 
 // acceptedOrgRaw is raw (the org file of folder at tip) or, when changes
