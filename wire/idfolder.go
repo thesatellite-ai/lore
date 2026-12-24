@@ -159,12 +159,9 @@ func (a *App) attachFolderOfRow(ctx context.Context, id string) (*idSearch, erro
 	// attaches (a store outside any org reaches its folders only so)
 	scan = a.withAttachedStoreFolders(ctx, scan)
 	var gone *goneRow
+	held := a.heldLookupOf(id)
 	for _, f := range scan.Folders {
-		name := f.Org
-		if name == "" {
-			name = f.Label
-		}
-		target := name + targetSep + f.Folder
+		target := f.place()
 		if goneLoc != "" && location(f.URL, f.Folder) == goneLoc {
 			// the folder whose store answered the tombstone: its clone's
 			// file may lag the store's own view (a trashed row reads live
@@ -191,15 +188,22 @@ func (a *App) attachFolderOfRow(ctx context.Context, id string) (*idSearch, erro
 			}
 			continue
 		}
-		a.attachExtra(attach.Store{Name: store.Source(target), URL: f.URL, Folder: f.Folder, Branch: f.Branch})
-		if name == attach.ReservedMe {
-			// devco:D-755: `me` is no name store add takes, and an id finds
-			// its personal folder from every folder: no step to print
-			_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s (your personal store); found there for this command\n", id, target)
+		if held.unreadIn(ctx, f) {
+			continue // a held new row: no read serves it here (devco:D-1185)
+		}
+		a.attachRowFolder(id, f)
+		return nil, nil
+	}
+	// devco:D-1185: no folder has the row's file; one whose removal of it
+	// is held back still serves the row to every read
+	for _, f := range scan.Folders {
+		if goneLoc != "" && location(f.URL, f.Folder) == goneLoc {
+			continue
+		}
+		if held.removedIn(ctx, f) {
+			a.attachRowFolder(id, f)
 			return nil, nil
 		}
-		_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s, which is not attached here; read from there for this command (every command by id finds it so; lists here leave it out: %s --store %s --id %s reads it with that folder named)\n", id, target, showCommand, target, id)
-		return nil, nil
 	}
 	switch {
 	case repoGone:
@@ -211,6 +215,29 @@ func (a *App) attachFolderOfRow(ctx context.Context, id string) (*idSearch, erro
 		return nil, gone.err()
 	}
 	return search, nil
+}
+
+// place is how --store and --to name the folder: "<org>/<folder>", or the
+// store's label where no org is known for it.
+func (f orgFolder) place() string {
+	if f.Org == "" {
+		return f.Label + targetSep + f.Folder
+	}
+	return f.Org + targetSep + f.Folder
+}
+
+// attachRowFolder attaches f, the folder holding the row id, for this
+// command and says so on stderr.
+func (a *App) attachRowFolder(id string, f orgFolder) {
+	target := f.place()
+	a.attachExtra(attach.Store{Name: store.Source(target), URL: f.URL, Folder: f.Folder, Branch: f.Branch})
+	if strings.HasPrefix(target, attach.ReservedMe+targetSep) {
+		// devco:D-755: `me` is no name store add takes, and an id finds
+		// its personal folder from every folder: no step to print
+		_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s (your personal store); found there for this command\n", id, target)
+		return
+	}
+	_, _ = fmt.Fprintf(os.Stderr, "lore: %s is in %s, which is not attached here; read from there for this command (every command by id finds it so; lists here leave it out: %s --store %s --id %s reads it with that folder named)\n", id, target, showCommand, target, id)
 }
 
 // cloneIDScan is the folders a row id is looked for in from the store

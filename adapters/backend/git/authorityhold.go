@@ -121,14 +121,7 @@ func (b *Backend) undoMerged(ctx context.Context, a *authority, held []HeldChang
 			gone = append(gone, h.Path)
 			continue
 		}
-		src := ""
-		for i := range parents[h.Commit] {
-			rev := h.Short() + "^" + strconv.Itoa(i+1)
-			if id, err := b.git.run(ctx, call{dir: b.work, args: []string{"rev-parse", "--verify", "--quiet", rev + ":" + h.Path}}); err == nil && trimmed(id) == want {
-				src = rev
-				break
-			}
-		}
+		src := b.parentHolding(ctx, h, want)
 		if src == "" {
 			continue // no parent has it: an admin's to settle
 		}

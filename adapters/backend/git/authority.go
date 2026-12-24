@@ -2281,14 +2281,21 @@ func (a *authority) heldBlob(p string) (string, bool) {
 // accepted version of a held row while the file holds the refused one,
 // so every write of it failed the version check with a bare "row changed
 // since it was read" and no way out. Any other error is returned as is.
-func (b *Backend) heldWriteErr(changes []store.Change, err error) error {
+//
+// It asks what reads ask (rowAuthorityOf), not only the replay kept whole
+// in this process: a process that read the row through the saved row view
+// holds no such replay, and the write answered a bare "row changed since
+// it was read" and "rerun the command" (devco:D-1185).
+func (b *Backend) heldWriteErr(ctx context.Context, changes []store.Change, err error) error {
 	if err == nil || b.mode != modeClone || !errors.Is(err, store.ErrStale) {
 		return err
 	}
-	authorityCache.Lock()
-	a := authorityCache.byWork[b.work]
-	authorityCache.Unlock()
-	if a == nil {
+	head, herr := b.head(ctx)
+	if herr != nil {
+		return err // the stale write is the answer; the hold only explains it
+	}
+	a, aerr := b.rowAuthorityOf(ctx, head)
+	if aerr != nil || a == nil {
 		return err
 	}
 	for _, c := range changes {
@@ -2296,8 +2303,11 @@ func (b *Backend) heldWriteErr(changes []store.Change, err error) error {
 		if !ok {
 			continue
 		}
-		return errs.New(errs.PolicyDenied, "git: "+h.Table+" "+h.ID+" is held back in this store (commit "+h.Short()+" by "+h.Author+": "+h.Reason+"), so it cannot be written; nothing was changed").
-			WithHint("an admin who agrees makes that change with lore (or reverts the commit) and the hold ends; `git -C " + b.work + " show " + h.Short() + "` shows what it changed")
+		refusal := errs.New(errs.PolicyDenied, "git: "+h.Table+" "+h.ID+" is held back in this store (commit "+h.Short()+" by "+h.Author+": "+h.Reason+"), so it cannot be written; nothing was changed")
+		if gone, gerr := rowFileGone(filepath.Join(b.work, filepath.FromSlash(h.Path))); gerr == nil && gone {
+			return refusal.WithHint(b.putBack(ctx, h, a.trusted[h.Path]))
+		}
+		return refusal.WithHint("an admin who agrees makes that change with lore (or reverts the commit) and the hold ends; `git -C " + b.work + " show " + h.Short() + "` shows what it changed")
 	}
 	return err
 }

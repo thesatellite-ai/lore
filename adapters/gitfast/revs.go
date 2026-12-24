@@ -53,7 +53,25 @@ func (r *repo) resolveName(name string) (id string, found, ok bool) {
 			return id, true, true
 		}
 	}
+	if maybeAbbrev(name) {
+		return "", false, false // no ref, but git may know an object by it
+	}
 	return "", false, true
+}
+
+// abbrevMin is the shortest abbreviated object id git takes.
+const abbrevMin = 4
+
+// maybeAbbrev reports whether git may read name, which is no ref, as an
+// object: an abbreviated id, or `git describe` output ending in one
+// (v1-3-g1a2b3c4). Why (devco:D-1185): "no such revision" was answered for
+// `<short id>^1`, so the commands that undo a held change of a merge were
+// left out of what lore printed.
+func maybeAbbrev(name string) bool {
+	if i := strings.LastIndex(name, "-g"); i > 0 {
+		name = name[i+len("-g"):]
+	}
+	return len(name) >= abbrevMin && strings.Trim(name, "0123456789abcdefABCDEF") == ""
 }
 
 // resolve resolves a revision expression.

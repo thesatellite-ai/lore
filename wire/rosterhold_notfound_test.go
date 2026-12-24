@@ -46,6 +46,9 @@ func TestHeldIDNotFoundNamesTheHold(t *testing.T) {
 	if got := heldAnswer(other, []heldChange{h}, line); got != error(other) {
 		t.Errorf("a not-found of another id changed: %v", got)
 	}
+	if !looksLikeRowIDIn("no row " + id + "; looked in the stores attached here (acme)") {
+		t.Error("an id followed by a semicolon is not seen: lore show --id named no hold (devco:D-1185)")
+	}
 	refused := errs.New(errs.Refused, "no: "+id)
 	if got := heldAnswer(refused, []heldChange{h}, line); got != error(refused) {
 		t.Errorf("a refusal naming the id changed: %v", got)

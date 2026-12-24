@@ -176,7 +176,7 @@ func heldAnswer(err error, held []heldChange, line func(heldChange) string) erro
 // setup, a file) never reads the stores' holds.
 func looksLikeRowIDIn(msg string) bool {
 	for _, w := range strings.FieldsFunc(msg, func(r rune) bool {
-		return r == ' ' || r == '"' || r == '\'' || r == '`' || r == ',' || r == ':' || r == '(' || r == ')'
+		return r == ' ' || r == '"' || r == '\'' || r == '`' || r == ',' || r == ';' || r == ':' || r == '(' || r == ')'
 	}) {
 		if _, err := ids.ParseAny(w); err == nil {
 			return true
