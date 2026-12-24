@@ -147,7 +147,7 @@ type savedAdmins struct {
 // at 1M. TestAuthorityRulesArePinned pins the rule sources: an edit to
 // them fails it until this is bumped (or, for an edit that judges nothing
 // differently, the pin is renewed).
-const authorityRules = 2 // 2: an email several actors name is the live admin among them (devco:D-1165)
+const authorityRules = 3 // 2: an email several actors name is the live admin among them (devco:D-1165); 3: a merged actor is the one it was merged into, and a row in the trash counts no more (devco:D-1183)
 
 // binaryStamp is the stamp a saved replay must carry to be used: the
 // rules it was judged by (savedAuthority.Binary keeps it, a name kept so

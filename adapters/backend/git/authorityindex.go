@@ -40,6 +40,11 @@ type actorIndex struct {
 	// byContact is, per lower-case contact value, the actor ids of the
 	// actor_contacts rows with that value, in path order
 	byContact map[string][]string
+	// merged is, per actor merged into another and marked gone since, the
+	// actor that stays (the end of the chain); mergedFrom is the reverse,
+	// in path order (devco:D-1183)
+	merged     map[string]string
+	mergedFrom map[string][]string
 	// autoKeys keeps ownAutoKey's answer per detected-agent key hex
 	autoKeys map[string]string
 }
@@ -57,7 +62,7 @@ func (s *rosterState) actorIdx() *actorIndex {
 		return s.actors
 	}
 	x := &actorIndex{byID: map[string][]rosterDoc{}, owned: map[string]bool{}, byEmail: map[string][]string{},
-		byContact: map[string][]string{}, autoKeys: map[string]string{}}
+		byContact: map[string][]string{}, autoKeys: map[string]string{}, merged: map[string]string{}, mergedFrom: map[string][]string{}}
 	for _, d := range s.byTable(schema.TableActors) {
 		x.byID[d.ID] = append(x.byID[d.ID], d)
 		x.owned[d.ID+"\x00"+d.Owner] = true
@@ -67,6 +72,7 @@ func (s *rosterState) actorIdx() *actorIndex {
 			}
 		}
 	}
+	x.followMerges(s.byTable(schema.TableActors))
 	for _, d := range s.byTable(schema.TableActorContacts) {
 		if d.ActorID == "" {
 			continue
@@ -76,6 +82,38 @@ func (s *rosterState) actorIdx() *actorIndex {
 	}
 	s.actors = x
 	return x
+}
+
+// followMerges fills merged and mergedFrom from the actors rows, and lets
+// the actor that stays own the agents of the ones merged into it. A row
+// back on the roster after its merge (not marked gone) is itself again,
+// and so is one whose target the roster does not hold; a chain that loops
+// stops at the first actor seen twice.
+func (x *actorIndex) followMerges(actors []rosterDoc) {
+	next := map[string]string{}
+	for _, d := range actors {
+		if d.MergedInto != "" && gone(d.Status) && len(x.byID[d.MergedInto]) > 0 {
+			next[d.ID] = d.MergedInto
+		}
+	}
+	if len(next) == 0 {
+		return
+	}
+	for _, d := range actors {
+		end, seen := d.ID, map[string]bool{d.ID: true}
+		for to, ok := next[end]; ok && !seen[to]; to, ok = next[end] {
+			end, seen[to] = to, true
+		}
+		if end != d.ID && x.merged[d.ID] == "" {
+			x.merged[d.ID] = end
+			x.mergedFrom[end] = append(x.mergedFrom[end], d.ID)
+		}
+	}
+	for _, d := range actors {
+		if end := x.merged[d.Owner]; end != "" {
+			x.owned[d.ID+"\x00"+end] = true
+		}
+	}
 }
 
 // periodIdx is the stint index of s's roster, built on first use.

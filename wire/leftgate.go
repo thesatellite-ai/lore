@@ -37,6 +37,7 @@ import (
 	"github.com/thesatellite-ai/lore/logic/policy"
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -238,25 +239,35 @@ func rosterCloneStamp(home, org string) string {
 
 // rosterStatusOnDisk is the status and left_at of actor's row in org's
 // roster as this machine's clone of the org folder holds it (as last
-// synced); "" when the org, its clone or the row is not here. It reads
-// one file and never touches the network.
+// synced); "" when the org, its clone or the row is not here. A row an
+// admin merged into another actor answers with that actor's (devco:D-1183:
+// the admin who merged the duplicate their machine signs in as was told
+// they had left, and nothing they wrote was sent). It reads one file per
+// actor of the chain and never touches the network.
 func rosterStatusOnDisk(home, org, actor string) (status, leftAt string) {
 	_, folder, ok := orgRosterClone(home, org)
 	if !ok {
 		return "", ""
 	}
-	b, err := os.ReadFile(filepath.Join(folder, schema.TableActors, actor+".json"))
-	if err != nil {
-		return "", ""
+	for seen := map[string]bool{}; ; {
+		b, err := os.ReadFile(filepath.Join(folder, schema.TableActors, actor+".json"))
+		if err != nil {
+			return status, leftAt // a merge into a row that is not here: the merged row's own answer
+		}
+		var doc struct {
+			Status     string `json:"status"`
+			LeftAt     string `json:"left_at"`
+			MergedInto string `json:"merged_into"`
+		}
+		if json.Unmarshal(b, &doc) != nil {
+			return status, leftAt
+		}
+		status, leftAt, seen[actor] = doc.Status, doc.LeftAt, true
+		if _, perr := ids.Parse[ids.Actor](doc.MergedInto); perr != nil || !rosterGone(status) || seen[doc.MergedInto] {
+			return status, leftAt
+		}
+		actor = doc.MergedInto
 	}
-	var doc struct {
-		Status string `json:"status"`
-		LeftAt string `json:"left_at"`
-	}
-	if json.Unmarshal(b, &doc) != nil {
-		return "", ""
-	}
-	return doc.Status, doc.LeftAt
 }
 
 // urlPushHold is the push hold of a store clone pushed without an
