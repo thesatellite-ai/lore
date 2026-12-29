@@ -25,7 +25,10 @@ package wire
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -36,11 +39,28 @@ import (
 // repo. Only a clone with linked worktrees holds it.
 const ClientRepoWorktreeGitKey = "lore.clientrepoworktree"
 
+// oneCheckout reports, without starting git (the leak check runs on every
+// commit and has a git process budget), that the clone at top has no linked
+// worktree: its .git is a folder holding no worktrees/ entry, where git
+// keeps one per linked worktree. Anything else (a .git file, a folder that
+// cannot be read) is not known here: git is asked.
+func oneCheckout(top string) bool {
+	gitDir := filepath.Join(top, ".git")
+	if st, err := os.Lstat(gitDir); err != nil || !st.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Join(gitDir, "worktrees"))
+	return errors.Is(err, fs.ErrNotExist) || (err == nil && len(entries) == 0)
+}
+
 // cloneWorktrees are the live checkouts of the clone at top, as git lists
 // them (the main one first): no bare repository, and no worktree whose
 // folder is gone, unless it is locked (git's word for a folder that may be
 // on a drive not mounted now). Nil when git cannot list them.
 func cloneWorktrees(ctx context.Context, top string) []string {
+	if oneCheckout(top) {
+		return []string{realPath(top)}
+	}
 	out, err := gitRun{dir: top, args: []string{"worktree", "list", "--porcelain", "-z"}}.output(ctx)
 	if err != nil {
 		return nil
@@ -68,27 +88,34 @@ func cloneWorktrees(ctx context.Context, top string) []string {
 	return live
 }
 
-// clientWorktrees are the worktrees named in the clone's config.
+// clientWorktrees are the worktrees named in the clone's config, one per
+// line (without -z the read is answered in-process, with no git started).
 func clientWorktrees(ctx context.Context, top string) []string {
-	out, err := gitRun{dir: top, args: []string{"config", "--local", "-z", "--get-all", ClientRepoWorktreeGitKey}}.output(ctx)
+	out, err := gitRun{dir: top, args: []string{"config", "--local", "--get-all", ClientRepoWorktreeGitKey}}.output(ctx)
 	if err != nil {
 		return nil // none named
 	}
-	return strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 })
+	return strings.FieldsFunc(string(out), func(r rune) bool { return r == '\n' })
 }
 
 // nameClientWorktree names top as a client worktree (once), when the clone
-// has more than one checkout.
+// has more than one checkout. The names are read first: a worktree already
+// named, the usual commit, lists no worktrees.
 func nameClientWorktree(ctx context.Context, top string) error {
 	self := realPath(top)
-	if len(cloneWorktrees(ctx, top)) < 2 || slices.Contains(clientWorktrees(ctx, top), self) {
+	if oneCheckout(top) || slices.Contains(clientWorktrees(ctx, top), self) || len(cloneWorktrees(ctx, top)) < 2 {
 		return nil
 	}
 	return addClientWorktree(ctx, top, self)
 }
 
-// addClientWorktree appends one name.
+// addClientWorktree appends one name. A path holding a line break is left
+// out (the names are read one per line): its mark then names nobody, which
+// every other worktree keeps.
 func addClientWorktree(ctx context.Context, top, name string) error {
+	if strings.Contains(name, "\n") {
+		return nil
+	}
 	_, err := gitRun{dir: top, args: []string{"config", "--local", "--add", ClientRepoWorktreeGitKey, name}}.output(ctx)
 	return err
 }
