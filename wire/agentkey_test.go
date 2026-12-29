@@ -2,6 +2,7 @@ package wire
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,5 +102,69 @@ func TestSettleAgentKey(t *testing.T) {
 	st := &state{who: explicit, actor: eid}
 	if err := st.settleAgentKey(ctx, map[store.Source]store.Backend{store.SourceRepo: actorsOnly{rows: map[ids.AnyID]store.Row{eid.Any(): shortOther}}}); err != nil || st.who.StableKey != explicit.StableKey {
 		t.Fatalf("explicit key touched: %q %v", st.who.StableKey, err)
+	}
+}
+
+// together is a backend whose first Get returns once every store of the
+// test is being read (or after a while, late).
+type together struct {
+	actorsOnly
+	first *sync.Once
+	in    *sync.WaitGroup
+	late  chan<- struct{}
+}
+
+func (b together) Get(ctx context.Context, table row.Table, id ids.AnyID) (store.Row, error) {
+	b.first.Do(func() {
+		b.in.Done()
+		all := make(chan struct{})
+		go func() { b.in.Wait(); close(all) }()
+		select {
+		case <-all:
+		case <-time.After(20 * time.Second):
+			b.late <- struct{}{}
+		}
+	})
+	return b.actorsOnly.Get(ctx, table, id)
+}
+
+// TestAgentKeyReadsStoresAtOnce: the stores are read side by side, not one
+// after another: the first read of a store checks its whole history, and
+// two such checks in a row were most of a client repo's first command
+// (#100). The one store that holds another owner's row still decides.
+func TestAgentKeyReadsStoresAtOnce(t *testing.T) {
+	t.Parallel()
+	other, err := identity.ActorID("human:someone@else.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := identity.Resolved{StableKey: "agent:codex_aaaaaa", Owner: &identity.Resolved{StableKey: "human:tomas@agency.example"}}
+	wide := identity.Resolved{StableKey: "agent:codex_aaaaaaaaaa"}
+	short, theirs := agentRow(t, who.StableKey, other)
+	actor, err := identity.ActorID(who.StableKey)
+	if err != nil || actor.Any() != short {
+		t.Fatalf("actor %s, row %s: %v", actor, short, err)
+	}
+	names := []store.Source{"a", "b", "c"}
+	var in sync.WaitGroup
+	in.Add(len(names))
+	late := make(chan struct{}, len(names))
+	stores := map[store.Source]store.Backend{}
+	for i, n := range names {
+		var rows map[ids.AnyID]store.Row
+		if i == 1 {
+			rows = map[ids.AnyID]store.Row{short: theirs}
+		}
+		stores[n] = together{actorsOnly: actorsOnly{rows: rows}, first: &sync.Once{}, in: &in, late: late}
+	}
+	_, widen, err := agentKeyWidens(t.Context(), stores, who, wide, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(late) > 0 {
+		t.Error("the stores were read one after another")
+	}
+	if !widen {
+		t.Error("another owner's row in one store does not widen the key")
 	}
 }

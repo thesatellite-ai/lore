@@ -54,27 +54,59 @@ func (f mergeFile) kept() int { return slices.Index(f.sides, "") }
 func (b *Backend) mergeFiles(ctx context.Context, commits []replayCommit) (map[string][]mergeFile, error) {
 	type pair struct{ commit, parent int }
 	var pairs []pair
-	var in strings.Builder
+	var ask [][2]string
 	for i, c := range commits {
 		if len(c.parents) < 2 {
 			continue
 		}
 		for j, p := range c.parents {
 			pairs = append(pairs, pair{i, j})
-			in.WriteString(c.id + " " + p + "\n")
+			ask = append(ask, [2]string{c.id, p})
 		}
 	}
 	if len(pairs) == 0 {
 		return nil, nil
 	}
+	files := map[string][]mergeFile{}
+	at := map[string]int{} // the current merge's files by path
+	cur := -1              // the merge being read
+	err := b.diffPairs(ctx, ask, func(n int, p, side, merged string) {
+		if cur != pairs[n].commit {
+			cur, at = pairs[n].commit, map[string]int{}
+		}
+		if !isRowFile(p) && path.Base(p) != orgFileName {
+			return
+		}
+		c := commits[cur]
+		k, ok := at[p]
+		if !ok {
+			k = len(files[c.id])
+			at[strings.Clone(p)] = k
+			files[c.id] = append(files[c.id], mergeFile{path: strings.Clone(p), blob: strings.Clone(merged), sides: make([]string, len(c.parents))})
+		}
+		files[c.id][k].sides[pairs[n].parent] = strings.Clone(side)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+// diffPairs hands each file that differs between the two commits of a
+// pair to each: the pair's number, the path, and its versions at the
+// second commit and at the first (zero = absent). The strings are parts
+// of git's whole output: one kept is cloned.
+func (b *Backend) diffPairs(ctx context.Context, pairs [][2]string, each func(n int, p, second, first string)) error {
+	var in strings.Builder
+	for _, p := range pairs {
+		in.WriteString(p[0] + " " + p[1] + "\n")
+	}
 	out, err := b.git.run(ctx, call{dir: b.work, bulk: true, stdin: []byte(in.String()),
 		args: []string{"diff-tree", "--stdin", "--always", "-r", "--raw", "-z", "--no-abbrev", "--no-renames"}})
 	if err != nil {
-		return nil, errs.Wrap(errs.Internal, "git: read the store's merges for the roster check", err)
+		return errs.Wrap(errs.Internal, "git: read the store's merges for the roster check", err)
 	}
-	files := map[string][]mergeFile{}
-	at := map[string]int{} // the current merge's files by path
-	n := -1                // the pair being read
+	n := -1 // the pair being read
 	toks := strings.Split(string(out), "\x00")
 	for i := 0; i < len(toks); i++ {
 		tok := strings.TrimLeft(toks[i], "\n")
@@ -82,35 +114,21 @@ func (b *Backend) mergeFiles(ctx context.Context, commits []replayCommit) (map[s
 			continue
 		}
 		if tok[0] != ':' { // "<commit>": the next pair starts
-			if n++; n >= len(pairs) || tok != commits[pairs[n].commit].id {
-				return nil, errs.New(errs.Internal, "git: diff-tree listed the store's merges out of order")
-			}
-			if pairs[n].parent == 0 {
-				at = map[string]int{}
+			if n++; n >= len(pairs) || tok != pairs[n][0] {
+				return errs.New(errs.Internal, "git: diff-tree listed the store's merges out of order")
 			}
 			continue
 		}
 		meta := strings.Fields(tok[1:]) // <mode> <mode> <blob> <blob> <status>
 		if i++; n < 0 || i >= len(toks) || len(meta) < 5 {
-			return nil, errs.New(errs.Internal, "git: diff-tree output of the store's merges ended early")
+			return errs.New(errs.Internal, "git: diff-tree output of the store's merges ended early")
 		}
-		p := toks[i]
-		if !isRowFile(p) && path.Base(p) != orgFileName {
-			continue
-		}
-		c := commits[pairs[n].commit]
-		k, ok := at[p]
-		if !ok {
-			k = len(files[c.id])
-			at[strings.Clone(p)] = k
-			files[c.id] = append(files[c.id], mergeFile{path: strings.Clone(p), blob: strings.Clone(meta[3]), sides: make([]string, len(c.parents))})
-		}
-		files[c.id][k].sides[pairs[n].parent] = strings.Clone(meta[2])
+		each(n, toks[i], meta[2], meta[3])
 	}
 	if n != len(pairs)-1 {
-		return nil, errs.New(errs.Internal, "git: diff-tree left out some of the store's merges")
+		return errs.New(errs.Internal, "git: diff-tree left out some of the store's merges")
 	}
-	return files, nil
+	return nil
 }
 
 // mergeOwn is a merge commit as the replay judges it.
@@ -129,16 +147,11 @@ type mergeOwn struct {
 	orgFiles []fileChange
 }
 
-// judgeMerge works out what the merge c changes itself. files are its
-// files (mergeFiles), actor its author's actor. The rows it reads are
-// added to w, and where c dropped an accepted version the replay stands on
-// that version again, so the checks see what the merge replaced.
-func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow, c replayCommit, actor string, files []mergeFile) (mergeOwn, error) {
-	m := mergeOwn{commit: c, own: c, carried: map[string]bool{}, settled: map[string]bool{}}
-	st := a.state
+// mergeLook is which of a merge's files its author's own change can be in.
+func (s *rosterState) mergeLook(files []mergeFile, actor string) []mergeFile {
 	// whose every change is judged, an ordinary row's too: only for them
 	// can putting back an accepted version of one be refused
-	walled := actor != "" && (st.everContractor(actor) || st.left(actor))
+	walled := actor != "" && (s.everContractor(actor) || s.left(actor))
 	var look []mergeFile
 	for _, f := range files {
 		t := tableOfPath(f.path)
@@ -148,13 +161,12 @@ func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow,
 			look = append(look, f)
 		}
 	}
-	if len(look) == 0 {
-		return m, nil
-	}
-	bases, err := b.mergeBases(ctx, c)
-	if err != nil {
-		return m, err
-	}
+	return look
+}
+
+// mergeNames are the versions judgeMerge compares for the files look of a
+// merge of lines that parted at bases, as git names them, each once.
+func mergeNames(a *authority, look []mergeFile, bases []string) []string {
 	var names []string
 	want := func(n string) {
 		if n != "" && !zeroBlob(n) {
@@ -172,7 +184,25 @@ func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow,
 		}
 	}
 	slices.Sort(names)
-	raws, err := b.replayBlobs(ctx, slices.Compact(names))
+	return slices.Compact(names)
+}
+
+// judgeMerge works out what the merge c changes itself. files are its
+// files (mergeFiles), actor its author's actor. The rows it reads are
+// added to w, and where c dropped an accepted version the replay stands on
+// that version again, so the checks see what the merge replaced.
+func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow, r *mergeReads, c replayCommit, actor string, files []mergeFile) (mergeOwn, error) {
+	m := mergeOwn{commit: c, own: c, carried: map[string]bool{}, settled: map[string]bool{}}
+	st := a.state
+	look := st.mergeLook(files, actor)
+	if len(look) == 0 {
+		return m, nil
+	}
+	bases, err := r.basesOf(ctx, a, c)
+	if err != nil {
+		return m, err
+	}
+	raws, err := r.blobs(ctx, mergeNames(a, look, bases))
 	if err != nil {
 		return m, err
 	}
@@ -265,10 +295,21 @@ func (b *Backend) judgeMerge(ctx context.Context, a *authority, w *replayWindow,
 }
 
 // mergeBases are the commits the lines c merges parted at: none for lines
-// of unrelated histories.
-func (b *Backend) mergeBases(ctx context.Context, c replayCommit) ([]string, error) {
+// of unrelated histories. They come from g when it is there and holds
+// them (commitGraph), else from git.
+func (b *Backend) mergeBases(ctx context.Context, g *commitGraph, c replayCommit) ([]string, error) {
 	var bases []string
 	for _, p := range c.parents[1:] {
+		if g != nil {
+			if found, ok := g.bases(c.parents[0], p); ok {
+				for _, base := range found {
+					if !slices.Contains(bases, base) {
+						bases = append(bases, base)
+					}
+				}
+				continue
+			}
+		}
 		out, err := b.git.run(ctx, call{dir: b.work, args: []string{"merge-base", "--all", c.parents[0], p}})
 		if err != nil {
 			if code, ran := exitCode(err); ran && code == 1 {
