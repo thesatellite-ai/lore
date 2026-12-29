@@ -10,7 +10,7 @@ Every new scenario or finding lands with its test and its row here in the same c
 
 | state | rows |
 |---|---|
-| fixed | 2512 |
+| fixed | 2513 |
 | open | 1 |
 | on-hold | 14 |
 | owner | 6 |
@@ -1498,6 +1498,7 @@ Every new scenario or finding lands with its test and its row here in the same c
 | devco:D-1187 | finding | bug hunt H-448: a person marked as left could not come back by a new invite (`setup apply --step join` answered E_REFUSED "you are marked as left"), though the docs say so and `member add` worked | fixed | TestJourneyRejoinByInvite, TestInviteAfterLeaving, TestDecideInvite, TestOffboardRevokesTheirPendingInvites, TestRejoinByInvite, TestRejoinDoesNotCarryWhatCameBefore | wire/leftgate.go lets the join of an invite already decided on through (profilestore.TakesUpInvite); offboard revokes the person's pending invites; an invite made before the day they left is refused by the join, setup check, resend and the replay (authorityRules 7), and a row stamped before the new stint stays held when a push folded it into the join's commit. Break-verified. The new journey filled the gate step journey-rest: its 17 unmeasured journeys are measured and TestJourneyLandRealShapeBudgetsA runs in journey-land |
 | devco:D-1188 | finding | bug hunt H-449: a client store (no org folder) is checked against its org's roster by every command, with the time each commit was made | fixed | TestClientStoreCommitsAfterAStintEnds, TestClientStoreCommitDates, TestClientStorePushAgrees, TestClientStoreWallOutlastsTheStint, TestLeftSinceOfASnapshot, TestRosterLookup, TestJourneyClientStoreAfterAStintEnds | adapters/backend/git/authorityleft.go: the org replay keeps the time of the commit that ended a person's last stint (leftSince), and a client store's commit is timed by its dates, its ancestors' and its rows' stamps. git SetRosterLookup and wire/rosterlookup.go give a client store opened alone its org's roster. authorityRules 6: each store's history is checked once after the upgrade. Break-verified |
 | devco:D-1189 | finding | bug hunt H-451: a client store (no org folder) checks each commit with the role its author had when it was made | fixed | TestClientStoreRoleAtCommitTime, TestClientStoreRoleClock, TestRoleHistory, TestJourneyClientStoreAfterARoleChange | adapters/backend/git/authorityrole.go: the org replay keeps when each person's role changed (roles), and a client store's commit is judged by the role at its time (the clock of D-1188). authorityRules 8: each store's history is checked once after the upgrade. Break-verified |
+| issue:96 | finding | public issue #96 (lore 0.1.113): `lore.clientrepo` flipped on every commit when the linked worktrees of one clone sit in folders of different orgs (a setup's `folders:`), because each commit's leak check wrote its own folder's answer into the git config they share; whether the main checkout's commit hook failed closed depended on where the last commit was made, and doctor said nothing | fixed | TestStoryWTWorktreesOfTwoOrgs, TestClientMarkHoldsAcrossWorktrees, TestDoctorWorktreeOrgs | wire/clientmark_worktrees.go: each client worktree is named in the clone's config (`lore.clientrepoworktree`) and the mark goes only when no live worktree is named; the hook never resolves another worktree (D-278). wire/doctor_worktreeorgs.go warns. Break-verified |
 
 ## lore-adoptfix
 

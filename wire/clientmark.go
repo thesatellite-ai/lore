@@ -11,7 +11,9 @@ package wire
 // client repo:
 //
 //	check leaks (hook) ─▶ Situation ─▶ client: git config --local lore.clientrepo true
-//	                                ─▶ own / no org: the key unset
+//	                                ─▶ own / no org: the key unset, unless
+//	                                   another worktree of the clone is a
+//	                                   client repo (clientmark_worktrees.go)
 //	                                ─▶ cannot tell: left as it is
 //
 // and the hook, finding no lore that can check, refuses the commit while
@@ -60,6 +62,12 @@ func markClientRepo(ctx context.Context, root string, res *OrgResolution) {
 	}
 	cur, _ := gitRun{dir: top, args: []string{"config", "--local", "--get", ClientRepoGitKey}}.output(ctx)
 	on := strings.TrimSpace(string(cur)) == clientRepoMarkOn
+	if client {
+		// before the mark, so a commit in another worktree finds the name; a
+		// name that could not be written never stops the mark (one that
+		// names nobody is kept for every other worktree: fail closed)
+		_ = nameClientWorktree(ctx, top)
+	}
 	switch {
 	case client && !on:
 		if _, err := (gitRun{dir: top, args: []string{"config", "--local", ClientRepoGitKey, clientRepoMarkOn}}).output(ctx); err == nil {
@@ -68,6 +76,17 @@ func markClientRepo(ctx context.Context, root string, res *OrgResolution) {
 			_, _ = fmt.Fprintln(os.Stderr, "lore: set "+ClientRepoGitKey+"="+clientRepoMarkOn+" in "+localGitConfigFile(ctx, top)+": this is a client repo, so its commit hook refuses a commit no lore can check for internal notes (`lore where` lists it; `git config --unset "+ClientRepoGitKey+"` removes it)"+unlistedSuffix(why))
 		}
 	case !client && len(strings.TrimSpace(string(cur))) > 0:
+		holders, changed, err := releaseClientWorktree(ctx, top)
+		if err != nil {
+			return
+		}
+		if len(holders) > 0 {
+			if changed {
+				_, _ = fmt.Fprintln(os.Stderr, "lore: kept "+ClientRepoGitKey+" in "+localGitConfigFile(ctx, top)+": this checkout is no client repo, but the clone's worktree "+strings.Join(holders, ", ")+" was one at its last check, and they share this config (`lore doctor` compares them)")
+			}
+			return
+		}
+		_, _ = (gitRun{dir: top, args: []string{"config", "--local", "--unset-all", ClientRepoWorktreeGitKey}}).output(ctx) // none named: nothing to remove
 		if _, err := (gitRun{dir: top, args: []string{"config", "--local", "--unset-all", ClientRepoGitKey}}).output(ctx); err == nil {
 			_, _ = fmt.Fprintln(os.Stderr, "lore: removed "+ClientRepoGitKey+" from "+localGitConfigFile(ctx, top)+": this repo is no longer a client repo")
 		}
