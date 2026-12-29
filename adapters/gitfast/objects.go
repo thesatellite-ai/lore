@@ -133,15 +133,45 @@ func (s *objectStore) read(id string) (object, error) {
 	if err != nil {
 		return object{}, errUnsupported
 	}
-	o, err := s.readLoose(id)
-	if errors.Is(err, errMissing) {
-		o, err = s.readPackedShared(raw)
-	}
+	o, err := s.readStored(id, raw)
 	if err != nil {
 		return object{}, err
 	}
 	s.keep(id, o)
 	return o, nil
+}
+
+// readStored reads the object id (raw: its bytes) from the listed packs,
+// then from a loose file, then from the packs listed again (one may have
+// been written since). Why the packs first, as git does (#102): nearly
+// every object of a store clone is in a pack, and asking for a loose file
+// first cost a failed open for each of them, thousands on a first read,
+// most of all on a clone whose folders the system has not looked in yet.
+func (s *objectStore) readStored(id string, raw []byte) (object, error) {
+	o, err := s.readListed(raw)
+	if err == nil {
+		return o, nil
+	}
+	loose, lerr := s.readLoose(id)
+	switch {
+	case lerr == nil:
+		return loose, nil
+	case !errors.Is(err, errMissing):
+		return object{}, err
+	case !errors.Is(lerr, errMissing):
+		return object{}, lerr
+	}
+	return s.readPackedShared(raw)
+}
+
+// readListed finds raw in the packs listed so far, holding s.files shared.
+func (s *objectStore) readListed(raw []byte) (object, error) {
+	s.files.RLock()
+	defer s.files.RUnlock()
+	if !s.loaded {
+		return object{}, errMissing
+	}
+	return s.readPacked(raw, 0)
 }
 
 // cached is the decoded object id when s keeps it.
@@ -175,13 +205,7 @@ func (s *objectStore) keep(id string, o object) {
 // listed pack has it, the pack list is read again (a pack may have been
 // written since it was read) and the lookup repeated once.
 func (s *objectStore) readPackedShared(raw []byte) (object, error) {
-	s.files.RLock()
-	err := errMissing
-	var o object
-	if s.loaded {
-		o, err = s.readPacked(raw, 0)
-	}
-	s.files.RUnlock()
+	o, err := s.readListed(raw)
 	if !errors.Is(err, errMissing) {
 		return o, err
 	}
@@ -201,7 +225,7 @@ func (s *objectStore) readPackedShared(raw []byte) (object, error) {
 const maxDeltaDepth = 10000
 
 // readNested is read for the base of a REF delta, inside a pack read
-// (s.files held shared): kept, loose or in a listed pack, never listing
+// (s.files held shared): kept, in a listed pack or loose, never listing
 // the packs again (the outer read does that on a miss).
 func (s *objectStore) readNested(id string, depth int) (object, error) {
 	if o, ok := s.cached(id); ok {
@@ -214,9 +238,9 @@ func (s *objectStore) readNested(id string, depth int) (object, error) {
 	if err != nil || len(raw) != 20 {
 		return object{}, errUnsupported
 	}
-	o, err := s.readLoose(id)
+	o, err := s.readPacked(raw, depth)
 	if errors.Is(err, errMissing) {
-		o, err = s.readPacked(raw, depth)
+		o, err = s.readLoose(id)
 	}
 	if err != nil {
 		return object{}, err
@@ -242,8 +266,13 @@ func (s *objectStore) startOver() {
 	s.bytes = 0
 }
 
+// looseLooks counts the objects looked for as loose files in this process:
+// the tests' proof that a packed one is not (readStored).
+var looseLooks atomic.Int64
+
 // readLoose reads objects/xx/yyyy… in every object folder.
 func (s *objectStore) readLoose(id string) (object, error) {
+	looseLooks.Add(1)
 	for _, d := range s.dirs {
 		f, err := os.Open(filepath.Join(d, id[:2], id[2:]))
 		if errors.Is(err, os.ErrNotExist) {

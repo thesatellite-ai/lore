@@ -1,16 +1,18 @@
 package git
 
-// authorityahead.go — a full replay reads its history while it waits. The
-// first read of a client store beside its org's store checks both whole
-// histories, and the client store's check starts from the org's roster:
-// one after the other they added up (#100). What a replay reads from git
-// does not depend on the roster, only its verdicts do:
+// authorityahead.go — a full replay reads its history while it decides.
+// What a replay reads from git does not depend on its verdicts, so each
+// chunk of commits is read while the one before it is decided (#102), and
+// a client store's first chunk while its org's roster, which its verdicts
+// start from, is checked (#100):
 //
-//	org store     log ─▶ rows, merges ─▶ verdicts ─▶ roster ─┐
-//	client store  log ─▶ rows, merges ─▶ (waits) ────────────┴▶ verdicts
+//	org store     read 1 ─▶ decide 1 ─▶ decide 2 ─▶ decide 3 ─▶ roster ─┐
+//	                       read 2 ────▶ read 3 ───▶                    │
+//	client store  read 1 ─▶ (waits) ────────────────────────────────────┴▶ decide 1
 //
-// Only the first chunk of the history is read ahead, so a long history
-// holds no more row versions at once than before.
+// One chunk is read ahead at most, and of its row versions only the first
+// window, so a long history holds two chunks' versions at once, whatever
+// its length.
 
 import (
 	"context"
@@ -23,6 +25,11 @@ type chunkReads struct {
 	window *replayWindow
 	merges map[string][]mergeFile // mergeFiles
 	graph  *commitGraph           // nil when not read
+	// bases and baseIDs are where the lines of each of merges parted and
+	// what each of its files was there (mergeReads.bases, baseIDs); nil
+	// when not read
+	bases   map[string][]string
+	baseIDs map[string]string
 }
 
 // readChunk reads for commits, whose replay accepted accepted so far.
@@ -38,12 +45,13 @@ func (b *Backend) readChunk(ctx context.Context, commits []replayCommit, accepte
 	return &chunkReads{window: &replayWindow{b: b, commits: commits, accepted: accepted, fixed: fixed}, merges: merges}, nil
 }
 
-// readFirstChunk is readChunk for the first commits of head's history,
-// nothing accepted before them, with the first window of row versions and
-// the commit graph the merges need; the rows and the merges are read side
-// by side.
-func (b *Backend) readFirstChunk(ctx context.Context, head string, commits []replayCommit) (*chunkReads, error) {
-	r := &chunkReads{window: &replayWindow{b: b, commits: commits}}
+// readChunkAhead is readChunk for a chunk of head's history whose turn
+// has not come: with the first window of row versions (the versions the
+// replay accepted by then are read when its turn comes, takeOver), and
+// the commit graph when the merges need one and graph, the one read for a
+// chunk before, is nil. The rows and the merges are read side by side.
+func (b *Backend) readChunkAhead(ctx context.Context, head string, commits []replayCommit, graph *commitGraph) (*chunkReads, error) {
+	r := &chunkReads{window: &replayWindow{b: b, commits: commits}, graph: graph}
 	var rowsErr, mergesErr error
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -52,8 +60,11 @@ func (b *Backend) readFirstChunk(ctx context.Context, head string, commits []rep
 		}
 	})
 	wg.Go(func() {
-		if r.merges, mergesErr = b.mergeFiles(ctx, commits); mergesErr == nil && len(r.merges) >= mergeGraphMin {
+		if r.merges, mergesErr = b.mergeFiles(ctx, commits); mergesErr == nil && r.graph == nil && len(r.merges) >= mergeGraphMin {
 			r.graph, mergesErr = b.readGraph(ctx, head)
+		}
+		if mergesErr == nil && r.graph != nil {
+			mergesErr = b.readBases(ctx, r)
 		}
 	})
 	wg.Wait()
@@ -64,6 +75,31 @@ func (b *Backend) readFirstChunk(ctx context.Context, head string, commits []rep
 		return nil, mergesErr
 	}
 	return r, nil
+}
+
+// readBases reads r.bases and r.baseIDs by r.graph. The replay needs them
+// of some files only, which ones by its roster (mergeLook); all are asked
+// here, in the one git process it would run anyway.
+func (b *Backend) readBases(ctx context.Context, r *chunkReads) error {
+	r.bases = make(map[string][]string, len(r.merges))
+	var merges []mergeAt
+	for _, c := range r.window.commits {
+		files := r.merges[c.id]
+		if len(files) == 0 {
+			continue
+		}
+		bases, err := b.mergeBases(ctx, r.graph, c)
+		if err != nil {
+			return err
+		}
+		r.bases[c.id] = bases
+		for _, base := range bases {
+			merges = append(merges, mergeAt{id: c.id, base: base, look: files})
+		}
+	}
+	var err error
+	r.baseIDs, err = b.baseIDs(ctx, merges)
+	return err
 }
 
 // replayRosterDocs reads the crossFile rows commits wrote.

@@ -30,6 +30,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/adapters/gitfast"
@@ -62,24 +63,27 @@ func notePeak(n int) {
 // order the replay decides commits, every file each commit changed with
 // its blob ids on both sides (a merge: the files whose merged version
 // neither parent had, git log -c), records started by commitMark.
-var replayLogArgs = []string{"log", "--reverse", "--topo-order", "-c", "--no-renames", "--raw", "--no-abbrev", "-z", "--format=" + "%x01%H%x00%P%x00%ae%x00%ct%x00"}
+var replayLogArgs = []string{"log", "--reverse", "--topo-order", "-c", "--no-renames", "--raw", "--no-abbrev", "-z", "--format=" + "%x01%H%x00%P%x00%ae%x00%ct%x00%at%x00"}
 
 // parseReplayRecord is one commit of the replay log (the text after its
 // commitMark); ok is false for a record that is not one. Every string it
 // keeps is a copy, so the replay never holds the log text it came from.
 func parseReplayRecord(rec string) (replayCommit, bool) {
-	parts := strings.SplitN(rec, "\x00", 5)
-	if len(parts) < 5 {
+	parts := strings.SplitN(rec, "\x00", 6)
+	if len(parts) < 6 {
 		return replayCommit{}, false
 	}
 	c := replayCommit{id: strings.Clone(parts[0]), author: strings.ToLower(strings.Clone(parts[2]))}
 	if at, err := strconv.ParseInt(parts[3], 10, 64); err == nil {
 		c.at = at
 	}
+	if at, err := strconv.ParseInt(parts[4], 10, 64); err == nil {
+		c.authored = at
+	}
 	for _, p := range strings.Fields(parts[1]) {
 		c.parents = append(c.parents, strings.Clone(p))
 	}
-	fields := strings.Split(strings.TrimLeft(parts[4], "\x00\n"), "\x00")
+	fields := strings.Split(strings.TrimLeft(parts[5], "\x00\n"), "\x00")
 	for i := 0; i+1 < len(fields); i += 2 {
 		// ":<modes…> <blobs…> <status>": one colon per parent, then
 		// parents+1 modes and parents+1 blobs (the last is the result)
@@ -102,46 +106,71 @@ func (b *Backend) fullReplay(ctx context.Context, head string) (*authority, erro
 	fullReplays.Lock()
 	fullReplays.n++
 	fullReplays.Unlock()
-	paceReplayGC()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type started struct {
-		a   *authority
-		err error
+	// the first thing that fails stops the rest and is the answer
+	var once sync.Once
+	var failed error
+	fail := func(err error) {
+		once.Do(func() { failed = err })
+		cancel()
 	}
-	// a client store starts from its org's roster, which may need a whole
-	// check of its own: this history is read meanwhile (authorityahead.go)
-	start := make(chan started, 1)
-	go func() {
-		a, err := b.newReplay(ctx, head)
-		start <- started{a, err}
-	}()
+	ready := make(chan *chunkReads) // read, not yet decided: one, beside the one being decided
 	var a *authority
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		// a client store starts from its org's roster, which may need a
+		// whole check of its own: this history is read meanwhile
+		var err error
+		if a, err = b.newReplay(ctx, head); err != nil {
+			fail(err)
+			return
+		}
+		for r := range ready {
+			if err := b.replayOverRead(ctx, a, r.window.commits, r); err != nil {
+				fail(err)
+				return
+			}
+		}
+	})
+	var times *builtTimes // when each commit can have been made, for a store with no org folder
+	if b.rosterSource() != nil {
+		times = &builtTimes{now: b.clockNow().Unix(), on: map[string]int64{}}
+	}
+	seen := 0 // commits and file changes so far
+	var graph *commitGraph
 	err := b.streamReplayLog(ctx, head, func(chunk []replayCommit) error {
-		if a != nil {
-			return b.replayOver(ctx, a, chunk)
+		if seen == 0 {
+			b.markStreamedSnapshotRoot(ctx, head, chunk)
 		}
-		b.markStreamedSnapshotRoot(ctx, head, chunk)
-		ahead, rerr := b.readFirstChunk(ctx, head, chunk)
-		s := <-start
-		if s.err != nil {
-			return s.err
+		was := seen
+		seen += len(chunk)
+		for _, c := range chunk {
+			seen += len(c.changes)
 		}
-		a = s.a
-		if rerr != nil {
-			return rerr
+		if was <= replayPaceMin && seen > replayPaceMin {
+			paceReplayGC()
 		}
-		return b.replayOverRead(ctx, a, chunk, ahead)
+		times.note(chunk)
+		r, err := b.readChunkAhead(ctx, head, chunk, graph)
+		if err != nil {
+			return err
+		}
+		graph = r.graph
+		select {
+		case ready <- r:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	})
 	if err != nil {
-		return nil, err
+		fail(err)
 	}
-	if a == nil { // no commit to decide
-		s := <-start
-		if s.err != nil {
-			return nil, s.err
-		}
-		a = s.a
+	close(ready)
+	wg.Wait()
+	if failed != nil {
+		return nil, failed
 	}
 	a.goal, a.times, a.graph = "", nil, nil
 	return a, nil
@@ -359,6 +388,14 @@ func (r runner) stream(ctx context.Context, c call, sep byte, each func([]byte) 
 	}
 	return nil
 }
+
+// replayPaceMin is how much history (commits and the file changes they
+// made) a full replay reads before it slows the heap's growth
+// (paceReplayGC). Why (#102): the replay of an ordinary store, 10,000
+// commits, keeps tens of MB, and collecting at every half of that cost it
+// a second of CPU, most of it giving memory back to the system and asking
+// for it again. A var: a test paces a small history.
+var replayPaceMin = 1 << 16
 
 // replayGCPercent is the collector's pace once a long replay ran in the
 // process: a collection when the heap grew half past what the last one

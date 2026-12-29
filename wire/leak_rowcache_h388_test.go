@@ -69,8 +69,10 @@ var leakKeptSources = []string{
 // (hookSecretStores), the same rules as their own open read;
 // devco:D-1180: a commit that cannot leave the machine asks no index, and
 // findings are dropped or described after the index answered, the same
-// rows kept).
-const leakKeptPin = "ca0af8976033817fc1eeaa4dc6fb8455237787eb51369dbbba68b91c63dcdf12"
+// rows kept; public issue #102: the stores are checked, and their clones
+// snapshotted, side by side before the rules are read, the same rules and
+// an earlier snapshot, which can only have the rules read again).
+const leakKeptPin = "41d98952b20f4805b83b8362e00b0c2894e70008e97fc79cf1d11b30ed0e66ae"
 
 // TestLeakKeptAnswersArePinned is devco:D-1126 (hunt H-388): a kept leak
 // index and kept secret rules outlive an upgrade (the config stamp no

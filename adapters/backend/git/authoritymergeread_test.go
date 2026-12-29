@@ -136,4 +136,29 @@ func TestManyMergesAreReadTogether(t *testing.T) {
 	if n := calls("cat-file"); n > merges/3 {
 		t.Errorf("%d git cat-file processes for %d merges, want one for many", n, merges)
 	}
+
+	// what a full replay read ahead of each chunk's turn (readChunkAhead)
+	// gives the verdicts of a replay that reads it when it needs it
+	h, err := b.head(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits, err := b.replayCommits(t.Context(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := b.replay(t.Context(), h, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := replayChunkCommits
+	t.Cleanup(func() { replayChunkCommits = was })
+	for _, chunk := range []int{was, 25} {
+		replayChunkCommits = chunk
+		got, err := b.fullReplay(t.Context(), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sameAuthority(t, got, want)
+	}
 }

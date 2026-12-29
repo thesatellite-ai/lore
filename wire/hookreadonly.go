@@ -28,6 +28,7 @@ package wire
 
 import (
 	"context"
+	"sync"
 
 	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/engine"
@@ -115,6 +116,32 @@ func hookSecretPolicyCtx(ctx context.Context, st *state) context.Context {
 // folder (an own repo, no org, no project) runs fn as it is.
 func (a *App) withLeakExtras(ctx context.Context, res *OrgResolution, fn func() error) error {
 	return a.withExtra(a.leakDocsExtra(ctx, res), fn)
+}
+
+// checkStoresAtOnce has every store clone of the hook's open checked, side
+// by side, before the first of them is read. Why (#102): the first read of
+// a clone checks the store's whole history. For an agent the stores are
+// read at once when its key is settled (agentKeyWidens); a person's first
+// commit check read them one after the other (the secret rules, then the
+// policies, then the leak index), one whole check after the other. The
+// clones at snaps are looked at meanwhile (snapClone, kept for the hook's
+// snapshot): git status reads every file of a fresh clone. A store that
+// cannot be checked says so where it is read.
+func (a *App) checkStoresAtOnce(ctx context.Context, snaps []string) {
+	st, err := a.hookRowsState(ctx)
+	if err != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, dir := range snaps {
+		wg.Go(func() { a.snapClone(ctx, dir) })
+	}
+	for _, group := range byClone(st.byName) {
+		if gb := gitOf(group[0]); gb != nil && gb.CloneMode() {
+			wg.Go(func() { gb.CheckHistory(ctx) })
+		}
+	}
+	wg.Wait()
 }
 
 // HookSecretsThenLeaks is HookSecrets, then LeakCheckDocs when no secret
