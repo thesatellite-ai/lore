@@ -874,6 +874,9 @@ type authority struct {
 	// is leftCommitTimes up to it, nil until asked (commitTime)
 	goal  string
 	times map[string]int64
+	// graph is the commits up to goal, once a chunk with many merges asked
+	// for it (readMerges)
+	graph *commitGraph
 	// orgFile is every change to an org file (lore-org.yaml) in the
 	// replay's order, merges included: the org file check of
 	// adapters/orgcfg judges them from here (OrgFileChanges) instead of
@@ -1418,7 +1421,7 @@ func (b *Backend) replay(ctx context.Context, head string, commits []replayCommi
 	if err := b.replayOver(ctx, a, commits); err != nil {
 		return nil, err
 	}
-	a.goal, a.times = "", nil
+	a.goal, a.times, a.graph = "", nil, nil
 	return a, nil
 }
 
@@ -1482,7 +1485,7 @@ func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replay
 	a.dropHeldIndex()
 	if a.goal == "" && len(commits) > 0 { // carried on: the range ends at the new head
 		a.goal = commits[len(commits)-1].id
-		defer func() { a.goal, a.times = "", nil }()
+		defer func() { a.goal, a.times, a.graph = "", nil, nil }()
 	}
 	if len(commits) > replayChunkCommits {
 		paceReplayGC()
@@ -1528,6 +1531,10 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 	if err != nil {
 		return err
 	}
+	mread, err := b.readMerges(ctx, a, commits, merges)
+	if err != nil {
+		return err
+	}
 	st, accepted, snap := a.state, a.accepted, a.snap
 	now := b.clockNow().Unix()
 	for ci, c := range commits {
@@ -1544,7 +1551,10 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 		own := c
 		if files := merges[c.id]; len(files) > 0 && (st.orgless || st.hasAdmin()) {
 			// a merge: only what it changes itself is judged (authoritymerge.go)
-			if m, err = b.judgeMerge(ctx, a, w, c, actor, files); err != nil {
+			if err = mread.reach(ctx, a, docOf, ci); err != nil {
+				return err
+			}
+			if m, err = b.judgeMerge(ctx, a, w, mread, c, actor, files); err != nil {
 				return err
 			}
 			c, own = m.commit, m.own

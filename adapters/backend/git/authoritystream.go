@@ -118,7 +118,7 @@ func (b *Backend) fullReplay(ctx context.Context, head string) (*authority, erro
 	if err != nil {
 		return nil, err
 	}
-	a.goal, a.times = "", nil
+	a.goal, a.times, a.graph = "", nil, nil
 	return a, nil
 }
 

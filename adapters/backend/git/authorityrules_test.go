@@ -13,7 +13,7 @@ import (
 // authorityRuleSources are the files whose code decides a replay's
 // verdicts (authorityRules).
 var authorityRuleSources = []string{
-	"authority.go", "authoritycarry.go", "authorityhold.go", "authorityindex.go", "authorityleft.go", "authoritymerge.go", "authorityrole.go",
+	"authority.go", "authoritycarry.go", "authorityhold.go", "authorityindex.go", "authorityleft.go", "authoritymerge.go", "authoritymergeread.go", "authorityrole.go",
 	"authoritystream.go", "authoritywindow.go",
 }
 
@@ -22,7 +22,9 @@ var authorityRuleSources = []string{
 // authorityRules, or for an edit that judges no commit differently.
 // Renewed for devco:D-1144 (a dry run's ctx passed to saveAuthority, and
 // heldRecheck's mark not written on it): no verdict changed.
-const authorityRulesPin = "b30864333896f39daac7a1a61dda7a8c8bf86ff5e086fa4ea7f7b9fac826b143"
+// Renewed for v0.1.116 (a merge's bases and row versions are read for many
+// merges at once, authoritymergeread.go): no verdict changed.
+const authorityRulesPin = "996f4630e0adc59c77c8c2ec48ca048ccc036331b4e3bd08e1fa46aa7f1a81f8"
 
 // TestAuthorityRulesArePinned is devco:D-1118 (bug hunt H-274): a saved
 // replay is used by every lore of the same authorityRules, upgrades
