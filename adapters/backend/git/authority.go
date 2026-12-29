@@ -1177,6 +1177,19 @@ func (b *Backend) authorityOf(ctx context.Context, head string) (*authority, err
 		}
 	}
 	if a == nil {
+		defer b.lockFullReplay()()
+		// another read may have checked the same history while this one waited
+		authorityCache.Lock()
+		a = authorityCache.byWork[b.work]
+		authorityCache.Unlock()
+		if a != nil && a.head == head && a.orgHead == orgHead {
+			return a, nil
+		}
+		if a, err = b.replayFromDisk(ctx, head, orgHead); err != nil {
+			return nil, err
+		}
+	}
+	if a == nil {
 		if a, err = b.fullReplay(ctx, head); err != nil {
 			return nil, err
 		}
@@ -1482,6 +1495,12 @@ var replayedCommits atomic.Int64
 // time: a long range (a first sync's fetch of many commits) never holds
 // every row version it read at once (bug hunt H-279, devco:D-1017).
 func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replayCommit) error {
+	return b.replayOverRead(ctx, a, commits, nil)
+}
+
+// replayOverRead is replayOver with what readFirstChunk read ahead for the
+// first chunk of commits (nil = nothing).
+func (b *Backend) replayOverRead(ctx context.Context, a *authority, commits []replayCommit, ahead *chunkReads) error {
 	a.dropHeldIndex()
 	if a.goal == "" && len(commits) > 0 { // carried on: the range ends at the new head
 		a.goal = commits[len(commits)-1].id
@@ -1492,15 +1511,17 @@ func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replay
 	}
 	for len(commits) > 0 {
 		n := min(len(commits), replayChunkCommits)
-		if err := b.replayChunk(ctx, a, commits[:n]); err != nil {
+		if err := b.replayChunk(ctx, a, commits[:n], ahead); err != nil {
 			return err
 		}
+		ahead = nil
 		commits = commits[n:]
 	}
 	return nil
 }
 
-// replayChunk is replayOver for one chunk. The roster's own rows (the
+// replayChunk is replayOver for one chunk, with what was read for it
+// ahead (nil = nothing yet: it is read here). The roster's own rows (the
 // tables a commit's checks read across its files, crossFile) are read
 // once for the whole chunk, up front; every other row version is read a
 // window of replayWindowFiles files at a time, in the order the replay
@@ -1508,29 +1529,21 @@ func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replay
 // Why (bug hunt H-280, devco:D-1018): a compacted store's snapshot is one
 // commit holding every row file, and reading the whole chunk's versions
 // at once held all 1.26M of them decoded (~1.7 GB) for one commit.
-func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []replayCommit) error {
+func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []replayCommit, ahead *chunkReads) error {
 	replayedCommits.Add(int64(len(commits)))
-	var names []string
-	seen := map[string]bool{}
-	for _, c := range commits {
-		for _, f := range c.changes {
-			if isRowFile(f.path) && crossFile(tableOfPath(f.path)) && !zeroBlob(f.newBlob) && f.newBlob != "" && !seen[f.newBlob] {
-				seen[f.newBlob] = true
-				names = append(names, f.newBlob)
-			}
+	r := ahead
+	if r == nil {
+		var err error
+		if r, err = b.readChunk(ctx, commits, a.accepted); err != nil {
+			return err
 		}
 	}
-	fixed, err := b.replayDocs(ctx, names)
-	if err != nil {
-		return err
+	w, merges := r.window, r.merges
+	w.accepted = a.accepted
+	if a.graph == nil {
+		a.graph = r.graph
 	}
-	notePeak(len(names))
-	w := &replayWindow{b: b, commits: commits, accepted: a.accepted, fixed: fixed}
 	docOf := w.docOf
-	merges, err := b.mergeFiles(ctx, commits)
-	if err != nil {
-		return err
-	}
 	mread, err := b.readMerges(ctx, a, commits, merges)
 	if err != nil {
 		return err

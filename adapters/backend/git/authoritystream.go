@@ -103,20 +103,45 @@ func (b *Backend) fullReplay(ctx context.Context, head string) (*authority, erro
 	fullReplays.n++
 	fullReplays.Unlock()
 	paceReplayGC()
-	a, err := b.newReplay(ctx, head)
-	if err != nil {
-		return nil, err
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type started struct {
+		a   *authority
+		err error
 	}
-	first := true
-	err = b.streamReplayLog(ctx, head, func(chunk []replayCommit) error {
-		if first {
-			first = false
-			b.markStreamedSnapshotRoot(ctx, head, chunk)
+	// a client store starts from its org's roster, which may need a whole
+	// check of its own: this history is read meanwhile (authorityahead.go)
+	start := make(chan started, 1)
+	go func() {
+		a, err := b.newReplay(ctx, head)
+		start <- started{a, err}
+	}()
+	var a *authority
+	err := b.streamReplayLog(ctx, head, func(chunk []replayCommit) error {
+		if a != nil {
+			return b.replayOver(ctx, a, chunk)
 		}
-		return b.replayOver(ctx, a, chunk)
+		b.markStreamedSnapshotRoot(ctx, head, chunk)
+		ahead, rerr := b.readFirstChunk(ctx, head, chunk)
+		s := <-start
+		if s.err != nil {
+			return s.err
+		}
+		a = s.a
+		if rerr != nil {
+			return rerr
+		}
+		return b.replayOverRead(ctx, a, chunk, ahead)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if a == nil { // no commit to decide
+		s := <-start
+		if s.err != nil {
+			return nil, s.err
+		}
+		a = s.a
 	}
 	a.goal, a.times, a.graph = "", nil, nil
 	return a, nil
