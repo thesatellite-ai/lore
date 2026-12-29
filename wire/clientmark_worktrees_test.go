@@ -132,6 +132,24 @@ func TestClientMarkHoldsAcrossWorktrees(t *testing.T) {
 	})
 }
 
+// TestOneCheckout: only a clone whose .git folder lists no linked worktree
+// is answered without git.
+func TestOneCheckout(t *testing.T) {
+	t.Parallel()
+	w := newMarkWorld(t)
+	if !oneCheckout(w.main) {
+		t.Fatal("a plain clone is one checkout")
+	}
+	wt := w.worktree(filepath.Join(w.scratch, "wt"))
+	if oneCheckout(w.main) || oneCheckout(wt) {
+		t.Fatal("a clone with a linked worktree is not one checkout, from either side")
+	}
+	gitT(t, w.main, "worktree", "remove", "--force", wt)
+	if !oneCheckout(w.main) {
+		t.Fatal("the last linked worktree is gone: one checkout again")
+	}
+}
+
 // TestDoctorWorktreeOrgs (public issue #96): doctor names the worktrees of
 // one clone that resolve to different orgs, from any of them, and is silent
 // when they agree or the clone has one checkout.
