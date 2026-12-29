@@ -17,8 +17,10 @@ package git
 //
 // A commit whose own dates say "before" is therefore judged by what it was
 // built on too, never by the dates its author gave it alone. The dates come
-// from one more `git log`, run only when a person who left, or whose role
-// changed since (authorityrole.go), wrote one of the commits being decided.
+// from the log a full replay reads anyway (builtTimes). A replay carried on
+// from a saved one has not read the commits before: it runs one more `git
+// log`, only when a person who left, or whose role changed since
+// (authorityrole.go), wrote one of the commits being decided.
 
 import (
 	"context"
@@ -146,6 +148,12 @@ func (b *Backend) commitTime(ctx context.Context, a *authority, c replayCommit, 
 	if actor == "" || (!(st.left(actor) && !st.leftBefore(actor, c.at)) && !st.roleChangedSince(actor, c.at)) {
 		return c.at, nil
 	}
+	if c.earliest > 0 {
+		if by := st.actorOf(c.author); !st.left(by) && len(st.roles[by]) <= 1 {
+			return c.at, nil
+		}
+		return max(c.at, c.earliest), nil
+	}
 	if a.times == nil {
 		times, err := b.leftCommitTimes(ctx, st, a.goal)
 		if err != nil {
@@ -154,6 +162,32 @@ func (b *Backend) commitTime(ctx context.Context, a *authority, c replayCommit, 
 		a.times = times
 	}
 	return max(c.at, a.times[c.id]), nil
+}
+
+// builtTimes works out replayCommit.earliest while a whole history goes by,
+// oldest first: the rules of leftCommitTimes without its git log (#102).
+type builtTimes struct {
+	now int64
+	on  map[string]int64 // commit ─▶ the latest committer date of it and what it is built on
+}
+
+// note sets earliest of the next commits; a nil t leaves them as they are.
+func (t *builtTimes) note(commits []replayCommit) {
+	if t == nil {
+		return
+	}
+	for i := range commits {
+		c := &commits[i]
+		on := int64(0)
+		for _, p := range c.parents {
+			on = max(on, t.on[p])
+		}
+		c.earliest = max(c.authored, c.at, on)
+		if c.at <= t.now {
+			on = max(on, c.at)
+		}
+		t.on[c.id] = on
+	}
 }
 
 // leftCommitTimes is commitTime's answer for every commit up to tip by a

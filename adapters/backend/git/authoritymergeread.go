@@ -150,11 +150,16 @@ type mergeReads struct {
 	asked   map[string]bool        // the names read
 	ids     map[string]string      // the "<base>:<path>" names among them whose blob id is known (baseIDs)
 	raws    map[string][]byte      // those there are
+	ahead   bool                   // bases and ids hold the whole chunk's (readBases)
 }
 
 // readMerges prepares the reads for the merges among commits, whose files
-// are files.
-func (b *Backend) readMerges(ctx context.Context, a *authority, commits []replayCommit, files map[string][]mergeFile) (*mergeReads, error) {
+// are read.merges.
+func (b *Backend) readMerges(ctx context.Context, a *authority, commits []replayCommit, read *chunkReads) (*mergeReads, error) {
+	files := read.merges
+	if read.bases != nil {
+		return &mergeReads{b: b, commits: commits, files: files, bases: read.bases, ids: read.baseIDs, ahead: true}, nil
+	}
 	if a.graph == nil && a.goal != "" && len(files) >= mergeGraphMin {
 		g, err := b.readGraph(ctx, a.goal)
 		if err != nil {
@@ -171,7 +176,10 @@ func (r *mergeReads) reach(ctx context.Context, a *authority, docOf func(string)
 	if ci < r.past {
 		return nil
 	}
-	r.bases, r.asked, r.ids, r.raws = map[string][]string{}, map[string]bool{}, nil, nil
+	r.asked, r.raws = map[string]bool{}, nil
+	if !r.ahead {
+		r.bases, r.ids = map[string][]string{}, nil
+	}
 	var names []string
 	var merges []mergeAt
 	for r.past = ci; r.past < len(r.commits) && len(names) < mergeReadNames; r.past++ {
@@ -198,7 +206,9 @@ func (r *mergeReads) reach(ctx context.Context, a *authority, docOf func(string)
 			}
 		}
 	}
-	if a.graph != nil {
+	if r.ahead {
+		names = r.byID(names)
+	} else if a.graph != nil {
 		var err error
 		if r.ids, err = r.b.baseIDs(ctx, merges); err != nil {
 			return err

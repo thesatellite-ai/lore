@@ -25,7 +25,10 @@ var authorityRuleSources = []string{
 // Renewed for v0.1.116 (a merge's bases and row versions are read for many
 // merges at once, authoritymergeread.go, and a history is read while its
 // roster is waited for, authorityahead.go): no verdict changed.
-const authorityRulesPin = "98d2dfdad0f0fd73628af20baee058743b6c48831f4f5337f6fae906b18631ee"
+// Renewed for v0.1.117 (each chunk of a history is read while the one
+// before it is decided, and builtTimes takes the commits' dates from the
+// replay's own log): no verdict changed.
+const authorityRulesPin = "93eacd20a44c93e3c516454768898269e22727ffc13b2771057e2065e9b442fe"
 
 // TestAuthorityRulesArePinned is devco:D-1118 (bug hunt H-274): a saved
 // replay is used by every lore of the same authorityRules, upgrades

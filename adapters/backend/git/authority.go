@@ -835,6 +835,10 @@ type replayCommit struct {
 	parents []string // its parents' commit ids (replayRangeAfter)
 	author  string
 	at      int64 // its committer time (unix seconds)
+	// authored is its author time, and earliest the latest of both and
+	// the committer times of all commits it is built on (builtTimes; 0 =
+	// not worked out: leftCommitTimes is asked)
+	authored, earliest int64
 	// made is when it can have been made at the earliest, in a store with
 	// no org folder (commitTime), and now is the replay's clock
 	made, now int64
@@ -1238,6 +1242,15 @@ func (b *Backend) holdViewsOnly(a *authority) bool {
 	return true
 }
 
+// CheckHistory makes the check of the clone's history at HEAD that its
+// first row read waits for (rowAuthorityOf), so stores read one after the
+// other can be checked at once. An error is that read's to say.
+func (b *Backend) CheckHistory(ctx context.Context) {
+	if h, err := b.head(ctx); err == nil {
+		_, _ = b.rowAuthorityOf(ctx, h)
+	}
+}
+
 // rowAuthorityOf is what a row read at head needs of the replay
 // (heldBlob, creditRow): the replay this process already holds, else the
 // row view saved with it (loadRowView, devco:D-826: no decode of the whole
@@ -1498,7 +1511,7 @@ func (b *Backend) replayOver(ctx context.Context, a *authority, commits []replay
 	return b.replayOverRead(ctx, a, commits, nil)
 }
 
-// replayOverRead is replayOver with what readFirstChunk read ahead for the
+// replayOverRead is replayOver with what readChunkAhead read for the
 // first chunk of commits (nil = nothing).
 func (b *Backend) replayOverRead(ctx context.Context, a *authority, commits []replayCommit, ahead *chunkReads) error {
 	a.dropHeldIndex()
@@ -1539,12 +1552,14 @@ func (b *Backend) replayChunk(ctx context.Context, a *authority, commits []repla
 		}
 	}
 	w, merges := r.window, r.merges
-	w.accepted = a.accepted
+	if err := w.takeOver(ctx, a.accepted); err != nil {
+		return err
+	}
 	if a.graph == nil {
 		a.graph = r.graph
 	}
 	docOf := w.docOf
-	mread, err := b.readMerges(ctx, a, commits, merges)
+	mread, err := b.readMerges(ctx, a, commits, r)
 	if err != nil {
 		return err
 	}
