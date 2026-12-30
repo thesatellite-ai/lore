@@ -94,6 +94,15 @@ func WithInviteJoin(ctx context.Context, actor string, teams []string) context.C
 	return context.WithValue(ctx, joinKey{}, inviteJoin{actor: actor, teams: teams})
 }
 
+// TakesUpInvite reports whether ctx is of actor (an act_ id) taking up an
+// invite (WithInviteJoin). Why exported: the refusal of a person marked as
+// left (wire/leftgate.go) lets exactly that write through, so an admin's
+// new invite brings them back (devco:D-1187).
+func TakesUpInvite(ctx context.Context, actor string) bool {
+	j, ok := ctx.Value(joinKey{}).(inviteJoin)
+	return ok && actor != "" && j.actor == actor
+}
+
 // joinsOwnInvite reports whether w only adds the joiner of ctx's invite
 // to a team that invite names, every other field unchanged.
 func joinsOwnInvite(ctx context.Context, w engine.GuardedWrite) bool {

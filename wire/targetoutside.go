@@ -26,12 +26,14 @@ import (
 	"slices"
 	"strings"
 
+	gitbackend "github.com/thesatellite-ai/lore/adapters/backend/git"
 	"github.com/thesatellite-ai/lore/adapters/backend/rowfs"
 	"github.com/thesatellite-ai/lore/adapters/orgcfg"
 	"github.com/thesatellite-ai/lore/engine"
 	"github.com/thesatellite-ai/lore/engine/attach"
 	"github.com/thesatellite-ai/lore/logic/orgconf"
 	"github.com/thesatellite-ai/lore/model/errs"
+	"github.com/thesatellite-ai/lore/model/ids"
 	"github.com/thesatellite-ai/lore/op"
 	contextop "github.com/thesatellite-ai/lore/ops/context"
 	opsinfra "github.com/thesatellite-ai/lore/ops/infra"
@@ -675,6 +677,8 @@ type rowLookup struct {
 	// read by id with no --store is refused naming each (answer), and
 	// one naming a place reads that place's row (holderNamed).
 	live []liveHolder
+	// held asks the stores for the held changes of id (heldremoval.go)
+	held *heldLookup
 }
 
 // liveHolder is one folder holding a looked-up id live: the store --to
@@ -712,7 +716,7 @@ func (a *App) rowLookupOutside(ctx context.Context, in op.Input) (attach.Store, 
 	if id == "" {
 		return attach.Store{}, false, nil
 	}
-	look := &rowLookup{id: id}
+	look := &rowLookup{id: id, held: a.heldLookupOf(id)}
 	// this folder's org first; then every org of the config (the home
 	// folder is under no setup, and an id names one row anywhere: D-553)
 	if h, ok := a.rowFolderIn(ctx, a.orgFolders(ctx), id, look); ok {
@@ -766,6 +770,9 @@ func (a *App) rowFolderIn(ctx context.Context, scan orgFolderScan, id string, lo
 			}
 			continue
 		}
+		if look.held.unreadIn(ctx, f) {
+			continue // a held new row: no read serves it here (devco:D-1185)
+		}
 		// devco D-689: keep scanning, so an id live in two folders is seen
 		// as two rows (answer refuses it) rather than the first folder's
 		dir := filepath.Clean(filepath.Join(f.Dir, filepath.FromSlash(f.Folder)))
@@ -774,6 +781,16 @@ func (a *App) rowFolderIn(ctx context.Context, scan orgFolderScan, id string, lo
 		}
 		if look.livePath == "" {
 			look.livePath = liveFile(hits)
+		}
+	}
+	if len(look.live) == 0 {
+		// devco:D-1185: a row whose removal is held back has no live file
+		// here, and every read of its folder still serves it
+		for _, f := range scan.Folders {
+			if look.held.removedIn(ctx, f) {
+				look.live = append(look.live, liveHolder{store: a.orgFolderStore(ctx, f), place: f.place(), dir: filepath.Clean(filepath.Join(f.Dir, filepath.FromSlash(f.Folder)))})
+				break
+			}
 		}
 	}
 	if len(look.live) == 0 {
@@ -817,7 +834,7 @@ func (l *rowLookup) answer(to string) error {
 			places[i] = h.place
 		}
 		return engine.AmbiguousIDErr(l.id, places, "") // no HLC read here: both directions
-	case l == nil || to != "" || l.livePath != "":
+	case l == nil || to != "" || len(l.live) > 0:
 		return nil
 	case l.gone != nil:
 		return l.gone.err()
@@ -962,6 +979,19 @@ func (a *App) orgOfRow(ctx context.Context, id string) string {
 		return ""
 	}
 	owners := a.storeOrgs()
+	orgOf := func(s attach.Store, entry string) string {
+		if k, ok := storeKey(s.URL); ok && owners[k] != "" {
+			return owners[k]
+		}
+		return entry
+	}
+	// noFile are the clones with no file of the row, asked for a held
+	// removal of it when no clone has one (devco:D-1185)
+	type cloneOf struct {
+		org string
+		f   orgFolder
+	}
+	var noFile []cloneOf
 	for i := range cfg.Orgs {
 		for _, s := range a.orgConfigStores(cfg.Orgs[i].Name) {
 			dir, derr := a.storeDir(ctx, s)
@@ -969,11 +999,19 @@ func (a *App) orgOfRow(ctx context.Context, id string) string {
 				continue
 			}
 			if hits, _ := filepath.Glob(filepath.Join(dir, "*", "*", id+".json")); len(hits) > 0 {
-				if k, ok := storeKey(s.URL); ok && owners[k] != "" {
-					return owners[k]
-				}
-				return cfg.Orgs[i].Name
+				return orgOf(s, cfg.Orgs[i].Name)
 			}
+			org := orgOf(s, cfg.Orgs[i].Name)
+			noFile = append(noFile, cloneOf{org: org, f: orgFolder{Org: org, URL: s.URL, Branch: s.Branch, Dir: dir}})
+		}
+	}
+	anyID, err := ids.ParseAny(id)
+	if err != nil {
+		return ""
+	}
+	for _, c := range noFile {
+		if slices.ContainsFunc(a.heldRowsOf(ctx, c.f, anyID), gitbackend.HeldRow.Removal) {
+			return c.org
 		}
 	}
 	return ""

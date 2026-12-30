@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesatellite-ai/lore/logic/actorsource"
 	"github.com/thesatellite-ai/lore/logic/teamprofile"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
@@ -74,7 +75,11 @@ type OffboardOut struct {
 	Agents   []AgentOut `json:"agents"`
 	// Teams are the @handles of the teams the person is taken off (B2-12:
 	// a removed person no longer shows as a team member).
-	Teams   []string `json:"teams,omitempty"`
+	Teams []string `json:"teams,omitempty"`
+	// Invites are the person's pending invites, revoked with the stint: an
+	// invite from before they left does not bring them back, only one an
+	// admin makes afterwards does (devco:D-1187).
+	Invites []string `json:"invites,omitempty"`
 	From    string   `json:"from"`
 	To      string   `json:"to"`
 	Applied bool     `json:"applied"`
@@ -138,6 +143,9 @@ func (o OffboardOut) Preview() string {
 	}
 	if len(o.Teams) > 0 {
 		fmt.Fprintf(&b, "  teams      @%s: taken off\n", strings.Join(o.Teams, ", @"))
+	}
+	for _, id := range o.Invites {
+		fmt.Fprintf(&b, "  invite     %s: revoked\n", id)
 	}
 	fmt.Fprintf(&b, "  status     %s%s%s\n", o.From, arrow, o.To)
 	return b.String()
@@ -246,7 +254,8 @@ type offboardPlan struct {
 	period  *teamprofile.Period
 	members []membership
 	agents  []row.Row
-	teams   []row.Row // live teams listing the person, each written without them
+	teams   []row.Row   // live teams listing the person, each written without them
+	invites []ids.AnyID // the person's pending invites, revoked
 	reason  string
 	note    string
 	to      string
@@ -325,8 +334,49 @@ func (o ops) offboardPlan(ctx context.Context, r profilestore.Roster, a row.Row,
 	for _, t := range p.teams {
 		p.out.Teams = append(p.out.Teams, text(t, fieldTeamHandle))
 	}
+	if p.invites, err = pendingInvites(ctx, r, a); err != nil {
+		return offboardPlan{}, err
+	}
+	for _, id := range p.invites {
+		p.out.Invites = append(p.out.Invites, id.String())
+	}
 	return p, nil
 }
+
+// pendingInvites is every invite still pending for an address of a (the
+// key, an earlier one, an email contact).
+func pendingInvites(ctx context.Context, r profilestore.Roster, a row.Row) ([]ids.AnyID, error) {
+	invites, err := r.List(ctx, schema.TableInvites)
+	if err != nil || len(invites) == 0 {
+		return nil, err
+	}
+	contacts, err := r.List(ctx, schema.TableActorContacts)
+	if err != nil {
+		return nil, err
+	}
+	theirs := map[string]bool{}
+	for _, k := range append([]string{text(a, actorsource.FieldStableKey)}, actorsource.SplitAliases(text(a, actorsource.FieldKeyAliases))...) {
+		if e, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(k)), humanKeyPrefix); ok {
+			theirs[e] = true
+		}
+	}
+	for _, c := range contacts {
+		if !c.Deleted && text(c, schema.FieldContactActor) == a.ID.String() && text(c, schema.FieldContactType) == schema.ContactKindEmail {
+			theirs[strings.ToLower(text(c, schema.FieldContactValueNorm))] = true
+		}
+	}
+	var out []ids.AnyID
+	for _, x := range invites {
+		e := strings.ToLower(text(x, schema.FieldInviteEmail))
+		if !x.Deleted && e != "" && theirs[e] && text(x, schema.FieldInviteStatus) == schema.InviteStatusPending {
+			out = append(out, x.ID)
+		}
+	}
+	return out, nil
+}
+
+// humanKeyPrefix starts the stable key of a person known by their email.
+const humanKeyPrefix = "human:"
 
 // fieldTeamHandle is the teams row's @handle field.
 const fieldTeamHandle = "handle"
@@ -402,6 +452,15 @@ func (p offboardPlan) apply(ctx context.Context, r profilestore.Roster) error {
 			return terr
 		}
 		if _, err = r.Update(ctx, schema.TableTeams, t.ID, map[string]value.Value{schema.FieldTeamMembers: ml}); err != nil {
+			return err
+		}
+	}
+	for _, id := range p.invites {
+		revoked, rerr := textValue(schema.FieldInviteStatus, schema.InviteStatusRevoked)
+		if rerr != nil {
+			return rerr
+		}
+		if _, err = r.Update(ctx, schema.TableInvites, id, map[string]value.Value{schema.FieldInviteStatus: revoked}); err != nil {
 			return err
 		}
 	}

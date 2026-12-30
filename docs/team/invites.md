@@ -90,7 +90,7 @@ Send it in chat or email; the person runs `lore setup join --invite <line>` (see
 - An invite is **accepted once**. After that, the same line answers `E_INVITE_USED` on every fresh join, whoever runs it; only running the join again on the machine that already joined is harmless, also after you made another address your main email there (the invite's address still among your other addresses). Someone already on the roster who joins again (a new machine, a purged setup) answers the join step with the org's store url instead of the line. `lore setup check --step join` says so before the join is saved.
 - It **expires** after its last day (14 days by default, `--expires` up to 90). An expired invite answers `E_INVITE_EXPIRED`; send a new one.
 - The **email must match**: the person joining must give the invite's email as their main identity email, or the join is refused with `E_INVITE_EMAIL`. Listing it only among "other addresses" is not enough, and any other address that already belongs to someone on the roster is refused with `E_CONTACT_TAKEN`, naming the address.
-- A **revoked** invite answers `E_INVITE_REVOKED`.
+- A **revoked** invite answers `E_INVITE_REVOKED`. So does one made before the day its person left the org, also when it still says pending; `lore team invite` then ends it and writes a new one.
 
 ## Step 3 — List, resend and revoke
 
@@ -180,7 +180,7 @@ When Mira runs `lore setup join --invite <line>` and finishes the join step (see
 6. marks the invite `accepted` by her;
 7. writes her `member` setup to `~/.lore/config.yaml`.
 
-Someone who left the team and is invited again keeps their old roster entry and gets a new stint (see [Team profiles](profiles.md)).
+Someone who left the team and is invited again keeps their old roster entry and gets a new stint, or, invited back the day they left, the same stint opened again (see [Team profiles](profiles.md)). They join with the new invite on the machine they used before (`lore setup join --invite <line>`) or on a new one, and from then on their writes reach the team again. Only an invite made after they left brings them back: removing someone (`lore member remove`, `lore actor offboard`) also revokes an invite still pending for them. What they committed to the store by hand while they were marked as left stays held back (see [Members](members.md)).
 
 ## Try it
 

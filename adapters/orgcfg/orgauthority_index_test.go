@@ -52,6 +52,64 @@ func TestOrgFileEvilMergeHeld(t *testing.T) {
 	check("from the walk", at, held)
 }
 
+// TestOrgFileMergeDropsAChange (devco:D-1184): a member's merge that
+// leaves out the admin's change to lore-org.yaml is held back and the
+// admin's version stands, whichever line the merge was made on, from the
+// replay and from the walk; a member's merge that carries it is not.
+func TestOrgFileMergeDropsAChange(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name            string
+		onOlder, honest bool
+	}{{"on the changed line", false, false}, {"on the older line", true, false}, {"carried", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir, _ := authOrg(t)
+			authGit(t, dir, authMember, authMembE, "switch", "-q", "-c", "older")
+			authCommit(t, dir, authMember, authMembE, map[string]string{"notes/side.txt": "side\n"})
+			authGit(t, dir, authAdmin, authAdminE, "switch", "-q", "-")
+			change := authCommit(t, dir, authAdmin, authAdminE, map[string]string{
+				"org/lore-org.yaml": "name: acme\nstores:\n    - url: git@example.invalid:acme/new.git\n    - url: git@example.invalid:acme/team.git\n      org_folder: org\n",
+			})
+			other := "older"
+			if tc.onOlder {
+				authGit(t, dir, authMember, authMembE, "branch", "-q", "changed")
+				authGit(t, dir, authMember, authMembE, "switch", "-q", "older")
+				other = "changed"
+			}
+			args := []string{"merge", "-q", "--no-ff", "--no-commit", other}
+			if tc.onOlder && !tc.honest {
+				args = append(args, "-s", "ours")
+			}
+			authGit(t, dir, authMember, authMembE, args...)
+			if !tc.onOlder {
+				authGit(t, dir, authMember, authMembE, "checkout", "-q", "older", "--", "org/lore-org.yaml")
+			}
+			authGit(t, dir, authMember, authMembE, "commit", "-q", "--no-verify", "-m", "merge")
+			for how, read := range map[string]func(context.Context, string, string, string) (string, []HeldOrgChange){"replay": acceptedOrgFile, "walk": acceptedOrgFileLog} {
+				at, held := read(ctx, dir, "HEAD", "org")
+				if tc.honest {
+					if len(held) != 0 {
+						t.Errorf("%s: a merge that carries the admin's change is held: %v", how, held)
+					}
+					continue
+				}
+				if at != change || len(held) != 1 || held[0].Email != authMembE {
+					t.Fatalf("%s: accepted %s, held %v; want the admin's change %s and the merge held", how, at, held, change)
+				}
+				undo := "git revert -m 1 " + held[0].Commit
+				if tc.onOlder {
+					undo = "git checkout " + held[0].Commit + "^2 -- org/lore-org.yaml"
+				}
+				if !strings.Contains(held[0].Why, undo) {
+					t.Errorf("%s: %q does not say %q", how, held[0].Why, undo)
+				}
+			}
+		})
+	}
+}
+
 // TestOrgFileReadsNoHistory (devco:D-999, store growth item 5): with the
 // clone's roster replay at HEAD, the org file check walks no history:
 // not again at the same HEAD, and not after new commits (they are

@@ -406,7 +406,7 @@ A team profile write in a repo without an org answers `E_REFUSED` (profiles live
 | `E_JOIN_ORG_UNKNOWN` | 27 | `lore setup join --invite <name>` names an org this machine has no entry for yet (a new member's fresh machine) | `lore setup join --invite "<the org's store url>"`, the command `lore member add` printed for the admin ([more](../team/setup-errors.md#e_join_org_unknown-exit-27)) |
 | `E_INVITE_NOT_FOUND` | 27 | no such invite in the org's store | ask the inviter to invite you again |
 | `E_INVITE_EXPIRED` | 23 | the invite is past its last day | ask for a new one |
-| `E_INVITE_REVOKED` | 23 | the invite was revoked | ask the inviter |
+| `E_INVITE_REVOKED` | 23 | the invite was revoked, or made before its person left the org | ask the inviter for a new one |
 | `E_INVITE_USED` | 23 | the invite was accepted by another person | ask for a new one |
 | `E_INVITE_EMAIL` | 20 | the invite is for another email | use that address, or ask for a new invite |
 | `E_SKILL_LINKED` | 23 | `lore skill install`: the tool's skill folder (or a file in it) is a symbolic link whose target holds an older or hand-edited lore skill, another skill, or nothing; lore does not write through a link unasked | `--link replace` puts lore's own copy where the link was (its target is untouched); `--link update` writes this lore's skill into the target ([more](../knowledge/skill-install.md)) |

@@ -66,6 +66,7 @@ func (a *App) DoctorChecks(ctx context.Context, fix bool) []opsdoctor.CheckRun {
 		{DoctorCheckPurgedCopies, a.DoctorPurgedCopies},
 		{DoctorCheckOldSettings, a.DoctorUnclassifiedSettings},
 		{DoctorCheckRepoClass, a.DoctorRepoClass},
+		{DoctorCheckWorktreeOrgs, a.DoctorWorktreeOrgs}, // doctor_worktreeorgs.go (public issue #96)
 		{DoctorCheckSLA, a.DoctorSLA},
 		{DoctorCheckReminders, a.DoctorReminders},
 		{DoctorCheckLostMerge, a.DoctorLostMerges},                                                                              // doctor_lostmerge.go (devco O-12)                                                                               // doctor_reminders.go (D-148)

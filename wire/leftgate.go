@@ -17,7 +17,8 @@ package wire
 // Reads keep working, and so does the personal store: the person's own
 // notes are theirs. The roster on this machine is the one last synced, so
 // the refusal starts at the first command after `lore sync` brings the
-// removal, and ends the same way after an admin restores them.
+// removal, and ends the same way after an admin restores them, or with
+// the join of an invite an admin made after they left (devco:D-1187).
 
 import (
 	"context"
@@ -38,6 +39,7 @@ import (
 	"github.com/thesatellite-ai/lore/logic/repourl"
 	"github.com/thesatellite-ai/lore/model/errs"
 	"github.com/thesatellite-ai/lore/model/ids"
+	"github.com/thesatellite-ai/lore/ops/profilestore"
 	"github.com/thesatellite-ai/lore/schema"
 	"github.com/thesatellite-ai/lore/store"
 )
@@ -74,11 +76,15 @@ func (st *state) refuseWritesIfLeft(ctx context.Context, home string, attached [
 	}
 	refusal := leftRefusal(st.who.Org, status, leftAt)
 	st.eng.RefuseWrites(store.SourceRepo, refusal)
+	// devco:D-1187: the join of a new invite is the one write that ends
+	// this; the join has checked the invite before it says so on its ctx.
+	me := st.actor.String()
+	rejoins := func(ctx context.Context) bool { return profilestore.TakesUpInvite(ctx, me) }
 	for _, o := range attached {
 		if o.Level == policy.LevelPersonal {
 			continue
 		}
-		st.eng.RefuseWrites(o.Name, refusal)
+		st.eng.RefuseWritesUnless(o.Name, refusal, rejoins)
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"runtime"
 	"sync"
 )
@@ -57,8 +58,9 @@ func (w *replayWindow) docOf(sha string) (rosterDoc, bool) {
 
 // reach makes sure the versions change fi of commit ci needs are read:
 // when it is past the window, the next window starts there. A window
-// reads each file's new version and, for a pinnable table, the version it
-// replaced and the one the replay accepted last (roleRefusal). The
+// reads each file's new version and, for a pinnable table or a removed
+// file, the version it replaced and the one the replay accepted last
+// (roleRefusal, removalRefusal). The
 // accepted version is read when the window starts: a file of the window
 // that changes it later names the new one itself, so it is read as well.
 func (w *replayWindow) reach(ctx context.Context, ci, fi int) error {
@@ -92,8 +94,8 @@ scan:
 			}
 			files++
 			want(ch.newBlob)
-			if pinnable(tableOfPath(ch.path)) {
-				// the role rule judges the version a commit replaced
+			if pinnable(tableOfPath(ch.path)) || zeroBlob(ch.newBlob) {
+				// a removal is judged by the row it takes away, and the role rule judges the version a commit replaced
 				// (devco D-851): an incremental replay has not read it
 				want(ch.oldBlob)
 				want(w.accepted[ch.path])
@@ -112,6 +114,47 @@ scan:
 	}
 	w.docs = docs
 	notePeak(len(w.fixed) + len(names))
+	return nil
+}
+
+// takeOver starts the replay's use of the window, with the versions it
+// has accepted so far. A window read ahead of its turn (readChunkAhead)
+// did not know them: those its files need and it did not read, a few at
+// most (a file's accepted version is mostly the one its change names as
+// replaced), are read now.
+func (w *replayWindow) takeOver(ctx context.Context, accepted map[string]string) error {
+	w.accepted = accepted
+	var names []string
+	seen := map[string]bool{}
+	for c := 0; c < len(w.commits) && c <= w.endC; c++ {
+		for f, ch := range w.commits[c].changes {
+			if c == w.endC && f >= w.endF {
+				break
+			}
+			table := tableOfPath(ch.path)
+			if !isRowFile(ch.path) || crossFile(table) || (!pinnable(table) && !zeroBlob(ch.newBlob)) {
+				continue
+			}
+			sha := accepted[ch.path]
+			if sha == "" || zeroBlob(sha) || seen[sha] {
+				continue
+			}
+			if _, ok := w.docOf(sha); !ok {
+				seen[sha] = true
+				names = append(names, sha)
+			}
+		}
+	}
+	docs, err := w.b.replayDocs(ctx, names)
+	if err != nil {
+		return err
+	}
+	if w.docs == nil {
+		w.docs = docs
+	} else {
+		maps.Copy(w.docs, docs)
+	}
+	notePeak(len(w.fixed) + len(w.docs))
 	return nil
 }
 

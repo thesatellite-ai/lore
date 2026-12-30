@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesatellite-ai/lore/adapters/identity"
 	"github.com/thesatellite-ai/lore/engine"
@@ -651,26 +652,69 @@ func agentKeyWidens(ctx context.Context, backends map[store.Source]store.Backend
 	if err != nil {
 		return ids.ID[ids.Actor]{}, false, err
 	}
-	widen := false
-	for _, b := range backends {
-		if _, gerr := b.Get(ctx, schema.TableActors, wideID.Any()); gerr == nil {
-			widen = true
-			break
-		}
-		got, gerr := b.Get(ctx, schema.TableActors, actor.Any())
-		if gerr != nil || got.Deleted {
-			continue
-		}
-		r, derr := got.Decode()
-		if derr != nil {
-			continue
-		}
-		if o := fieldText(r, rosterFieldOwner); o != "" && o != ownerID.String() {
-			widen = true
-			break
-		}
+	// one reader per store clone, all at once: the first read of a clone
+	// checks the store's whole history (a new machine, a moved store, a
+	// lore upgrade), and one clone after the other added those checks up
+	// (#100). The folders of one clone share its check, so they stay in
+	// one reader; whether any store widens the key does not depend on
+	// the order they are read in.
+	var widen atomic.Bool
+	var wg sync.WaitGroup
+	for _, group := range byClone(backends) {
+		wg.Go(func() {
+			for _, b := range group {
+				if widen.Load() {
+					return
+				}
+				if storeWidens(ctx, b, wideID, actor, ownerID) {
+					widen.Store(true)
+				}
+			}
+		})
 	}
-	return wideID, widen, nil
+	wg.Wait()
+	return wideID, widen.Load(), nil
+}
+
+// byClone groups backends by the store clone they read, each group in no
+// set order; every backend that is no git clone is a group of its own.
+func byClone(backends map[store.Source]store.Backend) [][]store.Backend {
+	at := map[string]int{} // clone folder → its group
+	var out [][]store.Backend
+	for _, b := range backends {
+		gb := gitOf(b)
+		if gb == nil || !gb.CloneMode() {
+			out = append(out, []store.Backend{b})
+			continue
+		}
+		i, ok := at[gb.Dir()]
+		if !ok {
+			i = len(out)
+			at[gb.Dir()] = i
+			out = append(out, nil)
+		}
+		out[i] = append(out[i], b)
+	}
+	return out
+}
+
+// storeWidens is what one store says of the 10-hex key: true when it
+// holds the wide actor's row, or the 6-hex actor's row with another
+// owner. A row it cannot read says nothing.
+func storeWidens(ctx context.Context, b store.Backend, wideID, actor, ownerID ids.ID[ids.Actor]) bool {
+	if _, err := b.Get(ctx, schema.TableActors, wideID.Any()); err == nil {
+		return true
+	}
+	got, err := b.Get(ctx, schema.TableActors, actor.Any())
+	if err != nil || got.Deleted {
+		return false
+	}
+	r, err := got.Decode()
+	if err != nil {
+		return false
+	}
+	o := fieldText(r, rosterFieldOwner)
+	return o != "" && o != ownerID.String()
 }
 
 // upkeepOwnRow brings the caller's existing actor row in ref's store up

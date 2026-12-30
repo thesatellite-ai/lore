@@ -291,7 +291,7 @@ type jRSRow struct {
 	how string
 }
 
-func TestJourneyRealShapeBudgetsA(t *testing.T) { t.Parallel(); jRSBudgets(t, realshape.A) }
+func TestJourneyLandRealShapeBudgetsA(t *testing.T) { t.Parallel(); jRSBudgets(t, realshape.A) }
 
 func TestJourneyRealShapeBudgetsB(t *testing.T) { t.Parallel(); jRSBudgets(t, realshape.B) }
 

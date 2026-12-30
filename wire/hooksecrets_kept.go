@@ -121,6 +121,11 @@ func (a *App) hookSecretInputs(ctx context.Context) (sc scan.Scanner, linked lin
 		trace("secret rules: read from the open stores (" + why + "), " + time.Since(start).Round(time.Millisecond).String())
 	}()
 	dirs, layered, cacheable := a.leakCloneDirs(ctx) // opens the stores (a repo lore is not set up in fails here)
+	var snaps []string                               // the clones to snapshot, only when the rules can be kept
+	if cacheable {
+		snaps = dirs
+	}
+	a.checkStoresAtOnce(ctx, snaps)
 	var snap storeSnap
 	if cacheable {
 		snap, cacheable = a.snapBuild(ctx, dirs)

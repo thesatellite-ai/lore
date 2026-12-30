@@ -149,6 +149,11 @@ func TestDecideInvite(t *testing.T) {
 		{"accepted with no accepted_by", at(pending, func(r *InviteRecord) { r.Status = schema.InviteStatusAccepted }), Acceptor{Actor: "", Email: "tomas@agency.example"}, "", errs.InviteUsed, ""},
 		{"wrong email", pending, Acceptor{Actor: tomas, Email: "mira@agency.example"}, "", errs.InviteEmail, "is for tomas@agency.example; use that address or ask for a new invite"},
 		{"empty email", pending, Acceptor{Actor: tomas, Email: ""}, "", errs.InviteEmail, ""},
+		// devco:D-1187: an invite brings a person who left back only when made since
+		{"left, invited since", at(pending, func(r *InviteRecord) { r.CreatedAt = day("2026-11-05").Add(9 * time.Hour) }), Acceptor{Actor: tomas, Email: "tomas@agency.example", Left: day("2026-11-04")}, VerdictAccept, "", ""},
+		{"left, invited the same day", at(pending, func(r *InviteRecord) { r.CreatedAt = day("2026-11-05").Add(9 * time.Hour) }), Acceptor{Actor: tomas, Email: "tomas@agency.example", Left: day("2026-11-05")}, VerdictAccept, "", ""},
+		{"left, invited before", at(pending, func(r *InviteRecord) { r.CreatedAt = day("2026-11-03").Add(9 * time.Hour) }), Acceptor{Actor: tomas, Email: "tomas@agency.example", Left: day("2026-11-04")}, "", errs.InviteRevoked, "made before tomas@agency.example left on 2026-11-04"},
+		{"never left, an old invite", at(pending, func(r *InviteRecord) { r.CreatedAt = day("2026-01-03") }), Acceptor{Actor: tomas, Email: "tomas@agency.example"}, VerdictAccept, "", ""},
 		{"unknown status", at(pending, func(r *InviteRecord) { r.Status = "frozen" }), Acceptor{Actor: tomas, Email: "tomas@agency.example"}, "", errs.InviteInvalid, ""},
 	}
 	for _, c := range cases {

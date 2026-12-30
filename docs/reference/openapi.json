@@ -2584,6 +2584,12 @@
                     "id": {
                       "type": "string"
                     },
+                    "invites": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "memberships": {
                       "type": "array",
                       "items": {

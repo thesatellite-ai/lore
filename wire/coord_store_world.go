@@ -62,7 +62,7 @@ func inCodeRepo(ctx context.Context, dir string) bool {
 // (devco:D-666). ok=false: no store of this machine holds the id.
 func (h standaloneCoord) storeWorldOf(ctx context.Context, id string) (w *coordWorld, ok bool, err error) {
 	a := h.a
-	look := &rowLookup{id: id}
+	look := &rowLookup{id: id, held: a.heldLookupOf(id)}
 	hold, found := a.rowFolderIn(ctx, a.orgFolders(ctx), id, look)
 	if !found {
 		hold, found = a.rowFolderIn(ctx, a.everyOrgFolders(ctx), id, look)

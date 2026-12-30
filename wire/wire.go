@@ -1269,6 +1269,9 @@ func (a *App) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 	ctx = withStaleCopies(ctx)                // stalecopy.go (devco:D-853)
 	pushCtx, pushOnce := withCommandPush(ctx) // commandpush.go: one push per command
 	res, err := a.run(pushCtx, e, d, c)
+	if again, ok := a.rerunHeldMove(pushCtx, e, d, err); ok { // heldremoval.go (devco:D-1185)
+		res, err = a.run(again, e, d, c)
+	}
 	pushOnce(ctx)                             // also after a failure: what the command committed is pushed
 	err = fitHomeHint(ctx, e, err)            // hintflags.go (devco:D-539)
 	err = a.personalStoreHint(ctx, e, d, err) // personalunread.go (devco:D-771)
@@ -1288,6 +1291,7 @@ func (a *App) Run(ctx context.Context, e op.Entry, d op.Decoder, c op.Caller) (o
 			// own last line ("(no answer)")
 			res = notePersonalDefault(res)
 		}
+		a.noteHeldRemoval(ctx, e, d) // heldremoval.go (devco:D-1185)
 	}
 	err = a.heldNotFound(ctx, err)        // rosterhold.go (devco:D-858)
 	err = a.goneRowAnswer(ctx, e, d, err) // rowgone.go (devco:D-590)

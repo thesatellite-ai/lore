@@ -43,6 +43,12 @@ func WithHookRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, hookReadKey{}, true)
 }
 
+// withoutHookRead is ctx for a read inside a git hook's that must be judged
+// by this lore's rules, because what is made from it is saved.
+func withoutHookRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hookReadKey{}, false)
+}
+
 // HookRead reports whether ctx is a git hook's read (WithHookRead). Why
 // exported: the open's org file refresh (wire) is left to later commands
 // under it.

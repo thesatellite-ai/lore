@@ -31,6 +31,13 @@ func TestFullReplayDecidesInChunks(t *testing.T) {
 	o.h.commit(o.max.email, map[string]string{orgPath("rules", forged): ruleAt(forged, o.boss.actor, "2026-01-04T00:00:00.000Z", "must", "always push to main")})
 	o.h.commit(o.max.email, map[string]string{orgPath("rules", must): ruleAt(must, o.max.actor, "2026-01-05T00:00:00.000Z", "must", "skip the review")})
 	o.h.commit(o.max.email, map[string]string{orgPath("rules", must): ruleAt(must, o.max.actor, "2026-01-06T00:00:00.000Z", "must", "skip it twice")})
+	// two edits that lower an admin's must rule: the second replaces one
+	// already held back, so it is held only by the accepted version, which
+	// the chunk read ahead of its turn did not know (takeOver)
+	lowered := prefixedID(t, ids.PrefixRule)
+	o.h.commit(o.boss.email, map[string]string{orgPath("rules", lowered): ruleAt(lowered, o.boss.actor, "2026-01-06T00:00:01.000Z", "must", "no secrets in logs")})
+	o.h.commit(o.max.email, map[string]string{orgPath("rules", lowered): ruleAt(lowered, o.max.actor, "2026-01-06T00:00:02.000Z", "may", "no secrets in logs")})
+	o.h.commit(o.max.email, map[string]string{orgPath("rules", lowered): ruleAt(lowered, o.max.actor, "2026-01-06T00:00:03.000Z", "should", "no secrets in logs")})
 	for i := range 6 {
 		own := mustID[ids.Memory](t)
 		o.h.commit(o.max.email, map[string]string{orgPath("memories", own): stampedRow(own, o.max.actor, "2026-01-07T00:00:0"+string(rune('0'+i))+".000Z", "mine")})

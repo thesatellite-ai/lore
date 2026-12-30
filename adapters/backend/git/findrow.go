@@ -21,7 +21,22 @@ func (b *Backend) FindInFolders(ctx context.Context, table row.Table, id ids.Any
 		// folders), and walking a whole code tree would be slow.
 		return "", false, nil
 	}
-	return b.root.FindRow(table, id)
+	folder, found, err := b.root.FindRow(table, id)
+	if err != nil || found {
+		return folder, found, err
+	}
+	// a held removal: no file, yet the folder's reads serve the row, so a
+	// pointer at it is one at a row of that folder (devco:D-1185)
+	held, err := b.HeldByID(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	for _, h := range held {
+		if h.Removal() && h.Table == string(table) {
+			return h.Folder, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // ReadSiblingTable is the rows of table in every other data folder of this
